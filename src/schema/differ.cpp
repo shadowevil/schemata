@@ -1,0 +1,502 @@
+#include <schemata/schema/differ.h>
+
+#include <algorithm>
+#include <format>
+#include <map>
+#include <set>
+
+#include <schemata/sql/ddl.h>
+
+namespace schemata {
+namespace {
+
+/// Every index the model implies for a table.
+///
+/// Includes the unique indexes implied by columns marked `unique()`, because
+/// that is how the emitter writes them and how both engines report them back.
+/// Comparing the two sets only works if both are built the same way.
+[[nodiscard]] std::vector<Index> desired_indexes(const Table& table) {
+    std::vector<Index> indexes;
+    for (const auto& column : table.columns) {
+        if (column.unique) {
+            indexes.push_back(Index{implicit_unique_index_name(table.name, column.name),
+                                    {column.name},
+                                    true});
+        }
+    }
+    indexes.insert(indexes.end(), table.indexes.begin(), table.indexes.end());
+    return indexes;
+}
+
+/// True when the live column already matches what the model asks for.
+///
+/// Both sides are collapsed through `comparable_type` first, so a difference
+/// the engine cannot actually represent is not reported as drift.
+[[nodiscard]] bool column_matches(const Column& wanted, const SnapshotColumn& actual,
+                                  Dialect dialect) {
+    if (comparable_type(wanted.type, dialect) != comparable_type(actual.type, dialect)) {
+        return false;
+    }
+    if (wanted.nullable != actual.nullable) {
+        return false;
+    }
+    if (wanted.identity != actual.identity) {
+        return false;
+    }
+
+    // Length is only meaningful where it is enforced. SQLite gives every
+    // textual column TEXT affinity regardless of any declared length, so
+    // comparing it there would propose a destructive table rebuild to change
+    // something that has no effect.
+    if (is_mysql_family(dialect) && wanted.type == ColumnType::text) {
+        if (wanted.max_length != actual.max_length) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Classify a column change by what it can cost.
+[[nodiscard]] Severity column_change_severity(const Column&         wanted,
+                                              const SnapshotColumn& actual,
+                                              Dialect               dialect) {
+    // Dropping NOT NULL is safe; adding it can fail on existing rows.
+    if (wanted.nullable != actual.nullable) {
+        return wanted.nullable ? Severity::widening : Severity::destructive;
+    }
+
+    const auto from = comparable_type(actual.type, dialect);
+    const auto to   = comparable_type(wanted.type, dialect);
+
+    if (from != to) {
+        // Only one widening is unambiguous; everything else can truncate.
+        const bool widening = from == ColumnType::int32 && to == ColumnType::int64;
+        return widening ? Severity::widening : Severity::destructive;
+    }
+
+    if (wanted.max_length && actual.max_length) {
+        return *wanted.max_length >= *actual.max_length ? Severity::widening
+                                                        : Severity::destructive;
+    }
+    if (!wanted.max_length && actual.max_length) {
+        return Severity::widening;  // bounded to unbounded
+    }
+    if (wanted.max_length && !actual.max_length) {
+        return Severity::destructive;  // unbounded to bounded can truncate
+    }
+
+    return Severity::destructive;
+}
+
+[[nodiscard]] bool index_matches(const Index& wanted, const SnapshotIndex& actual) {
+    return wanted.unique == actual.unique && wanted.columns == actual.columns;
+}
+
+[[nodiscard]] bool foreign_key_matches(const ForeignKey& wanted,
+                                       const SnapshotForeignKey& actual) {
+    return wanted.columns == actual.columns &&
+           wanted.referenced_table == actual.referenced_table &&
+           wanted.referenced_columns == actual.referenced_columns &&
+           wanted.on_delete == actual.on_delete && wanted.on_update == actual.on_update;
+}
+
+void add_create_table(SchemaDiff& diff, const Table& table, Dialect dialect,
+                      bool include_foreign_keys) {
+    SchemaOperation op;
+    op.kind        = OperationKind::create_table;
+    op.severity    = Severity::additive;
+    op.table       = table.name;
+    op.description = std::format("create table '{}'", table.name);
+
+    if (include_foreign_keys) {
+        op.statements.push_back(create_table_sql(table, dialect));
+    } else {
+        // Part of a dependency cycle: create the table bare and attach its
+        // foreign keys once every table exists.
+        Table bare        = table;
+        bare.foreign_keys.clear();
+        op.statements.push_back(create_table_sql(bare, dialect));
+    }
+
+    // Indexes travel with the table so the two can never be applied apart.
+    for (auto& statement : table_index_statements(table, dialect)) {
+        op.statements.push_back(std::move(statement));
+    }
+
+    diff.operations.push_back(std::move(op));
+}
+
+void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
+                  Dialect dialect) {
+    for (const auto& column : wanted.columns) {
+        const SnapshotColumn* live = actual.find_column(column.name);
+
+        if (live == nullptr) {
+            SchemaOperation op;
+            op.kind     = OperationKind::add_column;
+            op.table    = wanted.name;
+            op.object   = column.name;
+            // A NOT NULL column with no default cannot be added to a table
+            // that already has rows.
+            op.severity = (!column.nullable && !column.default_sql) ? Severity::destructive
+                                                                   : Severity::additive;
+            op.statements.push_back(add_column_sql(wanted.name, column, dialect));
+            op.description = std::format("add column '{}.{}'", wanted.name, column.name);
+            diff.operations.push_back(std::move(op));
+            continue;
+        }
+
+        if (column_matches(column, *live, dialect)) {
+            continue;
+        }
+
+        SchemaOperation op;
+        op.table    = wanted.name;
+        op.object   = column.name;
+        op.severity = column_change_severity(column, *live, dialect);
+        op.description =
+            std::format("alter column '{}.{}': {} -> {}", wanted.name, column.name,
+                        to_string(live->type), to_string(column.type));
+
+        if (is_mysql_family(dialect)) {
+            op.kind = OperationKind::alter_column;
+            op.statements.push_back(modify_column_sql(wanted.name, column, dialect));
+        } else {
+            // SQLite has no ALTER COLUMN at all, so any change to an existing
+            // column means rebuilding the table around it.
+            op.kind      = OperationKind::rebuild_table;
+            op.severity  = Severity::destructive;
+            op.description += " (requires a table rebuild on SQLite)";
+        }
+        diff.operations.push_back(std::move(op));
+    }
+
+    for (const auto& live : actual.columns) {
+        if (wanted.find_column(live.name) != nullptr) {
+            continue;
+        }
+        // Always reported so verify_schema() shows the drift; whether it is
+        // applied is decided by the caller's opt-in, not here.
+        SchemaOperation op;
+        op.kind        = OperationKind::drop_column;
+        op.severity    = Severity::destructive;
+        op.table       = wanted.name;
+        op.object      = live.name;
+        op.statements.push_back(drop_column_sql(wanted.name, live.name, dialect));
+        op.description = std::format("drop column '{}.{}' (not in the model)", wanted.name,
+                                     live.name);
+        diff.operations.push_back(std::move(op));
+    }
+}
+
+void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
+                  Dialect dialect) {
+    const auto indexes = desired_indexes(wanted);
+
+    for (const auto& index : indexes) {
+        const SnapshotIndex* live = actual.find_index(index.name);
+        if (live != nullptr && index_matches(index, *live)) {
+            continue;
+        }
+
+        SchemaOperation op;
+        op.kind     = OperationKind::create_index;
+        op.severity = index.unique ? Severity::destructive  // may fail on duplicate rows
+                                   : Severity::additive;
+        op.table    = wanted.name;
+        op.object   = index.name;
+
+        if (live != nullptr) {
+            // Shape changed: the old one has to go first.
+            op.statements.push_back(drop_index_sql(wanted.name, index.name, dialect));
+        }
+        op.statements.push_back(create_index_sql(wanted.name, index, dialect));
+        op.description = std::format("{} index '{}' on '{}'",
+                                     live != nullptr ? "recreate" : "create", index.name,
+                                     wanted.name);
+        diff.operations.push_back(std::move(op));
+    }
+
+    for (const auto& live : actual.indexes) {
+        // The primary key is reported as an index by both engines but is not a
+        // separate object; diffing it would propose dropping it every run.
+        if (live.primary) {
+            continue;
+        }
+        const bool in_model = std::any_of(indexes.begin(), indexes.end(),
+                                          [&](const Index& i) { return i.name == live.name; });
+        if (in_model) {
+            continue;
+        }
+
+        SchemaOperation op;
+        op.kind     = OperationKind::drop_index;
+        op.severity = Severity::destructive;
+        op.table    = wanted.name;
+        op.object   = live.name;
+        op.statements.push_back(drop_index_sql(wanted.name, live.name, dialect));
+        op.description =
+            std::format("drop index '{}' on '{}' (not in the model)", live.name, wanted.name);
+        diff.operations.push_back(std::move(op));
+    }
+}
+
+void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
+                       Dialect dialect) {
+    for (const auto& fk : wanted.foreign_keys) {
+        if (fk.referenced_table.empty()) {
+            continue;  // unresolved; Model::validate reports it
+        }
+        const SnapshotForeignKey* live = actual.find_foreign_key(fk.name);
+        if (live != nullptr && foreign_key_matches(fk, *live)) {
+            continue;
+        }
+        if (!is_mysql_family(dialect)) {
+            // SQLite cannot add or drop a constraint on an existing table.
+            SchemaOperation op;
+            op.kind        = OperationKind::rebuild_table;
+            op.severity    = Severity::destructive;
+            op.table       = wanted.name;
+            op.object      = fk.name;
+            op.description = std::format(
+                "foreign key '{}' on '{}' differs; SQLite requires a table rebuild",
+                fk.name, wanted.name);
+            diff.operations.push_back(std::move(op));
+            continue;
+        }
+
+        SchemaOperation op;
+        op.kind     = OperationKind::add_foreign_key;
+        op.severity = Severity::destructive;  // can fail on existing orphan rows
+        op.table    = wanted.name;
+        op.object   = fk.name;
+        if (live != nullptr) {
+            op.statements.push_back(drop_foreign_key_sql(wanted.name, fk.name, dialect));
+        }
+        op.statements.push_back(add_foreign_key_sql(wanted.name, fk, dialect));
+        op.description = std::format("{} foreign key '{}' on '{}'",
+                                     live != nullptr ? "recreate" : "add", fk.name,
+                                     wanted.name);
+        diff.operations.push_back(std::move(op));
+    }
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+
+std::string_view to_string(OperationKind kind) noexcept {
+    switch (kind) {
+        case OperationKind::create_table:     return "create_table";
+        case OperationKind::drop_table:       return "drop_table";
+        case OperationKind::add_column:       return "add_column";
+        case OperationKind::drop_column:      return "drop_column";
+        case OperationKind::alter_column:     return "alter_column";
+        case OperationKind::create_index:     return "create_index";
+        case OperationKind::drop_index:       return "drop_index";
+        case OperationKind::add_foreign_key:  return "add_foreign_key";
+        case OperationKind::drop_foreign_key: return "drop_foreign_key";
+        case OperationKind::rebuild_table:    return "rebuild_table";
+    }
+    return "unknown";
+}
+
+std::string_view to_string(Severity severity) noexcept {
+    switch (severity) {
+        case Severity::additive:    return "additive";
+        case Severity::widening:    return "widening";
+        case Severity::destructive: return "destructive";
+    }
+    return "unknown";
+}
+
+bool SchemaDiff::has_destructive() const noexcept {
+    return std::any_of(operations.begin(), operations.end(), [](const SchemaOperation& op) {
+        return op.severity == Severity::destructive;
+    });
+}
+
+std::vector<const SchemaOperation*> SchemaDiff::destructive() const {
+    std::vector<const SchemaOperation*> out;
+    for (const auto& op : operations) {
+        if (op.severity == Severity::destructive) {
+            out.push_back(&op);
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> SchemaDiff::statements() const {
+    std::vector<std::string> out;
+    for (const auto& op : operations) {
+        out.insert(out.end(), op.statements.begin(), op.statements.end());
+    }
+    return out;
+}
+
+std::string SchemaDiff::report() const {
+    if (operations.empty()) {
+        return "schema matches the model\n";
+    }
+
+    std::string out = std::format("{} difference(s) between the model and the database:\n",
+                                  operations.size());
+    for (const auto& op : operations) {
+        out += std::format("  [{:>11}] {}\n", to_string(op.severity), op.description);
+    }
+
+    const auto risky = destructive();
+    if (!risky.empty()) {
+        out += std::format(
+            "\n{} of these are destructive and will not be applied without an explicit "
+            "opt-in.\n",
+            risky.size());
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+
+std::vector<const Table*> creation_order(const Model&              model,
+                                         std::vector<std::string>* cyclic) {
+    // Kahn's algorithm over "table A must exist before table B" edges.
+    std::map<std::string, const Table*>      by_name;
+    std::map<std::string, std::set<std::string>> depends_on;
+    std::map<std::string, std::set<std::string>> required_by;
+
+    for (const auto& table : model.tables()) {
+        by_name[table.name] = &table;
+        depends_on[table.name];
+    }
+
+    for (const auto& table : model.tables()) {
+        for (const auto& fk : table.foreign_keys) {
+            // A self-reference is satisfied by the table's own creation.
+            if (fk.referenced_table.empty() || fk.referenced_table == table.name) {
+                continue;
+            }
+            if (!by_name.contains(fk.referenced_table)) {
+                continue;  // outside the model; validate() reports it
+            }
+            depends_on[table.name].insert(fk.referenced_table);
+            required_by[fk.referenced_table].insert(table.name);
+        }
+    }
+
+    std::vector<const Table*> ordered;
+    std::set<std::string>     ready;
+    for (const auto& [name, deps] : depends_on) {
+        if (deps.empty()) {
+            ready.insert(name);
+        }
+    }
+
+    auto remaining = depends_on;
+    while (!ready.empty()) {
+        // Alphabetical within a level, so the order is reproducible.
+        const std::string name = *ready.begin();
+        ready.erase(ready.begin());
+        ordered.push_back(by_name[name]);
+
+        for (const auto& dependent : required_by[name]) {
+            auto& deps = remaining[dependent];
+            deps.erase(name);
+            if (deps.empty()) {
+                ready.insert(dependent);
+            }
+        }
+        remaining.erase(name);
+    }
+
+    if (cyclic != nullptr) {
+        cyclic->clear();
+        for (const auto& [name, deps] : remaining) {
+            if (!deps.empty()) {
+                cyclic->push_back(name);
+            }
+        }
+    }
+
+    // Anything left is in a cycle. It still has to be created, just without
+    // its foreign keys until every table exists.
+    for (const auto& [name, deps] : remaining) {
+        if (!deps.empty()) {
+            ordered.push_back(by_name[name]);
+        }
+    }
+
+    return ordered;
+}
+
+SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Dialect dialect,
+                       const DiffOptions& options) {
+    SchemaDiff diff;
+
+    std::vector<std::string> cyclic;
+    const auto               ordered = creation_order(desired, &cyclic);
+
+    // New tables first, in dependency order, so a foreign key never names a
+    // table that does not exist yet.
+    for (const Table* table : ordered) {
+        if (actual.find(table->name) != nullptr) {
+            continue;
+        }
+        const bool in_cycle =
+            std::find(cyclic.begin(), cyclic.end(), table->name) != cyclic.end();
+        add_create_table(diff, *table, dialect, !in_cycle);
+    }
+
+    // Tables in a cycle were created bare; attach their keys now.
+    for (const auto& name : cyclic) {
+        const Table* table = desired.find_table(name);
+        if (table == nullptr || actual.find(name) != nullptr) {
+            continue;
+        }
+        for (const auto& fk : table->foreign_keys) {
+            if (fk.referenced_table.empty() || !is_mysql_family(dialect)) {
+                continue;
+            }
+            SchemaOperation op;
+            op.kind     = OperationKind::add_foreign_key;
+            op.severity = Severity::additive;  // the table is new, so it has no rows
+            op.table    = name;
+            op.object   = fk.name;
+            op.statements.push_back(add_foreign_key_sql(name, fk, dialect));
+            op.description =
+                std::format("add foreign key '{}' on '{}' (deferred: dependency cycle)",
+                            fk.name, name);
+            diff.operations.push_back(std::move(op));
+        }
+    }
+
+    // Existing tables.
+    for (const auto& table : desired.tables()) {
+        const SnapshotTable* live = actual.find(table.name);
+        if (live == nullptr) {
+            continue;
+        }
+        diff_columns(diff, table, *live, dialect);
+        diff_indexes(diff, table, *live, dialect);
+        diff_foreign_keys(diff, table, *live, dialect);
+    }
+
+    // Tables the database has and the model does not.
+    if (options.drop_extra_tables) {
+        for (const auto& live : actual.tables) {
+            if (desired.find_table(live.name) != nullptr) {
+                continue;
+            }
+            SchemaOperation op;
+            op.kind     = OperationKind::drop_table;
+            op.severity = Severity::destructive;
+            op.table    = live.name;
+            op.statements.push_back(drop_table_sql(live.name, dialect));
+            op.description = std::format("drop table '{}' (not in the model)", live.name);
+            diff.operations.push_back(std::move(op));
+        }
+    }
+
+    return diff;
+}
+
+} // namespace schemata

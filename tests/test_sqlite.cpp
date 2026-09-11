@@ -325,3 +325,27 @@ TEST(sqlite, savepoint_release_keeps_work) {
     CHECK(sel->step());
     CHECK_EQ(sel->get_int64(0), std::int64_t{1});
 }
+
+// ---------------------------------------------------------------------------
+// Schema management, run identically against every engine
+// ---------------------------------------------------------------------------
+
+#include "schema_roundtrip.h"
+
+#define SQLITE_SCHEMA_TEST(name)                                                   TEST(sqlite, name) {                                                               sch_test::schema_roundtrip::name(                                                  [] { return schemata::sqlite(":memory:"); });                          }
+
+SQLITE_SCHEMA_TEST(ensure_creates_the_schema)
+SQLITE_SCHEMA_TEST(verify_reports_no_drift_after_ensure)
+SQLITE_SCHEMA_TEST(ensure_is_idempotent)
+SQLITE_SCHEMA_TEST(fingerprint_is_recorded)
+SQLITE_SCHEMA_TEST(columns_round_trip_with_their_properties)
+SQLITE_SCHEMA_TEST(unique_columns_read_back_as_unique_indexes)
+SQLITE_SCHEMA_TEST(primary_key_is_not_diffed_as_an_index)
+SQLITE_SCHEMA_TEST(foreign_keys_round_trip)
+SQLITE_SCHEMA_TEST(tables_are_created_in_dependency_order)
+SQLITE_SCHEMA_TEST(an_added_column_is_applied)
+SQLITE_SCHEMA_TEST(a_column_removed_behind_our_back_is_healed)
+SQLITE_SCHEMA_TEST(the_fingerprint_fast_path_does_not_see_outside_changes)
+SQLITE_SCHEMA_TEST(destructive_operations_are_refused_by_default)
+SQLITE_SCHEMA_TEST(unknown_tables_are_left_alone_by_default)
+SQLITE_SCHEMA_TEST(an_invalid_model_is_refused_before_touching_the_database)

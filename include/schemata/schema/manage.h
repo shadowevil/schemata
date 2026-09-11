@@ -1,0 +1,71 @@
+#pragma once
+
+#include <cstddef>
+#include <string>
+
+#include <schemata/driver/driver.h>
+#include <schemata/model/model.h>
+#include <schemata/schema/differ.h>
+
+namespace schemata {
+
+/// What `ensure_schema()` did.
+struct EnsureResult {
+    /// The differences found. Empty when the database already matched.
+    SchemaDiff diff;
+
+    /// Statements actually executed.
+    std::size_t applied = 0;
+
+    /// True when the live schema was never read because the recorded
+    /// fingerprint already matched the model.
+    bool skipped_by_fingerprint = false;
+};
+
+/// Build and heal: bring the database in line with the model.
+///
+/// Additive and widening operations are applied. Destructive ones are
+/// refused, with a `schema_error` naming every one of them, unless
+/// `DiffOptions::allow_destructive` is set for this call. Nothing is applied
+/// when the diff is refused -- it is all or nothing, not best effort.
+///
+/// **Startup cost.** The model's fingerprint is recorded in
+/// `__schemata_meta`. When it still matches, the live schema is not read at
+/// all and this costs one query, which is what makes it reasonable to leave
+/// on in production rather than something to reason about disabling.
+///
+/// **Atomicity.** On SQLite the whole diff runs inside a transaction, so a
+/// failure leaves nothing half-applied. On MySQL and MariaDB it cannot:
+/// DDL there causes an implicit commit, so statements land one at a time and
+/// a failure partway leaves the earlier ones in place. The fingerprint is
+/// only recorded once every statement has succeeded, so the next run
+/// re-reads the live schema and finishes the job.
+///
+/// \throws schema_error when the model is invalid, or when the diff contains
+///         destructive operations that were not opted into.
+EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
+                           const DiffOptions& options = {});
+
+/// Attest only: report drift without changing anything.
+///
+/// Always reads the live schema. Unlike `ensure_schema()` there is no
+/// fingerprint shortcut, because the point of attestation is to check the
+/// database rather than to trust a hash that says it was checked before.
+///
+/// Suitable as a deploy gate or a startup assertion:
+///
+///     const auto drift = schemata::verify_schema(db, model);
+///     if (!drift.empty()) {
+///         std::fputs(drift.report().c_str(), stderr);
+///     }
+[[nodiscard]] SchemaDiff verify_schema(driver::Connection& connection, const Model& model);
+
+/// The table holding Schemata's own bookkeeping.
+///
+/// Excluded from every snapshot, so the differ never proposes dropping it.
+inline constexpr std::string_view meta_table = "__schemata_meta";
+
+/// Read the recorded model fingerprint, or an empty string when absent.
+[[nodiscard]] std::string recorded_fingerprint(driver::Connection& connection);
+
+} // namespace schemata

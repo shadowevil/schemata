@@ -1,0 +1,297 @@
+#include <schemata/sql/ddl.h>
+
+#include <format>
+
+#include <schemata/core/error.h>
+#include <schemata/core/identifier.h>
+
+namespace schemata {
+namespace {
+
+[[nodiscard]] std::string quote(std::string_view name, Dialect d) {
+    return quote_identifier(name, d);
+}
+
+/// Comma-joined, quoted identifier list.
+[[nodiscard]] std::string quote_list(const std::vector<std::string>& names, Dialect d) {
+    std::string out;
+    for (const auto& n : names) {
+        if (!out.empty()) {
+            out += ", ";
+        }
+        out += quote(n, d);
+    }
+    return out;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+std::string column_type_sql(const Column& column, Dialect dialect) {
+    if (is_mysql_family(dialect)) {
+        switch (column.type) {
+            case ColumnType::boolean:
+                // TINYINT(1) rather than plain TINYINT: the display width is
+                // how information_schema distinguishes a boolean from a
+                // genuine small integer, so the differ depends on it.
+                return "TINYINT(1)";
+            case ColumnType::int32: return "INT";
+            case ColumnType::int64: return "BIGINT";
+            case ColumnType::real:  return "DOUBLE";
+            case ColumnType::blob:  return "BLOB";
+            case ColumnType::date:  return "DATE";
+            case ColumnType::timestamp:
+                // The (6) is load-bearing. Without it MySQL truncates to whole
+                // seconds silently, and a round-trip test passes by accident.
+                // DATETIME rather than TIMESTAMP, which converts to the
+                // session time zone and so is not reproducible.
+                return "DATETIME(6)";
+            case ColumnType::text:
+                // A declared length becomes VARCHAR; unbounded text becomes
+                // TEXT, which cannot carry a default on older MySQL.
+                return column.max_length ? std::format("VARCHAR({})", *column.max_length)
+                                         : "TEXT";
+        }
+        return "TEXT";
+    }
+
+    // SQLite has affinities rather than types. These spellings are chosen so
+    // that the affinity SQLite derives from them is the intended one, and so
+    // that the declared text survives into scaffolding legibly.
+    switch (column.type) {
+        case ColumnType::boolean: return "INTEGER";
+        case ColumnType::int32:   return "INTEGER";
+        case ColumnType::int64:   return "INTEGER";
+        case ColumnType::real:    return "REAL";
+        case ColumnType::blob:    return "BLOB";
+        case ColumnType::date:    return "TEXT";
+        case ColumnType::timestamp: return "TEXT";
+        case ColumnType::text:
+            // VARCHAR(n) and TEXT both carry TEXT affinity in SQLite, so the
+            // length is documentation rather than a constraint. It is emitted
+            // anyway because it is what the model says and it survives into a
+            // later scaffold.
+            return column.max_length ? std::format("VARCHAR({})", *column.max_length)
+                                     : "TEXT";
+    }
+    return "TEXT";
+}
+
+bool uses_inline_identity_key(const Table& table, Dialect dialect) {
+    if (dialect != Dialect::sqlite) {
+        return false;
+    }
+    const auto keys = table.key_columns();
+    if (keys.size() != 1) {
+        return false;
+    }
+    const Column* key = keys.front();
+    return key->identity &&
+           (key->type == ColumnType::int32 || key->type == ColumnType::int64);
+}
+
+std::string column_definition_sql(const Column& column, Dialect dialect,
+                                  bool inline_primary_key) {
+    std::string sql = quote(column.name, dialect);
+
+    if (inline_primary_key) {
+        // SQLite accepts AUTOINCREMENT only on a column spelled exactly
+        // INTEGER PRIMARY KEY -- not BIGINT, not INT.
+        sql += " INTEGER PRIMARY KEY AUTOINCREMENT";
+        return sql;
+    }
+
+    sql += " ";
+    sql += column_type_sql(column, dialect);
+
+    if (!column.nullable) {
+        sql += " NOT NULL";
+    }
+
+    if (column.default_sql) {
+        sql += std::format(" DEFAULT {}", *column.default_sql);
+    }
+
+    if (column.identity && is_mysql_family(dialect)) {
+        sql += " AUTO_INCREMENT";
+    }
+
+    return sql;
+}
+
+// ---------------------------------------------------------------------------
+// Tables
+// ---------------------------------------------------------------------------
+
+std::string create_table_sql(const Table& table, Dialect dialect) {
+    const bool inline_key = uses_inline_identity_key(table, dialect);
+
+    std::string sql = std::format("CREATE TABLE {} (\n", quote(table.name, dialect));
+
+    bool first = true;
+    for (const auto& column : table.columns) {
+        if (!first) {
+            sql += ",\n";
+        }
+        first = false;
+        const bool is_the_inline_key = inline_key && column.primary_key;
+        sql += "  " + column_definition_sql(column, dialect, is_the_inline_key);
+    }
+
+    if (!inline_key) {
+        const auto keys = table.key_columns();
+        if (!keys.empty()) {
+            std::vector<std::string> names;
+            names.reserve(keys.size());
+            for (const Column* k : keys) {
+                names.push_back(k->name);
+            }
+            sql += std::format(",\n  PRIMARY KEY ({})", quote_list(names, dialect));
+        }
+    }
+
+    for (const auto& fk : table.foreign_keys) {
+        if (fk.referenced_table.empty()) {
+            continue;  // unresolved; validate() reports it
+        }
+        sql += std::format(",\n  CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+                           quote(fk.name, dialect),
+                           quote_list(fk.columns, dialect),
+                           quote(fk.referenced_table, dialect),
+                           quote_list(fk.referenced_columns, dialect));
+        if (fk.on_delete != ReferentialAction::no_action) {
+            sql += std::format(" ON DELETE {}", to_sql(fk.on_delete));
+        }
+        if (fk.on_update != ReferentialAction::no_action) {
+            sql += std::format(" ON UPDATE {}", to_sql(fk.on_update));
+        }
+    }
+
+    sql += "\n)";
+
+    if (is_mysql_family(dialect)) {
+        // InnoDB for foreign keys and transactions; utf8mb4 because MySQL's
+        // "utf8" cannot represent anything outside the basic multilingual
+        // plane.
+        sql += " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+    }
+
+    return sql;
+}
+
+std::string drop_table_sql(std::string_view table, Dialect dialect) {
+    return std::format("DROP TABLE {}", quote(table, dialect));
+}
+
+// ---------------------------------------------------------------------------
+// Indexes
+// ---------------------------------------------------------------------------
+
+std::string implicit_unique_index_name(std::string_view table, std::string_view column) {
+    return std::format("UX_{}_{}", table, column);
+}
+
+std::string create_index_sql(std::string_view table, const Index& index, Dialect dialect) {
+    return std::format("CREATE {}INDEX {} ON {} ({})",
+                       index.unique ? "UNIQUE " : "",
+                       quote(index.name, dialect),
+                       quote(table, dialect),
+                       quote_list(index.columns, dialect));
+}
+
+std::string drop_index_sql(std::string_view table, std::string_view index, Dialect dialect) {
+    // Index names are scoped per table in MySQL and per database in SQLite,
+    // so only one of them can name the table when dropping.
+    if (is_mysql_family(dialect)) {
+        return std::format("DROP INDEX {} ON {}", quote(index, dialect),
+                           quote(table, dialect));
+    }
+    return std::format("DROP INDEX {}", quote(index, dialect));
+}
+
+std::vector<std::string> table_index_statements(const Table& table, Dialect dialect) {
+    std::vector<std::string> statements;
+
+    // A column marked unique() becomes a unique index rather than a column
+    // constraint, because that is how both engines report it when read back.
+    for (const auto& column : table.columns) {
+        if (!column.unique) {
+            continue;
+        }
+        Index implied;
+        implied.name    = implicit_unique_index_name(table.name, column.name);
+        implied.columns = {column.name};
+        implied.unique  = true;
+        statements.push_back(create_index_sql(table.name, implied, dialect));
+    }
+
+    for (const auto& index : table.indexes) {
+        statements.push_back(create_index_sql(table.name, index, dialect));
+    }
+
+    return statements;
+}
+
+// ---------------------------------------------------------------------------
+// Columns
+// ---------------------------------------------------------------------------
+
+std::string add_column_sql(std::string_view table, const Column& column, Dialect dialect) {
+    return std::format("ALTER TABLE {} ADD COLUMN {}", quote(table, dialect),
+                       column_definition_sql(column, dialect, false));
+}
+
+std::string drop_column_sql(std::string_view table, std::string_view column,
+                            Dialect dialect) {
+    return std::format("ALTER TABLE {} DROP COLUMN {}", quote(table, dialect),
+                       quote(column, dialect));
+}
+
+std::string modify_column_sql(std::string_view table, const Column& column,
+                              Dialect dialect) {
+    if (!is_mysql_family(dialect)) {
+        throw schema_error(std::format(
+            "schemata: SQLite cannot alter column '{}' on '{}' in place; "
+            "the change requires a table rebuild",
+            column.name, table));
+    }
+    return std::format("ALTER TABLE {} MODIFY COLUMN {}", quote(table, dialect),
+                       column_definition_sql(column, dialect, false));
+}
+
+// ---------------------------------------------------------------------------
+// Foreign keys
+// ---------------------------------------------------------------------------
+
+std::string add_foreign_key_sql(std::string_view table, const ForeignKey& fk,
+                                Dialect dialect) {
+    std::string sql = std::format(
+        "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+        quote(table, dialect), quote(fk.name, dialect), quote_list(fk.columns, dialect),
+        quote(fk.referenced_table, dialect), quote_list(fk.referenced_columns, dialect));
+
+    if (fk.on_delete != ReferentialAction::no_action) {
+        sql += std::format(" ON DELETE {}", to_sql(fk.on_delete));
+    }
+    if (fk.on_update != ReferentialAction::no_action) {
+        sql += std::format(" ON UPDATE {}", to_sql(fk.on_update));
+    }
+    return sql;
+}
+
+std::string drop_foreign_key_sql(std::string_view table, std::string_view name,
+                                 Dialect dialect) {
+    if (!is_mysql_family(dialect)) {
+        throw schema_error(std::format(
+            "schemata: SQLite cannot drop foreign key '{}' on '{}'; "
+            "the change requires a table rebuild",
+            name, table));
+    }
+    return std::format("ALTER TABLE {} DROP FOREIGN KEY {}", quote(table, dialect),
+                       quote(name, dialect));
+}
+
+} // namespace schemata

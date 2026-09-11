@@ -1,0 +1,501 @@
+#include <schemata/schema/snapshot.h>
+
+#include <algorithm>
+#include <cctype>
+#include <format>
+
+#include <schemata/core/error.h>
+#include <schemata/core/identifier.h>
+
+namespace schemata {
+namespace {
+
+[[nodiscard]] std::string upper(std::string_view text) {
+    std::string out(text);
+    std::transform(out.begin(), out.end(), out.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    return out;
+}
+
+[[nodiscard]] bool contains(std::string_view haystack, std::string_view needle) {
+    return haystack.find(needle) != std::string_view::npos;
+}
+
+[[nodiscard]] bool is_internal(std::string_view table) {
+    return table.starts_with(internal_table_prefix) || table.starts_with("sqlite_");
+}
+
+[[nodiscard]] ReferentialAction parse_action(std::string_view text, Dialect dialect) {
+    const auto t = upper(text);
+    if (t == "CASCADE") return ReferentialAction::cascade;
+    if (t == "SET NULL") return ReferentialAction::set_null;
+    if (t == "SET DEFAULT") return ReferentialAction::set_default;
+
+    if (t == "RESTRICT") {
+        // The two servers disagree about what an unspecified rule is called:
+        // for identical DDL, MySQL reports NO ACTION and MariaDB reports
+        // RESTRICT. InnoDB implements the two identically, so reporting them
+        // apart would make every foreign key drift on MariaDB alone.
+        // SQLite does distinguish them, so only the MySQL family is folded.
+        return is_mysql_family(dialect) ? ReferentialAction::no_action
+                                        : ReferentialAction::restrict_;
+    }
+    return ReferentialAction::no_action;
+}
+
+/// Pull an integer length out of a declared type such as `VARCHAR(255)`.
+[[nodiscard]] std::optional<int> parse_length(std::string_view declared) {
+    const auto open = declared.find('(');
+    if (open == std::string_view::npos) {
+        return std::nullopt;
+    }
+    const auto close = declared.find(')', open);
+    if (close == std::string_view::npos) {
+        return std::nullopt;
+    }
+    int value = 0;
+    for (std::size_t i = open + 1; i < close; ++i) {
+        if (declared[i] < '0' || declared[i] > '9') {
+            return std::nullopt;  // a scale, as in DECIMAL(10,2)
+        }
+        value = value * 10 + (declared[i] - '0');
+    }
+    return value > 0 ? std::optional<int>{value} : std::nullopt;
+}
+
+// ---------------------------------------------------------------------------
+// SQLite
+// ---------------------------------------------------------------------------
+
+/// Apply SQLite's five type-affinity rules, in order.
+///
+/// SQLite derives a column's affinity from whatever string appeared in the
+/// DDL, so `VARCHAR(255)`, `NVARCHAR` and `TEXT` all end up identical. These
+/// are the rules from the SQLite documentation, and reproducing them exactly
+/// is what stops the differ reporting drift on a correct database.
+[[nodiscard]] ColumnType sqlite_affinity(std::string_view declared) {
+    const auto t = upper(declared);
+    if (contains(t, "INT")) {
+        return ColumnType::int64;
+    }
+    if (contains(t, "CHAR") || contains(t, "CLOB") || contains(t, "TEXT")) {
+        return ColumnType::text;
+    }
+    if (t.empty() || contains(t, "BLOB")) {
+        return ColumnType::blob;
+    }
+    if (contains(t, "REAL") || contains(t, "FLOA") || contains(t, "DOUB")) {
+        return ColumnType::real;
+    }
+    // NUMERIC affinity. Nothing in Schemata's vocabulary matches exactly;
+    // real is the closest and is what a DECIMAL would round-trip through.
+    return ColumnType::real;
+}
+
+[[nodiscard]] std::vector<std::string> sqlite_table_names(driver::Connection& c) {
+    std::vector<std::string> names;
+    auto stmt = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table' "
+                          "ORDER BY name");
+    while (stmt->step()) {
+        auto name = stmt->get_string(0);
+        if (!is_internal(name)) {
+            names.push_back(std::move(name));
+        }
+    }
+    return names;
+}
+
+/// The original CREATE TABLE text, used only to detect AUTOINCREMENT.
+///
+/// SQLite exposes no other way to tell a declared AUTOINCREMENT from a plain
+/// INTEGER PRIMARY KEY, which is a rowid alias and behaves almost the same.
+[[nodiscard]] std::string sqlite_table_ddl(driver::Connection& c, const std::string& table) {
+    auto stmt = c.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?");
+    stmt->bind(0, std::string_view{table});
+    if (stmt->step() && !stmt->is_null(0)) {
+        return stmt->get_string(0);
+    }
+    return {};
+}
+
+void read_sqlite_columns(driver::Connection& c, SnapshotTable& table) {
+    const std::string ddl            = sqlite_table_ddl(c, table.name);
+    const bool        has_autoinc    = contains(upper(ddl), "AUTOINCREMENT");
+
+    auto stmt = c.prepare("SELECT name, type, \"notnull\", dflt_value, pk "
+                          "FROM pragma_table_info(?) ORDER BY cid");
+    stmt->bind(0, std::string_view{table.name});
+
+    while (stmt->step()) {
+        SnapshotColumn column;
+        column.name          = stmt->get_string(0);
+        column.declared_type = stmt->get_string(1);
+        column.type          = sqlite_affinity(column.declared_type);
+        column.primary_key   = stmt->get_int64(4) > 0;
+        // pragma_table_info reports notnull = 0 for an INTEGER PRIMARY KEY,
+        // because that column is the rowid alias rather than an ordinary
+        // NOT NULL column. Taking it at its word would make every identity
+        // key look nullable and drift forever against a model that declares
+        // it otherwise. A primary key cannot hold a null in any schema
+        // Schemata emits, so it is recorded as non-nullable.
+        column.nullable      = stmt->get_int64(2) == 0 && !column.primary_key;
+        column.max_length    = parse_length(column.declared_type);
+        if (!stmt->is_null(3)) {
+            column.default_sql = stmt->get_string(3);
+        }
+        table.columns.push_back(std::move(column));
+    }
+
+    // AUTOINCREMENT is only legal on a single INTEGER PRIMARY KEY, so the
+    // keyword in the DDL identifies exactly one column.
+    if (has_autoinc && table.key_columns().size() == 1) {
+        for (auto& column : table.columns) {
+            if (column.primary_key) {
+                column.identity = true;
+            }
+        }
+    }
+}
+
+void read_sqlite_indexes(driver::Connection& c, SnapshotTable& table) {
+    struct Listed {
+        std::string name;
+        bool        unique;
+        std::string origin;
+    };
+    std::vector<Listed> listed;
+
+    {
+        auto stmt = c.prepare("SELECT name, \"unique\", origin FROM pragma_index_list(?)");
+        stmt->bind(0, std::string_view{table.name});
+        while (stmt->step()) {
+            listed.push_back({stmt->get_string(0), stmt->get_int64(1) != 0,
+                              stmt->get_string(2)});
+        }
+    }
+
+    for (const auto& entry : listed) {
+        SnapshotIndex index;
+        index.name   = entry.name;
+        index.unique = entry.unique;
+        // origin 'pk' marks the index backing the primary key, which is not a
+        // separate object and must not be diffed as one.
+        index.primary = entry.origin == "pk";
+
+        auto stmt = c.prepare("SELECT name FROM pragma_index_info(?) ORDER BY seqno");
+        stmt->bind(0, std::string_view{entry.name});
+        while (stmt->step()) {
+            index.columns.push_back(stmt->get_string(0));
+        }
+        table.indexes.push_back(std::move(index));
+    }
+}
+
+void read_sqlite_foreign_keys(driver::Connection& c, SnapshotTable& table) {
+    struct Row {
+        std::int64_t id;
+        std::string  referenced_table;
+        std::string  from;
+        std::string  to;
+        std::string  on_update;
+        std::string  on_delete;
+    };
+    std::vector<Row> rows;
+
+    auto stmt = c.prepare("SELECT id, \"table\", \"from\", \"to\", on_update, on_delete "
+                          "FROM pragma_foreign_key_list(?) ORDER BY id, seq");
+    stmt->bind(0, std::string_view{table.name});
+    while (stmt->step()) {
+        rows.push_back({stmt->get_int64(0), stmt->get_string(1), stmt->get_string(2),
+                        stmt->is_null(3) ? std::string{} : stmt->get_string(3),
+                        stmt->get_string(4), stmt->get_string(5)});
+    }
+
+    // Group by id: one foreign key may span several columns.
+    for (std::size_t i = 0; i < rows.size();) {
+        const std::int64_t id = rows[i].id;
+
+        SnapshotForeignKey fk;
+        fk.referenced_table = rows[i].referenced_table;
+        fk.on_delete        = parse_action(rows[i].on_delete, Dialect::sqlite);
+        fk.on_update        = parse_action(rows[i].on_update, Dialect::sqlite);
+
+        while (i < rows.size() && rows[i].id == id) {
+            fk.columns.push_back(rows[i].from);
+            if (!rows[i].to.empty()) {
+                fk.referenced_columns.push_back(rows[i].to);
+            }
+            ++i;
+        }
+
+        // SQLite does not report constraint names at all. Synthesising the
+        // same name the emitter would have chosen lets the differ match a key
+        // it created rather than proposing to drop and recreate it forever.
+        fk.name = std::format("FK_{}_{}_{}", table.name, fk.referenced_table,
+                              fk.columns.empty() ? "" : fk.columns.front());
+
+        table.foreign_keys.push_back(std::move(fk));
+    }
+}
+
+[[nodiscard]] SchemaSnapshot read_sqlite(driver::Connection& c) {
+    SchemaSnapshot snapshot;
+    snapshot.dialect = Dialect::sqlite;
+
+    for (const auto& name : sqlite_table_names(c)) {
+        SnapshotTable table;
+        table.name = name;
+        read_sqlite_columns(c, table);
+        read_sqlite_indexes(c, table);
+        read_sqlite_foreign_keys(c, table);
+        snapshot.tables.push_back(std::move(table));
+    }
+    return snapshot;
+}
+
+// ---------------------------------------------------------------------------
+// MySQL family
+// ---------------------------------------------------------------------------
+
+/// Normalise a MySQL type into Schemata's vocabulary.
+///
+/// `data_type` is the bare name; `column_type` carries the display width,
+/// which is the only thing distinguishing a boolean from a small integer.
+[[nodiscard]] ColumnType mysql_type(std::string_view data_type,
+                                    std::string_view column_type) {
+    const auto d = upper(data_type);
+    const auto c = upper(column_type);
+
+    if (d == "TINYINT") {
+        // TINYINT(1) is how both engines spell a boolean. Losing this
+        // distinction would make the differ rewrite every boolean column.
+        return c.starts_with("TINYINT(1)") ? ColumnType::boolean : ColumnType::int32;
+    }
+    if (d == "SMALLINT" || d == "MEDIUMINT" || d == "INT" || d == "INTEGER") {
+        return ColumnType::int32;
+    }
+    if (d == "BIGINT") {
+        return ColumnType::int64;
+    }
+    if (d == "FLOAT" || d == "DOUBLE" || d == "DECIMAL" || d == "NUMERIC") {
+        return ColumnType::real;
+    }
+    if (d == "DATE") {
+        return ColumnType::date;
+    }
+    if (d == "DATETIME" || d == "TIMESTAMP") {
+        return ColumnType::timestamp;
+    }
+    if (d == "BINARY" || d == "VARBINARY" || d.ends_with("BLOB")) {
+        return ColumnType::blob;
+    }
+    // CHAR, VARCHAR, the TEXT family, ENUM, SET and JSON all land here.
+    return ColumnType::text;
+}
+
+void read_mysql_columns(driver::Connection& c, SnapshotTable& table) {
+    auto stmt = c.prepare(
+        "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, "
+        "       EXTRA, CHARACTER_MAXIMUM_LENGTH, COLUMN_KEY "
+        "FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? "
+        "ORDER BY ORDINAL_POSITION");
+    stmt->bind(0, std::string_view{table.name});
+
+    while (stmt->step()) {
+        SnapshotColumn column;
+        column.name          = stmt->get_string(0);
+        column.declared_type = stmt->get_string(2);
+        column.type          = mysql_type(stmt->get_string(1), column.declared_type);
+        column.nullable      = upper(stmt->get_string(3)) == "YES";
+        column.identity      = contains(upper(stmt->get_string(5)), "AUTO_INCREMENT");
+
+        if (!stmt->is_null(4)) {
+            column.default_sql = stmt->get_string(4);
+        }
+        // CHARACTER_MAXIMUM_LENGTH is populated for every textual column,
+        // including TEXT, where 65535 is the storage ceiling rather than a
+        // declared length. Recording it would make every unbounded text
+        // column differ from a model that declared no length at all.
+        const auto data_type = upper(stmt->get_string(1));
+        if (!stmt->is_null(6) && (data_type == "VARCHAR" || data_type == "CHAR")) {
+            column.max_length = static_cast<int>(stmt->get_int64(6));
+        }
+
+        table.columns.push_back(std::move(column));
+    }
+}
+
+void read_mysql_indexes(driver::Connection& c, SnapshotTable& table) {
+    auto stmt = c.prepare(
+        "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME "
+        "FROM information_schema.STATISTICS "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? "
+        "ORDER BY INDEX_NAME, SEQ_IN_INDEX");
+    stmt->bind(0, std::string_view{table.name});
+
+    // STATISTICS reports one row per index *column*, so a composite index
+    // arrives spread across several rows in SEQ_IN_INDEX order.
+    while (stmt->step()) {
+        const auto name   = stmt->get_string(0);
+        const bool unique = stmt->get_int64(1) == 0;
+        const auto column = stmt->get_string(2);
+
+        auto it = std::find_if(table.indexes.begin(), table.indexes.end(),
+                               [&](const SnapshotIndex& i) { return i.name == name; });
+        if (it == table.indexes.end()) {
+            SnapshotIndex index;
+            index.name    = name;
+            index.unique  = unique;
+            index.primary = name == "PRIMARY";
+            table.indexes.push_back(std::move(index));
+            it = std::prev(table.indexes.end());
+        }
+        it->columns.push_back(column);
+    }
+
+    // The primary key is reported as an index named PRIMARY; mark the columns
+    // rather than treating it as a separate object.
+    if (const auto* primary = table.find_index("PRIMARY")) {
+        for (const auto& name : primary->columns) {
+            for (auto& column : table.columns) {
+                if (column.name == name) {
+                    column.primary_key = true;
+                }
+            }
+        }
+    }
+}
+
+void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
+    auto stmt = c.prepare(
+        "SELECT k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, "
+        "       k.REFERENCED_COLUMN_NAME, r.DELETE_RULE, r.UPDATE_RULE "
+        "FROM information_schema.KEY_COLUMN_USAGE k "
+        "JOIN information_schema.REFERENTIAL_CONSTRAINTS r "
+        "  ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA "
+        " AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME "
+        "WHERE k.TABLE_SCHEMA = DATABASE() AND k.TABLE_NAME = ? "
+        "  AND k.REFERENCED_TABLE_NAME IS NOT NULL "
+        "ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION");
+    stmt->bind(0, std::string_view{table.name});
+
+    // REFERENTIAL_CONSTRAINTS is what carries ON DELETE and ON UPDATE;
+    // KEY_COLUMN_USAGE alone would silently report a cascade as no action.
+    while (stmt->step()) {
+        const auto name = stmt->get_string(0);
+
+        auto it = std::find_if(table.foreign_keys.begin(), table.foreign_keys.end(),
+                               [&](const SnapshotForeignKey& f) { return f.name == name; });
+        if (it == table.foreign_keys.end()) {
+            SnapshotForeignKey fk;
+            fk.name             = name;
+            fk.referenced_table = stmt->get_string(2);
+            fk.on_delete        = parse_action(stmt->get_string(4), c.dialect());
+            fk.on_update        = parse_action(stmt->get_string(5), c.dialect());
+            table.foreign_keys.push_back(std::move(fk));
+            it = std::prev(table.foreign_keys.end());
+        }
+        it->columns.push_back(stmt->get_string(1));
+        it->referenced_columns.push_back(stmt->get_string(3));
+    }
+}
+
+[[nodiscard]] SchemaSnapshot read_mysql(driver::Connection& c) {
+    SchemaSnapshot snapshot;
+    snapshot.dialect = c.dialect();
+
+    std::vector<std::string> names;
+    {
+        // DATABASE() rather than a configured name: Schemata manages the
+        // tables in the schema it is connected to, not the server.
+        auto stmt = c.prepare("SELECT TABLE_NAME FROM information_schema.TABLES "
+                              "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' "
+                              "ORDER BY TABLE_NAME");
+        while (stmt->step()) {
+            auto name = stmt->get_string(0);
+            if (!is_internal(name)) {
+                names.push_back(std::move(name));
+            }
+        }
+    }
+
+    for (const auto& name : names) {
+        SnapshotTable table;
+        table.name = name;
+        read_mysql_columns(c, table);
+        read_mysql_indexes(c, table);
+        read_mysql_foreign_keys(c, table);
+        snapshot.tables.push_back(std::move(table));
+    }
+    return snapshot;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+
+const SnapshotColumn* SnapshotTable::find_column(std::string_view wanted) const {
+    const auto it = std::find_if(columns.begin(), columns.end(),
+                                 [&](const SnapshotColumn& c) { return c.name == wanted; });
+    return it == columns.end() ? nullptr : &*it;
+}
+
+const SnapshotIndex* SnapshotTable::find_index(std::string_view wanted) const {
+    const auto it = std::find_if(indexes.begin(), indexes.end(),
+                                 [&](const SnapshotIndex& i) { return i.name == wanted; });
+    return it == indexes.end() ? nullptr : &*it;
+}
+
+const SnapshotForeignKey* SnapshotTable::find_foreign_key(std::string_view wanted) const {
+    const auto it =
+        std::find_if(foreign_keys.begin(), foreign_keys.end(),
+                     [&](const SnapshotForeignKey& f) { return f.name == wanted; });
+    return it == foreign_keys.end() ? nullptr : &*it;
+}
+
+std::vector<const SnapshotColumn*> SnapshotTable::key_columns() const {
+    std::vector<const SnapshotColumn*> keys;
+    for (const auto& c : columns) {
+        if (c.primary_key) {
+            keys.push_back(&c);
+        }
+    }
+    return keys;
+}
+
+const SnapshotTable* SchemaSnapshot::find(std::string_view wanted) const {
+    const auto it = std::find_if(tables.begin(), tables.end(),
+                                 [&](const SnapshotTable& t) { return t.name == wanted; });
+    return it == tables.end() ? nullptr : &*it;
+}
+
+ColumnType comparable_type(ColumnType type, Dialect dialect) {
+    if (is_mysql_family(dialect)) {
+        return type;  // MySQL distinguishes everything Schemata can express
+    }
+
+    // SQLite keeps affinities, not types.
+    switch (type) {
+        case ColumnType::boolean:
+        case ColumnType::int32:
+        case ColumnType::int64:
+            return ColumnType::int64;
+        case ColumnType::text:
+        case ColumnType::timestamp:
+        case ColumnType::date:
+            return ColumnType::text;
+        case ColumnType::real:
+            return ColumnType::real;
+        case ColumnType::blob:
+            return ColumnType::blob;
+    }
+    return type;
+}
+
+SchemaSnapshot read_schema(driver::Connection& connection) {
+    return is_mysql_family(connection.dialect()) ? read_mysql(connection)
+                                                 : read_sqlite(connection);
+}
+
+} // namespace schemata

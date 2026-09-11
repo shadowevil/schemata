@@ -1,0 +1,106 @@
+#pragma once
+
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <schemata/core/types.h>
+#include <schemata/driver/driver.h>
+#include <schemata/sql/dialect.h>
+
+namespace schemata {
+
+/// One column as it exists in a live database.
+struct SnapshotColumn {
+    std::string name;
+
+    /// The engine's type, normalised into Schemata's vocabulary.
+    ///
+    /// Necessarily lossy on SQLite, which has affinities rather than types
+    /// and cannot distinguish a boolean from an integer or a timestamp from
+    /// any other text. The differ compares at whatever granularity the engine
+    /// can actually represent -- see `comparable_type`.
+    ColumnType type = ColumnType::text;
+
+    /// The type exactly as the engine spelled it, kept for scaffolding.
+    ///
+    /// `VARCHAR(255)` and `TEXT` normalise to the same ColumnType, but only
+    /// one of them is what the database actually says.
+    std::string declared_type;
+
+    bool nullable    = false;
+    bool primary_key = false;
+    bool identity    = false;
+
+    std::optional<int>         max_length;
+    std::optional<std::string> default_sql;
+};
+
+struct SnapshotIndex {
+    std::string              name;
+    std::vector<std::string> columns;
+    bool                     unique = false;
+
+    /// True when this index is the primary key rather than a separate object.
+    ///
+    /// Both engines report the primary key as an index. Treating it as one
+    /// would make the differ try to drop and recreate it on every run.
+    bool primary = false;
+};
+
+struct SnapshotForeignKey {
+    std::string              name;
+    std::vector<std::string> columns;
+    std::string              referenced_table;
+    std::vector<std::string> referenced_columns;
+    ReferentialAction        on_delete = ReferentialAction::no_action;
+    ReferentialAction        on_update = ReferentialAction::no_action;
+};
+
+struct SnapshotTable {
+    std::string                     name;
+    std::vector<SnapshotColumn>     columns;
+    std::vector<SnapshotIndex>      indexes;
+    std::vector<SnapshotForeignKey> foreign_keys;
+
+    [[nodiscard]] const SnapshotColumn*     find_column(std::string_view wanted) const;
+    [[nodiscard]] const SnapshotIndex*      find_index(std::string_view wanted) const;
+    [[nodiscard]] const SnapshotForeignKey* find_foreign_key(std::string_view wanted) const;
+    [[nodiscard]] std::vector<const SnapshotColumn*> key_columns() const;
+};
+
+/// A live schema, read back.
+struct SchemaSnapshot {
+    Dialect                    dialect = Dialect::sqlite;
+    std::vector<SnapshotTable> tables;
+
+    [[nodiscard]] const SnapshotTable* find(std::string_view wanted) const;
+};
+
+/// Read the live schema through a connection.
+///
+/// Implemented entirely in terms of SQL over the abstract Connection --
+/// `information_schema` on the MySQL family, `pragma_*` on SQLite -- so it
+/// lives in sch_core rather than in an engine archive, and needs no vendor
+/// header.
+///
+/// Schemata's own bookkeeping tables and the engines' internal tables are
+/// excluded, so the differ never proposes dropping them.
+[[nodiscard]] SchemaSnapshot read_schema(driver::Connection& connection);
+
+/// The granularity at which two types can be told apart on this engine.
+///
+/// SQLite stores affinities, not types: `BOOLEAN`, `INT` and `BIGINT` are
+/// indistinguishable once written, as are `TEXT`, `DATETIME` and `DATE`. A
+/// differ that compared Schemata's own ColumnType there would report drift
+/// forever on a database that is in fact correct.
+///
+/// Collapsing both sides through this function before comparing is what
+/// makes a no-change run produce an empty diff.
+[[nodiscard]] ColumnType comparable_type(ColumnType type, Dialect dialect);
+
+/// The prefix reserved for Schemata's bookkeeping tables.
+inline constexpr std::string_view internal_table_prefix = "__schemata_";
+
+} // namespace schemata

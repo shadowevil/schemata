@@ -45,3 +45,27 @@ TEST(mysql, reports_mysql_dialect) {
     sch_test::mysql_family::reports_expected_dialect(
         kPrefix, kPort, kConnect, schemata::Dialect::mysql);
 }
+
+// ---------------------------------------------------------------------------
+// Schema management, run identically against every engine
+// ---------------------------------------------------------------------------
+
+#include "schema_roundtrip.h"
+
+#define MYSQL_SCHEMA_TEST(name)                                                  TEST(mysql, name) {                                                             auto options = sch_test::server_options(kPrefix, kPort);                     if (!options) {                                                                   SKIP("SCHEMATA_TEST_MYSQL_USER not set");                                }                                                                             sch_test::ScratchDatabase scratch(*options, kConnect);                         sch_test::schema_roundtrip::name(                                                  [&scratch] { return scratch.connect(); });                           }
+
+MYSQL_SCHEMA_TEST(ensure_creates_the_schema)
+MYSQL_SCHEMA_TEST(verify_reports_no_drift_after_ensure)
+MYSQL_SCHEMA_TEST(ensure_is_idempotent)
+MYSQL_SCHEMA_TEST(fingerprint_is_recorded)
+MYSQL_SCHEMA_TEST(columns_round_trip_with_their_properties)
+MYSQL_SCHEMA_TEST(unique_columns_read_back_as_unique_indexes)
+MYSQL_SCHEMA_TEST(primary_key_is_not_diffed_as_an_index)
+MYSQL_SCHEMA_TEST(foreign_keys_round_trip)
+MYSQL_SCHEMA_TEST(tables_are_created_in_dependency_order)
+MYSQL_SCHEMA_TEST(an_added_column_is_applied)
+MYSQL_SCHEMA_TEST(a_column_removed_behind_our_back_is_healed)
+MYSQL_SCHEMA_TEST(the_fingerprint_fast_path_does_not_see_outside_changes)
+MYSQL_SCHEMA_TEST(destructive_operations_are_refused_by_default)
+MYSQL_SCHEMA_TEST(unknown_tables_are_left_alone_by_default)
+MYSQL_SCHEMA_TEST(an_invalid_model_is_refused_before_touching_the_database)

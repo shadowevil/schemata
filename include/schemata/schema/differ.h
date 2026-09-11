@@ -1,0 +1,134 @@
+#pragma once
+
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <schemata/model/model.h>
+#include <schemata/schema/snapshot.h>
+
+namespace schemata {
+
+enum class OperationKind {
+    create_table,
+    drop_table,
+    add_column,
+    drop_column,
+    alter_column,
+    create_index,
+    drop_index,
+    add_foreign_key,
+    drop_foreign_key,
+    rebuild_table,
+};
+
+[[nodiscard]] std::string_view to_string(OperationKind kind) noexcept;
+
+/// How much an operation can cost you if it is wrong.
+///
+/// The safety rail from D4 rests on this classification: `ensure_schema()`
+/// applies additive and widening operations, and refuses destructive ones
+/// unless they are explicitly opted into for that run.
+enum class Severity {
+    /// Creates something that was not there. Nothing can be lost.
+    additive,
+
+    /// Relaxes a constraint -- making a column nullable, lengthening a
+    /// string. Existing rows stay valid.
+    widening,
+
+    /// Can lose data or structure: dropping a column or table, narrowing a
+    /// type, adding a constraint existing rows might violate.
+    destructive,
+};
+
+[[nodiscard]] std::string_view to_string(Severity severity) noexcept;
+
+struct SchemaOperation {
+    OperationKind kind     = OperationKind::create_table;
+    Severity      severity = Severity::additive;
+
+    std::string table;
+
+    /// The column, index or constraint involved. Empty for table-level work.
+    std::string object;
+
+    /// Statements to run, in order.
+    ///
+    /// Usually one. A table rebuild is many, and creating a table carries its
+    /// indexes alongside it so the two can never be applied apart.
+    std::vector<std::string> statements;
+
+    /// Why this operation is proposed, in a form fit for a drift report.
+    std::string description;
+};
+
+struct SchemaDiff {
+    std::vector<SchemaOperation> operations;
+
+    [[nodiscard]] bool empty() const noexcept { return operations.empty(); }
+
+    [[nodiscard]] bool has_destructive() const noexcept;
+
+    /// Operations that would be refused without an explicit opt-in.
+    [[nodiscard]] std::vector<const SchemaOperation*> destructive() const;
+
+    /// Every statement, in application order.
+    [[nodiscard]] std::vector<std::string> statements() const;
+
+    /// A human-readable account of the drift, for `verify_schema()`.
+    [[nodiscard]] std::string report() const;
+};
+
+struct DiffOptions {
+    /// Permit operations classified destructive.
+    ///
+    /// Off by default, and deliberately per-run rather than per-context:
+    /// dropping a column is the sort of thing that should be decided at the
+    /// moment it happens, not configured once and forgotten.
+    bool allow_destructive = false;
+
+    /// Propose dropping tables that exist in the database but not in the
+    /// model.
+    ///
+    /// Off by default, because a database routinely holds tables that are
+    /// none of Schemata's business -- other applications, other tools,
+    /// migration leftovers.
+    bool drop_extra_tables = false;
+
+    /// Read the live schema even when the recorded fingerprint matches.
+    ///
+    /// The fingerprint records which *model* the database was last aligned
+    /// to. It cannot know that something else has changed the database since,
+    /// so the fast path will happily skip a run that would have healed real
+    /// drift. Set this when healing out-of-band changes is the point --
+    /// `verify_schema()` always reads and is unaffected.
+    bool ignore_fingerprint = false;
+};
+
+/// Compare the model against a live schema.
+///
+/// The one engine behind `ensure_schema()`, `verify_schema()` and the
+/// migration generator (D4).
+///
+/// Column defaults are deliberately **not** compared. Engines rewrite them on
+/// the way in -- quoting them, reformatting them, resolving expressions --
+/// so a literal comparison reports drift on a database that matches, which is
+/// the failure that makes a differ untrustworthy. Defaults are still read
+/// into the snapshot and still emitted on CREATE; they are simply not a
+/// reason to propose an alteration.
+[[nodiscard]] SchemaDiff diff_schema(const Model&          desired,
+                                     const SchemaSnapshot& actual,
+                                     Dialect               dialect,
+                                     const DiffOptions&    options = {});
+
+/// Order tables so that every foreign key's target is created first.
+///
+/// Returns names in a safe creation order. A cycle cannot be ordered, and the
+/// names involved are returned through `cyclic` so the caller can fall back
+/// to creating those tables without their foreign keys and adding them
+/// afterwards.
+[[nodiscard]] std::vector<const Table*> creation_order(const Model&               model,
+                                                       std::vector<std::string>* cyclic);
+
+} // namespace schemata

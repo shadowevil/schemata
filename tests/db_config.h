@@ -140,6 +140,17 @@ public:
     [[nodiscard]] schemata::driver::Connection& db() const { return *connection_; }
     [[nodiscard]] const std::string&            name() const { return name_; }
 
+    /// Open a further connection into the same scratch database.
+    ///
+    /// Needed by helpers that take an "open a connection" function rather
+    /// than a connection, so that the scratch database's lifetime stays with
+    /// this object and the drop still happens exactly once.
+    [[nodiscard]] std::unique_ptr<schemata::driver::Connection> connect() const {
+        auto options     = admin_options_;
+        options.database = name_;
+        return connect_(std::move(options));
+    }
+
 private:
     std::string                                   name_;
     ConnectFn                                     connect_;

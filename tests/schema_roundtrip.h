@@ -1,0 +1,260 @@
+#pragma once
+
+// End-to-end schema management, run identically against every engine.
+//
+// The load-bearing test here is `verify_reports_no_drift_after_ensure`. A
+// differ that proposes changes to a database it just created is worse than no
+// differ at all, and phantom drift is the failure mode that gets there: a
+// type spelled differently on the way out than it reads back, a unique
+// constraint reported as an index, a primary key counted twice. Every engine
+// has its own way of producing it, so every engine runs this.
+
+#include "harness.h"
+#include "sample_model.h"
+
+#include <functional>
+#include <memory>
+#include <string>
+
+#include <schemata/core/error.h>
+#include <schemata/driver/driver.h>
+#include <schemata/model/entity.h>
+#include <schemata/schema/manage.h>
+#include <schemata/schema/snapshot.h>
+#include <schemata/sql/ddl.h>
+
+namespace sch_test::schema_roundtrip {
+
+using schemata::Model;
+using sample::Post;
+using sample::User;
+
+/// Opens a connection to an empty, disposable database.
+using OpenFn = std::function<std::unique_ptr<schemata::driver::Connection>()>;
+
+inline Model two_table_model() {
+    Model m;
+    m.add<User>().add<Post>();
+    return m;
+}
+
+// ---------------------------------------------------------------------------
+
+inline void ensure_creates_the_schema(const OpenFn& open) {
+    auto db = open();
+    const auto result = schemata::ensure_schema(*db, two_table_model());
+
+    CHECK(!result.skipped_by_fingerprint);
+    CHECK(result.applied > 0);
+
+    const auto snapshot = schemata::read_schema(*db);
+    CHECK(snapshot.find("users") != nullptr);
+    CHECK(snapshot.find("posts") != nullptr);
+    // Schemata's own bookkeeping must never appear, or the differ would
+    // propose dropping it on the next run.
+    CHECK(snapshot.find("__schemata_meta") == nullptr);
+}
+
+inline void verify_reports_no_drift_after_ensure(const OpenFn& open) {
+    // The phantom-drift test. verify_schema always reads the live schema, so
+    // this compares what was written against what the model asked for, with
+    // no fingerprint shortcut hiding a mismatch.
+    auto db = open();
+    schemata::ensure_schema(*db, two_table_model());
+
+    const auto drift = schemata::verify_schema(*db, two_table_model());
+    if (!drift.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__,
+                         "expected no drift after ensure_schema, got:\n" + drift.report());
+    }
+}
+
+inline void ensure_is_idempotent(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, two_table_model());
+
+    const auto second = schemata::ensure_schema(*db, two_table_model());
+    CHECK(second.skipped_by_fingerprint);
+    CHECK_EQ(second.applied, std::size_t{0});
+}
+
+inline void fingerprint_is_recorded(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, two_table_model());
+    CHECK_EQ(schemata::recorded_fingerprint(*db), two_table_model().fingerprint());
+}
+
+inline void columns_round_trip_with_their_properties(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, two_table_model());
+
+    const auto  snapshot = schemata::read_schema(*db);
+    const auto* users    = snapshot.find("users");
+    CHECK(users != nullptr);
+
+    const auto* id = users->find_column("id");
+    CHECK(id != nullptr);
+    CHECK(id->primary_key);
+    CHECK(id->identity);
+    CHECK(!id->nullable);
+
+    // Nullability comes from std::optional in the model and must survive the
+    // trip to the database and back.
+    CHECK(!users->find_column("email")->nullable);
+    CHECK(users->find_column("display_name")->nullable);
+}
+
+inline void unique_columns_read_back_as_unique_indexes(const OpenFn& open) {
+    // The emitter writes a unique column as an index because that is how both
+    // engines report it. If the two disagreed, the differ would recreate it
+    // on every run.
+    auto db = open();
+    schemata::ensure_schema(*db, two_table_model());
+
+    const auto  snapshot = schemata::read_schema(*db);
+    const auto* index    = snapshot.find("users")->find_index("UX_users_email");
+    CHECK(index != nullptr);
+    CHECK(index->unique);
+    CHECK_EQ(index->columns.size(), std::size_t{1});
+    CHECK_EQ(index->columns.front(), std::string("email"));
+}
+
+inline void primary_key_is_not_diffed_as_an_index(const OpenFn& open) {
+    // Both engines report the primary key as an index. Treating it as a
+    // separate object would make the differ drop and recreate it forever.
+    auto db = open();
+    schemata::ensure_schema(*db, two_table_model());
+
+    const auto snapshot = schemata::read_schema(*db);
+    for (const auto& index : snapshot.find("users")->indexes) {
+        if (index.primary) {
+            CHECK(index.columns.size() >= std::size_t{1});
+        }
+    }
+    CHECK(schemata::verify_schema(*db, two_table_model()).empty());
+}
+
+inline void foreign_keys_round_trip(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, two_table_model());
+
+    const auto  snapshot = schemata::read_schema(*db);
+    const auto* posts    = snapshot.find("posts");
+    CHECK(posts != nullptr);
+    CHECK_EQ(posts->foreign_keys.size(), std::size_t{1});
+
+    const auto& fk = posts->foreign_keys.front();
+    CHECK_EQ(fk.referenced_table, std::string("users"));
+    CHECK_EQ(fk.columns.front(), std::string("author_id"));
+    CHECK(fk.on_delete == schemata::ReferentialAction::cascade);
+}
+
+inline void tables_are_created_in_dependency_order(const OpenFn& open) {
+    // posts references users, so users has to exist first. Registering posts
+    // first in the model must not change that.
+    auto db = open();
+    Model m;
+    m.add<Post>().add<User>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, m));
+    CHECK(schemata::verify_schema(*db, m).empty());
+}
+
+inline void an_added_column_is_applied(const OpenFn& open) {
+    auto db = open();
+
+    // Start from a model without posts at all, then grow it.
+    Model narrow;
+    narrow.add<User>();
+    schemata::ensure_schema(*db, narrow);
+    CHECK(schemata::read_schema(*db).find("posts") == nullptr);
+
+    const auto result = schemata::ensure_schema(*db, two_table_model());
+    CHECK(result.applied > 0);
+    CHECK(schemata::read_schema(*db).find("posts") != nullptr);
+    CHECK(schemata::verify_schema(*db, two_table_model()).empty());
+}
+
+inline void a_column_removed_behind_our_back_is_healed(const OpenFn& open) {
+    // Self-healing: something else dropped a column the model still declares.
+    auto db = open();
+    schemata::ensure_schema(*db, two_table_model());
+    db->execute(schemata::drop_column_sql("users", "display_name", db->dialect()));
+
+    const auto drift = schemata::verify_schema(*db, two_table_model());
+    CHECK(!drift.empty());
+    // Putting a nullable column back loses nothing, so healing is permitted
+    // without an opt-in.
+    CHECK(!drift.has_destructive());
+
+    // The fingerprint still matches the model, so healing has to say so
+    // explicitly: nothing about the model changed, only the database.
+    schemata::DiffOptions heal;
+    heal.ignore_fingerprint = true;
+    schemata::ensure_schema(*db, two_table_model(), heal);
+
+    CHECK(schemata::read_schema(*db).find("users")->find_column("display_name") != nullptr);
+    CHECK(schemata::verify_schema(*db, two_table_model()).empty());
+}
+
+inline void the_fingerprint_fast_path_does_not_see_outside_changes(const OpenFn& open) {
+    // Documents the limit of the fast path rather than pretending it is not
+    // there: the fingerprint tracks the model, not the database.
+    auto db = open();
+    schemata::ensure_schema(*db, two_table_model());
+    db->execute(schemata::drop_column_sql("users", "display_name", db->dialect()));
+
+    const auto skipped = schemata::ensure_schema(*db, two_table_model());
+    CHECK(skipped.skipped_by_fingerprint);
+    CHECK_EQ(skipped.applied, std::size_t{0});
+
+    // verify_schema always reads, so it sees what ensure_schema skipped.
+    CHECK(!schemata::verify_schema(*db, two_table_model()).empty());
+}
+
+inline void destructive_operations_are_refused_by_default(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, two_table_model());
+
+    // A table the model does not know about.
+    db->execute(db->dialect() == schemata::Dialect::sqlite
+                    ? "CREATE TABLE leftovers (id INTEGER PRIMARY KEY)"
+                    : "CREATE TABLE leftovers (id INT PRIMARY KEY) ENGINE=InnoDB");
+
+    schemata::DiffOptions drop_extras;
+    drop_extras.drop_extra_tables  = true;
+    // The model has not changed, so without this the run would take the
+    // fingerprint fast path and never reach the guard being tested.
+    drop_extras.ignore_fingerprint = true;
+
+    const auto snapshot = schemata::read_schema(*db);
+    const auto diff =
+        schemata::diff_schema(two_table_model(), snapshot, db->dialect(), drop_extras);
+    CHECK(diff.has_destructive());
+
+    // ensure_schema refuses the whole diff rather than applying part of it.
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, two_table_model(), drop_extras),
+                    schemata::schema_error);
+    CHECK(schemata::read_schema(*db).find("leftovers") != nullptr);
+}
+
+inline void unknown_tables_are_left_alone_by_default(const OpenFn& open) {
+    // A database routinely holds tables that are none of Schemata's business.
+    auto db = open();
+    schemata::ensure_schema(*db, two_table_model());
+    db->execute(db->dialect() == schemata::Dialect::sqlite
+                    ? "CREATE TABLE other_app (id INTEGER PRIMARY KEY)"
+                    : "CREATE TABLE other_app (id INT PRIMARY KEY) ENGINE=InnoDB");
+
+    CHECK(schemata::verify_schema(*db, two_table_model()).empty());
+}
+
+inline void an_invalid_model_is_refused_before_touching_the_database(const OpenFn& open) {
+    auto db = open();
+    Model broken;
+    broken.add<Post>();  // User deliberately absent, so the FK cannot resolve
+
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, broken), schemata::schema_error);
+    CHECK(schemata::read_schema(*db).find("posts") == nullptr);
+}
+
+} // namespace sch_test::schema_roundtrip

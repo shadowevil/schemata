@@ -12,6 +12,10 @@ add_library(sch_core STATIC
     core/version.cpp
     driver/driver.cpp
     model/model.cpp
+    schema/differ.cpp
+    schema/manage.cpp
+    schema/reader.cpp
+    sql/ddl.cpp
     sql/dialect.cpp)
 
 add_library(Schemata::core ALIAS sch_core)
@@ -38,6 +42,10 @@ target_sources(sch_core PUBLIC
         "${PROJECT_SOURCE_DIR}/include/schemata/model/model.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/core/identifier.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/driver/driver.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/schema/differ.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/schema/manage.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/schema/snapshot.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/sql/ddl.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/sql/dialect.h")
 
 schemata_configure_target(sch_core)

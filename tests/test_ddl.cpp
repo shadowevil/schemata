@@ -1,0 +1,324 @@
+#include "harness.h"
+#include "sample_model.h"
+
+#include <schemata/core/error.h>
+#include <schemata/sql/ddl.h>
+
+#include <string>
+
+using namespace schemata;
+using sample::Post;
+using sample::User;
+
+namespace {
+
+Model sample_model() {
+    Model m;
+    m.add<User>().add<Post>();
+    return m;
+}
+
+Column make_column(std::string name, ColumnType type) {
+    Column c;
+    c.name = std::move(name);
+    c.type = type;
+    return c;
+}
+
+bool contains(std::string_view haystack, std::string_view needle) {
+    return haystack.find(needle) != std::string_view::npos;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Type rendering
+// ---------------------------------------------------------------------------
+
+TEST(core, renders_mysql_types) {
+    CHECK_EQ(column_type_sql(make_column("c", ColumnType::boolean), Dialect::mysql),
+             std::string("TINYINT(1)"));
+    CHECK_EQ(column_type_sql(make_column("c", ColumnType::int32), Dialect::mysql),
+             std::string("INT"));
+    CHECK_EQ(column_type_sql(make_column("c", ColumnType::int64), Dialect::mysql),
+             std::string("BIGINT"));
+    CHECK_EQ(column_type_sql(make_column("c", ColumnType::real), Dialect::mysql),
+             std::string("DOUBLE"));
+    CHECK_EQ(column_type_sql(make_column("c", ColumnType::blob), Dialect::mysql),
+             std::string("BLOB"));
+    CHECK_EQ(column_type_sql(make_column("c", ColumnType::date), Dialect::mysql),
+             std::string("DATE"));
+}
+
+TEST(core, mysql_timestamps_keep_microsecond_precision) {
+    // Without the (6) MySQL truncates to whole seconds silently, and a
+    // round-trip test passes by accident at second granularity.
+    CHECK_EQ(column_type_sql(make_column("c", ColumnType::timestamp), Dialect::mysql),
+             std::string("DATETIME(6)"));
+}
+
+TEST(core, text_length_decides_varchar_versus_text) {
+    Column bounded = make_column("c", ColumnType::text);
+    bounded.max_length = 255;
+    CHECK_EQ(column_type_sql(bounded, Dialect::mysql), std::string("VARCHAR(255)"));
+
+    const Column unbounded = make_column("c", ColumnType::text);
+    CHECK_EQ(column_type_sql(unbounded, Dialect::mysql), std::string("TEXT"));
+}
+
+TEST(core, renders_sqlite_types) {
+    // Everything integral collapses to INTEGER, because SQLite has affinities
+    // rather than types.
+    CHECK_EQ(column_type_sql(make_column("c", ColumnType::boolean), Dialect::sqlite),
+             std::string("INTEGER"));
+    CHECK_EQ(column_type_sql(make_column("c", ColumnType::int32), Dialect::sqlite),
+             std::string("INTEGER"));
+    CHECK_EQ(column_type_sql(make_column("c", ColumnType::int64), Dialect::sqlite),
+             std::string("INTEGER"));
+    CHECK_EQ(column_type_sql(make_column("c", ColumnType::real), Dialect::sqlite),
+             std::string("REAL"));
+    CHECK_EQ(column_type_sql(make_column("c", ColumnType::timestamp), Dialect::sqlite),
+             std::string("TEXT"));
+    CHECK_EQ(column_type_sql(make_column("c", ColumnType::date), Dialect::sqlite),
+             std::string("TEXT"));
+}
+
+TEST(core, mariadb_renders_the_same_types_as_mysql) {
+    for (const auto type : {ColumnType::boolean, ColumnType::int32, ColumnType::int64,
+                            ColumnType::real, ColumnType::text, ColumnType::blob,
+                            ColumnType::timestamp, ColumnType::date}) {
+        const Column c = make_column("c", type);
+        CHECK_EQ(column_type_sql(c, Dialect::mariadb), column_type_sql(c, Dialect::mysql));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Column definitions
+// ---------------------------------------------------------------------------
+
+TEST(core, non_nullable_columns_say_so) {
+    const Column c = make_column("email", ColumnType::text);
+    CHECK(contains(column_definition_sql(c, Dialect::mysql, false), "NOT NULL"));
+}
+
+TEST(core, nullable_columns_omit_not_null) {
+    Column c    = make_column("nickname", ColumnType::text);
+    c.nullable  = true;
+    CHECK(!contains(column_definition_sql(c, Dialect::mysql, false), "NOT NULL"));
+}
+
+TEST(core, defaults_are_emitted_verbatim) {
+    Column c       = make_column("active", ColumnType::boolean);
+    c.default_sql  = "1";
+    CHECK(contains(column_definition_sql(c, Dialect::mysql, false), "DEFAULT 1"));
+}
+
+TEST(core, identity_uses_auto_increment_on_mysql) {
+    Column c    = make_column("id", ColumnType::int64);
+    c.identity  = true;
+    c.primary_key = true;
+    CHECK(contains(column_definition_sql(c, Dialect::mysql, false), "AUTO_INCREMENT"));
+}
+
+TEST(core, column_names_are_quoted_per_dialect) {
+    const Column c = make_column("order", ColumnType::int32);  // a reserved word
+    CHECK(contains(column_definition_sql(c, Dialect::mysql, false), "`order`"));
+    CHECK(contains(column_definition_sql(c, Dialect::sqlite, false), "\"order\""));
+}
+
+// ---------------------------------------------------------------------------
+// SQLite's inline identity key
+// ---------------------------------------------------------------------------
+
+TEST(core, sqlite_declares_a_single_integer_identity_key_inline) {
+    // AUTOINCREMENT is legal only on a column spelled exactly
+    // INTEGER PRIMARY KEY, so such a table cannot use a separate key clause.
+    const Model m = sample_model();
+    CHECK(uses_inline_identity_key(*m.find<User>(), Dialect::sqlite));
+
+    const auto sql = create_table_sql(*m.find<User>(), Dialect::sqlite);
+    CHECK(contains(sql, "\"id\" INTEGER PRIMARY KEY AUTOINCREMENT"));
+    CHECK(!contains(sql, "PRIMARY KEY (\"id\")"));
+    // BIGINT would make AUTOINCREMENT illegal, so it must not appear.
+    CHECK(!contains(sql, "BIGINT"));
+}
+
+TEST(core, mysql_uses_a_separate_primary_key_clause) {
+    const Model m   = sample_model();
+    CHECK(!uses_inline_identity_key(*m.find<User>(), Dialect::mysql));
+
+    const auto sql = create_table_sql(*m.find<User>(), Dialect::mysql);
+    CHECK(contains(sql, "`id` BIGINT NOT NULL AUTO_INCREMENT"));
+    CHECK(contains(sql, "PRIMARY KEY (`id`)"));
+}
+
+TEST(core, a_non_identity_key_is_not_inlined_on_sqlite) {
+    Table t;
+    t.name = "t";
+    Column k    = make_column("code", ColumnType::text);
+    k.primary_key = true;
+    t.columns.push_back(k);
+
+    CHECK(!uses_inline_identity_key(t, Dialect::sqlite));
+    CHECK(contains(create_table_sql(t, Dialect::sqlite), "PRIMARY KEY (\"code\")"));
+}
+
+TEST(core, a_composite_key_is_not_inlined_on_sqlite) {
+    Table t;
+    t.name = "t";
+    for (const char* name : {"a", "b"}) {
+        Column c      = make_column(name, ColumnType::int64);
+        c.primary_key = true;
+        c.identity    = true;  // even so: two key columns cannot be inlined
+        t.columns.push_back(c);
+    }
+
+    CHECK(!uses_inline_identity_key(t, Dialect::sqlite));
+    CHECK(contains(create_table_sql(t, Dialect::sqlite), "PRIMARY KEY (\"a\", \"b\")"));
+}
+
+// ---------------------------------------------------------------------------
+// CREATE TABLE
+// ---------------------------------------------------------------------------
+
+TEST(core, mysql_tables_are_innodb_and_utf8mb4) {
+    // InnoDB for foreign keys and transactions; utf8mb4 because MySQL's
+    // "utf8" cannot hold anything outside the basic multilingual plane.
+    const Model m   = sample_model();
+    const auto  sql = create_table_sql(*m.find<User>(), Dialect::mysql);
+    CHECK(contains(sql, "ENGINE=InnoDB"));
+    CHECK(contains(sql, "CHARSET=utf8mb4"));
+}
+
+TEST(core, sqlite_tables_carry_no_engine_clause) {
+    const Model m   = sample_model();
+    const auto  sql = create_table_sql(*m.find<User>(), Dialect::sqlite);
+    CHECK(!contains(sql, "ENGINE"));
+    CHECK(!contains(sql, "CHARSET"));
+}
+
+TEST(core, foreign_keys_are_emitted_inline_with_their_actions) {
+    const Model m   = sample_model();
+    const auto  sql = create_table_sql(*m.find<Post>(), Dialect::mysql);
+    CHECK(contains(sql, "CONSTRAINT `FK_posts_users_author_id` FOREIGN KEY (`author_id`)"));
+    CHECK(contains(sql, "REFERENCES `users` (`id`)"));
+    CHECK(contains(sql, "ON DELETE CASCADE"));
+}
+
+TEST(core, no_action_is_left_unsaid) {
+    // NO ACTION is the default; emitting it would differ pointlessly from
+    // what the engines report back.
+    Table t;
+    t.name = "child";
+    Column c      = make_column("parent_id", ColumnType::int64);
+    c.primary_key = true;
+    t.columns.push_back(c);
+
+    ForeignKey fk;
+    fk.name               = "FK_child_parent";
+    fk.columns            = {"parent_id"};
+    fk.referenced_table   = "parent";
+    fk.referenced_columns = {"id"};
+    t.foreign_keys.push_back(fk);
+
+    const auto sql = create_table_sql(t, Dialect::mysql);
+    CHECK(contains(sql, "FOREIGN KEY"));
+    CHECK(!contains(sql, "ON DELETE"));
+    CHECK(!contains(sql, "ON UPDATE"));
+}
+
+TEST(core, unresolved_foreign_keys_are_skipped_rather_than_emitted_broken) {
+    Table t;
+    t.name = "child";
+    Column c      = make_column("parent_id", ColumnType::int64);
+    c.primary_key = true;
+    t.columns.push_back(c);
+    t.foreign_keys.push_back(ForeignKey{});  // never resolved
+
+    CHECK(!contains(create_table_sql(t, Dialect::mysql), "FOREIGN KEY"));
+}
+
+// ---------------------------------------------------------------------------
+// Indexes
+// ---------------------------------------------------------------------------
+
+TEST(core, a_unique_column_becomes_a_unique_index) {
+    // Emitted as an index rather than a column constraint, because that is
+    // how both engines report it when read back. Emitting it the way it is
+    // read keeps the differ from seeing drift that is not there.
+    const Model m          = sample_model();
+    const auto  statements = table_index_statements(*m.find<User>(), Dialect::mysql);
+
+    bool found = false;
+    for (const auto& s : statements) {
+        if (contains(s, "CREATE UNIQUE INDEX `UX_users_email` ON `users` (`email`)")) {
+            found = true;
+        }
+    }
+    CHECK(found);
+
+    // ...and not as an inline constraint.
+    CHECK(!contains(create_table_sql(*m.find<User>(), Dialect::mysql), "UNIQUE"));
+}
+
+TEST(core, implicit_unique_index_names_are_deterministic) {
+    CHECK_EQ(implicit_unique_index_name("users", "email"), std::string("UX_users_email"));
+}
+
+TEST(core, declared_indexes_are_emitted) {
+    const Model m          = sample_model();
+    const auto  statements = table_index_statements(*m.find<Post>(), Dialect::sqlite);
+    CHECK_EQ(statements.size(), std::size_t{1});
+    CHECK_EQ(statements.front(),
+             std::string("CREATE INDEX \"IX_posts_author_id\" ON \"posts\" (\"author_id\")"));
+}
+
+TEST(core, dropping_an_index_names_the_table_only_on_mysql) {
+    // Index names are scoped per table in MySQL and per database in SQLite.
+    CHECK_EQ(drop_index_sql("users", "IX_users_email", Dialect::mysql),
+             std::string("DROP INDEX `IX_users_email` ON `users`"));
+    CHECK_EQ(drop_index_sql("users", "IX_users_email", Dialect::sqlite),
+             std::string("DROP INDEX \"IX_users_email\""));
+}
+
+// ---------------------------------------------------------------------------
+// ALTER
+// ---------------------------------------------------------------------------
+
+TEST(core, adds_and_drops_columns) {
+    Column c   = make_column("nickname", ColumnType::text);
+    c.nullable = true;
+    c.max_length = 50;
+
+    CHECK_EQ(add_column_sql("users", c, Dialect::mysql),
+             std::string("ALTER TABLE `users` ADD COLUMN `nickname` VARCHAR(50)"));
+    CHECK_EQ(drop_column_sql("users", "nickname", Dialect::sqlite),
+             std::string("ALTER TABLE \"users\" DROP COLUMN \"nickname\""));
+}
+
+TEST(core, sqlite_refuses_to_modify_a_column_in_place) {
+    // The constraint that forces the differ to express a table rebuild rather
+    // than only a list of ALTERs.
+    const Column c = make_column("email", ColumnType::text);
+    CHECK_THROWS_AS(modify_column_sql("users", c, Dialect::sqlite), schema_error);
+    CHECK_NOTHROW(modify_column_sql("users", c, Dialect::mysql));
+}
+
+TEST(core, sqlite_refuses_to_drop_a_foreign_key) {
+    CHECK_THROWS_AS(drop_foreign_key_sql("posts", "FK_x", Dialect::sqlite), schema_error);
+    CHECK_NOTHROW(drop_foreign_key_sql("posts", "FK_x", Dialect::mysql));
+}
+
+TEST(core, adds_a_foreign_key_with_actions) {
+    ForeignKey fk;
+    fk.name               = "FK_posts_users_author_id";
+    fk.columns            = {"author_id"};
+    fk.referenced_table   = "users";
+    fk.referenced_columns = {"id"};
+    fk.on_delete          = ReferentialAction::cascade;
+
+    CHECK_EQ(add_foreign_key_sql("posts", fk, Dialect::mysql),
+             std::string("ALTER TABLE `posts` ADD CONSTRAINT `FK_posts_users_author_id` "
+                         "FOREIGN KEY (`author_id`) REFERENCES `users` (`id`) "
+                         "ON DELETE CASCADE"));
+}

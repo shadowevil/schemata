@@ -61,3 +61,27 @@ TEST(mariadb, json_is_longtext_with_a_check) {
     CHECK(stmt->step());
     CHECK_EQ(stmt->get_string(0), std::string("longtext"));
 }
+
+// ---------------------------------------------------------------------------
+// Schema management, run identically against every engine
+// ---------------------------------------------------------------------------
+
+#include "schema_roundtrip.h"
+
+#define MARIADB_SCHEMA_TEST(name)                                                  TEST(mariadb, name) {                                                             auto options = sch_test::server_options(kPrefix, kPort);                     if (!options) {                                                                   SKIP("SCHEMATA_TEST_MARIADB_USER not set");                                }                                                                             sch_test::ScratchDatabase scratch(*options, kConnect);                         sch_test::schema_roundtrip::name(                                                  [&scratch] { return scratch.connect(); });                           }
+
+MARIADB_SCHEMA_TEST(ensure_creates_the_schema)
+MARIADB_SCHEMA_TEST(verify_reports_no_drift_after_ensure)
+MARIADB_SCHEMA_TEST(ensure_is_idempotent)
+MARIADB_SCHEMA_TEST(fingerprint_is_recorded)
+MARIADB_SCHEMA_TEST(columns_round_trip_with_their_properties)
+MARIADB_SCHEMA_TEST(unique_columns_read_back_as_unique_indexes)
+MARIADB_SCHEMA_TEST(primary_key_is_not_diffed_as_an_index)
+MARIADB_SCHEMA_TEST(foreign_keys_round_trip)
+MARIADB_SCHEMA_TEST(tables_are_created_in_dependency_order)
+MARIADB_SCHEMA_TEST(an_added_column_is_applied)
+MARIADB_SCHEMA_TEST(a_column_removed_behind_our_back_is_healed)
+MARIADB_SCHEMA_TEST(the_fingerprint_fast_path_does_not_see_outside_changes)
+MARIADB_SCHEMA_TEST(destructive_operations_are_refused_by_default)
+MARIADB_SCHEMA_TEST(unknown_tables_are_left_alone_by_default)
+MARIADB_SCHEMA_TEST(an_invalid_model_is_refused_before_touching_the_database)

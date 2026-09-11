@@ -1,0 +1,92 @@
+#pragma once
+
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <schemata/model/model.h>
+#include <schemata/sql/dialect.h>
+
+namespace schemata {
+
+/// DDL generation.
+///
+/// Pure string production: nothing here touches a connection, so every
+/// statement Schemata can emit is testable against a golden expectation with
+/// no database present. That is where the majority of dialect regressions
+/// get caught.
+
+/// Render a column's type in this dialect.
+///
+/// The pivot of the type system. `ColumnType` is engine-neutral; this is the
+/// only place that knows what each engine calls it.
+[[nodiscard]] std::string column_type_sql(const Column& column, Dialect dialect);
+
+/// Render one column's definition as it appears inside CREATE TABLE.
+///
+/// `inline_primary_key` asks for SQLite's special form, where a single
+/// integer identity key must be spelled `INTEGER PRIMARY KEY AUTOINCREMENT`
+/// on the column itself rather than in a separate clause.
+[[nodiscard]] std::string column_definition_sql(const Column& column,
+                                                Dialect       dialect,
+                                                bool          inline_primary_key);
+
+/// `CREATE TABLE`, including primary key and foreign key clauses.
+///
+/// Unique constraints are *not* emitted here. They are emitted as unique
+/// indexes by `table_index_statements`, because that is how both engines
+/// report them when read back: MySQL lists them in `STATISTICS` and SQLite
+/// in `pragma_index_list`. Emitting them the way they are read keeps the
+/// differ from seeing drift that is not there.
+[[nodiscard]] std::string create_table_sql(const Table& table, Dialect dialect);
+
+/// Every index statement for a table, including those implied by a column
+/// marked unique.
+[[nodiscard]] std::vector<std::string> table_index_statements(const Table& table,
+                                                              Dialect      dialect);
+
+/// The name of the unique index implied by a column marked `unique()`.
+///
+/// Deterministic, so that the differ can match what it reads back against
+/// what the model implies.
+[[nodiscard]] std::string implicit_unique_index_name(std::string_view table,
+                                                     std::string_view column);
+
+[[nodiscard]] std::string create_index_sql(std::string_view table, const Index& index,
+                                           Dialect dialect);
+[[nodiscard]] std::string drop_index_sql(std::string_view table, std::string_view index,
+                                         Dialect dialect);
+
+[[nodiscard]] std::string drop_table_sql(std::string_view table, Dialect dialect);
+
+/// `ALTER TABLE ... ADD COLUMN`.
+///
+/// SQLite restricts this more than MySQL does: the column cannot be a
+/// primary key or unique, and cannot be NOT NULL without a default. Callers
+/// that need those must rebuild the table instead.
+[[nodiscard]] std::string add_column_sql(std::string_view table, const Column& column,
+                                         Dialect dialect);
+
+[[nodiscard]] std::string drop_column_sql(std::string_view table, std::string_view column,
+                                          Dialect dialect);
+
+/// `ALTER TABLE ... MODIFY COLUMN`, for the MySQL family only.
+///
+/// SQLite has no equivalent at all, which is why the differ has to be able
+/// to express a table rebuild rather than only a list of ALTERs.
+[[nodiscard]] std::string modify_column_sql(std::string_view table, const Column& column,
+                                            Dialect dialect);
+
+[[nodiscard]] std::string add_foreign_key_sql(std::string_view table, const ForeignKey& fk,
+                                              Dialect dialect);
+[[nodiscard]] std::string drop_foreign_key_sql(std::string_view table, std::string_view name,
+                                               Dialect dialect);
+
+/// True when a single integer identity primary key must be declared inline.
+///
+/// SQLite's `AUTOINCREMENT` is only legal on a column declared exactly
+/// `INTEGER PRIMARY KEY`, so such a table cannot use a separate primary key
+/// clause.
+[[nodiscard]] bool uses_inline_identity_key(const Table& table, Dialect dialect);
+
+} // namespace schemata
