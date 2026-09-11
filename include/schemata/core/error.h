@@ -1,0 +1,123 @@
+#pragma once
+
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+#include <schemata/sql/dialect.h>
+
+namespace schemata {
+
+/// Base for every error Schemata raises.
+///
+/// Schemata reports failure through exceptions rather than a result type.
+/// C++20 has no std::expected, so a result type would have to be
+/// hand-rolled, and it would then appear in the return type of every
+/// function that can fail -- which is most of them.
+///
+/// The usual argument against exceptions here is that a constraint
+/// violation is an expected outcome rather than an exceptional one. That is
+/// true, and the answer is API shape rather than return types: operations
+/// whose failure is routine are spelled so that failure is not an error at
+/// all. find() returns std::optional<T> rather than throwing when a row is
+/// absent. Only genuine faults -- a dropped connection, a violated
+/// constraint, a malformed migration -- raise.
+///
+/// The hierarchy is fine-grained so that catching precisely is possible
+/// without inspecting strings or native codes.
+class error : public std::runtime_error {
+public:
+    explicit error(const std::string& what) : std::runtime_error(what) {}
+};
+
+/// A failure reported by the database server or client library.
+///
+/// Carries the native error code and SQLSTATE alongside the message,
+/// because the normalisation into the subclasses below is necessarily
+/// incomplete: engines invent codes faster than any mapping can track them.
+class database_error : public error {
+public:
+    database_error(const std::string& what,
+                   Dialect            dialect,
+                   int                native_code,
+                   std::string        sqlstate = {})
+        : error(what),
+          dialect_(dialect),
+          native_code_(native_code),
+          sqlstate_(std::move(sqlstate)) {}
+
+    /// Which engine produced this.
+    [[nodiscard]] Dialect dialect() const noexcept { return dialect_; }
+
+    /// The engine's own error number, unmapped.
+    [[nodiscard]] int native_code() const noexcept { return native_code_; }
+
+    /// Five-character SQLSTATE, when the engine supplied one. SQLite does
+    /// not, so this is empty there.
+    [[nodiscard]] const std::string& sqlstate() const noexcept { return sqlstate_; }
+
+private:
+    Dialect     dialect_;
+    int         native_code_;
+    std::string sqlstate_;
+};
+
+/// Could not establish or maintain a connection.
+class connection_error : public database_error {
+public:
+    using database_error::database_error;
+};
+
+/// A statement failed for a reason that is not a constraint violation:
+/// syntax, a missing table, a type mismatch, a permission problem.
+class query_error : public database_error {
+public:
+    using database_error::database_error;
+};
+
+/// A write was rejected by a constraint.
+///
+/// Normalised across engines: the same logical violation raises the same
+/// C++ type whether it came from SQLite, MySQL or MariaDB, even though the
+/// three report entirely unrelated numbers for it.
+class constraint_violation : public database_error {
+public:
+    using database_error::database_error;
+};
+
+class unique_violation : public constraint_violation {
+public:
+    using constraint_violation::constraint_violation;
+};
+
+class foreign_key_violation : public constraint_violation {
+public:
+    using constraint_violation::constraint_violation;
+};
+
+class not_null_violation : public constraint_violation {
+public:
+    using constraint_violation::constraint_violation;
+};
+
+class check_violation : public constraint_violation {
+public:
+    using constraint_violation::constraint_violation;
+};
+
+/// The live schema is not what the model expects, and healing it was not
+/// permitted -- either because verify_schema() only reports, or because the
+/// diff contained a destructive operation that was not opted into.
+class schema_error : public error {
+public:
+    using error::error;
+};
+
+/// A migration could not be applied, or the recorded history is
+/// inconsistent with the migrations present in the binary.
+class migration_error : public error {
+public:
+    using error::error;
+};
+
+} // namespace schemata

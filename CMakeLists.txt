@@ -1,0 +1,135 @@
+cmake_minimum_required(VERSION 3.21)
+
+project(Schemata
+    VERSION      0.1.0
+    DESCRIPTION  "Code-first relational mapping and schema management for C++"
+    HOMEPAGE_URL "https://github.com/shadowevil/schemata"
+    LANGUAGES    CXX C)
+
+# --------------------------------------------------------------------------
+# Standalone vs. consumed as a subproject
+# --------------------------------------------------------------------------
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(SCHEMATA_STANDALONE ON)
+else()
+    set(SCHEMATA_STANDALONE OFF)
+endif()
+
+list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
+
+# --------------------------------------------------------------------------
+# Options
+#
+# Backend selection happens at LINK time, not compile time: you include the
+# header for the backend you want and link the matching archive. There are
+# no SCHEMATA_* preprocessor switches anywhere in the public headers.
+# --------------------------------------------------------------------------
+option(SCHEMATA_BUILD_SQLITE    "Build sch_sqlite"                       ON)
+option(SCHEMATA_BUILD_MYSQL     "Build sch_mysql"                        ON)
+option(SCHEMATA_BUILD_MARIADB   "Build sch_mariadb"                      ON)
+option(SCHEMATA_BUILD_SCAFFOLD  "Build the schemata scaffold CLI"        ${SCHEMATA_STANDALONE})
+option(SCHEMATA_BUILD_TESTS     "Build the test suite"                   ${SCHEMATA_STANDALONE})
+option(SCHEMATA_BUILD_EXAMPLES  "Build the examples"                     OFF)
+option(SCHEMATA_WERROR          "Treat compiler warnings as errors"      OFF)
+option(SCHEMATA_STATIC_RUNTIME  "Link the MSVC static runtime (/MT)"     OFF)
+
+# Path to a directory containing the SQLite amalgamation (sqlite3.c and
+# sqlite3.h). When set, it is compiled in place of a system SQLite. Nothing
+# is vendored by this repository; the implementer supplies the source.
+set(SCHEMATA_SQLITE_AMALGAMATION "" CACHE PATH
+    "Directory containing sqlite3.c and sqlite3.h")
+
+# --------------------------------------------------------------------------
+# Global settings
+# --------------------------------------------------------------------------
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set_property(GLOBAL PROPERTY USE_FOLDERS ON)
+
+# Debug artefacts get a 'd' suffix so both configurations coexist in one
+# install tree: sch_core.lib alongside sch_cored.lib.
+set(CMAKE_DEBUG_POSTFIX d)
+
+if(SCHEMATA_STANDALONE)
+    set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+    set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+endif()
+
+if(MSVC)
+    if(SCHEMATA_STATIC_RUNTIME)
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    else()
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    endif()
+endif()
+
+include(CompilerSupport)
+include(SchemataTarget)
+
+schemata_require_toolchain()
+
+# --------------------------------------------------------------------------
+# Targets
+# --------------------------------------------------------------------------
+add_subdirectory(src)
+
+if(SCHEMATA_BUILD_SCAFFOLD)
+    add_subdirectory(tools/scaffold)
+endif()
+
+if(SCHEMATA_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
+
+if(SCHEMATA_BUILD_EXAMPLES)
+    add_subdirectory(examples/basic)
+endif()
+
+# --------------------------------------------------------------------------
+# Install / package config
+# --------------------------------------------------------------------------
+if(SCHEMATA_STANDALONE)
+    include(GNUInstallDirs)
+    include(CMakePackageConfigHelpers)
+
+    install(EXPORT SchemataTargets
+            FILE        SchemataTargets.cmake
+            NAMESPACE   Schemata::
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Schemata")
+
+    configure_package_config_file(
+        cmake/SchemataConfig.cmake.in
+        "${CMAKE_CURRENT_BINARY_DIR}/SchemataConfig.cmake"
+        INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Schemata")
+
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/SchemataConfigVersion.cmake"
+        COMPATIBILITY SameMajorVersion)
+
+    install(FILES
+            "${CMAKE_CURRENT_BINARY_DIR}/SchemataConfig.cmake"
+            "${CMAKE_CURRENT_BINARY_DIR}/SchemataConfigVersion.cmake"
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Schemata")
+endif()
+
+# --------------------------------------------------------------------------
+# Visual Studio niceties
+# --------------------------------------------------------------------------
+if(SCHEMATA_STANDALONE AND SCHEMATA_BUILD_TESTS)
+    set_property(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+                 PROPERTY VS_STARTUP_PROJECT sch_tests)
+endif()
+
+# --------------------------------------------------------------------------
+message(STATUS "")
+message(STATUS "Schemata ${PROJECT_VERSION}")
+message(STATUS "  C++ standard   : ${CMAKE_CXX_STANDARD}")
+message(STATUS "  Compiler       : ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
+message(STATUS "  sch_sqlite     : ${SCHEMATA_SQLITE_STATUS}")
+message(STATUS "  sch_mysql      : ${SCHEMATA_MYSQL_STATUS}")
+message(STATUS "  sch_mariadb    : ${SCHEMATA_MARIADB_STATUS}")
+message(STATUS "")

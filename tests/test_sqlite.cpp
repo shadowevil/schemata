@@ -1,0 +1,327 @@
+#include "harness.h"
+
+#include <schemata/sqlite.h>
+
+#include <cstddef>
+#include <string>
+#include <vector>
+
+using namespace schemata;
+
+namespace {
+
+/// A private in-memory database, fresh per test.
+std::unique_ptr<driver::Connection> memory_db() {
+    return sqlite(":memory:");
+}
+
+std::vector<std::byte> bytes_of(std::initializer_list<int> values) {
+    std::vector<std::byte> out;
+    out.reserve(values.size());
+    for (const int v : values) {
+        out.push_back(static_cast<std::byte>(v));
+    }
+    return out;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Connection
+// ---------------------------------------------------------------------------
+
+TEST(sqlite, connects_in_memory) {
+    auto db = memory_db();
+    CHECK(db->dialect() == Dialect::sqlite);
+    CHECK(!db->server_version().empty());
+    CHECK(db->is_alive());
+}
+
+TEST(sqlite, foreign_keys_are_enforced) {
+    // SQLite leaves foreign keys off by default, which silently turns every
+    // declared relationship into documentation. The driver enables them.
+    auto db = memory_db();
+    db->execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)");
+    db->execute("CREATE TABLE child (id INTEGER PRIMARY KEY, "
+                "parent_id INTEGER REFERENCES parent(id))");
+
+    CHECK_THROWS_AS(db->execute("INSERT INTO child (id, parent_id) VALUES (1, 999)"),
+                    foreign_key_violation);
+}
+
+TEST(sqlite, opening_an_unwritable_path_raises_connection_error) {
+    SqliteOptions options;
+    options.path = "/nonexistent-directory-xyz/db.sqlite";
+    CHECK_THROWS_AS(sqlite(options), connection_error);
+}
+
+// ---------------------------------------------------------------------------
+// Binding and reading
+// ---------------------------------------------------------------------------
+
+TEST(sqlite, round_trips_every_scalar_type) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (i INTEGER, d REAL, s TEXT, b BLOB, f INTEGER)");
+
+    auto ins = db->prepare("INSERT INTO t (i, d, s, b, f) VALUES (?, ?, ?, ?, ?)");
+    CHECK_EQ(ins->parameter_count(), 5);
+
+    const auto blob = bytes_of({0x00, 0x01, 0xFE, 0xFF});
+
+    ins->bind(0, std::int64_t{-9007199254740993LL});  // beyond double precision
+    ins->bind(1, 3.5);
+    ins->bind(2, std::string_view{"hello"});
+    ins->bind(3, std::span<const std::byte>{blob});
+    ins->bind(4, true);
+    CHECK(!ins->step());
+
+    auto sel = db->prepare("SELECT i, d, s, b, f FROM t");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_int64(0), std::int64_t{-9007199254740993LL});
+    CHECK_EQ(sel->get_double(1), 3.5);
+    CHECK_EQ(sel->get_string(2), std::string("hello"));
+    CHECK_EQ(sel->get_blob(3), blob);
+    CHECK_EQ(sel->get_bool(4), true);
+    CHECK(!sel->step());
+}
+
+TEST(sqlite, distinguishes_null_from_empty) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (a TEXT, b TEXT)");
+
+    auto ins = db->prepare("INSERT INTO t (a, b) VALUES (?, ?)");
+    ins->bind_null(0);
+    ins->bind(1, std::string_view{""});
+    CHECK(!ins->step());
+
+    auto sel = db->prepare("SELECT a, b FROM t");
+    CHECK(sel->step());
+    CHECK(sel->is_null(0));
+    CHECK(!sel->is_null(1));
+    CHECK_EQ(sel->get_string(1), std::string(""));
+}
+
+TEST(sqlite, preserves_embedded_nul_in_text) {
+    // Reading with strlen rather than column_bytes would truncate here.
+    using namespace std::string_view_literals;
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (s TEXT)");
+
+    auto ins = db->prepare("INSERT INTO t (s) VALUES (?)");
+    ins->bind(0, "a\0b"sv);
+    CHECK(!ins->step());
+
+    auto sel = db->prepare("SELECT s FROM t");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_string(0).size(), std::size_t{3});
+    CHECK_EQ(sel->get_string(0), std::string("a\0b", 3));
+}
+
+TEST(sqlite, handles_zero_length_blob) {
+    // sqlite3_column_blob returns nullptr for an empty blob, which must not
+    // be confused with NULL.
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (b BLOB)");
+
+    auto ins = db->prepare("INSERT INTO t (b) VALUES (?)");
+    ins->bind(0, std::span<const std::byte>{});
+    CHECK(!ins->step());
+
+    auto sel = db->prepare("SELECT b FROM t");
+    CHECK(sel->step());
+    CHECK(!sel->is_null(0));
+    CHECK(sel->get_blob(0).empty());
+}
+
+TEST(sqlite, parameter_indices_are_zero_based) {
+    // SQLite numbers parameters from one; the driver normalises that away.
+    // Binding index 0 must fill the first placeholder.
+    auto db  = memory_db();
+    auto stmt = db->prepare("SELECT ?, ?");
+    stmt->bind(0, std::string_view{"first"});
+    stmt->bind(1, std::string_view{"second"});
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->get_string(0), std::string("first"));
+    CHECK_EQ(stmt->get_string(1), std::string("second"));
+}
+
+TEST(sqlite, reports_column_names) {
+    auto db   = memory_db();
+    auto stmt = db->prepare("SELECT 1 AS alpha, 2 AS beta");
+    CHECK_EQ(stmt->column_count(), 2);
+    CHECK_EQ(stmt->column_name(0), std::string("alpha"));
+    CHECK_EQ(stmt->column_name(1), std::string("beta"));
+}
+
+TEST(sqlite, reset_allows_reexecution) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (v INTEGER)");
+
+    auto ins = db->prepare("INSERT INTO t (v) VALUES (?)");
+    for (std::int64_t i = 1; i <= 3; ++i) {
+        ins->bind(0, i);
+        CHECK(!ins->step());
+        ins->reset();
+    }
+
+    auto sel = db->prepare("SELECT COUNT(*), SUM(v) FROM t");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_int64(0), std::int64_t{3});
+    CHECK_EQ(sel->get_int64(1), std::int64_t{6});
+}
+
+TEST(sqlite, iterates_multiple_rows) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (v INTEGER)");
+    db->execute("INSERT INTO t (v) VALUES (1), (2), (3)");
+
+    auto         sel   = db->prepare("SELECT v FROM t ORDER BY v");
+    std::int64_t total = 0;
+    int          rows  = 0;
+    while (sel->step()) {
+        total += sel->get_int64(0);
+        ++rows;
+    }
+    CHECK_EQ(rows, 3);
+    CHECK_EQ(total, std::int64_t{6});
+}
+
+// ---------------------------------------------------------------------------
+// Row counts and identity
+// ---------------------------------------------------------------------------
+
+TEST(sqlite, reports_affected_rows_and_last_insert_id) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v INTEGER)");
+
+    db->execute("INSERT INTO t (v) VALUES (10)");
+    CHECK_EQ(db->last_insert_id(), std::int64_t{1});
+    CHECK_EQ(db->affected_rows(), std::int64_t{1});
+
+    db->execute("INSERT INTO t (v) VALUES (20), (30)");
+    CHECK_EQ(db->last_insert_id(), std::int64_t{3});
+    CHECK_EQ(db->affected_rows(), std::int64_t{2});
+
+    db->execute("UPDATE t SET v = v + 1");
+    CHECK_EQ(db->affected_rows(), std::int64_t{3});
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+TEST(sqlite, maps_unique_violation) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (v INTEGER UNIQUE)");
+    db->execute("INSERT INTO t (v) VALUES (1)");
+    CHECK_THROWS_AS(db->execute("INSERT INTO t (v) VALUES (1)"), unique_violation);
+}
+
+TEST(sqlite, maps_primary_key_violation_as_unique) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER) WITHOUT ROWID");
+    db->execute("INSERT INTO t (id, v) VALUES (1, 1)");
+    CHECK_THROWS_AS(db->execute("INSERT INTO t (id, v) VALUES (1, 2)"), unique_violation);
+}
+
+TEST(sqlite, maps_not_null_violation) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (v INTEGER NOT NULL)");
+    CHECK_THROWS_AS(db->execute("INSERT INTO t (v) VALUES (NULL)"), not_null_violation);
+}
+
+TEST(sqlite, maps_check_violation) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (v INTEGER CHECK (v > 0))");
+    CHECK_THROWS_AS(db->execute("INSERT INTO t (v) VALUES (0)"), check_violation);
+}
+
+TEST(sqlite, maps_syntax_error_as_query_error) {
+    auto db = memory_db();
+    CHECK_THROWS_AS(db->prepare("SELECT FROM WHERE"), query_error);
+}
+
+TEST(sqlite, maps_missing_table_as_query_error) {
+    auto db = memory_db();
+    CHECK_THROWS_AS(db->prepare("SELECT * FROM no_such_table"), query_error);
+}
+
+TEST(sqlite, error_carries_dialect_and_native_code) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (v INTEGER UNIQUE)");
+    db->execute("INSERT INTO t (v) VALUES (1)");
+    try {
+        db->execute("INSERT INTO t (v) VALUES (1)");
+        CHECK(false);
+    } catch (const database_error& e) {
+        CHECK(e.dialect() == Dialect::sqlite);
+        CHECK(e.native_code() != 0);
+        // SQLite has no SQLSTATE.
+        CHECK(e.sqlstate().empty());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transactions
+// ---------------------------------------------------------------------------
+
+TEST(sqlite, commit_persists) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (v INTEGER)");
+
+    db->begin();
+    db->execute("INSERT INTO t (v) VALUES (1)");
+    db->commit();
+
+    auto sel = db->prepare("SELECT COUNT(*) FROM t");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_int64(0), std::int64_t{1});
+}
+
+TEST(sqlite, rollback_discards) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (v INTEGER)");
+
+    db->begin();
+    db->execute("INSERT INTO t (v) VALUES (1)");
+    db->rollback();
+
+    auto sel = db->prepare("SELECT COUNT(*) FROM t");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_int64(0), std::int64_t{0});
+}
+
+TEST(sqlite, savepoints_nest) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (v INTEGER)");
+
+    db->begin();
+    db->execute("INSERT INTO t (v) VALUES (1)");
+
+    db->savepoint("sp1");
+    db->execute("INSERT INTO t (v) VALUES (2)");
+    db->rollback_to("sp1");
+    db->release_savepoint("sp1");
+
+    db->commit();
+
+    // The inner insert is gone; the outer one survives.
+    auto sel = db->prepare("SELECT COUNT(*) FROM t");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_int64(0), std::int64_t{1});
+}
+
+TEST(sqlite, savepoint_release_keeps_work) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (v INTEGER)");
+
+    db->begin();
+    db->savepoint("sp1");
+    db->execute("INSERT INTO t (v) VALUES (1)");
+    db->release_savepoint("sp1");
+    db->commit();
+
+    auto sel = db->prepare("SELECT COUNT(*) FROM t");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_int64(0), std::int64_t{1});
+}

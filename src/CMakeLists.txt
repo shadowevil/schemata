@@ -1,0 +1,158 @@
+# ==========================================================================
+# sch_core  --  the shared project
+#
+# Model, SQL builder, schema differ, query DSL, change tracker. Pure
+# standard C++20: no vendor headers, no platform #ifdefs, nothing to link
+# beyond the standard library. Knows about backends only through the
+# abstract interface in <schemata/driver/driver.h>.
+# ==========================================================================
+add_library(sch_core STATIC
+    core/identifier.cpp
+    core/version.cpp
+    driver/driver.cpp
+    sql/dialect.cpp)
+
+add_library(Schemata::core ALIAS sch_core)
+set_target_properties(sch_core PROPERTIES OUTPUT_NAME sch_core)
+
+target_include_directories(sch_core PUBLIC
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>)
+
+target_sources(sch_core PUBLIC
+    FILE_SET  HEADERS
+    BASE_DIRS "${PROJECT_SOURCE_DIR}/include"
+    FILES
+        "${PROJECT_SOURCE_DIR}/include/schemata/schemata.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/sqlite.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/mysql.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/mariadb.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/core/error.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/core/version.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/core/identifier.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/driver/driver.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/sql/dialect.h")
+
+schemata_configure_target(sch_core)
+schemata_source_groups(sch_core)
+
+set(_schemata_targets sch_core)
+
+# ==========================================================================
+# sch_sqlite
+# ==========================================================================
+if(SCHEMATA_BUILD_SQLITE)
+    # Two ways to satisfy the dependency, both supplied by the implementer:
+    # a system SQLite install, or the public-domain amalgamation pointed at
+    # by SCHEMATA_SQLITE_AMALGAMATION. Neither is vendored by this repo.
+    set(_sqlite_dep "")
+    if(SCHEMATA_SQLITE_AMALGAMATION AND EXISTS "${SCHEMATA_SQLITE_AMALGAMATION}/sqlite3.c")
+        add_library(sqlite3_amalgamation STATIC "${SCHEMATA_SQLITE_AMALGAMATION}/sqlite3.c")
+        # BUILD_INTERFACE only: sqlite3.h lives wherever the implementer put
+        # it, which is not a path an installed package can reference. No
+        # public Schemata header exposes it, so consumers never need it.
+        target_include_directories(sqlite3_amalgamation
+            PUBLIC $<BUILD_INTERFACE:${SCHEMATA_SQLITE_AMALGAMATION}>)
+        target_compile_definitions(sqlite3_amalgamation PRIVATE
+            SQLITE_ENABLE_COLUMN_METADATA  # scaffolding reads origin table/column names
+            SQLITE_ENABLE_FTS5
+            SQLITE_ENABLE_JSON1
+            SQLITE_THREADSAFE=1)           # serialized mode; the pool still hands out one handle per thread
+        if(MSVC)
+            # The amalgamation is C, and warnings in third-party code are
+            # not ours to fix.
+            target_compile_options(sqlite3_amalgamation PRIVATE /W0)
+        else()
+            target_compile_options(sqlite3_amalgamation PRIVATE -w)
+        endif()
+        set_target_properties(sqlite3_amalgamation PROPERTIES
+            FOLDER                    "Schemata/vendor"
+            POSITION_INDEPENDENT_CODE ON)
+        set(_sqlite_dep sqlite3_amalgamation)
+        list(APPEND _schemata_vendor_targets sqlite3_amalgamation)
+        set(SCHEMATA_SQLITE_STATUS "enabled (amalgamation)" PARENT_SCOPE)
+    else()
+        find_package(SQLite3 QUIET)
+        if(SQLite3_FOUND)
+            set(_sqlite_dep SQLite::SQLite3)
+            set(SCHEMATA_SQLITE_STATUS "enabled (system ${SQLite3_VERSION})" PARENT_SCOPE)
+        else()
+            set(SCHEMATA_SQLITE_STATUS "skipped - no sqlite3; set SCHEMATA_SQLITE_AMALGAMATION" PARENT_SCOPE)
+        endif()
+    endif()
+
+    if(_sqlite_dep)
+        add_library(sch_sqlite STATIC drivers/sqlite/sqlite_driver.cpp)
+        add_library(Schemata::sqlite ALIAS sch_sqlite)
+        set_target_properties(sch_sqlite PROPERTIES OUTPUT_NAME sch_sqlite)
+
+        target_link_libraries(sch_sqlite PUBLIC sch_core PRIVATE ${_sqlite_dep})
+
+        schemata_configure_target(sch_sqlite)
+        schemata_source_groups(sch_sqlite)
+
+        list(APPEND _schemata_targets sch_sqlite)
+    endif()
+else()
+    set(SCHEMATA_SQLITE_STATUS "disabled" PARENT_SCOPE)
+endif()
+
+# ==========================================================================
+# sch_mysql / sch_mariadb
+#
+# Both client libraries expose the same mysql_* C API, so the driver source
+# is shared and compiled twice. The targets differ only in which client
+# library they link and in a flavour define covering the handful of server
+# dialect differences.
+# ==========================================================================
+if(SCHEMATA_BUILD_MYSQL)
+    find_package(MySQLClient QUIET)
+    if(MySQLClient_FOUND)
+        add_library(sch_mysql STATIC drivers/mysql/mysql_driver.cpp)
+        add_library(Schemata::mysql ALIAS sch_mysql)
+        set_target_properties(sch_mysql PROPERTIES OUTPUT_NAME sch_mysql)
+
+        target_link_libraries(sch_mysql PUBLIC sch_core PRIVATE MySQL::client)
+        target_compile_definitions(sch_mysql PRIVATE SCHEMATA_FLAVOUR_MYSQL)
+
+        schemata_configure_target(sch_mysql)
+        schemata_source_groups(sch_mysql)
+
+        list(APPEND _schemata_targets sch_mysql)
+        set(SCHEMATA_MYSQL_STATUS "enabled" PARENT_SCOPE)
+    else()
+        set(SCHEMATA_MYSQL_STATUS "skipped - MySQL client not found" PARENT_SCOPE)
+    endif()
+else()
+    set(SCHEMATA_MYSQL_STATUS "disabled" PARENT_SCOPE)
+endif()
+
+if(SCHEMATA_BUILD_MARIADB)
+    find_package(MariaDBClient QUIET)
+    if(MariaDBClient_FOUND)
+        add_library(sch_mariadb STATIC drivers/mysql/mysql_driver.cpp)
+        add_library(Schemata::mariadb ALIAS sch_mariadb)
+        set_target_properties(sch_mariadb PROPERTIES OUTPUT_NAME sch_mariadb)
+
+        target_link_libraries(sch_mariadb PUBLIC sch_core PRIVATE MariaDB::client)
+        target_compile_definitions(sch_mariadb PRIVATE SCHEMATA_FLAVOUR_MARIADB)
+
+        schemata_configure_target(sch_mariadb)
+        schemata_source_groups(sch_mariadb)
+
+        list(APPEND _schemata_targets sch_mariadb)
+        set(SCHEMATA_MARIADB_STATUS "enabled" PARENT_SCOPE)
+    else()
+        set(SCHEMATA_MARIADB_STATUS "skipped - MariaDB Connector/C not found" PARENT_SCOPE)
+    endif()
+else()
+    set(SCHEMATA_MARIADB_STATUS "disabled" PARENT_SCOPE)
+endif()
+
+# ==========================================================================
+if(SCHEMATA_STANDALONE)
+    install(TARGETS ${_schemata_targets} ${_schemata_vendor_targets}
+            EXPORT   SchemataTargets
+            ARCHIVE  DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+            FILE_SET HEADERS)
+endif()

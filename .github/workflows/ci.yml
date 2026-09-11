@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  SQLITE_VERSION: "3530400"
+  SQLITE_YEAR: "2026"
+
+jobs:
+  # Core and SQLite need no server, so they run everywhere. This is the job
+  # that proves the library is genuinely platform agnostic.
+  portable:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Vendor files are never committed, so CI fetches SQLite the same way
+      # an implementer would.
+      - name: Fetch SQLite amalgamation
+        shell: bash
+        run: |
+          curl -sL -o sqlite.zip \
+            "https://sqlite.org/${SQLITE_YEAR}/sqlite-amalgamation-${SQLITE_VERSION}.zip"
+          python -c "import zipfile; zipfile.ZipFile('sqlite.zip').extractall('vendor')"
+          mv "vendor/sqlite-amalgamation-${SQLITE_VERSION}" vendor/sqlite
+
+      - name: Configure
+        shell: bash
+        run: |
+          cmake -B build -S . \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DSCHEMATA_WERROR=ON \
+            -DSCHEMATA_SQLITE_AMALGAMATION="${PWD}/vendor/sqlite" \
+            -DSCHEMATA_BUILD_MYSQL=OFF \
+            -DSCHEMATA_BUILD_MARIADB=OFF
+
+      - name: Build
+        run: cmake --build build --config Debug --parallel
+
+      - name: Test
+        run: ctest --test-dir build -C Debug --output-on-failure
+
+  # The engine suites need live servers. Service containers give both.
+  engines:
+    name: mysql + mariadb
+    runs-on: ubuntu-latest
+
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: root
+        ports: ["3307:3306"]
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install client libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev libmysqlclient-dev libmariadb-dev
+
+      - name: Configure
+        run: |
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug -DSCHEMATA_WERROR=ON
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        env:
+          SCHEMATA_TEST_MYSQL_HOST: 127.0.0.1
+          SCHEMATA_TEST_MYSQL_PORT: 3306
+          SCHEMATA_TEST_MYSQL_USER: root
+          SCHEMATA_TEST_MYSQL_PASSWORD: root
+          SCHEMATA_TEST_MARIADB_HOST: 127.0.0.1
+          SCHEMATA_TEST_MARIADB_PORT: 3307
+          SCHEMATA_TEST_MARIADB_USER: root
+          SCHEMATA_TEST_MARIADB_PASSWORD: root
+        run: ctest --test-dir build --output-on-failure

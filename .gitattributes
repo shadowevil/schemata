@@ -1,0 +1,7 @@
+# Normalise to LF in the repository. Checkout follows core.autocrlf, so
+# Windows working copies still get CRLF where the platform wants it.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.zip binary

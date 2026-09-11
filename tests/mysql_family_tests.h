@@ -1,0 +1,413 @@
+#pragma once
+
+// Test bodies shared between the MySQL and MariaDB suites.
+//
+// The two engines run the same driver source, so they run the same tests.
+// Each suite's translation unit supplies its own connect function and
+// environment prefix; divergences get their own tests in the suite file
+// rather than a flag in here.
+
+#include "db_config.h"
+#include "harness.h"
+
+#include <cstddef>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace sch_test::mysql_family {
+
+using schemata::Dialect;
+using schemata::MySqlOptions;
+
+/// Open a scratch database, or skip the test if this engine is unconfigured.
+inline ScratchDatabase scratch(std::string_view prefix,
+                               std::uint16_t    default_port,
+                               const ConnectFn& connect) {
+    auto options = server_options(prefix, default_port);
+    if (!options) {
+        SKIP(std::format("SCHEMATA_TEST_{}_USER not set", prefix));
+    }
+    return ScratchDatabase(*options, connect);
+}
+
+inline std::vector<std::byte> bytes_of(std::initializer_list<int> values) {
+    std::vector<std::byte> out;
+    out.reserve(values.size());
+    for (const int v : values) {
+        out.push_back(static_cast<std::byte>(v));
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+
+inline void connects(std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    CHECK(!db.server_version().empty());
+    CHECK(db.is_alive());
+    CHECK(s.name().starts_with(scratch_prefix));
+}
+
+inline void reports_expected_dialect(std::string_view p,
+                                     std::uint16_t    port,
+                                     const ConnectFn& c,
+                                     Dialect          expected) {
+    auto s = scratch(p, port, c);
+    // Determined from the server version string, not from the linked client
+    // library: this is the test that would catch trusting the link choice.
+    CHECK(s.db().dialect() == expected);
+}
+
+inline void rejects_bad_credentials(std::string_view p,
+                                    std::uint16_t    port,
+                                    const ConnectFn& c) {
+    auto options = server_options(p, port);
+    if (!options) {
+        SKIP(std::format("SCHEMATA_TEST_{}_USER not set", p));
+    }
+    options->user     = "definitely_not_a_real_user_xyz";
+    options->password = "wrong";
+    CHECK_THROWS_AS(c(*options), schemata::connection_error);
+}
+
+inline void round_trips_every_scalar_type(std::string_view p,
+                                          std::uint16_t    port,
+                                          const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (i BIGINT, d DOUBLE, s VARCHAR(64), b BLOB, f TINYINT(1))");
+
+    auto ins = db.prepare("INSERT INTO t (i, d, s, b, f) VALUES (?, ?, ?, ?, ?)");
+    CHECK_EQ(ins->parameter_count(), 5);
+
+    const auto blob = bytes_of({0x00, 0x01, 0xFE, 0xFF});
+
+    ins->bind(0, std::int64_t{-9007199254740993LL});
+    ins->bind(1, 3.5);
+    ins->bind(2, std::string_view{"hello"});
+    ins->bind(3, std::span<const std::byte>{blob});
+    ins->bind(4, true);
+    CHECK(!ins->step());
+
+    auto sel = db.prepare("SELECT i, d, s, b, f FROM t");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_int64(0), std::int64_t{-9007199254740993LL});
+    CHECK_EQ(sel->get_double(1), 3.5);
+    CHECK_EQ(sel->get_string(2), std::string("hello"));
+    CHECK_EQ(sel->get_blob(3), blob);
+    CHECK_EQ(sel->get_bool(4), true);
+    CHECK(!sel->step());
+}
+
+inline void distinguishes_null_from_empty(std::string_view p,
+                                          std::uint16_t    port,
+                                          const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (a VARCHAR(32) NULL, b VARCHAR(32) NULL)");
+
+    auto ins = db.prepare("INSERT INTO t (a, b) VALUES (?, ?)");
+    ins->bind_null(0);
+    ins->bind(1, std::string_view{""});
+    CHECK(!ins->step());
+
+    auto sel = db.prepare("SELECT a, b FROM t");
+    CHECK(sel->step());
+    CHECK(sel->is_null(0));
+    CHECK(!sel->is_null(1));
+    CHECK_EQ(sel->get_string(1), std::string(""));
+}
+
+inline void round_trips_a_long_string(std::string_view p,
+                                      std::uint16_t    port,
+                                      const ConnectFn& c) {
+    // The truncation path: variable-length columns are bound with no buffer
+    // so the first fetch reports the real length, and the value is then
+    // re-fetched into a correctly sized buffer. A driver that skipped that
+    // dance would silently truncate here.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (s LONGTEXT)");
+
+    const std::string long_value(100000, 'x');
+
+    auto ins = db.prepare("INSERT INTO t (s) VALUES (?)");
+    ins->bind(0, std::string_view{long_value});
+    CHECK(!ins->step());
+
+    auto sel = db.prepare("SELECT s FROM t");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_string(0).size(), long_value.size());
+    CHECK_EQ(sel->get_string(0), long_value);
+}
+
+inline void round_trips_utf8mb4(std::string_view p,
+                                std::uint16_t    port,
+                                const ConnectFn& c) {
+    // utf8mb4 rather than utf8: MySQL's "utf8" is a three-byte subset that
+    // cannot hold anything outside the basic multilingual plane, so this
+    // string would not survive the round trip under it.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (s VARCHAR(64)) CHARACTER SET utf8mb4");
+
+    const std::string value = "caf\xC3\xA9 \xF0\x9F\x8E\x89";  // "cafe" + party popper
+
+    auto ins = db.prepare("INSERT INTO t (s) VALUES (?)");
+    ins->bind(0, std::string_view{value});
+    CHECK(!ins->step());
+
+    auto sel = db.prepare("SELECT s FROM t");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_string(0), value);
+}
+
+inline void handles_binary_blob(std::string_view p,
+                                std::uint16_t    port,
+                                const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (b BLOB)");
+
+    // Embedded NULs and high bytes: the case that breaks a driver treating
+    // blobs as C strings.
+    const auto blob = bytes_of({0x00, 0xFF, 0x00, 0x41, 0x00});
+
+    auto ins = db.prepare("INSERT INTO t (b) VALUES (?)");
+    ins->bind(0, std::span<const std::byte>{blob});
+    CHECK(!ins->step());
+
+    auto sel = db.prepare("SELECT b FROM t");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_blob(0).size(), std::size_t{5});
+    CHECK_EQ(sel->get_blob(0), blob);
+}
+
+inline void iterates_multiple_rows(std::string_view p,
+                                   std::uint16_t    port,
+                                   const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (v INT, s VARCHAR(16))");
+    db.execute("INSERT INTO t (v, s) VALUES (1, 'one'), (2, 'two'), (3, 'three')");
+
+    auto         sel   = db.prepare("SELECT v, s FROM t ORDER BY v");
+    std::int64_t total = 0;
+    std::string  words;
+    int          rows = 0;
+    while (sel->step()) {
+        total += sel->get_int64(0);
+        words += sel->get_string(1);
+        ++rows;
+    }
+    CHECK_EQ(rows, 3);
+    CHECK_EQ(total, std::int64_t{6});
+    CHECK_EQ(words, std::string("onetwothree"));
+}
+
+inline void reset_allows_reexecution(std::string_view p,
+                                     std::uint16_t    port,
+                                     const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (v INT)");
+
+    auto ins = db.prepare("INSERT INTO t (v) VALUES (?)");
+    for (std::int64_t i = 1; i <= 3; ++i) {
+        ins->bind(0, i);
+        CHECK(!ins->step());
+        ins->reset();
+    }
+
+    auto sel = db.prepare("SELECT COUNT(*), SUM(v) FROM t");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_int64(0), std::int64_t{3});
+    CHECK_EQ(sel->get_int64(1), std::int64_t{6});
+}
+
+inline void reports_column_names(std::string_view p,
+                                 std::uint16_t    port,
+                                 const ConnectFn& c) {
+    auto  s    = scratch(p, port, c);
+    auto  stmt = s.db().prepare("SELECT 1 AS alpha, 2 AS beta");
+    CHECK_EQ(stmt->column_count(), 2);
+    CHECK_EQ(stmt->column_name(0), std::string("alpha"));
+    CHECK_EQ(stmt->column_name(1), std::string("beta"));
+}
+
+inline void reports_affected_rows_and_last_insert_id(std::string_view p,
+                                                     std::uint16_t    port,
+                                                     const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (id BIGINT AUTO_INCREMENT PRIMARY KEY, v INT)");
+
+    db.execute("INSERT INTO t (v) VALUES (10)");
+    CHECK_EQ(db.last_insert_id(), std::int64_t{1});
+    CHECK_EQ(db.affected_rows(), std::int64_t{1});
+
+    db.execute("INSERT INTO t (v) VALUES (20), (30)");
+    CHECK_EQ(db.last_insert_id(), std::int64_t{2});
+    CHECK_EQ(db.affected_rows(), std::int64_t{2});
+
+    db.execute("UPDATE t SET v = v + 1");
+    CHECK_EQ(db.affected_rows(), std::int64_t{3});
+}
+
+inline void prepared_insert_reports_affected_rows(std::string_view p,
+                                                  std::uint16_t    port,
+                                                  const ConnectFn& c) {
+    // Prepared statements report through mysql_stmt_affected_rows, which is
+    // a different call from the connection-level one.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (v INT)");
+
+    auto ins = db.prepare("INSERT INTO t (v) VALUES (?)");
+    ins->bind(0, std::int64_t{1});
+    CHECK(!ins->step());
+    CHECK_EQ(db.affected_rows(), std::int64_t{1});
+}
+
+// -- errors -----------------------------------------------------------------
+
+inline void maps_unique_violation(std::string_view p,
+                                  std::uint16_t    port,
+                                  const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (v INT UNIQUE)");
+    db.execute("INSERT INTO t (v) VALUES (1)");
+    CHECK_THROWS_AS(db.execute("INSERT INTO t (v) VALUES (1)"), schemata::unique_violation);
+}
+
+inline void maps_not_null_violation(std::string_view p,
+                                    std::uint16_t    port,
+                                    const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (v INT NOT NULL)");
+
+    auto ins = db.prepare("INSERT INTO t (v) VALUES (?)");
+    ins->bind_null(0);
+    CHECK_THROWS_AS(ins->step(), schemata::not_null_violation);
+}
+
+inline void maps_foreign_key_violation(std::string_view p,
+                                       std::uint16_t    port,
+                                       const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE parent (id INT PRIMARY KEY) ENGINE=InnoDB");
+    db.execute("CREATE TABLE child (id INT PRIMARY KEY, parent_id INT, "
+               "FOREIGN KEY (parent_id) REFERENCES parent(id)) ENGINE=InnoDB");
+    CHECK_THROWS_AS(db.execute("INSERT INTO child (id, parent_id) VALUES (1, 999)"),
+                    schemata::foreign_key_violation);
+}
+
+inline void maps_syntax_error_as_query_error(std::string_view p,
+                                             std::uint16_t    port,
+                                             const ConnectFn& c) {
+    auto s = scratch(p, port, c);
+    CHECK_THROWS_AS(s.db().prepare("SELECT FROM WHERE"), schemata::query_error);
+}
+
+inline void maps_missing_table_as_query_error(std::string_view p,
+                                              std::uint16_t    port,
+                                              const ConnectFn& c) {
+    auto s = scratch(p, port, c);
+    CHECK_THROWS_AS(s.db().prepare("SELECT * FROM no_such_table"), schemata::query_error);
+}
+
+inline void error_carries_dialect_code_and_sqlstate(std::string_view p,
+                                                    std::uint16_t    port,
+                                                    const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (v INT UNIQUE)");
+    db.execute("INSERT INTO t (v) VALUES (1)");
+    try {
+        db.execute("INSERT INTO t (v) VALUES (1)");
+        CHECK(false);
+    } catch (const schemata::database_error& e) {
+        CHECK(e.dialect() == db.dialect());
+        CHECK_EQ(e.native_code(), 1062);  // ER_DUP_ENTRY
+        // Unlike SQLite, the MySQL family does supply a SQLSTATE.
+        CHECK_EQ(e.sqlstate().size(), std::size_t{5});
+        CHECK_EQ(e.sqlstate(), std::string("23000"));
+    }
+}
+
+// -- transactions -----------------------------------------------------------
+
+inline void commit_persists(std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (v INT) ENGINE=InnoDB");
+
+    db.begin();
+    db.execute("INSERT INTO t (v) VALUES (1)");
+    db.commit();
+
+    auto sel = db.prepare("SELECT COUNT(*) FROM t");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_int64(0), std::int64_t{1});
+}
+
+inline void rollback_discards(std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (v INT) ENGINE=InnoDB");
+
+    db.begin();
+    db.execute("INSERT INTO t (v) VALUES (1)");
+    db.rollback();
+
+    auto sel = db.prepare("SELECT COUNT(*) FROM t");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_int64(0), std::int64_t{0});
+}
+
+inline void savepoints_nest(std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (v INT) ENGINE=InnoDB");
+
+    db.begin();
+    db.execute("INSERT INTO t (v) VALUES (1)");
+
+    db.savepoint("sp1");
+    db.execute("INSERT INTO t (v) VALUES (2)");
+    db.rollback_to("sp1");
+    db.release_savepoint("sp1");
+
+    db.commit();
+
+    auto sel = db.prepare("SELECT COUNT(*) FROM t");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_int64(0), std::int64_t{1});
+}
+
+inline void ddl_causes_implicit_commit(std::string_view p,
+                                       std::uint16_t    port,
+                                       const ConnectFn& c) {
+    // Pinning the constraint that shapes the whole Migrator design: DDL in
+    // the MySQL family commits the open transaction, so a rollback after it
+    // cannot undo the preceding insert.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (v INT) ENGINE=InnoDB");
+
+    db.begin();
+    db.execute("INSERT INTO t (v) VALUES (1)");
+    db.execute("CREATE TABLE other (v INT)");  // implicit commit here
+    db.rollback();
+
+    auto sel = db.prepare("SELECT COUNT(*) FROM t");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_int64(0), std::int64_t{1});
+}
+
+} // namespace sch_test::mysql_family

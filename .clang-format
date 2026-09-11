@@ -1,0 +1,26 @@
+---
+Language: Cpp
+BasedOnStyle: Google
+
+ColumnLimit: 95
+IndentWidth: 4
+AccessModifierOffset: -4
+
+AlignAfterOpenBracket: Align
+AlignConsecutiveAssignments: Consecutive
+AlignConsecutiveDeclarations: Consecutive
+AlignTrailingComments: true
+
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+
+BreakBeforeBraces: Attach
+PointerAlignment: Left
+DerivePointerAlignment: false
+
+IncludeBlocks: Preserve
+SortIncludes: CaseSensitive
+
+SpaceAfterTemplateKeyword: false
+Standard: c++20

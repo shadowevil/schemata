@@ -1,0 +1,199 @@
+# Plan: sch_core
+
+The engine-agnostic half. Pure standard C++20 -- no vendor headers, no
+platform conditionals, nothing to link beyond the standard library.
+
+Everything here is testable without a database, which is the point: the bulk
+of the suite must run in CI with no server, no container and no credentials.
+Only the engine plans need live instances.
+
+## Status
+
+| Phase | Item | State |
+|---|---|---|
+| 0 | Dialect enum, identifier quoting and validation | done |
+| 0 | Error hierarchy (Q4 decided: exceptions) | done |
+| 0 | Abstract `driver::Connection` and `Statement` | done |
+| 1 | Value model and type mapping | not started |
+| 2 | Entity metadata: `describe()`, `EntityBuilder`, `Model` | not started |
+| 3 | `Expr` AST and SQL emitter | not started |
+| 4 | Query DSL | not started |
+| 5 | Materialiser | not started |
+| 6 | Change tracker and `save_changes()` | not started |
+| 7 | `SchemaSnapshot` and `Differ` | not started |
+| 8 | Migration history and `Migrator` | not started |
+| 9 | `ConnectionPool` and `Context` | not started |
+| 10 | Scaffold code emitter | not started |
+
+## Phase 0 -- foundation
+
+Done: `Dialect`, `identifier_delimiter`, `quote_identifier`,
+`identifier_problem`, `max_identifier_length`.
+
+**Q4 is decided: exceptions**, with a typed hierarchy rooted at
+`schemata::error`. A `Result<T>` in C++20 means hand-rolling a custom type
+that then appears in the return type of every fallible function, which cuts
+against D7. The genuine objection -- that a constraint violation is expected
+rather than exceptional -- is answered by API shape instead: operations whose
+failure is routine are spelled so failure is not an error (`find()` returns
+`std::optional<T>`). See D11 in DESIGN.md.
+
+`constraint_violation` and its subtypes are normalised across engines: the
+same logical violation raises the same C++ type from SQLite, MySQL and
+MariaDB, which report entirely unrelated numbers for it.
+
+Tests: 16 core cases covering quoting round-trips, delimiter doubling, NUL
+and empty rejection, length limits, trailing-space rejection. No database.
+
+## Phase 1 -- value model
+
+A `Value` variant covering the D7 type table, plus `ValueConverter<T>` as the
+customisation point for enums and user types.
+
+Decisions to make here:
+
+- Datetime representation is per-dialect (D7): `DATETIME(6)` on the MySQL
+  family, ISO-8601 `TEXT` on SQLite. The conversion belongs in the value
+  layer, not in each driver, so both drivers see the same `Value`.
+- `std::vector<std::byte>` for BLOB rather than `std::string`, so binary and
+  text never get confused at the boundary.
+
+Tests: round-trip every type through `Value`, converter registration,
+null handling for `std::optional<T>`.
+
+## Phase 2 -- entity metadata
+
+`describe()` runs once at startup and produces a runtime `Model`:
+
+    template <> struct schemata::Entity<User> {
+        static void describe(schemata::EntityBuilder<User>& e) {
+            e.table("users");
+            e.key(&User::id).identity();
+            e.prop(&User::email).max_length(255).required().unique();
+            e.has_many(&User::posts).with_one(&Post::author)
+             .foreign_key(&Post::author_id).on_delete(schemata::Cascade);
+        }
+    };
+
+Member pointers serve two masters: the compile-time handle for the query DSL,
+and the runtime offset the materialiser writes through.
+
+Column names default to member names unchanged -- snake_case in, snake_case
+out -- because inventing a naming convention costs more surprise than it
+saves typing.
+
+Validate every identifier through `identifier_problem()` at model-build time,
+not at migration time. A model with a 70-character column name should fail
+before it ever reaches a server.
+
+Tests: model construction, default naming, override naming, relationship
+wiring, duplicate column detection, identifier validation failures.
+
+## Phase 3 -- Expr AST and SQL emitter
+
+Per D1: operators are templates one layer deep, and lower immediately to
+runtime `Expr` nodes.
+
+    col(&User::email) == email        ->  Binary{Eq, Column{users.email}, Param{0}}
+
+The emitter walks `Expr` and produces SQL text plus an ordered parameter
+list. It is dialect-aware but backend-free: emitting MySQL SQL must not
+require a MySQL connection.
+
+This is the single most testable component in the project. Golden-file tests
+comparing emitted SQL per dialect, with zero database, should catch the large
+majority of dialect regressions.
+
+Tests: every operator, precedence and parenthesisation, parameter ordering,
+identifier quoting inside expressions, all three dialects.
+
+## Phase 4 -- query DSL
+
+    db.query<User>()
+      .where(col(&User::email) == email && col(&User::active) == true)
+      .order_by(desc(&User::created_at))
+      .take(20)
+      .to_vector();
+
+Type errors surface at the surface: `col(&User::email) == 5` must not
+compile. Use concepts for the constraint so the diagnostic is one line.
+
+`include()` populates value navigations (D3). No lazy loading, no cursors.
+
+Tests: emitted SQL per dialect for representative queries, compile-fail tests
+for type mismatches, `include()` join shape.
+
+## Phase 5 -- materialiser
+
+Result rows to entities, writing through member pointers. Needs to handle
+nullability, converters, and `include()`-shaped joins where one parent row
+arrives repeated across child rows.
+
+Tests: fake result-set fixtures, no database. Duplicate-parent collapsing for
+`include()` is the tricky case.
+
+## Phase 6 -- change tracker
+
+Snapshot on materialisation, diff on `save_changes()`, emit minimal UPDATEs.
+Explicit `add()`, `update()`, `remove()` alongside.
+
+Ordering matters: inserts before the rows that reference them, deletes in
+reverse. Topologically sort by FK dependency.
+
+Tests: snapshot diffing, minimal update generation, dependency ordering,
+cycle detection.
+
+## Phase 7 -- SchemaSnapshot and Differ
+
+`SchemaSnapshot` is the engine-neutral description of a live schema. Each
+engine plan supplies a reader that produces one.
+
+`Differ(desired: Model, actual: SchemaSnapshot) -> vector<SchemaOperation>`.
+
+The safety rail from D4 lives here: classify each operation as additive,
+widening, or destructive, and refuse the destructive ones unless opted in.
+
+Tests: hand-built `Model` against hand-built `SchemaSnapshot`, no database.
+Every operation kind, plus the no-drift case, which must produce an empty
+diff -- the phantom-drift bug class is the one that makes a differ useless.
+
+## Phase 8 -- migration history and Migrator
+
+`__schemata_migrations` records applied migrations; `__schemata_meta` holds
+the model fingerprint from D4.
+
+A migration is an ordered list of operations, some generated by the differ
+and some hand-written SQL. Hand-written steps are what make renames and
+backfills expressible.
+
+MySQL DDL is non-transactional (see the MySQL plan), so progress is recorded
+per statement and every operation must be individually re-runnable.
+
+Tests: history table round-trip, ordering, partial-failure resumption,
+fingerprint match and mismatch.
+
+## Phase 9 -- ConnectionPool and Context
+
+Per D9. Pool owns connections, validates on checkout, evicts idle ones.
+`Context` takes one lease and is single-thread-affine.
+
+Tests: pool sizing, checkout and return, validation and reconnect on a dead
+connection, concurrent checkout from multiple threads. Needs a live engine,
+so this is exercised from the engine plans.
+
+## Phase 10 -- scaffold emitter
+
+Takes a `SchemaSnapshot` and emits C++. Shares the reader with the differ so
+the two can never drift.
+
+Output shape follows EF Core: one file per entity plus one context file
+holding every `describe()` block.
+
+C++ has no partial classes, so hand edits are preserved via an
+`#include "User.custom.inl"` hook inside the generated struct. Pragmatic and
+ugly; the alternatives are worse.
+
+Relationship inference: FK constraints become navigations, and a table whose
+primary key is exactly two foreign keys becomes a many-to-many join.
+
+Tests: snapshot fixtures to expected C++ output, golden files, no database.

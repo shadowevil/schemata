@@ -1,0 +1,170 @@
+#pragma once
+
+// A deliberately tiny test harness.
+//
+// Schemata has no third-party dependencies, and adding one to run its own
+// tests would be a strange place to start. This is roughly ninety lines and
+// covers what the suite actually needs: registration, assertions, exception
+// checks, and a skip path for tests that need a database that is not
+// configured.
+//
+// Tests are grouped by suite. The executable takes an optional suite name so
+// CTest can register each one separately:
+//
+//     sch_tests            run everything
+//     sch_tests sqlite     run only the sqlite suite
+
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace sch_test {
+
+/// Thrown by SKIP() to abandon a test without failing it.
+struct Skipped {
+    std::string reason;
+};
+
+struct Case {
+    std::string_view suite;
+    std::string_view name;
+    void (*fn)();
+};
+
+inline std::vector<Case>& registry() {
+    static std::vector<Case> cases;
+    return cases;
+}
+
+struct Registrar {
+    Registrar(std::string_view suite, std::string_view name, void (*fn)()) {
+        registry().push_back({suite, name, fn});
+    }
+};
+
+/// Raised by the CHECK macros. Carries an already-formatted message.
+struct Failure {
+    std::string message;
+};
+
+inline void fail(const char* file, int line, const std::string& detail) {
+    throw Failure{std::string(file) + ":" + std::to_string(line) + ": " + detail};
+}
+
+inline int run(int argc, char** argv) {
+    const std::string_view filter = argc > 1 ? argv[1] : std::string_view{};
+
+    int passed = 0;
+    int failed = 0;
+    int skipped = 0;
+
+    for (const auto& c : registry()) {
+        if (!filter.empty() && c.suite != filter) {
+            continue;
+        }
+        std::string label;
+        label.append(c.suite).append(".").append(c.name);
+
+        try {
+            c.fn();
+            ++passed;
+            std::printf("  pass  %s\n", label.c_str());
+        } catch (const Skipped& s) {
+            ++skipped;
+            std::printf("  skip  %s (%s)\n", label.c_str(), s.reason.c_str());
+        } catch (const Failure& f) {
+            ++failed;
+            std::printf("  FAIL  %s\n        %s\n", label.c_str(), f.message.c_str());
+        } catch (const std::exception& e) {
+            ++failed;
+            std::printf("  FAIL  %s\n        unexpected exception: %s\n",
+                        label.c_str(), e.what());
+        } catch (...) {
+            ++failed;
+            std::printf("  FAIL  %s\n        unexpected non-standard exception\n",
+                        label.c_str());
+        }
+    }
+
+    std::printf("\n%d passed, %d failed, %d skipped\n", passed, failed, skipped);
+
+    if (failed > 0) {
+        return 1;
+    }
+    // CTest treats 77 as "skipped" when SKIP_RETURN_CODE says so. A suite
+    // that ran nothing but skips reports that rather than a hollow pass.
+    if (passed == 0 && skipped > 0) {
+        return 77;
+    }
+    return 0;
+}
+
+} // namespace sch_test
+
+// ---------------------------------------------------------------------------
+// Macros
+// ---------------------------------------------------------------------------
+
+#define SCH_CAT_(a, b) a##b
+#define SCH_CAT(a, b)  SCH_CAT_(a, b)
+
+/// Define a test in a suite. The suite name is a bare token, not a string.
+#define TEST(suite, name)                                                      \
+    static void SCH_CAT(sch_test_fn_, __LINE__)();                             \
+    static ::sch_test::Registrar SCH_CAT(sch_test_reg_, __LINE__){             \
+        #suite, #name, &SCH_CAT(sch_test_fn_, __LINE__)};                      \
+    static void SCH_CAT(sch_test_fn_, __LINE__)()
+
+#define CHECK(cond)                                                            \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            ::sch_test::fail(__FILE__, __LINE__, "CHECK failed: " #cond);       \
+        }                                                                      \
+    } while (0)
+
+#define CHECK_EQ(a, b)                                                         \
+    do {                                                                       \
+        const auto& sch_a_ = (a);                                              \
+        const auto& sch_b_ = (b);                                              \
+        if (!(sch_a_ == sch_b_)) {                                             \
+            ::sch_test::fail(__FILE__, __LINE__,                               \
+                             "CHECK_EQ failed: " #a " == " #b);                \
+        }                                                                      \
+    } while (0)
+
+/// Assert that an expression throws a specific exception type.
+#define CHECK_THROWS_AS(expr, type)                                            \
+    do {                                                                       \
+        bool sch_threw_ = false;                                               \
+        try {                                                                  \
+            (void)(expr);                                                      \
+        } catch (const type&) {                                                \
+            sch_threw_ = true;                                                 \
+        } catch (...) {                                                        \
+            ::sch_test::fail(__FILE__, __LINE__,                               \
+                             "expected " #type " from " #expr                  \
+                             ", got a different exception");                   \
+        }                                                                      \
+        if (!sch_threw_) {                                                     \
+            ::sch_test::fail(__FILE__, __LINE__,                               \
+                             "expected " #type " from " #expr ", got none");   \
+        }                                                                      \
+    } while (0)
+
+#define CHECK_NOTHROW(expr)                                                    \
+    do {                                                                       \
+        try {                                                                  \
+            (void)(expr);                                                      \
+        } catch (const std::exception& sch_e_) {                               \
+            ::sch_test::fail(__FILE__, __LINE__,                               \
+                             std::string("unexpected exception from " #expr    \
+                                         ": ") +                               \
+                                 sch_e_.what());                               \
+        }                                                                      \
+    } while (0)
+
+/// Abandon the test without failing it.
+#define SKIP(reason) throw ::sch_test::Skipped{(reason)}

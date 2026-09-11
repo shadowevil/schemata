@@ -1,0 +1,208 @@
+# Schemata -- design record
+
+Code-first relational mapping and schema management for C++20, targeting
+SQLite, MySQL and MariaDB.
+
+## What it is
+
+Entity Framework Core's useful half, without the parts that do not survive
+the trip to C++. The C++ code is the authoritative schema: it builds the
+database, heals it, attests to it, and can be scaffolded back out of a
+database that already exists.
+
+## What it is not
+
+Deliberately dropped, with reasons:
+
+| Dropped | Why |
+|---|---|
+| LINQ provider | C++ has no expression trees. Emulating one costs sqlpp11-scale compile times for no gain over a fluent builder. |
+| Lazy-loading proxies | No runtime codegen or virtual interception. Accidental N+1 is also the worst thing EF does to production systems; explicit loading is better, not merely cheaper. |
+| Shadow properties, owned types, split queries, compiled queries | Solve problems Schemata does not have yet. |
+| Streaming cursors | Everything materialises. Decided in Q1. |
+
+## Settled decisions
+
+### D1 -- Type-check at the surface, lower to a runtime AST
+
+Operators on member pointers are type-checked at the API surface, then
+immediately produce small runtime `Expr` nodes rather than nesting template
+types. Templates stay one layer deep; everything below is ordinary
+polymorphic code that compiles once. This is what keeps compile times flat
+and error messages readable.
+
+### D2 -- One `describe()` per entity
+
+Member pointers give the type-safe handle for queries; running `describe()`
+once at startup builds the runtime `Model` that migrations and the differ
+consume. One source of truth, two consumers. Designed so C++26 static
+reflection can make `describe()` optional later without changing anything
+else.
+
+### D3 -- Value navigations only
+
+The foreign key is the truth. Navigations are plain value containers,
+populated only by an explicit `include()`. No identity map, no handles, no
+lazy loading, no deferred iterator. SQL is always predictable from reading
+the call site.
+
+### D4 -- One differ, three front doors
+
+    ensure_schema()   build and heal: apply the diff now
+    verify_schema()   attest only: report drift, change nothing
+    migrate()         apply ordered migrations, schema and data
+
+All three consume the same `Differ(desired: Model, actual: SchemaSnapshot)`.
+Migrations carry arbitrary SQL steps as well as generated DDL, because a
+pure differ can never distinguish a rename from a drop-plus-add.
+
+**Safety rail.** Destructive operations -- `DROP COLUMN`, `DROP TABLE`,
+narrowing a type -- are refused by default and reported. `ensure_schema()`
+can only add and widen unless destruction is explicitly opted into per run.
+
+**Startup cost.** `verify_schema()` is only marginally cheaper than
+`ensure_schema()`, because both pay the dominant cost of reading the live
+schema. The real lever is a model fingerprint stored in `__schemata_meta`:
+a matching hash means the live read is skipped entirely.
+
+### D5 -- Backends are chosen at link time
+
+Four archives:
+
+    sch_core.lib      shared: model, query, differ, context. No vendor headers.
+    sch_sqlite.lib    SQLite
+    sch_mysql.lib     Oracle MySQL client
+    sch_mariadb.lib   MariaDB Connector/C
+
+Include the header for the engine you want, link the matching archive. There
+are no `SCHEMATA_*` preprocessor switches in any public header: the backend
+you get is the archive you link, and including a backend header without
+linking it is a link error naming the missing factory.
+
+`sch_mysql` and `sch_mariadb` are built from the same source. Both client
+libraries export the same `mysql_*` API; only the linked library and a
+flavour define separate them.
+
+The core is a separate archive rather than folded into each engine so a
+project can link two backends at once -- testing against SQLite while
+production runs MySQL, or migrating between them -- without duplicate
+symbols.
+
+### D6 -- Platform agnostic
+
+No `#ifdef _WIN32` anywhere. Windows, Linux and macOS are all first class.
+Linking the vendor client directly, rather than resolving its symbols at
+runtime, is what makes this possible: `dlopen`/`LoadLibrary` would have been
+the only platform-specific code in the library.
+
+Vendor files are never shipped or committed. The implementer supplies them;
+`vendor/` is gitignored and exists for local development only.
+
+### D7 -- Standard types only
+
+Two aliases, both for `chrono`, because the underlying spellings are
+unreasonable. Everything else is a standard type.
+
+| C++ | MySQL / MariaDB | SQLite |
+|---|---|---|
+| `bool` | `TINYINT(1)` | `INTEGER` |
+| `int32_t` / `int64_t` | `INT` / `BIGINT` | `INTEGER` |
+| `double` | `DOUBLE` | `REAL` |
+| `std::string` | `VARCHAR(n)` / `TEXT` | `TEXT` |
+| `std::vector<std::byte>` | `BLOB` | `BLOB` |
+| `std::optional<T>` | nullable `T` | nullable `T` |
+| `schemata::timestamp` | `DATETIME(6)` | `TEXT`, ISO-8601 UTC |
+| `schemata::date` | `DATE` | `TEXT` |
+
+Enums and user types go through `ValueConverter<T>` rather than becoming
+library types.
+
+### D8 -- Identifiers are the injection surface
+
+SQL cannot parameterise a table or column name. Identifiers are therefore
+the only place text reaches the server as syntax rather than as data.
+
+Schemata closes this structurally: no public API accepts a caller-supplied
+identifier, every identifier originates in the model, and every identifier
+is delimiter-quoted on emit. Values are bound, always; there is no
+interpolation path in the query API at all.
+
+### D9 -- Connection pool, not thread pool
+
+Schemata does not own threads. An async or thread-pool API would infect
+every signature for no benefit: the real concurrency problem is which
+connection a statement runs on, not where threads come from.
+
+- `ConnectionPool` -- min/max, idle eviction, liveness validation on
+  checkout, RAII leases. MySQL closes idle connections after `wait_timeout`
+  (8h default), so validation is what makes the pool correct rather than
+  merely convenient.
+- `Context` is single-thread-affine, exactly like EF's `DbContext`. Cheap to
+  construct, holds one lease, documented as not thread-safe. Change tracking
+  is inherently per-context state; any other rule would require locking the
+  hot path.
+- SQLite gets WAL and a busy timeout enabled on connect. Without WAL, any
+  concurrency at all fails with `SQLITE_BUSY`.
+
+### D10 -- C++20
+
+The floor is set by `<format>` and the `<chrono>` calendar types, not by the
+language: MSVC 19.29, GCC 13, Clang 17. Modules are skipped; headers are
+structured so modules remain possible later.
+
+### D11 -- Errors are exceptions, with a typed hierarchy
+
+C++20 has no `std::expected`, so a result type would have to be hand-rolled
+and would then appear in the return type of every fallible function -- which
+is most of them. That cuts against D7.
+
+The real objection to exceptions here is that a constraint violation is an
+*expected* outcome rather than an exceptional one. That is true, and the
+answer is API shape rather than return types: operations whose failure is
+routine are spelled so that failure is not an error at all. `find()` returns
+`std::optional<T>` rather than throwing when a row is absent. Only genuine
+faults raise.
+
+The hierarchy is fine-grained so catching precisely is possible without
+inspecting message strings or native codes:
+
+    error
+      database_error          carries dialect, native code, SQLSTATE
+        connection_error
+        query_error
+        constraint_violation
+          unique_violation
+          foreign_key_violation
+          not_null_violation
+          check_violation
+      schema_error
+      migration_error
+
+`constraint_violation` and its subtypes are **normalised across engines**:
+the same logical violation raises the same C++ type from SQLite, MySQL and
+MariaDB, which report entirely unrelated numbers for it. The native code and
+SQLSTATE remain available on the exception, because engines invent codes
+faster than any mapping can track.
+
+Programmer errors -- a malformed identifier, a parameter index out of range
+-- throw `std::invalid_argument` and the like, distinct from database faults.
+
+## Open questions
+
+### Licence
+
+Not yet chosen. Worth deciding deliberately: Oracle's `libmysqlclient` is
+GPL with a FOSS exception and MariaDB Connector/C is LGPL, which bears on
+how a consuming project can distribute a binary linking them.
+
+## Prior art
+
+| Project | Why it is not this |
+|---|---|
+| ODB | Requires an out-of-band GCC-plugin compiler pass. GPL + commercial. Dormant. |
+| TinyORM | Closest existing match, but depends on QtCore and QtSql. |
+| sqlpp11 / sqlpp23 | Excellent SQL DSL, but no relationships, change tracking or migrations, and schema flows DB to code only. |
+| sqlite_orm | `sync_schema()` is the self-healing idea already working, but SQLite only, and it will happily drop your columns. |
+| Wt::Dbo | Genuinely EF-like, but lives inside the Wt web framework. |
+| QxOrm | Qt again. |
+| SOCI | Backend abstraction, not an ORM. |

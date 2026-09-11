@@ -1,0 +1,58 @@
+#pragma once
+
+#include <optional>
+#include <string>
+#include <string_view>
+
+#include <schemata/sql/dialect.h>
+
+namespace schemata {
+
+/// Identifier handling.
+///
+/// SQL has no way to parameterise a table or column name: bound parameters
+/// are values only. Identifiers are therefore the one place where text
+/// reaches the server as syntax rather than as data, which makes them the
+/// real injection surface in any mapping library.
+///
+/// Schemata closes that surface structurally rather than by filtering. No
+/// public API accepts a caller-supplied identifier string; every identifier
+/// originates in the model, and every identifier is quoted on emit by the
+/// functions below.
+
+/// Quote an identifier for the given dialect.
+///
+/// Escaping is by delimiter doubling, which is the complete and standard
+/// escape in both families: a backtick inside a MySQL identifier becomes
+/// two backticks, a double quote inside a SQLite identifier becomes two
+/// double quotes. The result is therefore safe for any input that is a
+/// valid C++ string without an embedded NUL.
+///
+/// \throws std::invalid_argument if \p name is empty or contains a NUL.
+///         Both indicate a defect in the model rather than bad user input,
+///         so they are programmer errors and are reported as such.
+[[nodiscard]] std::string quote_identifier(std::string_view name, Dialect d);
+
+/// Check an identifier against the dialect's own rules.
+///
+/// Distinct from quoting: quoting makes an identifier *safe*, this makes it
+/// *legal*. A name that passes quoting may still be rejected by the server
+/// for being too long or ending in a space, and it is better to catch that
+/// while building the model than at migration time.
+///
+/// \returns nothing if the identifier is acceptable, otherwise a short
+///          description of the problem.
+[[nodiscard]] std::optional<std::string> identifier_problem(std::string_view name,
+                                                            Dialect          d);
+
+/// Longest identifier the dialect accepts, in bytes.
+///
+/// MySQL and MariaDB cap identifiers at 64 characters. SQLite imposes no
+/// limit of its own beyond the statement length limit, so Schemata applies
+/// the MySQL cap everywhere by default: a model that stays portable is
+/// worth more than a few extra characters in a column name.
+[[nodiscard]] constexpr std::size_t max_identifier_length(Dialect) noexcept {
+    return 64;
+}
+
+} // namespace schemata

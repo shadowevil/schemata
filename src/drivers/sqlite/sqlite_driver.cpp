@@ -1,0 +1,359 @@
+#include <schemata/sqlite.h>
+
+#include <format>
+#include <utility>
+
+#include <schemata/core/error.h>
+#include <schemata/core/identifier.h>
+
+#include <sqlite3.h>
+
+namespace schemata {
+namespace {
+
+// ---------------------------------------------------------------------------
+// Error mapping
+// ---------------------------------------------------------------------------
+
+/// Translate a SQLite result code into the matching Schemata exception.
+///
+/// SQLite reports constraint failures through extended result codes, which
+/// pack a sub-code into the high bits of SQLITE_CONSTRAINT. Extended codes
+/// are enabled on connect; without that, every constraint failure arrives as
+/// the same undifferentiated SQLITE_CONSTRAINT and the normalisation below
+/// cannot happen.
+[[noreturn]] void raise(sqlite3* db, int code, std::string_view context) {
+    const char* message = db ? sqlite3_errmsg(db) : sqlite3_errstr(code);
+    const auto  what    = std::format("schemata: {}: {} (sqlite {})",
+                                      context,
+                                      message ? message : "unknown error",
+                                      code);
+
+    // SQLite has no SQLSTATE.
+    constexpr auto d = Dialect::sqlite;
+
+    switch (code) {
+        case SQLITE_CONSTRAINT_UNIQUE:
+        case SQLITE_CONSTRAINT_PRIMARYKEY:
+            throw unique_violation(what, d, code);
+        case SQLITE_CONSTRAINT_FOREIGNKEY:
+            throw foreign_key_violation(what, d, code);
+        case SQLITE_CONSTRAINT_NOTNULL:
+            throw not_null_violation(what, d, code);
+        case SQLITE_CONSTRAINT_CHECK:
+            throw check_violation(what, d, code);
+        default:
+            break;
+    }
+
+    // The low byte carries the primary code that the extended code refines.
+    switch (code & 0xFF) {
+        case SQLITE_CONSTRAINT:
+            throw constraint_violation(what, d, code);
+        case SQLITE_CANTOPEN:
+        case SQLITE_NOTADB:
+        case SQLITE_PERM:
+        case SQLITE_AUTH:
+            throw connection_error(what, d, code);
+        default:
+            throw query_error(what, d, code);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statement
+// ---------------------------------------------------------------------------
+
+class SqliteStatement final : public driver::Statement {
+public:
+    SqliteStatement(sqlite3* db, sqlite3_stmt* stmt) noexcept : db_(db), stmt_(stmt) {}
+
+    ~SqliteStatement() override { sqlite3_finalize(stmt_); }
+
+    // -- binding ---------------------------------------------------------
+    //
+    // The public interface is zero-based for both parameters and columns.
+    // SQLite numbers parameters from one and columns from zero, so the
+    // offset is applied here and nowhere else.
+
+    void bind_null(int index) override {
+        check(sqlite3_bind_null(stmt_, index + 1), "bind null");
+    }
+
+    void bind(int index, bool value) override {
+        check(sqlite3_bind_int(stmt_, index + 1, value ? 1 : 0), "bind bool");
+    }
+
+    void bind(int index, std::int64_t value) override {
+        check(sqlite3_bind_int64(stmt_, index + 1, value), "bind int64");
+    }
+
+    void bind(int index, double value) override {
+        check(sqlite3_bind_double(stmt_, index + 1, value), "bind double");
+    }
+
+    void bind(int index, std::string_view value) override {
+        // SQLITE_TRANSIENT makes SQLite copy the buffer. SQLITE_STATIC would
+        // avoid the copy but require the caller's buffer to outlive the
+        // step, and the failure mode of getting that wrong is a
+        // use-after-free rather than an error.
+        check(sqlite3_bind_text64(stmt_,
+                                  index + 1,
+                                  value.data(),
+                                  static_cast<sqlite3_uint64>(value.size()),
+                                  SQLITE_TRANSIENT,
+                                  SQLITE_UTF8),
+              "bind text");
+    }
+
+    void bind(int index, std::span<const std::byte> value) override {
+        // A null data pointer makes SQLite ignore the length and bind NULL,
+        // which would turn an empty blob into a null column. An empty blob
+        // is not null, so it needs a valid pointer with a zero length.
+        static constexpr std::byte kEmpty{};
+        check(sqlite3_bind_blob64(stmt_,
+                                  index + 1,
+                                  value.empty() ? &kEmpty : value.data(),
+                                  static_cast<sqlite3_uint64>(value.size()),
+                                  SQLITE_TRANSIENT),
+              "bind blob");
+    }
+
+    [[nodiscard]] int parameter_count() const override {
+        return sqlite3_bind_parameter_count(stmt_);
+    }
+
+    // -- execution -------------------------------------------------------
+
+    [[nodiscard]] bool step() override {
+        const int rc = sqlite3_step(stmt_);
+        if (rc == SQLITE_ROW) {
+            return true;
+        }
+        if (rc == SQLITE_DONE) {
+            return false;
+        }
+        raise(db_, sqlite3_extended_errcode(db_), "step");
+    }
+
+    void reset() override {
+        // sqlite3_reset returns the error code of the preceding step. That
+        // failure has already been reported by step(), so the return is
+        // deliberately ignored here rather than raised a second time.
+        sqlite3_reset(stmt_);
+        sqlite3_clear_bindings(stmt_);
+    }
+
+    // -- results ---------------------------------------------------------
+
+    [[nodiscard]] int column_count() const override {
+        return sqlite3_column_count(stmt_);
+    }
+
+    [[nodiscard]] std::string column_name(int index) const override {
+        const char* name = sqlite3_column_name(stmt_, index);
+        return name ? name : "";
+    }
+
+    [[nodiscard]] bool is_null(int index) const override {
+        return sqlite3_column_type(stmt_, index) == SQLITE_NULL;
+    }
+
+    [[nodiscard]] bool get_bool(int index) const override {
+        return sqlite3_column_int(stmt_, index) != 0;
+    }
+
+    [[nodiscard]] std::int64_t get_int64(int index) const override {
+        return sqlite3_column_int64(stmt_, index);
+    }
+
+    [[nodiscard]] double get_double(int index) const override {
+        return sqlite3_column_double(stmt_, index);
+    }
+
+    [[nodiscard]] std::string get_string(int index) const override {
+        const auto* text = sqlite3_column_text(stmt_, index);
+        if (text == nullptr) {
+            return {};
+        }
+        // Length from column_bytes rather than strlen: a TEXT value may
+        // legitimately contain an embedded NUL, and strlen would truncate.
+        const int size = sqlite3_column_bytes(stmt_, index);
+        return std::string(reinterpret_cast<const char*>(text),
+                           static_cast<std::size_t>(size));
+    }
+
+    [[nodiscard]] std::vector<std::byte> get_blob(int index) const override {
+        const void* data = sqlite3_column_blob(stmt_, index);
+        const int   size = sqlite3_column_bytes(stmt_, index);
+        if (data == nullptr || size <= 0) {
+            // A zero-length blob is not null, and column_blob returns
+            // nullptr for it. Both cases yield an empty vector.
+            return {};
+        }
+        const auto* bytes = static_cast<const std::byte*>(data);
+        return std::vector<std::byte>(bytes, bytes + size);
+    }
+
+private:
+    void check(int rc, std::string_view context) const {
+        if (rc != SQLITE_OK) {
+            raise(db_, sqlite3_extended_errcode(db_), context);
+        }
+    }
+
+    sqlite3*      db_;
+    sqlite3_stmt* stmt_;
+};
+
+// ---------------------------------------------------------------------------
+// Connection
+// ---------------------------------------------------------------------------
+
+class SqliteConnection final : public driver::Connection {
+public:
+    explicit SqliteConnection(sqlite3* handle) noexcept : handle_(handle) {}
+
+    ~SqliteConnection() override {
+        // close_v2 rather than close: it succeeds even with unfinalised
+        // statements outstanding, deferring the actual close until the last
+        // one is released. Destructors must not fail.
+        sqlite3_close_v2(handle_);
+    }
+
+    [[nodiscard]] Dialect dialect() const noexcept override { return Dialect::sqlite; }
+
+    [[nodiscard]] std::string server_version() const override {
+        return sqlite3_libversion();
+    }
+
+    [[nodiscard]] std::unique_ptr<driver::Statement> prepare(std::string_view sql) override {
+        sqlite3_stmt* stmt = nullptr;
+        const int     rc   = sqlite3_prepare_v2(handle_,
+                                            sql.data(),
+                                            static_cast<int>(sql.size()),
+                                            &stmt,
+                                            nullptr);
+        if (rc != SQLITE_OK) {
+            raise(handle_, sqlite3_extended_errcode(handle_),
+                  std::format("preparing '{}'", sql));
+        }
+        return std::make_unique<SqliteStatement>(handle_, stmt);
+    }
+
+    void execute(std::string_view sql) override {
+        // sqlite3_exec needs NUL termination; string_view does not promise it.
+        const std::string text(sql);
+        char*             message = nullptr;
+        if (sqlite3_exec(handle_, text.c_str(), nullptr, nullptr, &message) != SQLITE_OK) {
+            sqlite3_free(message);
+            raise(handle_, sqlite3_extended_errcode(handle_),
+                  std::format("executing '{}'", sql));
+        }
+    }
+
+    [[nodiscard]] std::int64_t affected_rows() const override {
+        return sqlite3_changes64(handle_);
+    }
+
+    [[nodiscard]] std::int64_t last_insert_id() const override {
+        return sqlite3_last_insert_rowid(handle_);
+    }
+
+    // -- transactions ----------------------------------------------------
+
+    void begin() override {
+        // IMMEDIATE rather than DEFERRED. SQLite allows exactly one writer,
+        // and a deferred transaction takes the write lock on first write --
+        // which means contention surfaces partway through, after work has
+        // been done. IMMEDIATE takes it up front, turning that into a clean
+        // failure at the start, subject to the busy timeout.
+        execute("BEGIN IMMEDIATE");
+    }
+
+    void commit() override { execute("COMMIT"); }
+
+    void rollback() override { execute("ROLLBACK"); }
+
+    void savepoint(std::string_view name) override {
+        execute(std::format("SAVEPOINT {}", quote_identifier(name, Dialect::sqlite)));
+    }
+
+    void release_savepoint(std::string_view name) override {
+        execute(std::format("RELEASE {}", quote_identifier(name, Dialect::sqlite)));
+    }
+
+    void rollback_to(std::string_view name) override {
+        execute(std::format("ROLLBACK TO {}", quote_identifier(name, Dialect::sqlite)));
+    }
+
+    [[nodiscard]] bool is_alive() override {
+        // SQLite is a library reading a local file, not a network client:
+        // there is no idle timeout, no server to drop the connection, and
+        // nothing to ping. A handle that was opened is usable until closed.
+        return handle_ != nullptr;
+    }
+
+private:
+    sqlite3* handle_;
+};
+
+/// Run a connect-time statement, before a Connection exists to route through.
+void exec_raw(sqlite3* db, const char* sql) {
+    char* message = nullptr;
+    if (sqlite3_exec(db, sql, nullptr, nullptr, &message) != SQLITE_OK) {
+        sqlite3_free(message);
+        raise(db, sqlite3_extended_errcode(db), std::format("executing '{}'", sql));
+    }
+}
+
+} // namespace
+
+std::unique_ptr<driver::Connection> sqlite(SqliteOptions options) {
+    sqlite3* handle = nullptr;
+
+    const int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI;
+
+    if (sqlite3_open_v2(options.path.c_str(), &handle, flags, nullptr) != SQLITE_OK) {
+        // A failed open still yields a handle carrying the error message, so
+        // it has to be read before closing.
+        const std::string detail = handle ? sqlite3_errmsg(handle) : "out of memory";
+        const int         code   = handle ? sqlite3_extended_errcode(handle) : SQLITE_NOMEM;
+        sqlite3_close_v2(handle);
+        throw connection_error(
+            std::format("schemata: cannot open '{}': {}", options.path, detail),
+            Dialect::sqlite,
+            code);
+    }
+
+    // Without this, every constraint failure arrives as an undifferentiated
+    // SQLITE_CONSTRAINT and cannot be mapped to a specific exception type.
+    sqlite3_extended_result_codes(handle, 1);
+
+    auto connection = std::make_unique<SqliteConnection>(handle);
+
+    // Ordering matters: the busy timeout goes first so the pragmas below
+    // wait for a competing writer rather than failing outright on a
+    // contended file.
+    sqlite3_busy_timeout(handle, static_cast<int>(options.busy_timeout.count()));
+
+    if (options.wal && options.path != ":memory:") {
+        // An in-memory database has no WAL to enable and reports a journal
+        // mode of "memory"; asking anyway is harmless but pointless.
+        exec_raw(handle, "PRAGMA journal_mode=WAL");
+    }
+
+    if (options.foreign_keys) {
+        exec_raw(handle, "PRAGMA foreign_keys=ON");
+    }
+
+    return connection;
+}
+
+std::unique_ptr<driver::Connection> sqlite(std::string path) {
+    SqliteOptions options;
+    options.path = std::move(path);
+    return sqlite(std::move(options));
+}
+
+} // namespace schemata

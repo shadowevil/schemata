@@ -1,0 +1,53 @@
+# Shared target configuration: warnings, conformance flags, IDE grouping.
+
+function(schemata_configure_target target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE
+            /W4                  # high warning level
+            /permissive-         # standard conformance
+            /Zc:__cplusplus      # report the real __cplusplus value
+            /Zc:preprocessor     # conformant preprocessor
+            /Zc:inline           # discard unreferenced internal functions
+            /utf-8               # source and execution charset
+            /MP                  # parallel compilation
+            /EHsc)               # standard C++ exception model
+        if(SCHEMATA_WERROR)
+            target_compile_options(${target} PRIVATE /WX)
+        endif()
+        # Deterministic, debuggable Release builds.
+        target_compile_options(${target} PRIVATE $<$<CONFIG:Release>:/Zi>)
+        # Linker options only apply to things that are actually linked; a
+        # static archive is assembled by the librarian, not the linker.
+        get_target_property(_type ${target} TYPE)
+        if(_type STREQUAL "EXECUTABLE" OR _type STREQUAL "SHARED_LIBRARY")
+            target_link_options(${target} PRIVATE
+                $<$<CONFIG:Release>:/DEBUG>
+                $<$<CONFIG:Release>:/OPT:REF>
+                $<$<CONFIG:Release>:/OPT:ICF>)
+        endif()
+    else()
+        target_compile_options(${target} PRIVATE
+            -Wall -Wextra -Wpedantic
+            -Wshadow
+            -Wnon-virtual-dtor
+            -Wcast-align
+            -Wunused
+            -Woverloaded-virtual
+            -Wdouble-promotion)
+        if(SCHEMATA_WERROR)
+            target_compile_options(${target} PRIVATE -Werror)
+        endif()
+    endif()
+
+    set_target_properties(${target} PROPERTIES
+        FOLDER                   "Schemata"
+        POSITION_INDEPENDENT_CODE ON)
+endfunction()
+
+# Mirror the on-disk layout into Solution Explorer / IDE folder views.
+function(schemata_source_groups target)
+    get_target_property(_sources ${target} SOURCES)
+    if(_sources)
+        source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}" FILES ${_sources})
+    endif()
+endfunction()

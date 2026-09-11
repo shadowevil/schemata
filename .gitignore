@@ -1,0 +1,76 @@
+# ---------------------------------------------------------------------------
+# Vendor client libraries
+#
+# Schemata never ships vendor files. SQLite, MySQL and MariaDB client
+# libraries are supplied by the implementer; this tree holds local copies for
+# development only and must never be committed.
+# ---------------------------------------------------------------------------
+vendor/
+
+# ---------------------------------------------------------------------------
+# Build output
+# ---------------------------------------------------------------------------
+build/
+out/
+cmake-build-*/
+install/
+_deps/
+
+# ---------------------------------------------------------------------------
+# CMake
+#
+# CMakeUserPresets.json holds machine-specific paths and credentials and is
+# explicitly designed by CMake to stay local. CMakePresets.json is committed.
+# ---------------------------------------------------------------------------
+CMakeUserPresets.json
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+
+# ---------------------------------------------------------------------------
+# Visual Studio
+# ---------------------------------------------------------------------------
+.vs/
+*.user
+*.suo
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.VC.db
+*.VC.opendb
+
+# ---------------------------------------------------------------------------
+# Build artefacts
+# ---------------------------------------------------------------------------
+*.obj
+*.o
+*.lib
+*.a
+*.dll
+*.so
+*.dylib
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.idb
+
+# ---------------------------------------------------------------------------
+# Local test configuration
+#
+# Connection strings for local database instances. Never committed; see
+# tests/README.md for the environment variables the suite reads.
+# ---------------------------------------------------------------------------
+tests/local.env
+*.local.json
+
+# ---------------------------------------------------------------------------
+# Editors and OS
+# ---------------------------------------------------------------------------
+.idea/
+.cache/
+compile_commands.json
+.DS_Store
+Thumbs.db
