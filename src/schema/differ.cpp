@@ -250,13 +250,36 @@ void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
     }
 }
 
+/// Find the live counterpart of a declared foreign key.
+///
+/// By name on the MySQL family, where constraints are named objects the
+/// server reports back. SQLite reports no name at all, so the reader
+/// synthesises one; a model that set its own with constraint_name() would
+/// then never match, and the diff would ask for a table rebuild on every
+/// run. Matching on what SQLite does report -- the columns and the target --
+/// is the only form of identity that actually exists there.
+[[nodiscard]] const SnapshotForeignKey* find_live_foreign_key(const ForeignKey&   fk,
+                                                              const SnapshotTable& actual,
+                                                              Dialect              dialect) {
+    if (is_mysql_family(dialect)) {
+        return actual.find_foreign_key(fk.name);
+    }
+    for (const auto& live : actual.foreign_keys) {
+        if (live.columns == fk.columns && live.referenced_table == fk.referenced_table &&
+            live.referenced_columns == fk.referenced_columns) {
+            return &live;
+        }
+    }
+    return nullptr;
+}
+
 void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
                        Dialect dialect) {
     for (const auto& fk : wanted.foreign_keys) {
         if (fk.referenced_table.empty()) {
             continue;  // unresolved; Model::validate reports it
         }
-        const SnapshotForeignKey* live = actual.find_foreign_key(fk.name);
+        const SnapshotForeignKey* live = find_live_foreign_key(fk, actual, dialect);
         if (live != nullptr && foreign_key_matches(fk, *live, dialect)) {
             continue;
         }
@@ -450,19 +473,28 @@ SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Diale
         if (actual.find(table->name) != nullptr) {
             continue;
         }
-        const bool in_cycle =
+        // SQLite lets a foreign key name a table that does not exist yet, so
+        // a cycle needs no special handling there and the keys go in with the
+        // CREATE. MySQL requires the target to exist already, so cyclic
+        // tables are created bare and their keys attached below.
+        const bool defer_keys =
+            is_mysql_family(dialect) &&
             std::find(cyclic.begin(), cyclic.end(), table->name) != cyclic.end();
-        add_create_table(diff, *table, dialect, !in_cycle);
+        add_create_table(diff, *table, dialect, !defer_keys);
     }
 
-    // Tables in a cycle were created bare; attach their keys now.
+    // Tables in a cycle were created bare; attach their keys now. Only the
+    // MySQL family defers them, so only it has anything to do here.
     for (const auto& name : cyclic) {
+        if (!is_mysql_family(dialect)) {
+            break;
+        }
         const Table* table = desired.find_table(name);
         if (table == nullptr || actual.find(name) != nullptr) {
             continue;
         }
         for (const auto& fk : table->foreign_keys) {
-            if (fk.referenced_table.empty() || !is_mysql_family(dialect)) {
+            if (fk.referenced_table.empty()) {
                 continue;
             }
             SchemaOperation op;

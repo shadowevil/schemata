@@ -316,6 +316,29 @@ inline void a_second_run_over_a_plain_relation_changes_nothing(const OpenFn& ope
     CHECK(schemata::verify_schema(*db, grown).empty());
 }
 
+inline void a_self_referencing_table_gets_its_foreign_key(const OpenFn& open) {
+    // A table that references itself is a dependency cycle of length one, so
+    // no creation order can satisfy it. MySQL needs the table to exist
+    // before the constraint is added, so its key is deferred; SQLite accepts
+    // a forward reference and takes the key with the CREATE.
+    //
+    // Skipping the key on SQLite instead produced a schema that was quietly
+    // incomplete and then reported drift that no run could clear, because
+    // adding a constraint there needs a table rebuild.
+    auto db = open();
+    Model m;
+    m.add<sample::Employee>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, m));
+
+    const auto  snapshot  = schemata::read_schema(*db);
+    const auto* employees = snapshot.find("employees");
+    CHECK(employees != nullptr);
+    CHECK_EQ(employees->foreign_keys.size(), std::size_t{1});
+    CHECK_EQ(employees->foreign_keys.front().referenced_table, std::string("employees"));
+
+    CHECK(schemata::verify_schema(*db, m).empty());
+}
+
 inline void an_invalid_model_is_refused_before_touching_the_database(const OpenFn& open) {
     auto db = open();
     Model broken;

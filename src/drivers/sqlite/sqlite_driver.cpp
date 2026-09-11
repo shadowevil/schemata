@@ -1,6 +1,7 @@
 #include <schemata/sqlite.h>
 
 #include <format>
+#include <stdexcept>
 #include <utility>
 
 #include <schemata/core/error.h>
@@ -14,6 +15,21 @@ namespace {
 // ---------------------------------------------------------------------------
 // Error mapping
 // ---------------------------------------------------------------------------
+
+/// True when nothing but whitespace and statement separators remain.
+///
+/// Used to tell "one statement, trailing semicolon" apart from "a script",
+/// so the second can be refused rather than half-run.
+[[nodiscard]] bool is_only_trailing_whitespace(std::string_view text) noexcept {
+    for (const char c : text) {
+        const bool ignorable = c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' ||
+                               c == '\v' || c == ';';
+        if (!ignorable) {
+            return false;
+        }
+    }
+    return true;
+}
 
 /// Translate a SQLite result code into the matching Schemata exception.
 ///
@@ -197,9 +213,21 @@ public:
 
 private:
     void check(int rc, std::string_view context) const {
-        if (rc != SQLITE_OK) {
-            raise(db_, sqlite3_extended_errcode(db_), context);
+        if (rc == SQLITE_OK) {
+            return;
         }
+        if (rc == SQLITE_RANGE) {
+            // A bind index outside the statement's parameters is a
+            // programmer error rather than a database fault, and D11 keeps
+            // the two apart: callers that catch database_error to mean
+            // "the database said no" must not swallow this.
+            throw std::invalid_argument(
+                std::format("schemata: parameter index out of range while {}", context));
+        }
+        // Classify on the code this call returned. sqlite3_extended_errcode
+        // reports the connection's last error, which is not necessarily this
+        // one.
+        raise(db_, rc == SQLITE_MISUSE ? rc : sqlite3_extended_errcode(db_), context);
     }
 
     sqlite3*      db_;
@@ -229,14 +257,27 @@ public:
 
     [[nodiscard]] std::unique_ptr<driver::Statement> prepare(std::string_view sql) override {
         sqlite3_stmt* stmt = nullptr;
+        const char*   tail = nullptr;
         const int     rc   = sqlite3_prepare_v2(handle_,
                                             sql.data(),
                                             static_cast<int>(sql.size()),
                                             &stmt,
-                                            nullptr);
+                                            &tail);
         if (rc != SQLITE_OK) {
             raise(handle_, sqlite3_extended_errcode(handle_),
                   std::format("preparing '{}'", sql));
+        }
+
+        // sqlite3_prepare_v2 compiles the first statement and hands back the
+        // rest. Silently dropping the remainder would run part of what was
+        // asked for and report success, so the remainder is refused instead.
+        const std::string_view remainder(tail, sql.data() + sql.size() - tail);
+        if (!is_only_trailing_whitespace(remainder)) {
+            sqlite3_finalize(stmt);
+            throw std::invalid_argument(std::format(
+                "schemata: prepare() takes one statement, but '{}' contains more; "
+                "use execute() for a script",
+                sql));
         }
         return std::make_unique<SqliteStatement>(handle_, stmt);
     }

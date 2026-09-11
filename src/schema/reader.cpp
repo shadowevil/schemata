@@ -10,15 +10,31 @@
 namespace schemata {
 namespace {
 
+/// Uppercase the ASCII letters and nothing else.
+///
+/// Deliberately not std::toupper, which follows the host program's global C
+/// locale -- something a library has no control over. Under tr_TR on glibc
+/// it leaves 'i' alone, so a SQLite column declared `int` would stop
+/// matching "INT", fall through the affinity rules to NUMERIC, and produce a
+/// destructive rebuild proposal for a database that is perfectly correct.
+/// Every keyword compared here is ASCII, so nothing else is wanted.
 [[nodiscard]] std::string upper(std::string_view text) {
     std::string out(text);
-    std::transform(out.begin(), out.end(), out.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    for (char& c : out) {
+        if (c >= 'a' && c <= 'z') {
+            c = static_cast<char>(c - 'a' + 'A');
+        }
+    }
     return out;
 }
 
 [[nodiscard]] bool contains(std::string_view haystack, std::string_view needle) {
     return haystack.find(needle) != std::string_view::npos;
+}
+
+/// ASCII whitespace, for the same locale reason as `upper`.
+[[nodiscard]] constexpr bool is_space(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
 }
 
 [[nodiscard]] bool is_internal(std::string_view table) {
@@ -51,12 +67,22 @@ namespace {
     if (close == std::string_view::npos) {
         return std::nullopt;
     }
+    // SQLite accepts any declared type string at all, so the digits here are
+    // not bounded by anything the engine enforces: `VARCHAR(99999999999)` is
+    // a legal table definition. Accumulating that into an int is undefined
+    // behaviour, so anything past what a column could plausibly declare is
+    // treated as no length rather than overflowed.
+    constexpr int ceiling = 1 << 30;
+
     int value = 0;
     for (std::size_t i = open + 1; i < close; ++i) {
         if (declared[i] < '0' || declared[i] > '9') {
             return std::nullopt;  // a scale, as in DECIMAL(10,2)
         }
         value = value * 10 + (declared[i] - '0');
+        if (value > ceiling) {
+            return std::nullopt;
+        }
     }
     return value > 0 ? std::optional<int>{value} : std::nullopt;
 }
@@ -116,9 +142,34 @@ namespace {
     return {};
 }
 
+/// True when the DDL declares an AUTOINCREMENT primary key.
+///
+/// Searching the whole CREATE TABLE text for the bare keyword would also
+/// match a column named `autoincrement_mode`, a default, or a CHECK
+/// expression -- and a false positive marks the key as identity, which the
+/// model then disagrees with, which on SQLite produces a table rebuild that
+/// is not implemented. AUTOINCREMENT is only legal directly after PRIMARY
+/// KEY, so that is what is matched.
+[[nodiscard]] bool declares_autoincrement(std::string_view ddl) {
+    const auto text = upper(ddl);
+    for (std::size_t at = text.find("AUTOINCREMENT"); at != std::string::npos;
+         at            = text.find("AUTOINCREMENT", at + 1)) {
+        // Walk back over whitespace and check the token before it.
+        std::size_t end = at;
+        while (end > 0 && is_space(text[end - 1])) {
+            --end;
+        }
+        static constexpr std::string_view key = "KEY";
+        if (end >= key.size() && text.compare(end - key.size(), key.size(), key) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void read_sqlite_columns(driver::Connection& c, SnapshotTable& table) {
-    const std::string ddl            = sqlite_table_ddl(c, table.name);
-    const bool        has_autoinc    = contains(upper(ddl), "AUTOINCREMENT");
+    const std::string ddl         = sqlite_table_ddl(c, table.name);
+    const bool        has_autoinc = declares_autoincrement(ddl);
 
     auto stmt = c.prepare("SELECT name, type, \"notnull\", dflt_value, pk "
                           "FROM pragma_table_info(?) ORDER BY cid");

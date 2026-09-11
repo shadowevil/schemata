@@ -3,6 +3,8 @@
 #include <schemata/sqlite.h>
 
 #include <cstddef>
+#include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -143,6 +145,27 @@ TEST(sqlite, parameter_indices_are_zero_based) {
     CHECK(stmt->step());
     CHECK_EQ(stmt->get_string(0), std::string("first"));
     CHECK_EQ(stmt->get_string(1), std::string("second"));
+}
+
+TEST(sqlite, a_parameter_index_out_of_range_is_a_programmer_error) {
+    // D11 keeps programmer errors apart from database faults, and the
+    // distinction is load-bearing: recorded_fingerprint() catches
+    // database_error to mean "no meta table yet", so a bind bug reported as
+    // one would be swallowed and re-read the whole schema every startup.
+    auto db   = memory_db();
+    auto stmt = db->prepare("SELECT ?");
+    CHECK_THROWS_AS(stmt->bind(4, std::int64_t{1}), std::invalid_argument);
+}
+
+TEST(sqlite, prepare_refuses_a_script) {
+    // sqlite3_prepare_v2 compiles the first statement and hands back the
+    // rest. Running part of what was asked for and reporting success is
+    // worse than refusing.
+    auto db = memory_db();
+    CHECK_THROWS_AS(db->prepare("SELECT 1; SELECT 2"), std::invalid_argument);
+
+    // A single statement with a trailing semicolon is still one statement.
+    CHECK_NOTHROW(db->prepare("SELECT 1;"));
 }
 
 TEST(sqlite, reports_column_names) {
@@ -351,4 +374,5 @@ SQLITE_SCHEMA_TEST(unknown_tables_are_left_alone_by_default)
 SQLITE_SCHEMA_TEST(an_unindexed_foreign_key_does_not_drift)
 SQLITE_SCHEMA_TEST(an_explicit_restrict_action_does_not_drift)
 SQLITE_SCHEMA_TEST(a_second_run_over_a_plain_relation_changes_nothing)
+SQLITE_SCHEMA_TEST(a_self_referencing_table_gets_its_foreign_key)
 SQLITE_SCHEMA_TEST(an_invalid_model_is_refused_before_touching_the_database)

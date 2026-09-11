@@ -50,6 +50,14 @@ struct Item {
     std::string  label;
 };
 
+/// A self-referencing entity: the shortest possible dependency cycle, and
+/// the commonest one in practice (org charts, category trees, threads).
+struct Employee {
+    std::int64_t                id = 0;
+    std::string                 name;
+    std::optional<std::int64_t> manager_id;
+};
+
 } // namespace sample
 
 template <>
@@ -77,6 +85,20 @@ struct schemata::Entity<sample::Post> {
         // Declared on the dependent side. User need not be registered yet.
         e.belongs_to<sample::User>(&sample::Post::author_id)
             .on_delete(schemata::ReferentialAction::cascade);
+    }
+};
+
+template <>
+struct schemata::Entity<sample::Employee> {
+    static void describe(schemata::EntityBuilder<sample::Employee>& e) {
+        e.table("employees");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, name).max_length(120);
+        SCH_PROP(e, manager_id).indexed();
+
+        // Points at its own table, so creation order can never satisfy it.
+        e.belongs_to<sample::Employee>(&sample::Employee::manager_id)
+            .on_delete(schemata::ReferentialAction::set_null);
     }
 };
 

@@ -130,6 +130,11 @@ std::string recorded_fingerprint(driver::Connection& c) {
         // Distinguishing "absent" from "unreadable" here would cost a second
         // round trip to learn nothing useful: either way the answer is that
         // the live schema has to be read.
+        //
+        // Only database faults are swallowed. A programmer error -- a bind
+        // index out of range, say -- raises std::invalid_argument and passes
+        // straight through, because turning that into "nothing recorded"
+        // would hide the defect behind a full schema read on every startup.
     }
     return {};
 }

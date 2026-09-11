@@ -17,7 +17,9 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <format>
 #include <string_view>
 #include <utility>
@@ -415,10 +417,14 @@ private:
     [[nodiscard]] ParamRef param(int index) {
         const auto i = static_cast<std::size_t>(index);
         if (i >= param_slots_.size()) {
-            throw query_error(
+            // A programmer error, not a database fault (D11). The
+            // distinction is load-bearing: recorded_fingerprint() catches
+            // database_error wholesale to mean "no meta table yet", so a
+            // query_error here would be swallowed and every startup would
+            // silently re-read the entire live schema.
+            throw std::invalid_argument(
                 std::format("schemata: parameter index {} out of range (statement takes {})",
-                            index, param_slots_.size()),
-                dialect_, 0);
+                            index, param_slots_.size()));
         }
         return {param_slots_[i], param_binds_[i]};
     }
@@ -595,16 +601,40 @@ public:
             raise_conn(handle_, dialect_, std::format("executing '{}'", sql));
         }
 
-        // Even a statement expected to return nothing must have its result
-        // drained, or the connection stays busy.
+        // Even a statement expected to return nothing must have its results
+        // drained, or the connection stays busy and the *next* statement
+        // fails with "commands out of sync" -- an error attributed to the
+        // wrong statement entirely.
+        //
+        // A null result is ambiguous: it means either "this statement
+        // returns no rows" or "the transfer failed". mysql_errno tells them
+        // apart, and treating a failure as success would leave affected_
+        // read from a connection in an undefined state.
         if (MYSQL_RES* result = mysql_store_result(handle_)) {
             mysql_free_result(result);
+        } else if (mysql_errno(handle_) != 0) {
+            raise_conn(handle_, dialect_, std::format("reading the result of '{}'", sql));
         }
 
+        // Read the count before draining any further: mysql_next_result
+        // moves on to the next statement's result and the count moves with
+        // it, so asking afterwards reports the wrong statement's rows.
         const auto rows = mysql_affected_rows(handle_);
-        affected_ = rows == static_cast<my_ulonglong>(-1)
-                        ? 0
-                        : static_cast<std::int64_t>(rows);
+        affected_       = rows == static_cast<my_ulonglong>(-1)
+                              ? 0
+                              : static_cast<std::int64_t>(rows);
+
+        while (mysql_more_results(handle_) != 0) {
+            if (mysql_next_result(handle_) > 0) {
+                raise_conn(handle_, dialect_,
+                           std::format("reading the next result of '{}'", sql));
+            }
+            if (MYSQL_RES* result = mysql_store_result(handle_)) {
+                mysql_free_result(result);
+            } else if (mysql_errno(handle_) != 0) {
+                raise_conn(handle_, dialect_, std::format("reading the result of '{}'", sql));
+            }
+        }
     }
 
     [[nodiscard]] std::int64_t affected_rows() const override { return affected_; }
@@ -645,11 +675,24 @@ private:
     std::int64_t affected_ = 0;
 };
 
+/// What to report on a failure that happens before the server has spoken.
+///
+/// The dialect normally follows the server version (D5), but at connect time
+/// there is no version to read. The archive's own flavour is the closest
+/// honest answer, and it is right whenever the connection was pointed at the
+/// matching server.
+constexpr Dialect connect_time_dialect =
+#if defined(SCHEMATA_FLAVOUR_MARIADB)
+    Dialect::mariadb;
+#else
+    Dialect::mysql;
+#endif
+
 [[nodiscard]] std::unique_ptr<driver::Connection> connect(MySqlOptions options) {
     MYSQL* handle = mysql_init(nullptr);
     if (handle == nullptr) {
         throw connection_error("schemata: mysql_init failed (out of memory)",
-                               Dialect::mysql, 0);
+                               connect_time_dialect, 0);
     }
 
     // Set before connecting: the character set is negotiated as part of the
@@ -675,9 +718,13 @@ private:
         const auto state   = std::string(mysql_sqlstate(handle));
         const auto message = std::string(mysql_error(handle));
         mysql_close(handle);
-        raise(Dialect::mysql, code, state, message,
-              std::format("connecting to {}:{} as '{}'",
-                          options.host, options.port, options.user));
+        // Name whichever endpoint was actually used, or the message points
+        // at a host and port that were never contacted.
+        const auto endpoint = options.socket.empty()
+                                  ? std::format("{}:{}", options.host, options.port)
+                                  : std::format("socket '{}'", options.socket);
+        raise(connect_time_dialect, code, state, message,
+              std::format("connecting to {} as '{}'", endpoint, options.user));
     }
 
     return std::make_unique<MySqlConnection>(handle);

@@ -5,6 +5,7 @@
 #include <set>
 
 #include <schemata/core/identifier.h>
+#include <schemata/sql/ddl.h>
 
 namespace schemata {
 namespace {
@@ -174,6 +175,14 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
 
     std::set<std::string> seen_tables;
 
+    // SQLite keeps indexes in a database-wide namespace, so two tables
+    // cannot share an index name there even though MySQL allows it. The
+    // generated names (IX_<table>_<column>, UX_<table>_<column>) carry the
+    // table already, so this only catches a hand-written collision -- or one
+    // produced by declaring properties before e.table(), which leaves the
+    // table name empty in the generated name.
+    std::set<std::string> seen_indexes;
+
     for (const auto& table : tables_) {
         if (const auto bad = identifier_problem(table.name, dialect)) {
             problems.push_back(std::format("table '{}': {}", table.name, *bad));
@@ -213,6 +222,28 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                 }
             }
 
+            if (c.primary_key && c.nullable) {
+                // Both engines force a primary key column to NOT NULL
+                // whatever the DDL asked for, so the model and the live
+                // schema can never agree and every run reports drift. The
+                // fix is in the entity: drop the std::optional.
+                problems.push_back(std::format(
+                    "{}.{} is part of the primary key but is declared nullable; "
+                    "a key column cannot be std::optional",
+                    table.name, c.name));
+            }
+
+            if (c.unique) {
+                // The index backing a unique column is named at emit time,
+                // so its name never passes through the checks below.
+                const auto implied = implicit_unique_index_name(table.name, c.name);
+                if (const auto bad = identifier_problem(implied, dialect)) {
+                    problems.push_back(std::format(
+                        "{}.{} is unique, and the index name that implies ('{}') {}",
+                        table.name, c.name, implied, *bad));
+                }
+            }
+
             if (c.max_length && *c.max_length <= 0) {
                 problems.push_back(std::format("{}.{}: max_length must be positive",
                                                table.name, c.name));
@@ -231,6 +262,19 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                 table.name, identity_count));
         }
 
+        if (dialect == Dialect::sqlite && identity_count == 1 &&
+            table.key_columns().size() > 1) {
+            // SQLite spells a generated key as INTEGER PRIMARY KEY
+            // AUTOINCREMENT on the column itself, which only exists for a
+            // single-column key. With a composite key the keyword is simply
+            // dropped, the column reads back as not generated, and the
+            // resulting diff asks for a table rebuild that SQLite cannot do.
+            problems.push_back(std::format(
+                "table '{}' has an identity column inside a composite primary key, "
+                "which SQLite cannot express",
+                table.name));
+        }
+
         if (table.key_columns().empty()) {
             problems.push_back(std::format(
                 "table '{}' has no primary key; rows could not be updated or deleted "
@@ -241,6 +285,12 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
         for (const auto& index : table.indexes) {
             if (const auto bad = identifier_problem(index.name, dialect)) {
                 problems.push_back(std::format("index '{}': {}", index.name, *bad));
+            }
+            if (!seen_indexes.insert(index.name).second) {
+                problems.push_back(std::format(
+                    "index '{}' on '{}' shares its name with another index; "
+                    "SQLite keeps index names unique across the database",
+                    index.name, table.name));
             }
             if (index.columns.empty()) {
                 problems.push_back(std::format("index '{}' names no columns", index.name));
@@ -275,6 +325,17 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                 problems.push_back(std::format(
                     "foreign key '{}' references '{}', which has no primary key",
                     fk.name, fk.referenced_table));
+            }
+
+            if (is_mysql_family(dialect) &&
+                (fk.on_delete == ReferentialAction::set_default ||
+                 fk.on_update == ReferentialAction::set_default)) {
+                // InnoDB parses SET DEFAULT and then rejects it, so the
+                // CREATE TABLE fails outright. It is legal on SQLite.
+                problems.push_back(std::format(
+                    "foreign key '{}' asks for SET DEFAULT, which InnoDB does not "
+                    "support",
+                    fk.name));
             }
 
             // SET NULL against a non-nullable column fails at write time, not
