@@ -16,14 +16,18 @@
 //
 // All of them need sch_core.
 
+#include <schemata/core/converter.h>
 #include <schemata/core/error.h>
 #include <schemata/core/identifier.h>
+#include <schemata/core/types.h>
+#include <schemata/core/value.h>
 #include <schemata/core/version.h>
 #include <schemata/driver/driver.h>
+#include <schemata/model/entity.h>
+#include <schemata/model/model.h>
 #include <schemata/sql/dialect.h>
 
 // Landing here as the design settles:
-//   <schemata/model/entity.h>     -- describe(), EntityBuilder, Model
 //   <schemata/query/query.h>      -- where / order_by / take / to_vector
 //   <schemata/schema/differ.h>    -- ensure_schema, verify_schema, migrate
 //   <schemata/context/context.h>  -- Context, ConnectionPool, transactions

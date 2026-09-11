@@ -68,6 +68,12 @@ inline int run(int argc, char** argv) {
         std::string label;
         label.append(c.suite).append(".").append(c.name);
 
+        // Announce before running and flush immediately: when a test crashes
+        // rather than fails, a block-buffered stdout would otherwise discard
+        // every line and leave no trace of which one it was.
+        std::printf("  ....  %s\r", label.c_str());
+        std::fflush(stdout);
+
         try {
             c.fn();
             ++passed;
@@ -125,11 +131,16 @@ inline int run(int argc, char** argv) {
         }                                                                      \
     } while (0)
 
+/// Compare within a single full-expression.
+///
+/// Binding the operands to references first would dangle: an accessor such
+/// as Value::as_text() returns a reference into a temporary, and that
+/// temporary dies at the end of the declaration rather than living until the
+/// comparison. Evaluating both sides inside the `if` keeps every temporary
+/// alive across the comparison, and still evaluates each operand once.
 #define CHECK_EQ(a, b)                                                         \
     do {                                                                       \
-        const auto& sch_a_ = (a);                                              \
-        const auto& sch_b_ = (b);                                              \
-        if (!(sch_a_ == sch_b_)) {                                             \
+        if (!((a) == (b))) {                                                   \
             ::sch_test::fail(__FILE__, __LINE__,                               \
                              "CHECK_EQ failed: " #a " == " #b);                \
         }                                                                      \

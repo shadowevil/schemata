@@ -14,8 +14,8 @@ Only the engine plans need live instances.
 | 0 | Dialect enum, identifier quoting and validation | done |
 | 0 | Error hierarchy (Q4 decided: exceptions) | done |
 | 0 | Abstract `driver::Connection` and `Statement` | done |
-| 1 | Value model and type mapping | not started |
-| 2 | Entity metadata: `describe()`, `EntityBuilder`, `Model` | not started |
+| 1 | Value model and type mapping | done |
+| 2 | Entity metadata: `describe()`, `EntityBuilder`, `Model` | done |
 | 3 | `Expr` AST and SQL emitter | not started |
 | 4 | Query DSL | not started |
 | 5 | Materialiser | not started |

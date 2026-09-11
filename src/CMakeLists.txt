@@ -8,8 +8,10 @@
 # ==========================================================================
 add_library(sch_core STATIC
     core/identifier.cpp
+    core/value.cpp
     core/version.cpp
     driver/driver.cpp
+    model/model.cpp
     sql/dialect.cpp)
 
 add_library(Schemata::core ALIAS sch_core)
@@ -27,8 +29,13 @@ target_sources(sch_core PUBLIC
         "${PROJECT_SOURCE_DIR}/include/schemata/sqlite.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/mysql.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/mariadb.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/core/converter.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/core/error.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/core/types.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/core/value.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/core/version.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/model/entity.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/model/model.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/core/identifier.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/driver/driver.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/sql/dialect.h")
