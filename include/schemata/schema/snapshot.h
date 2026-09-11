@@ -47,6 +47,17 @@ struct SnapshotIndex {
     /// Both engines report the primary key as an index. Treating it as one
     /// would make the differ try to drop and recreate it on every run.
     bool primary = false;
+
+    /// True when this index exists only to back a constraint.
+    ///
+    /// InnoDB creates an index for a foreign key whose columns are not
+    /// already indexed, and names it after the constraint; SQLite creates
+    /// one for an inline UNIQUE. Neither is a separate object: the model
+    /// never declares it, the server refuses to drop it while the
+    /// constraint stands, and diffing it would propose a destructive drop
+    /// on every run -- which makes ensure_schema refuse the whole diff,
+    /// legitimate operations included.
+    bool constraint_backed = false;
 };
 
 struct SnapshotForeignKey {
@@ -99,6 +110,19 @@ struct SchemaSnapshot {
 /// Collapsing both sides through this function before comparing is what
 /// makes a no-change run produce an empty diff.
 [[nodiscard]] ColumnType comparable_type(ColumnType type, Dialect dialect);
+
+/// The granularity at which two referential actions can be told apart.
+///
+/// The same argument as `comparable_type`, for the same reason. InnoDB
+/// implements RESTRICT and NO ACTION identically and the two servers do not
+/// even agree on what to call the result: for one constraint written the
+/// same way, MySQL reports NO ACTION and MariaDB reports RESTRICT. SQLite
+/// does distinguish them, so only the MySQL family is folded.
+///
+/// Both sides must be passed through this before comparing. Folding only
+/// the value read back would trade one permanent drift for another, since a
+/// model that asks for RESTRICT explicitly would then never match.
+[[nodiscard]] ReferentialAction comparable_action(ReferentialAction action, Dialect dialect);
 
 /// The prefix reserved for Schemata's bookkeeping tables.
 inline constexpr std::string_view internal_table_prefix = "__schemata_";

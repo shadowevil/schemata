@@ -32,6 +32,24 @@ struct Post {
     std::int32_t               view_count = 0;
 };
 
+/// A second pair, deliberately declared the way the first one is not.
+///
+/// `Item::category_id` carries no `.indexed()` and its foreign key asks for
+/// RESTRICT explicitly. Both are ordinary things to write, and both used to
+/// produce permanent phantom drift on the MySQL family: InnoDB creates its
+/// own index to back an unindexed foreign key, and the two servers disagree
+/// about whether an unspecified rule is called RESTRICT or NO ACTION.
+struct Category {
+    std::int64_t id = 0;
+    std::string  name;
+};
+
+struct Item {
+    std::int64_t id          = 0;
+    std::int64_t category_id = 0;
+    std::string  label;
+};
+
 } // namespace sample
 
 template <>
@@ -59,5 +77,27 @@ struct schemata::Entity<sample::Post> {
         // Declared on the dependent side. User need not be registered yet.
         e.belongs_to<sample::User>(&sample::Post::author_id)
             .on_delete(schemata::ReferentialAction::cascade);
+    }
+};
+
+template <>
+struct schemata::Entity<sample::Category> {
+    static void describe(schemata::EntityBuilder<sample::Category>& e) {
+        e.table("categories");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, name).max_length(80);
+    }
+};
+
+template <>
+struct schemata::Entity<sample::Item> {
+    static void describe(schemata::EntityBuilder<sample::Item>& e) {
+        e.table("items");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, category_id);  // deliberately not .indexed()
+        SCH_PROP(e, label).max_length(120);
+
+        e.belongs_to<sample::Category>(&sample::Item::category_id)
+            .on_delete(schemata::ReferentialAction::restrict_);
     }
 };

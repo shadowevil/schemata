@@ -197,7 +197,7 @@ public:
         const auto params = mysql_stmt_param_count(stmt_);
         param_slots_.resize(params);
         param_binds_.resize(params);
-        std::memset(param_binds_.data(), 0, param_binds_.size() * sizeof(MYSQL_BIND));
+        clear_parameters();
 
         // Result metadata is absent for statements that return no rows, and
         // that is not an error -- INSERT and DDL land here.
@@ -231,33 +231,34 @@ public:
     }
 
     void bind(int index, bool value) override {
-        auto [slot, bind] = param(index);   // ParamRef holds references
-        slot.integer       = value ? 1 : 0;
-        bind.buffer_type   = MYSQL_TYPE_TINY;
-        bind.buffer        = &slot.integer;
-        bind.is_unsigned   = 0;
-        set_is_null(bind, slot);
+        auto [slot, bind] = value_param(index);   // ParamRef holds references
+        slot.integer     = value ? 1 : 0;
+        // Not MYSQL_TYPE_TINY: that tells the client to read one byte out of
+        // an eight-byte buffer, which is the low byte only on a
+        // little-endian host. The server coerces a BIGINT into TINYINT(1)
+        // without complaint, and this stays correct everywhere.
+        bind.buffer_type = MYSQL_TYPE_LONGLONG;
+        bind.buffer      = &slot.integer;
+        bind.is_unsigned = 0;
     }
 
     void bind(int index, std::int64_t value) override {
-        auto [slot, bind] = param(index);   // ParamRef holds references
+        auto [slot, bind] = value_param(index);   // ParamRef holds references
         slot.integer       = value;
-        bind.buffer_type   = MYSQL_TYPE_LONGLONG;
-        bind.buffer        = &slot.integer;
-        bind.is_unsigned   = 0;
-        set_is_null(bind, slot);
+        bind.buffer_type = MYSQL_TYPE_LONGLONG;
+        bind.buffer      = &slot.integer;
+        bind.is_unsigned = 0;
     }
 
     void bind(int index, double value) override {
-        auto [slot, bind] = param(index);   // ParamRef holds references
-        slot.real          = value;
-        bind.buffer_type   = MYSQL_TYPE_DOUBLE;
-        bind.buffer        = &slot.real;
-        set_is_null(bind, slot);
+        auto [slot, bind] = value_param(index);   // ParamRef holds references
+        slot.real        = value;
+        bind.buffer_type = MYSQL_TYPE_DOUBLE;
+        bind.buffer      = &slot.real;
     }
 
     void bind(int index, std::string_view value) override {
-        auto [slot, bind] = param(index);   // ParamRef holds references
+        auto [slot, bind] = value_param(index);   // ParamRef holds references
         slot.buffer.assign(value.begin(), value.end());
         slot.length      = static_cast<unsigned long>(slot.buffer.size());
         bind.buffer_type = MYSQL_TYPE_STRING;
@@ -266,11 +267,10 @@ public:
         bind.buffer        = slot.buffer.empty() ? const_cast<char*>("") : slot.buffer.data();
         bind.buffer_length = slot.length;
         bind.length        = &slot.length;
-        set_is_null(bind, slot);
     }
 
     void bind(int index, std::span<const std::byte> value) override {
-        auto [slot, bind] = param(index);   // ParamRef holds references
+        auto [slot, bind] = value_param(index);   // ParamRef holds references
         slot.buffer.resize(value.size());
         std::memcpy(slot.buffer.data(), value.data(), value.size());
         slot.length        = static_cast<unsigned long>(value.size());
@@ -278,7 +278,6 @@ public:
         bind.buffer        = slot.buffer.empty() ? const_cast<char*>("") : slot.buffer.data();
         bind.buffer_length = slot.length;
         bind.length        = &slot.length;
-        set_is_null(bind, slot);
     }
 
     [[nodiscard]] int parameter_count() const override {
@@ -304,10 +303,7 @@ public:
             mysql_stmt_reset(stmt_);
             executed_ = false;
         }
-        for (auto& slot : param_slots_) {
-            slot = Slot{};
-        }
-        std::memset(param_binds_.data(), 0, param_binds_.size() * sizeof(MYSQL_BIND));
+        clear_parameters();
     }
 
     // -- results ---------------------------------------------------------
@@ -329,6 +325,12 @@ public:
     [[nodiscard]] std::int64_t get_int64(int index) const override {
         const auto  i    = static_cast<std::size_t>(index);
         const auto& slot = result_slots_.at(i);
+        // mysql_stmt_fetch does not touch the buffer for a NULL value, so
+        // without this the previous row's number comes back. SQLite returns
+        // zero, and the materialiser is written against that.
+        if (slot.is_null != 0) {
+            return 0;
+        }
         switch (storage_.at(i)) {
             case Storage::integer: return slot.integer;
             case Storage::real:    return static_cast<std::int64_t>(slot.real);
@@ -343,6 +345,9 @@ public:
     [[nodiscard]] double get_double(int index) const override {
         const auto  i    = static_cast<std::size_t>(index);
         const auto& slot = result_slots_.at(i);
+        if (slot.is_null != 0) {
+            return 0.0;
+        }
         switch (storage_.at(i)) {
             case Storage::real:    return slot.real;
             case Storage::integer: return static_cast<double>(slot.integer);
@@ -377,6 +382,35 @@ private:
         Slot&       slot;
         MYSQL_BIND& bind;
     };
+
+    /// Reset every parameter to a well-formed NULL bind.
+    ///
+    /// A zeroed MYSQL_BIND is not a NULL bind: buffer_type 0 is
+    /// MYSQL_TYPE_DECIMAL, with a null buffer behind it. Leaving parameters
+    /// that way means an unbound one is sent as a malformed DECIMAL rather
+    /// than as NULL, which is what SQLite does and what a caller expects.
+    void clear_parameters() {
+        std::memset(param_binds_.data(), 0, param_binds_.size() * sizeof(MYSQL_BIND));
+        for (std::size_t i = 0; i < param_slots_.size(); ++i) {
+            param_slots_[i]             = Slot{};
+            param_slots_[i].is_null     = 1;
+            param_binds_[i].buffer_type = MYSQL_TYPE_NULL;
+            set_is_null(param_binds_[i], param_slots_[i]);
+        }
+    }
+
+    /// Begin binding a value, clearing any NULL flag left by a previous bind.
+    ///
+    /// libmysql checks *is_null before it looks at the buffer, so a
+    /// parameter rebound after bind_null() would otherwise still be sent as
+    /// NULL and the new value dropped without a word. SQLite overwrites
+    /// unconditionally; the two backends have to agree.
+    [[nodiscard]] ParamRef value_param(int index) {
+        ParamRef ref  = param(index);
+        ref.slot.is_null = 0;
+        set_is_null(ref.bind, ref.slot);
+        return ref;
+    }
 
     [[nodiscard]] ParamRef param(int index) {
         const auto i = static_cast<std::size_t>(index);

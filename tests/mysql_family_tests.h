@@ -120,6 +120,97 @@ inline void distinguishes_null_from_empty(std::string_view p,
     CHECK_EQ(sel->get_string(1), std::string(""));
 }
 
+inline void rebinding_over_a_null_sends_the_new_value(std::string_view p,
+                                                     std::uint16_t    port,
+                                                     const ConnectFn& c) {
+    // libmysql tests *is_null before it looks at the buffer, so a NULL flag
+    // left set from an earlier bind silently discards the value bound after
+    // it. SQLite overwrites unconditionally, so getting this wrong makes the
+    // two backends disagree on identical caller code -- which is exactly the
+    // shape a reused prepared statement takes in a change tracker.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (a BIGINT NULL, b VARCHAR(32) NULL, d DOUBLE NULL)");
+
+    auto ins = db.prepare("INSERT INTO t (a, b, d) VALUES (?, ?, ?)");
+    ins->bind_null(0);
+    ins->bind_null(1);
+    ins->bind_null(2);
+    ins->bind(0, std::int64_t{42});
+    ins->bind(1, std::string_view{"kept"});
+    ins->bind(2, 1.5);
+    CHECK(!ins->step());
+
+    auto sel = db.prepare("SELECT a, b, d FROM t");
+    CHECK(sel->step());
+    CHECK(!sel->is_null(0));
+    CHECK_EQ(sel->get_int64(0), std::int64_t{42});
+    CHECK_EQ(sel->get_string(1), std::string("kept"));
+    CHECK_EQ(sel->get_double(2), 1.5);
+}
+
+inline void an_unbound_parameter_is_null(std::string_view p,
+                                         std::uint16_t    port,
+                                         const ConnectFn& c) {
+    // A zeroed MYSQL_BIND is not a NULL bind: buffer_type 0 is
+    // MYSQL_TYPE_DECIMAL with a null buffer. SQLite defaults an unbound
+    // parameter to NULL, so this is the other half of the same divergence.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (a BIGINT NULL, b VARCHAR(32) NULL)");
+
+    auto ins = db.prepare("INSERT INTO t (a, b) VALUES (?, ?)");
+    ins->bind(0, std::int64_t{7});  // b deliberately left unbound
+    CHECK(!ins->step());
+
+    auto sel = db.prepare("SELECT a, b FROM t");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_int64(0), std::int64_t{7});
+    CHECK(sel->is_null(1));
+}
+
+inline void booleans_round_trip_through_a_reused_statement(std::string_view p,
+                                                           std::uint16_t    port,
+                                                           const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (id INT, flag TINYINT(1) NOT NULL)");
+
+    auto ins = db.prepare("INSERT INTO t (id, flag) VALUES (?, ?)");
+    for (int i = 0; i < 2; ++i) {
+        ins->reset();
+        ins->bind(0, static_cast<std::int64_t>(i));
+        ins->bind(1, i == 0);
+        CHECK(!ins->step());
+    }
+
+    auto sel = db.prepare("SELECT flag FROM t ORDER BY id");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_int64(0), std::int64_t{1});
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_int64(0), std::int64_t{0});
+}
+
+inline void a_null_number_reads_back_as_zero(std::string_view p,
+                                             std::uint16_t    port,
+                                             const ConnectFn& c) {
+    // mysql_stmt_fetch leaves the buffer untouched for a NULL, so an
+    // accessor that does not consult is_null hands back the previous row's
+    // value. SQLite returns 0, and the materialiser will rely on that.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (id INT, n BIGINT NULL, d DOUBLE NULL)");
+    db.execute("INSERT INTO t (id, n, d) VALUES (1, 99, 9.5), (2, NULL, NULL)");
+
+    auto sel = db.prepare("SELECT n, d FROM t ORDER BY id");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_int64(0), std::int64_t{99});
+    CHECK(sel->step());
+    CHECK(sel->is_null(0));
+    CHECK_EQ(sel->get_int64(0), std::int64_t{0});
+    CHECK_EQ(sel->get_double(1), 0.0);
+}
+
 inline void round_trips_a_long_string(std::string_view p,
                                       std::uint16_t    port,
                                       const ConnectFn& c) {

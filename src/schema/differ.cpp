@@ -92,12 +92,19 @@ namespace {
     return wanted.unique == actual.unique && wanted.columns == actual.columns;
 }
 
-[[nodiscard]] bool foreign_key_matches(const ForeignKey& wanted,
-                                       const SnapshotForeignKey& actual) {
+[[nodiscard]] bool foreign_key_matches(const ForeignKey&         wanted,
+                                       const SnapshotForeignKey& actual,
+                                       Dialect                   dialect) {
+    // Both sides go through comparable_action, never just the one read back:
+    // folding the snapshot alone would trade MariaDB's phantom drift for a
+    // permanent one on any model that declares RESTRICT explicitly.
     return wanted.columns == actual.columns &&
            wanted.referenced_table == actual.referenced_table &&
            wanted.referenced_columns == actual.referenced_columns &&
-           wanted.on_delete == actual.on_delete && wanted.on_update == actual.on_update;
+           comparable_action(wanted.on_delete, dialect) ==
+               comparable_action(actual.on_delete, dialect) &&
+           comparable_action(wanted.on_update, dialect) ==
+               comparable_action(actual.on_update, dialect);
 }
 
 void add_create_table(SchemaDiff& diff, const Table& table, Dialect dialect,
@@ -218,9 +225,11 @@ void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
     }
 
     for (const auto& live : actual.indexes) {
-        // The primary key is reported as an index by both engines but is not a
-        // separate object; diffing it would propose dropping it every run.
-        if (live.primary) {
+        // Neither the primary key's index nor one an engine created to back
+        // a constraint is a separate object. Both are reported like ordinary
+        // indexes, appear in no model, and cannot be dropped while what they
+        // back still stands.
+        if (live.primary || live.constraint_backed) {
             continue;
         }
         const bool in_model = std::any_of(indexes.begin(), indexes.end(),
@@ -248,7 +257,7 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
             continue;  // unresolved; Model::validate reports it
         }
         const SnapshotForeignKey* live = actual.find_foreign_key(fk.name);
-        if (live != nullptr && foreign_key_matches(fk, *live)) {
+        if (live != nullptr && foreign_key_matches(fk, *live, dialect)) {
             continue;
         }
         if (!is_mysql_family(dialect)) {

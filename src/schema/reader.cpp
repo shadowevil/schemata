@@ -25,21 +25,19 @@ namespace {
     return table.starts_with(internal_table_prefix) || table.starts_with("sqlite_");
 }
 
-[[nodiscard]] ReferentialAction parse_action(std::string_view text, Dialect dialect) {
+/// Report what the engine said, faithfully.
+///
+/// The servers disagree about what to call an unspecified rule -- MySQL says
+/// NO ACTION where MariaDB says RESTRICT for identical DDL -- but that is
+/// reconciled when comparing, in `comparable_action`, so that the model is
+/// folded the same way the snapshot is. Folding here instead would normalise
+/// one side only.
+[[nodiscard]] ReferentialAction parse_action(std::string_view text) {
     const auto t = upper(text);
     if (t == "CASCADE") return ReferentialAction::cascade;
     if (t == "SET NULL") return ReferentialAction::set_null;
     if (t == "SET DEFAULT") return ReferentialAction::set_default;
-
-    if (t == "RESTRICT") {
-        // The two servers disagree about what an unspecified rule is called:
-        // for identical DDL, MySQL reports NO ACTION and MariaDB reports
-        // RESTRICT. InnoDB implements the two identically, so reporting them
-        // apart would make every foreign key drift on MariaDB alone.
-        // SQLite does distinguish them, so only the MySQL family is folded.
-        return is_mysql_family(dialect) ? ReferentialAction::no_action
-                                        : ReferentialAction::restrict_;
-    }
+    if (t == "RESTRICT") return ReferentialAction::restrict_;
     return ReferentialAction::no_action;
 }
 
@@ -178,9 +176,14 @@ void read_sqlite_indexes(driver::Connection& c, SnapshotTable& table) {
         SnapshotIndex index;
         index.name   = entry.name;
         index.unique = entry.unique;
-        // origin 'pk' marks the index backing the primary key, which is not a
-        // separate object and must not be diffed as one.
-        index.primary = entry.origin == "pk";
+        // pragma_index_list reports three origins: 'c' for an index created
+        // by CREATE INDEX, 'pk' for the one backing the primary key, and 'u'
+        // for the one backing an inline UNIQUE column constraint. Only 'c'
+        // is a separate object. The other two are named by SQLite
+        // (sqlite_autoindex_<table>_<n>), never appear in a model, and
+        // cannot be dropped while the constraint stands.
+        index.primary           = entry.origin == "pk";
+        index.constraint_backed = entry.origin != "c";
 
         auto stmt = c.prepare("SELECT name FROM pragma_index_info(?) ORDER BY seqno");
         stmt->bind(0, std::string_view{entry.name});
@@ -217,8 +220,8 @@ void read_sqlite_foreign_keys(driver::Connection& c, SnapshotTable& table) {
 
         SnapshotForeignKey fk;
         fk.referenced_table = rows[i].referenced_table;
-        fk.on_delete        = parse_action(rows[i].on_delete, Dialect::sqlite);
-        fk.on_update        = parse_action(rows[i].on_update, Dialect::sqlite);
+        fk.on_delete        = parse_action(rows[i].on_delete);
+        fk.on_update        = parse_action(rows[i].on_update);
 
         while (i < rows.size() && rows[i].id == id) {
             fk.columns.push_back(rows[i].from);
@@ -326,6 +329,28 @@ void read_mysql_columns(driver::Connection& c, SnapshotTable& table) {
     }
 }
 
+/// Flag the indexes InnoDB created on its own to back a foreign key.
+///
+/// When a foreign key's columns are not already indexed, InnoDB creates an
+/// index for them and gives it the constraint's name. Nothing in the model
+/// declares that index, so without this the differ proposes dropping it --
+/// destructive, so `ensure_schema` refuses the entire diff, and the server
+/// would refuse the drop anyway while the constraint stands.
+///
+/// Naming is the only signal available: `information_schema.STATISTICS` does
+/// not say why an index exists. Matching on the name is exact rather than
+/// heuristic, because InnoDB copies the constraint name verbatim.
+void mark_constraint_backed_indexes(SnapshotTable& table) {
+    for (SnapshotIndex& index : table.indexes) {
+        const bool backs_a_key =
+            std::any_of(table.foreign_keys.begin(), table.foreign_keys.end(),
+                        [&](const SnapshotForeignKey& fk) { return fk.name == index.name; });
+        if (backs_a_key) {
+            index.constraint_backed = true;
+        }
+    }
+}
+
 void read_mysql_indexes(driver::Connection& c, SnapshotTable& table) {
     auto stmt = c.prepare(
         "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME "
@@ -391,8 +416,8 @@ void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
             SnapshotForeignKey fk;
             fk.name             = name;
             fk.referenced_table = stmt->get_string(2);
-            fk.on_delete        = parse_action(stmt->get_string(4), c.dialect());
-            fk.on_update        = parse_action(stmt->get_string(5), c.dialect());
+            fk.on_delete        = parse_action(stmt->get_string(4));
+            fk.on_update        = parse_action(stmt->get_string(5));
             table.foreign_keys.push_back(std::move(fk));
             it = std::prev(table.foreign_keys.end());
         }
@@ -426,6 +451,7 @@ void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
         read_mysql_columns(c, table);
         read_mysql_indexes(c, table);
         read_mysql_foreign_keys(c, table);
+        mark_constraint_backed_indexes(table);
         snapshot.tables.push_back(std::move(table));
     }
     return snapshot;
@@ -468,6 +494,15 @@ const SnapshotTable* SchemaSnapshot::find(std::string_view wanted) const {
     const auto it = std::find_if(tables.begin(), tables.end(),
                                  [&](const SnapshotTable& t) { return t.name == wanted; });
     return it == tables.end() ? nullptr : &*it;
+}
+
+ReferentialAction comparable_action(ReferentialAction action, Dialect dialect) {
+    if (is_mysql_family(dialect) && action == ReferentialAction::restrict_) {
+        // InnoDB implements RESTRICT and NO ACTION identically, and the two
+        // servers report the same constraint under different names.
+        return ReferentialAction::no_action;
+    }
+    return action;
 }
 
 ColumnType comparable_type(ColumnType type, Dialect dialect) {

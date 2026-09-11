@@ -38,6 +38,14 @@ inline Model two_table_model() {
     return m;
 }
 
+/// A model whose foreign key column is not explicitly indexed and whose
+/// referential action is declared rather than left at the default.
+inline Model plain_relation_model() {
+    Model m;
+    m.add<sample::Category>().add<sample::Item>();
+    return m;
+}
+
 // ---------------------------------------------------------------------------
 
 inline void ensure_creates_the_schema(const OpenFn& open) {
@@ -246,6 +254,66 @@ inline void unknown_tables_are_left_alone_by_default(const OpenFn& open) {
                     : "CREATE TABLE other_app (id INT PRIMARY KEY) ENGINE=InnoDB");
 
     CHECK(schemata::verify_schema(*db, two_table_model()).empty());
+}
+
+inline void an_unindexed_foreign_key_does_not_drift(const OpenFn& open) {
+    // InnoDB backs an unindexed foreign key with an index of its own, named
+    // after the constraint. The model never declares that index, so reading
+    // it back as an ordinary one makes the differ propose dropping it --
+    // which is destructive, so ensure_schema then refuses the whole diff and
+    // never recovers. The server also refuses the drop, since the index is
+    // needed by the constraint.
+    //
+    // sample::Post hides this by calling .indexed() on its key column, which
+    // makes InnoDB reuse that index instead. sample::Item deliberately does
+    // not.
+    auto db = open();
+    schemata::ensure_schema(*db, plain_relation_model());
+
+    const auto drift = schemata::verify_schema(*db, plain_relation_model());
+    if (!drift.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__,
+                         "expected no drift for an unindexed foreign key, got:\n" +
+                             drift.report());
+    }
+}
+
+inline void an_explicit_restrict_action_does_not_drift(const OpenFn& open) {
+    // MariaDB reports RESTRICT where MySQL reports NO ACTION for identical
+    // DDL, so the two are folded together when comparing. Folding only the
+    // value read back would swap one permanent drift for another: a model
+    // that asks for RESTRICT explicitly would never match. Both sides have
+    // to be folded, or neither.
+    auto db = open();
+    schemata::ensure_schema(*db, plain_relation_model());
+
+    // Bind the snapshot: find() returns a pointer into it, so reading
+    // through the result of a temporary would dangle.
+    const auto  snapshot = schemata::read_schema(*db);
+    const auto* items    = snapshot.find("items");
+    CHECK(items != nullptr);
+    CHECK_EQ(items->foreign_keys.size(), std::size_t{1});
+
+    const auto drift = schemata::verify_schema(*db, plain_relation_model());
+    if (!drift.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__,
+                         "expected no drift for an explicit RESTRICT, got:\n" + drift.report());
+    }
+}
+
+inline void a_second_run_over_a_plain_relation_changes_nothing(const OpenFn& open) {
+    // The shape the two bugs above actually broke: ensure, change the model,
+    // ensure again. A phantom drop_index in the diff is destructive, so the
+    // guard refuses the legitimate work alongside it.
+    auto db = open();
+    schemata::ensure_schema(*db, plain_relation_model());
+
+    Model grown = plain_relation_model();
+    grown.add<User>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, grown));
+
+    CHECK(schemata::read_schema(*db).find("users") != nullptr);
+    CHECK(schemata::verify_schema(*db, grown).empty());
 }
 
 inline void an_invalid_model_is_refused_before_touching_the_database(const OpenFn& open) {
