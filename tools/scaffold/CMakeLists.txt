@@ -10,6 +10,12 @@ set_target_properties(schemata_scaffold PROPERTIES OUTPUT_NAME schemata)
 
 target_link_libraries(schemata_scaffold PRIVATE sch_core)
 
+# std::getenv is the portable way to read the password out of the
+# environment, and MSVC deprecates it in favour of a Windows-only
+# alternative. Reading it is not the unsafe part; putting a password on the
+# command line would be, which is why the tool does not offer that.
+target_compile_definitions(schemata_scaffold PRIVATE _CRT_SECURE_NO_WARNINGS)
+
 foreach(_engine sch_sqlite sch_mysql sch_mariadb)
     if(TARGET ${_engine})
         target_link_libraries(schemata_scaffold PRIVATE ${_engine})

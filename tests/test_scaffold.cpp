@@ -1,0 +1,297 @@
+// Scaffolding: a SchemaSnapshot in, C++ source out.
+//
+// No database. The snapshot is a plain struct, so the naming rules, the type
+// mapping and the relationship inference are all checked against fixtures
+// here; the engine suites check that a real database reads back into a
+// snapshot this shape.
+
+#include "harness.h"
+
+#include <string>
+
+#include <schemata/scaffold/emit.h>
+
+using namespace schemata;
+using namespace schemata::scaffold;
+
+namespace {
+
+SnapshotColumn column(std::string name, ColumnType type, bool nullable = false) {
+    SnapshotColumn c;
+    c.name     = std::move(name);
+    c.type     = type;
+    c.nullable = nullable;
+    return c;
+}
+
+/// users(id pk identity, email varchar(255) unique, display_name null)
+/// posts(id pk identity, author_id -> users.id cascade, title)
+SchemaSnapshot blog_snapshot() {
+    SchemaSnapshot snapshot;
+    snapshot.dialect = Dialect::sqlite;
+
+    SnapshotTable users;
+    users.name = "users";
+    users.columns.push_back(column("id", ColumnType::int64));
+    users.columns.front().primary_key = true;
+    users.columns.front().identity    = true;
+    users.columns.push_back(column("email", ColumnType::text));
+    users.columns.back().max_length = 255;
+    users.columns.push_back(column("display_name", ColumnType::text, true));
+    users.indexes.push_back(SnapshotIndex{"UX_users_email", {"email"}, true, false, false});
+
+    SnapshotTable posts;
+    posts.name = "posts";
+    posts.columns.push_back(column("id", ColumnType::int64));
+    posts.columns.front().primary_key = true;
+    posts.columns.front().identity    = true;
+    posts.columns.push_back(column("author_id", ColumnType::int64));
+    posts.columns.push_back(column("title", ColumnType::text));
+    posts.foreign_keys.push_back(SnapshotForeignKey{"FK_posts_users_author_id",
+                                                    {"author_id"},
+                                                    "users",
+                                                    {"id"},
+                                                    ReferentialAction::cascade,
+                                                    ReferentialAction::no_action});
+
+    snapshot.tables.push_back(std::move(users));
+    snapshot.tables.push_back(std::move(posts));
+    return snapshot;
+}
+
+/// Find a generated file by name, or fail the test.
+const GeneratedFile& file(const std::vector<GeneratedFile>& files, std::string_view name) {
+    for (const auto& f : files) {
+        if (f.path == name) {
+            return f;
+        }
+    }
+    ::sch_test::fail(__FILE__, __LINE__, std::string("no generated file named ") +
+                                             std::string(name));
+    throw 0;  // unreachable; fail() throws
+}
+
+bool has(const GeneratedFile& f, std::string_view fragment) {
+    return f.content.find(fragment) != std::string::npos;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Naming
+// ---------------------------------------------------------------------------
+
+TEST(core, a_table_name_becomes_a_singular_pascal_case_entity) {
+    CHECK_EQ(entity_name("users"), std::string("User"));
+    CHECK_EQ(entity_name("blog_posts"), std::string("BlogPost"));
+    CHECK_EQ(entity_name("categories"), std::string("Category"));
+    CHECK_EQ(entity_name("boxes"), std::string("Box"));
+    CHECK_EQ(entity_name("branches"), std::string("Branch"));
+}
+
+TEST(core, a_singular_table_name_is_left_alone) {
+    // The heuristic has to stop short of mangling words that merely end in
+    // 's': "status" is not the plural of "statu".
+    CHECK_EQ(entity_name("status"), std::string("Status"));
+    CHECK_EQ(entity_name("address"), std::string("Address"));
+    CHECK_EQ(entity_name("person"), std::string("Person"));
+}
+
+TEST(core, a_column_name_that_is_a_keyword_gains_an_underscore) {
+    // Legal in a database, impossible as a member name.
+    CHECK_EQ(identifier("class"), std::string("class_"));
+    CHECK_EQ(identifier("operator"), std::string("operator_"));
+    CHECK_EQ(identifier("int"), std::string("int_"));
+    CHECK_EQ(identifier("email"), std::string("email"));
+}
+
+TEST(core, a_column_name_that_is_not_an_identifier_is_repaired) {
+    CHECK_EQ(identifier("user-name"), std::string("user_name"));
+    CHECK_EQ(identifier("2fa_enabled"), std::string("_2fa_enabled"));
+    CHECK_EQ(identifier("order total"), std::string("order_total"));
+}
+
+TEST(core, nullability_becomes_an_optional) {
+    CHECK_EQ(cpp_type(column("a", ColumnType::int64)), std::string("std::int64_t"));
+    CHECK_EQ(cpp_type(column("a", ColumnType::int64, true)),
+             std::string("std::optional<std::int64_t>"));
+    CHECK_EQ(cpp_type(column("a", ColumnType::text)), std::string("std::string"));
+    CHECK_EQ(cpp_type(column("a", ColumnType::blob)), std::string("schemata::Blob"));
+    CHECK_EQ(cpp_type(column("a", ColumnType::timestamp)), std::string("schemata::timestamp"));
+    CHECK_EQ(cpp_type(column("a", ColumnType::boolean)), std::string("bool"));
+}
+
+// ---------------------------------------------------------------------------
+// Output shape
+// ---------------------------------------------------------------------------
+
+TEST(core, one_header_per_entity_plus_a_context) {
+    const auto files = emit(blog_snapshot());
+    CHECK_EQ(files.size(), std::size_t{3});
+    CHECK_EQ(files.back().path, std::string("Schema.h"));
+    (void)file(files, "User.h");
+    (void)file(files, "Post.h");
+}
+
+TEST(core, an_entity_header_holds_the_struct_and_its_members) {
+    const auto  files = emit(blog_snapshot());
+    const auto& user  = file(files, "User.h");
+
+    CHECK(has(user, "namespace model {"));
+    CHECK(has(user, "struct User {"));
+    // Value-initialised: an entity is a plain struct the caller declares on
+    // the stack, so reading one before assigning it has to be safe. Neither
+    // an integer nor a chrono timestamp zeroes itself.
+    CHECK(has(user, "std::int64_t id{};"));
+    CHECK(has(user, "std::string email{};"));
+    CHECK(has(user, "std::optional<std::string> display_name{};"));
+
+    // describe() lives in the context header, not here.
+    CHECK(!has(user, "describe"));
+}
+
+TEST(core, the_context_holds_every_describe_and_includes_every_entity) {
+    const auto  files = emit(blog_snapshot());
+    const auto& ctx   = file(files, "Schema.h");
+
+    CHECK(has(ctx, "#include \"User.h\""));
+    CHECK(has(ctx, "#include \"Post.h\""));
+    CHECK(has(ctx, "struct schemata::Entity<model::User>"));
+    CHECK(has(ctx, "struct schemata::Entity<model::Post>"));
+    CHECK(has(ctx, "e.table(\"users\")"));
+    CHECK(has(ctx, "m.add<model::User>();"));
+}
+
+TEST(core, column_properties_are_carried_through) {
+    const auto  files = emit(blog_snapshot());
+    const auto& ctx   = file(files, "Schema.h");
+
+    CHECK(has(ctx, "SCH_KEY(e, id).identity();"));
+    CHECK(has(ctx, "SCH_PROP(e, email).max_length(255).unique();"));
+    CHECK(has(ctx, "SCH_PROP(e, display_name);"));
+}
+
+TEST(core, a_unique_index_on_one_column_becomes_unique_not_an_index) {
+    // Both engines report a unique constraint as an index, and the DDL
+    // emitter writes it as one. Scaffolding it back as an explicit index
+    // would produce a model that drifts against the database it came from.
+    const auto  files = emit(blog_snapshot());
+    const auto& ctx   = file(files, "Schema.h");
+
+    CHECK(has(ctx, ".unique()"));
+    CHECK(!has(ctx, "UX_users_email"));
+}
+
+TEST(core, a_foreign_key_becomes_a_belongs_to_with_both_actions) {
+    const auto  files = emit(blog_snapshot());
+    const auto& ctx   = file(files, "Schema.h");
+
+    CHECK(has(ctx, "e.belongs_to<model::User>(&model::Post::author_id)"));
+    CHECK(has(ctx, ".on_delete(schemata::ReferentialAction::cascade)"));
+    CHECK(has(ctx, ".on_update(schemata::ReferentialAction::no_action)"));
+    CHECK(has(ctx, ".constraint_name(\"FK_posts_users_author_id\")"));
+}
+
+TEST(core, a_sanitised_member_uses_the_explicit_call_not_the_macro) {
+    // SCH_PROP requires the member name to match the column name. When
+    // sanitising changed it, the macro would name a member that does not
+    // exist, so the explicit form is the only correct spelling.
+    SchemaSnapshot snapshot;
+    SnapshotTable  t;
+    t.name = "things";
+    t.columns.push_back(column("id", ColumnType::int64));
+    t.columns.front().primary_key = true;
+    t.columns.push_back(column("class", ColumnType::text));
+    snapshot.tables.push_back(std::move(t));
+
+    const auto  files = emit(snapshot);
+    const auto& ctx   = file(files, "Schema.h");
+
+    CHECK(has(ctx, "e.prop(\"class\", &model::Thing::class_);"));
+    CHECK(!has(ctx, "SCH_PROP(e, class"));
+    CHECK(has(file(files, "Thing.h"), "std::string class_{};"));
+}
+
+TEST(core, a_join_table_is_called_out) {
+    SchemaSnapshot snapshot;
+    SnapshotTable  t;
+    t.name = "user_roles";
+    t.columns.push_back(column("user_id", ColumnType::int64));
+    t.columns.push_back(column("role_id", ColumnType::int64));
+    t.columns[0].primary_key = true;
+    t.columns[1].primary_key = true;
+    t.foreign_keys.push_back(SnapshotForeignKey{
+        "FK_a", {"user_id"}, "users", {"id"}, ReferentialAction::cascade,
+        ReferentialAction::no_action});
+    t.foreign_keys.push_back(SnapshotForeignKey{
+        "FK_b", {"role_id"}, "roles", {"id"}, ReferentialAction::cascade,
+        ReferentialAction::no_action});
+    snapshot.tables.push_back(std::move(t));
+
+    const auto files = emit(snapshot);
+    CHECK(has(file(files, "UserRole.h"), "A join table"));
+}
+
+TEST(core, a_composite_foreign_key_is_flagged_rather_than_mis_emitted) {
+    // belongs_to takes one member. Emitting a wrong single-column key would
+    // be worse than saying so.
+    SchemaSnapshot snapshot;
+    SnapshotTable  t;
+    t.name = "things";
+    t.columns.push_back(column("a", ColumnType::int64));
+    t.columns.front().primary_key = true;
+    t.columns.push_back(column("b", ColumnType::int64));
+    t.foreign_keys.push_back(SnapshotForeignKey{"FK_wide",
+                                                {"a", "b"},
+                                                "others",
+                                                {"x", "y"},
+                                                ReferentialAction::no_action,
+                                                ReferentialAction::no_action});
+    snapshot.tables.push_back(std::move(t));
+
+    // Bind the vector: file() returns a reference into it, so reading
+    // through the result of a temporary would dangle.
+    const auto  files = emit(snapshot);
+    const auto& ctx   = file(files, "Schema.h");
+    CHECK(has(ctx, "Composite foreign key 'FK_wide' is not expressible yet"));
+    // Matching the call rather than the bare word: the generated file's own
+    // header comment explains why describe() lives there, and says
+    // "belongs_to" while doing so.
+    CHECK(!has(ctx, "e.belongs_to<"));
+}
+
+// ---------------------------------------------------------------------------
+// Options
+// ---------------------------------------------------------------------------
+
+TEST(core, the_namespace_and_context_name_are_configurable) {
+    Options options;
+    options.name_space = "blog";
+    options.context    = "BlogContext";
+
+    const auto files = emit(blog_snapshot(), options);
+    CHECK_EQ(files.back().path, std::string("BlogContext.h"));
+    CHECK(has(file(files, "User.h"), "namespace blog {"));
+    CHECK(has(files.back(), "make_blogcontext_model()"));
+}
+
+TEST(core, an_empty_namespace_puts_entities_at_global_scope) {
+    Options options;
+    options.name_space.clear();
+
+    const auto files = emit(blog_snapshot(), options);
+    CHECK(!has(file(files, "User.h"), "namespace"));
+    CHECK(has(files.back(), "struct schemata::Entity<User>"));
+}
+
+TEST(core, the_custom_hook_is_off_by_default) {
+    // An include of a file that does not exist is a build error, so it has
+    // to be asked for.
+    const auto plain = emit(blog_snapshot());
+    CHECK(!has(file(plain, "User.h"), ".custom.inl"));
+
+    Options options;
+    options.custom_hooks = true;
+    const auto hooked = emit(blog_snapshot(), options);
+    CHECK(has(file(hooked, "User.h"), "#include \"User.custom.inl\""));
+}

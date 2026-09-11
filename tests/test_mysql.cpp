@@ -76,6 +76,7 @@ MYSQL_SCHEMA_TEST(an_unindexed_foreign_key_does_not_drift)
 MYSQL_SCHEMA_TEST(an_explicit_restrict_action_does_not_drift)
 MYSQL_SCHEMA_TEST(a_second_run_over_a_plain_relation_changes_nothing)
 MYSQL_SCHEMA_TEST(a_self_referencing_table_gets_its_foreign_key)
+MYSQL_SCHEMA_TEST(a_live_schema_scaffolds_back_into_entities)
 MYSQL_SCHEMA_TEST(an_invalid_model_is_refused_before_touching_the_database)
 
 // ---------------------------------------------------------------------------

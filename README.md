@@ -7,9 +7,12 @@ The C++ code is the authoritative schema. Schemata builds the database from
 it, heals drift, attests that a live database matches, and can scaffold
 entities back out of a database that already exists.
 
-> **Status: early.** The driver layer is complete and tested against all
-> three engines. The model, query DSL, differ and scaffolder are designed but
-> not yet implemented. See [docs/plans](docs/plans) for what lands next.
+> **Status: usable, not yet stable.** Drivers, model, DDL, schema reader and
+> differ, `ensure_schema`/`verify_schema`, the query DSL, the materialiser,
+> the change tracker and the scaffolder all work and are tested against live
+> SQLite, MySQL and MariaDB. Still outstanding: `include()` for navigations,
+> the migration history, and the connection pool and `Context` that will sit
+> in front of the rest. See [docs/plans](docs/plans).
 
 ## Why
 
@@ -18,50 +21,100 @@ the trip to C++, and without Qt, a custom compiler pass, or a vendored
 database client. See [docs/DESIGN.md](docs/DESIGN.md) for the decisions and
 the survey of existing C++ ORMs.
 
-## What it will look like
+## What it looks like
 
 ```cpp
 #include <schemata/schemata.h>
 #include <schemata/sqlite.h>
 
 struct User {
-    std::int64_t               id;
+    std::int64_t               id{};
     std::string                email;
-    std::optional<std::string> display_name;
-    schemata::timestamp        created_at;
-    std::vector<Post>          posts;   // filled only by include()
+    std::optional<std::string> display_name;   // optional means nullable
+    bool                       active{true};
+    schemata::timestamp        created_at{};
 };
 
 template <> struct schemata::Entity<User> {
     static void describe(schemata::EntityBuilder<User>& e) {
         e.table("users");
-        e.key(&User::id).identity();
-        e.prop(&User::email).max_length(255).required().unique();
-        e.has_many(&User::posts).with_one(&Post::author)
-         .foreign_key(&Post::author_id).on_delete(schemata::Cascade);
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, email).max_length(255).unique();
+        SCH_PROP(e, display_name).max_length(120);
+        SCH_PROP(e, active).default_sql("1");
+        SCH_PROP(e, created_at);
     }
 };
 
-schemata::Context db{schemata::sqlite("app.db")};
-db.ensure_schema();
+schemata::Model model;
+model.add<User>();
 
-auto users = db.query<User>()
-               .where(col(&User::email) == address && col(&User::active) == true)
-               .order_by(desc(&User::created_at))
-               .take(20)
-               .to_vector();
+auto db = schemata::sqlite("app.db");
+schemata::ensure_schema(*db, model);
+
+using schemata::col;
+auto recent = schemata::from<User>(*db, model)
+                  .where(col(&User::email) == address && col(&User::active) == true)
+                  .order_by(schemata::desc(&User::created_at))
+                  .take(20)
+                  .to_vector();
 ```
 
-Three front doors onto one schema differ:
+Nullability comes from `std::optional` rather than a separate declaration, so
+the two can never disagree. Every comparand is a bound parameter -- there is
+no literal node in the expression tree at all -- and comparing a column
+against the wrong kind of value does not compile.
+
+Writing goes through a change tracker, which snapshots what it is given and
+sends only the columns that actually changed:
 
 ```cpp
-db.ensure_schema();               // build and heal
-auto drift = db.verify_schema();  // attest only, change nothing
-db.migrate();                     // apply ordered migrations, schema and data
+schemata::ChangeTracker tracker(model);
+
+User fresh;
+fresh.email = "bob@example.com";
+tracker.add(fresh);
+tracker.save_changes(*db);        // fresh.id now holds the generated key
+
+fresh.display_name = "Bob";
+tracker.save_changes(*db);        // UPDATE users SET display_name = ? WHERE id = ?
 ```
 
-Destructive operations are refused by default. `ensure_schema()` can only add
-and widen unless destruction is explicitly opted into.
+### Schema management
+
+Three front doors onto one differ:
+
+```cpp
+schemata::ensure_schema(*db, model);              // build and heal
+auto drift = schemata::verify_schema(*db, model); // attest only, change nothing
+// migrate() -- ordered migrations, schema and data -- is not written yet
+```
+
+Destructive operations are refused by default: `ensure_schema` can only add
+and widen unless destruction is opted into for that call. `verify_schema`
+always reads the live schema and reports what differs, in a form fit for a
+log or a startup check.
+
+### Scaffolding
+
+Reverse-engineer entities from a database that already exists. The tool uses
+the same schema reader the differ does, so what it generates and what it
+diffs can never disagree about what is there.
+
+```
+schemata scaffold --from sqlite:app.db --out src/model --namespace app
+schemata scaffold --from mysql://root@localhost:3306/shop --out src/model
+```
+
+The password is read from `SCHEMATA_PASSWORD`; it is deliberately not a
+command-line option, since arguments are visible to every process on the
+machine and are kept in shell history.
+
+Output is one header per entity plus a context header holding every
+`describe()`. That split is not just EF Core's shape: `belongs_to<Parent>`
+needs `Parent` complete, and two entities that reference each other cannot
+both include the other. Generated files carry a marker, and the tool refuses
+to overwrite any file that does not have it.
 
 ## Layout
 

@@ -23,7 +23,7 @@ Only the engine plans need live instances.
 | 7 | `SchemaSnapshot` and `Differ` | done |
 | 8 | Migration history and `Migrator` | not started |
 | 9 | `ConnectionPool` and `Context` | not started |
-| 10 | Scaffold code emitter | not started |
+| 10 | Scaffold code emitter | done |
 
 ## Phase 0 -- foundation
 
@@ -218,4 +218,23 @@ ugly; the alternatives are worse.
 Relationship inference: FK constraints become navigations, and a table whose
 primary key is exactly two foreign keys becomes a many-to-many join.
 
-Tests: snapshot fixtures to expected C++ output, golden files, no database.
+Done. `schemata scaffold --from <connection> --out <dir>`, with the emitter
+in sch_core so it is testable without a tool or a database.
+
+Naming: a table becomes a singular PascalCase entity, columns keep their
+database spelling as member names. A name that is a C++ keyword or is not a
+valid identifier is repaired, and where that changes the spelling the
+explicit `prop("col", &T::member)` form is emitted instead of the macro,
+since the macro requires the two to match.
+
+A single-column unique index becomes `.unique()` rather than an explicit
+index, because that is how the DDL emitter writes it -- scaffolding it back
+as an index would produce a model that drifts against the database it came
+from. Indexes backing a constraint are skipped for the same reason.
+
+Composite foreign keys are flagged in a comment rather than mis-emitted, and
+a join table (a primary key of exactly two single-column foreign keys) is
+called out, since the model layer has no many-to-many declaration yet.
+
+Tests: 17 fixture cases with no database, plus one per engine that scaffolds
+a schema Schemata itself built.

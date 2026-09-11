@@ -21,6 +21,7 @@
 #include <schemata/model/entity.h>
 #include <schemata/schema/manage.h>
 #include <schemata/schema/snapshot.h>
+#include <schemata/scaffold/emit.h>
 #include <schemata/sql/ddl.h>
 
 namespace sch_test::schema_roundtrip {
@@ -337,6 +338,51 @@ inline void a_self_referencing_table_gets_its_foreign_key(const OpenFn& open) {
     CHECK_EQ(employees->foreign_keys.front().referenced_table, std::string("employees"));
 
     CHECK(schemata::verify_schema(*db, m).empty());
+}
+
+inline void a_live_schema_scaffolds_back_into_entities(const OpenFn& open) {
+    // The scaffolder's own rules are covered against fixtures with no
+    // database. What needs a real server is the step before: that what the
+    // reader produces from a schema Schemata itself built carries everything
+    // the emitter needs -- identity, lengths, uniqueness, foreign keys.
+    auto db = open();
+    schemata::ensure_schema(*db, two_table_model());
+
+    const auto snapshot = schemata::read_schema(*db);
+    const auto files    = schemata::scaffold::emit(snapshot);
+
+    // Two entities plus the context.
+    CHECK_EQ(files.size(), std::size_t{3});
+
+    std::string context;
+    std::string post;
+    for (const auto& f : files) {
+        if (f.path == "Schema.h") {
+            context = f.content;
+        } else if (f.path == "Post.h") {
+            post = f.content;
+        }
+    }
+    CHECK(!context.empty());
+    CHECK(!post.empty());
+
+    const auto mentions = [](const std::string& text, std::string_view fragment) {
+        return text.find(fragment) != std::string::npos;
+    };
+
+    CHECK(mentions(post, "struct Post"));
+    CHECK(mentions(post, "std::optional<std::string> body{};"));
+
+    CHECK(mentions(context, "e.table(\"users\")"));
+    CHECK(mentions(context, "e.table(\"posts\")"));
+    CHECK(mentions(context, ".identity()"));
+    CHECK(mentions(context, ".unique()"));
+    CHECK(mentions(context, "e.belongs_to<model::User>(&model::Post::author_id)"));
+    CHECK(mentions(context, "schemata::ReferentialAction::cascade"));
+
+    // The index InnoDB creates to back a foreign key is not a separate
+    // object, so it must not be scaffolded as one.
+    CHECK(!mentions(context, "FK_posts_users_author_id\"}"));
 }
 
 inline void an_invalid_model_is_refused_before_touching_the_database(const OpenFn& open) {

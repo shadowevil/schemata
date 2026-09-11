@@ -92,6 +92,7 @@ MARIADB_SCHEMA_TEST(an_unindexed_foreign_key_does_not_drift)
 MARIADB_SCHEMA_TEST(an_explicit_restrict_action_does_not_drift)
 MARIADB_SCHEMA_TEST(a_second_run_over_a_plain_relation_changes_nothing)
 MARIADB_SCHEMA_TEST(a_self_referencing_table_gets_its_foreign_key)
+MARIADB_SCHEMA_TEST(a_live_schema_scaffolds_back_into_entities)
 MARIADB_SCHEMA_TEST(an_invalid_model_is_refused_before_touching_the_database)
 
 // ---------------------------------------------------------------------------

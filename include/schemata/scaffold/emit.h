@@ -1,0 +1,71 @@
+#pragma once
+
+#include <string>
+#include <vector>
+
+#include <schemata/schema/snapshot.h>
+
+namespace schemata::scaffold {
+
+/// Reverse-engineering a live schema into C++ entities.
+///
+/// Pure text production from a `SchemaSnapshot`: nothing here opens a
+/// connection, so every naming rule, type mapping and relationship inference
+/// is testable against a fixture with no database present. It also shares
+/// the reader with the differ, so what is scaffolded and what is diffed can
+/// never disagree about what the database contains.
+
+struct Options {
+    /// Namespace for the generated entities. Empty puts them at global scope.
+    std::string name_space = "model";
+
+    /// Base name for the context file and its model factory.
+    std::string context = "Schema";
+
+    /// Emit an `#include "<Entity>.custom.inl"` hook inside each struct.
+    ///
+    /// C++ has no partial classes, so there is no clean way to add a member
+    /// to a generated type and keep regenerating it. The hook is the least
+    /// bad option: re-scaffolding overwrites the generated file and leaves
+    /// the .inl alone. Off by default, because an include of a file that
+    /// does not exist is a build error, and most callers never edit.
+    bool custom_hooks = false;
+};
+
+struct GeneratedFile {
+    std::string path;
+    std::string content;
+};
+
+/// Emit one header per entity plus one context header.
+///
+/// The entity headers hold plain structs. Every `describe()` lives in the
+/// context header, which is not only EF Core's shape but the one that works
+/// in C++: `belongs_to<Parent>` needs `Parent` to be a complete type, and
+/// two entities that reference each other cannot both include the other.
+/// Collecting the descriptions in one file that includes them all removes
+/// the ordering problem entirely.
+[[nodiscard]] std::vector<GeneratedFile> emit(const SchemaSnapshot& snapshot,
+                                              const Options&        options = {});
+
+// -- naming, exposed because the rules are worth testing directly -----------
+
+/// Turn a table name into an entity name: `blog_posts` -> `BlogPost`.
+///
+/// Singularisation is a heuristic over English plurals and will get some
+/// names wrong. That is tolerable for generated code a human reads once and
+/// renames, and the alternative -- a dictionary -- is worse.
+[[nodiscard]] std::string entity_name(std::string_view table);
+
+/// Make a C++ identifier out of a database name.
+///
+/// Characters that cannot appear in an identifier become underscores, a
+/// leading digit gains one, and a name that collides with a keyword gains a
+/// trailing one. The database name is still what `describe()` emits, so the
+/// mapping stays correct however the member ends up spelled.
+[[nodiscard]] std::string identifier(std::string_view name);
+
+/// The C++ type for a column, including `std::optional` when nullable.
+[[nodiscard]] std::string cpp_type(const SnapshotColumn& column);
+
+} // namespace schemata::scaffold
