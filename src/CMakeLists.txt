@@ -16,6 +16,7 @@ add_library(sch_core STATIC
     schema/manage.cpp
     schema/reader.cpp
     sql/ddl.cpp
+    sql/expr.cpp
     sql/dialect.cpp)
 
 add_library(Schemata::core ALIAS sch_core)

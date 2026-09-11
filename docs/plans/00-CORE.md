@@ -16,11 +16,11 @@ Only the engine plans need live instances.
 | 0 | Abstract `driver::Connection` and `Statement` | done |
 | 1 | Value model and type mapping | done |
 | 2 | Entity metadata: `describe()`, `EntityBuilder`, `Model` | done |
-| 3 | `Expr` AST and SQL emitter | not started |
+| 3 | `Expr` AST and SQL emitter | done |
 | 4 | Query DSL | not started |
 | 5 | Materialiser | not started |
 | 6 | Change tracker and `save_changes()` | not started |
-| 7 | `SchemaSnapshot` and `Differ` | not started |
+| 7 | `SchemaSnapshot` and `Differ` | done |
 | 8 | Migration history and `Migrator` | not started |
 | 9 | `ConnectionPool` and `Context` | not started |
 | 10 | Scaffold code emitter | not started |

@@ -1,0 +1,276 @@
+// Expression lowering: the SQL a predicate produces, and the parameters it
+// binds alongside it.
+//
+// Entirely golden-file in spirit -- every case here is "this expression
+// emits exactly this text" -- because the emitter is the one component
+// where a dialect regression is both easy to introduce and invisible until
+// a query runs against a real server.
+
+#include "harness.h"
+#include "sample_model.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include <schemata/core/error.h>
+#include <schemata/core/identifier.h>
+#include <schemata/model/entity.h>
+#include <schemata/sql/expr.h>
+
+using namespace schemata;
+using sample::Post;
+using sample::User;
+
+namespace {
+
+const Model& model() {
+    static const Model instance = [] {
+        Model m;
+        m.add<User>().add<Post>();
+        return m;
+    }();
+    return instance;
+}
+
+/// Resolve a member to a quoted, table-qualified column name.
+///
+/// Roughly what the query builder will install, so the quoting in these
+/// expectations is the quoting a real query emits.
+ColumnResolver resolver(Dialect dialect) {
+    return [dialect](const MemberKey& key) -> std::string {
+        const Table* table = model().find(key.entity);
+        if (table == nullptr) {
+            throw schema_error("test: unmapped entity in predicate");
+        }
+        const Column* column = table->find_member(key);
+        if (column == nullptr) {
+            throw schema_error("test: unmapped member in predicate");
+        }
+        return quote_identifier(table->name, dialect) + "." +
+               quote_identifier(column->name, dialect);
+    };
+}
+
+SqlFragment lower(const Predicate& predicate, Dialect dialect = Dialect::sqlite) {
+    return emit_expr(*predicate.node(), dialect, resolver(dialect));
+}
+
+std::string sql_of(const Predicate& predicate, Dialect dialect = Dialect::sqlite) {
+    return lower(predicate, dialect).text;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Operators
+// ---------------------------------------------------------------------------
+
+TEST(expr, comparison_operators_each_emit_their_own_symbol) {
+    CHECK_EQ(sql_of(col(&User::id) == 1), std::string("\"users\".\"id\" = ?"));
+    CHECK_EQ(sql_of(col(&User::id) != 1), std::string("\"users\".\"id\" <> ?"));
+    CHECK_EQ(sql_of(col(&User::id) < 1), std::string("\"users\".\"id\" < ?"));
+    CHECK_EQ(sql_of(col(&User::id) <= 1), std::string("\"users\".\"id\" <= ?"));
+    CHECK_EQ(sql_of(col(&User::id) > 1), std::string("\"users\".\"id\" > ?"));
+    CHECK_EQ(sql_of(col(&User::id) >= 1), std::string("\"users\".\"id\" >= ?"));
+}
+
+TEST(expr, values_are_bound_never_interpolated) {
+    // The whole sanitisation story rests on this: no comparand reaches the
+    // text, whatever it contains.
+    const auto lowered = lower(col(&User::email) == "'; DROP TABLE users; --");
+
+    CHECK_EQ(lowered.text, std::string("\"users\".\"email\" = ?"));
+    CHECK_EQ(lowered.params.size(), std::size_t{1});
+    CHECK_EQ(lowered.params.front().as_text(), std::string("'; DROP TABLE users; --"));
+}
+
+TEST(expr, a_comparand_is_converted_to_the_columns_own_type) {
+    // `id` is int64 and the literal is int, so what gets bound must be an
+    // int64 rather than whatever the literal happened to be.
+    const auto lowered = lower(col(&User::id) == 7);
+    CHECK(lowered.params.front().kind() == ColumnType::int64);
+    CHECK_EQ(lowered.params.front().as_int64(), std::int64_t{7});
+
+    // A string literal binds as text, not as a pointer.
+    const auto text = lower(col(&User::email) == "bob");
+    CHECK(text.params.front().kind() == ColumnType::text);
+}
+
+TEST(expr, an_optional_column_compares_against_its_inner_type) {
+    // display_name is std::optional<std::string>; comparing it against a
+    // string is the natural spelling and must not need unwrapping.
+    CHECK_EQ(sql_of(col(&User::display_name) == "bob"),
+             std::string("\"users\".\"display_name\" = ?"));
+}
+
+TEST(expr, like_binds_its_pattern) {
+    const auto lowered = lower(like(col(&User::email), "%@example.com"));
+    CHECK_EQ(lowered.text, std::string("\"users\".\"email\" LIKE ?"));
+    CHECK_EQ(lowered.params.front().as_text(), std::string("%@example.com"));
+}
+
+TEST(expr, null_tests_take_no_parameter) {
+    const auto lowered = lower(is_null(col(&User::display_name)));
+    CHECK_EQ(lowered.text, std::string("\"users\".\"display_name\" IS NULL"));
+    CHECK(lowered.params.empty());
+
+    CHECK_EQ(sql_of(is_not_null(col(&User::display_name))),
+             std::string("\"users\".\"display_name\" IS NOT NULL"));
+}
+
+TEST(expr, two_columns_can_be_compared_directly) {
+    CHECK_EQ(sql_of(col(&Post::id) == col(&Post::author_id)),
+             std::string("\"posts\".\"id\" = \"posts\".\"author_id\""));
+}
+
+// ---------------------------------------------------------------------------
+// IN
+// ---------------------------------------------------------------------------
+
+TEST(expr, in_emits_one_placeholder_per_value) {
+    const auto lowered = lower(in(col(&User::id), {1, 2, 3}));
+    CHECK_EQ(lowered.text, std::string("\"users\".\"id\" IN (?, ?, ?)"));
+    CHECK_EQ(lowered.params.size(), std::size_t{3});
+    CHECK_EQ(lowered.params[2].as_int64(), std::int64_t{3});
+}
+
+TEST(expr, not_in_emits_the_negated_form) {
+    CHECK_EQ(sql_of(not_in(col(&User::id), {1, 2})),
+             std::string("\"users\".\"id\" NOT IN (?, ?)"));
+}
+
+TEST(expr, in_accepts_a_vector) {
+    const std::vector<std::string> emails{"a@example.com", "b@example.com"};
+    CHECK_EQ(sql_of(in(col(&User::email), emails)),
+             std::string("\"users\".\"email\" IN (?, ?)"));
+}
+
+TEST(expr, an_empty_in_list_emits_a_constant_rather_than_invalid_sql) {
+    // `IN ()` does not parse on either engine. A caller filtering by a set
+    // that turned out to be empty should get a query that returns nothing,
+    // not a syntax error.
+    const std::vector<std::int64_t> none;
+    const auto                      lowered = lower(in(col(&User::id), none));
+
+    CHECK_EQ(lowered.text, std::string("1 = 0"));
+    CHECK(lowered.params.empty());
+
+    CHECK_EQ(sql_of(not_in(col(&User::id), none)), std::string("1 = 1"));
+}
+
+// ---------------------------------------------------------------------------
+// Composition and precedence
+// ---------------------------------------------------------------------------
+
+TEST(expr, and_needs_no_parentheses_around_comparisons) {
+    CHECK_EQ(sql_of(col(&User::id) == 1 && col(&User::active) == true),
+             std::string("\"users\".\"id\" = ? AND \"users\".\"active\" = ?"));
+}
+
+TEST(expr, or_inside_and_is_parenthesised) {
+    // The case that silently changes a query's meaning if it is got wrong.
+    const auto predicate =
+        (col(&User::id) == 1 || col(&User::id) == 2) && col(&User::active) == true;
+
+    CHECK_EQ(sql_of(predicate),
+             std::string("(\"users\".\"id\" = ? OR \"users\".\"id\" = ?) "
+                         "AND \"users\".\"active\" = ?"));
+}
+
+TEST(expr, and_inside_or_needs_no_parentheses) {
+    // AND binds tighter than OR already, so adding parentheses here would
+    // only make the output harder to read.
+    const auto predicate =
+        col(&User::id) == 1 && col(&User::active) == true || col(&User::id) == 2;
+
+    CHECK_EQ(sql_of(predicate),
+             std::string("\"users\".\"id\" = ? AND \"users\".\"active\" = ? "
+                         "OR \"users\".\"id\" = ?"));
+}
+
+TEST(expr, not_parenthesises_a_looser_operand) {
+    CHECK_EQ(sql_of(!(col(&User::id) == 1 && col(&User::active) == true)),
+             std::string("NOT (\"users\".\"id\" = ? AND \"users\".\"active\" = ?)"));
+
+    // A comparison binds tighter than NOT, so it stands alone.
+    CHECK_EQ(sql_of(!(col(&User::id) == 1)), std::string("NOT \"users\".\"id\" = ?"));
+}
+
+TEST(expr, parameters_come_out_in_emission_order) {
+    // Binding is positional, so an ordering bug here puts every value in the
+    // wrong column without necessarily failing.
+    const auto lowered = lower((col(&User::id) == 10 || col(&User::id) == 20) &&
+                               col(&User::email) == "bob");
+
+    CHECK_EQ(lowered.params.size(), std::size_t{3});
+    CHECK_EQ(lowered.params[0].as_int64(), std::int64_t{10});
+    CHECK_EQ(lowered.params[1].as_int64(), std::int64_t{20});
+    CHECK_EQ(lowered.params[2].as_text(), std::string("bob"));
+}
+
+TEST(expr, an_empty_predicate_is_the_identity_for_composition) {
+    // Lets a caller build a filter up conditionally with no special case for
+    // the first clause.
+    const Predicate none;
+    const auto      one = col(&User::id) == 1;
+
+    CHECK_EQ(sql_of(none && one), std::string("\"users\".\"id\" = ?"));
+    CHECK_EQ(sql_of(one && none), std::string("\"users\".\"id\" = ?"));
+    CHECK_EQ(sql_of(none || one), std::string("\"users\".\"id\" = ?"));
+    CHECK((!none).empty());
+}
+
+// ---------------------------------------------------------------------------
+// Dialects
+// ---------------------------------------------------------------------------
+
+TEST(expr, identifiers_are_quoted_for_the_dialect) {
+    const auto predicate = col(&User::email) == "bob";
+
+    CHECK_EQ(sql_of(predicate, Dialect::sqlite), std::string("\"users\".\"email\" = ?"));
+    CHECK_EQ(sql_of(predicate, Dialect::mysql), std::string("`users`.`email` = ?"));
+    CHECK_EQ(sql_of(predicate, Dialect::mariadb), std::string("`users`.`email` = ?"));
+}
+
+TEST(expr, one_predicate_can_be_emitted_for_more_than_one_dialect) {
+    // The tree holds member keys rather than names, so nothing about it is
+    // dialect-specific until it is lowered.
+    const auto predicate = col(&Post::view_count) >= 100 && is_not_null(col(&Post::body));
+
+    CHECK_EQ(sql_of(predicate, Dialect::sqlite),
+             std::string("\"posts\".\"view_count\" >= ? AND \"posts\".\"body\" IS NOT NULL"));
+    CHECK_EQ(sql_of(predicate, Dialect::mysql),
+             std::string("`posts`.`view_count` >= ? AND `posts`.`body` IS NOT NULL"));
+}
+
+// ---------------------------------------------------------------------------
+// Type safety
+// ---------------------------------------------------------------------------
+//
+// The negative cases cannot be asserted at runtime, so they are asserted
+// against the concept directly. Each line below is a comparison that must
+// not compile; `Comparand` is what stops it.
+
+static_assert(Comparand<int, std::int64_t>, "an int literal may compare against BIGINT");
+static_assert(Comparand<const char*, std::string>, "a string literal may compare against TEXT");
+static_assert(Comparand<std::string_view, std::string>);
+static_assert(Comparand<bool, bool>);
+static_assert(Comparand<int, double>, "an int literal may compare against DOUBLE");
+
+static_assert(!Comparand<int, bool>, "col(&User::active) == 5 must not compile");
+static_assert(!Comparand<bool, std::int64_t>, "col(&User::id) == true must not compile");
+static_assert(!Comparand<int, std::string>, "col(&User::email) == 5 must not compile");
+static_assert(!Comparand<const char*, std::int64_t>, "col(&User::id) == \"x\" must not compile");
+static_assert(!Comparand<std::string, std::int64_t>);
+
+// `std::optional<std::string>` compares against `std::string`, not against
+// the optional itself.
+static_assert(std::same_as<query_operand_t<std::optional<std::string>>, std::string>);
+static_assert(std::same_as<query_operand_t<std::int64_t>, std::int64_t>);
+
+TEST(expr, the_type_rules_asserted_above_hold) {
+    // The static_asserts are the test; this exists so the suite reports them
+    // as a case that ran rather than leaving the file looking untested.
+    CHECK(true);
+}
