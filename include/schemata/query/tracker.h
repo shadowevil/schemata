@@ -1,0 +1,132 @@
+#pragma once
+
+#include <cstddef>
+#include <typeindex>
+#include <vector>
+
+#include <schemata/core/error.h>
+#include <schemata/core/value.h>
+#include <schemata/driver/driver.h>
+#include <schemata/model/model.h>
+
+namespace schemata {
+
+/// What a tracked entity is waiting to become.
+enum class EntityState {
+    /// Not in the database yet.
+    added,
+
+    /// In the database. Whether it needs an UPDATE is decided at save time
+    /// by comparing against the snapshot, not by the caller saying so.
+    unchanged,
+
+    /// In the database, and to be deleted.
+    removed,
+};
+
+/// Pending row changes, applied together by `save_changes()`.
+///
+/// The tracker holds pointers to entities the caller owns; it never copies
+/// them and never takes ownership. That follows from D3 -- there is no
+/// identity map and no proxying, so an entity is a plain struct that happens
+/// to be known to the tracker. The consequence is the one rule here: a
+/// tracked entity must outlive the tracker, or be released with `forget()`.
+///
+/// What it does hold is a snapshot of each tracked entity's column values,
+/// taken when it was tracked. That is what makes the UPDATE minimal: at save
+/// time the current values are compared against the snapshot and only the
+/// columns that actually differ are sent.
+class ChangeTracker {
+public:
+    explicit ChangeTracker(const Model& model) : model_(&model) {}
+
+    /// Register a new entity to be inserted.
+    template <typename T>
+    void add(T& entity) {
+        enter(&entity, std::type_index(typeid(T)), EntityState::added);
+    }
+
+    /// Register an entity that already exists, snapshotting it.
+    ///
+    /// Call this after materialising a row you intend to modify. Anything
+    /// changed on it afterwards becomes the UPDATE.
+    template <typename T>
+    void track(T& entity) {
+        enter(&entity, std::type_index(typeid(T)), EntityState::unchanged);
+    }
+
+    /// Register an existing entity to be deleted.
+    template <typename T>
+    void remove(T& entity) {
+        enter(&entity, std::type_index(typeid(T)), EntityState::removed);
+    }
+
+    /// Stop tracking an entity, discarding any pending change to it.
+    ///
+    /// The way to release an entity that is about to go out of scope.
+    template <typename T>
+    void forget(T& entity) {
+        release(&entity);
+    }
+
+    /// How many entities are tracked, whatever their state.
+    [[nodiscard]] std::size_t tracked() const noexcept { return entries_.size(); }
+
+    /// Forget everything without applying it.
+    void clear() noexcept { entries_.clear(); }
+
+    /// Apply every pending change, in one transaction.
+    ///
+    /// Order follows the foreign keys: inserts run parent-first so a row
+    /// never references one that does not exist yet, and deletes run in
+    /// reverse so a row is never removed while something still points at it.
+    /// Within one table, the order entities were registered is preserved.
+    ///
+    /// A generated key is read back into the entity after its insert, so the
+    /// entity holds the row's real identity when this returns.
+    ///
+    /// What that does *not* do is fill in a child's foreign key. Navigations
+    /// are value containers with no link back to the parent object (D3), so
+    /// nothing here can know that `post.author_id` was meant to follow
+    /// `user.id`. Adding both in one call would send whatever `author_id`
+    /// happened to hold -- a zero -- and the server would reject it. Insert
+    /// the parent, read its key off the entity, assign it, then save the
+    /// child:
+    ///
+    ///     tracker.add(user);
+    ///     tracker.save_changes(db);      // user.id is now the real key
+    ///     post.author_id = user.id;
+    ///     tracker.add(post);
+    ///     tracker.save_changes(db);
+    ///
+    /// Deletes have no such gap: the keys already exist, so parents and
+    /// children can go in one call and the ordering here handles them.
+    ///
+    /// After a successful save every added and unchanged entity is tracked
+    /// as unchanged with a fresh snapshot, and removed entities are
+    /// forgotten -- so calling twice does not repeat the work.
+    ///
+    /// \returns the number of statements executed.
+    /// \throws  anything the driver raises. The transaction is rolled back
+    ///          first, so a failed save leaves the database as it was.
+    std::size_t save_changes(driver::Connection& connection);
+
+private:
+    struct Entry {
+        void*              entity = nullptr;
+        const Table*       table  = nullptr;
+        EntityState        state  = EntityState::added;
+        std::vector<Value> snapshot;
+    };
+
+    void enter(void* entity, std::type_index type, EntityState state);
+    void release(const void* entity) noexcept;
+
+    /// Entry indices grouped by table, in foreign-key dependency order.
+    [[nodiscard]] std::vector<std::size_t> ordered_indices() const;
+
+    const Model*       model_;
+    std::vector<Entry> entries_;
+};
+
+} // namespace schemata

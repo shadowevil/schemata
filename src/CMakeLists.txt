@@ -15,11 +15,13 @@ add_library(sch_core STATIC
     query/materialise.cpp
     query/plan.cpp
     query/query.cpp
+    query/tracker.cpp
     schema/differ.cpp
     schema/manage.cpp
     schema/reader.cpp
     sql/ddl.cpp
     sql/dialect.cpp
+    sql/dml.cpp
     sql/expr.cpp)
 
 add_library(Schemata::core ALIAS sch_core)

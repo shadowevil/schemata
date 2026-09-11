@@ -400,3 +400,25 @@ SQLITE_QUERY_TEST(a_null_test_finds_the_null_row)
 SQLITE_QUERY_TEST(a_comparand_is_never_interpolated)
 SQLITE_QUERY_TEST(remove_deletes_only_matching_rows)
 SQLITE_QUERY_TEST(an_empty_table_yields_an_empty_vector)
+
+// ---------------------------------------------------------------------------
+// Writing through the change tracker, run identically against every engine
+// ---------------------------------------------------------------------------
+
+#include "tracker_roundtrip.h"
+
+#define SQLITE_TRACKER_TEST(name) TEST(sqlite, name) { sch_test::tracker_roundtrip::name([] { return schemata::sqlite(":memory:"); }); }
+
+SQLITE_TRACKER_TEST(add_inserts_a_row)
+SQLITE_TRACKER_TEST(a_generated_key_is_read_back_into_the_entity)
+SQLITE_TRACKER_TEST(saving_twice_does_not_repeat_the_insert)
+SQLITE_TRACKER_TEST(a_tracked_change_becomes_a_minimal_update)
+SQLITE_TRACKER_TEST(an_unchanged_entity_costs_no_statement)
+SQLITE_TRACKER_TEST(a_materialised_row_can_be_tracked_and_updated)
+SQLITE_TRACKER_TEST(remove_deletes_the_row)
+SQLITE_TRACKER_TEST(deletes_run_children_first)
+SQLITE_TRACKER_TEST(inserts_run_parents_first)
+SQLITE_TRACKER_TEST(a_failed_save_leaves_nothing_behind)
+SQLITE_TRACKER_TEST(forget_discards_a_pending_change)
+SQLITE_TRACKER_TEST(re_registering_replaces_the_pending_state)
+SQLITE_TRACKER_TEST(an_unregistered_entity_is_refused)

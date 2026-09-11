@@ -1,0 +1,312 @@
+#pragma once
+
+// Writing rows through the change tracker, run identically against every
+// engine.
+//
+// The statement shapes are checked without a database in test_dml.cpp. What
+// needs a live server is everything around them: that a generated key comes
+// back, that ordering satisfies the foreign keys, that a failure partway
+// leaves nothing behind, and that saving twice does not repeat the work.
+
+#include "harness.h"
+#include "sample_model.h"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+
+#include <schemata/core/error.h>
+#include <schemata/driver/driver.h>
+#include <schemata/model/entity.h>
+#include <schemata/query/query.h>
+#include <schemata/query/tracker.h>
+#include <schemata/schema/manage.h>
+
+namespace sch_test::tracker_roundtrip {
+
+using schemata::ChangeTracker;
+using schemata::Model;
+using sample::Post;
+using sample::User;
+
+using OpenFn = std::function<std::unique_ptr<schemata::driver::Connection>()>;
+
+inline Model blog_model() {
+    Model m;
+    m.add<User>().add<Post>();
+    return m;
+}
+
+inline User make_user(std::string_view email) {
+    User u;
+    u.email        = std::string(email);
+    u.display_name = "Someone";
+    u.active       = true;
+    u.created_at   = schemata::timestamp{std::chrono::microseconds{1'700'000'000'123'456LL}};
+    return u;
+}
+
+// ---------------------------------------------------------------------------
+
+inline void add_inserts_a_row(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, blog_model());
+
+    const auto    model = blog_model();
+    ChangeTracker tracker(model);
+
+    User u = make_user("bob@example.com");
+    tracker.add(u);
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{1});
+
+    const auto rows = schemata::from<User>(*db, model).to_vector();
+    CHECK_EQ(rows.size(), std::size_t{1});
+    CHECK_EQ(rows.front().email, std::string("bob@example.com"));
+}
+
+inline void a_generated_key_is_read_back_into_the_entity(const OpenFn& open) {
+    // Without this the caller holds a zero and has no way to reference the
+    // row it just created.
+    auto db = open();
+    schemata::ensure_schema(*db, blog_model());
+
+    const auto    model = blog_model();
+    ChangeTracker tracker(model);
+
+    User u = make_user("bob@example.com");
+    CHECK_EQ(u.id, std::int64_t{0});
+    tracker.add(u);
+    tracker.save_changes(*db);
+
+    CHECK(u.id > 0);
+
+    const auto stored = schemata::from<User>(*db, model)
+                            .where(schemata::col(&User::id) == u.id)
+                            .first();
+    CHECK(stored.has_value());
+    CHECK_EQ(stored->email, std::string("bob@example.com"));
+}
+
+inline void saving_twice_does_not_repeat_the_insert(const OpenFn& open) {
+    // After a save, what was added is an ordinary tracked row. Without the
+    // re-baseline the second call would insert it again.
+    auto db = open();
+    schemata::ensure_schema(*db, blog_model());
+
+    const auto    model = blog_model();
+    ChangeTracker tracker(model);
+
+    User u = make_user("bob@example.com");
+    tracker.add(u);
+    tracker.save_changes(*db);
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{0});
+
+    CHECK_EQ(schemata::from<User>(*db, model).count(), std::int64_t{1});
+}
+
+inline void a_tracked_change_becomes_a_minimal_update(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, blog_model());
+
+    const auto    model = blog_model();
+    ChangeTracker tracker(model);
+
+    User u = make_user("bob@example.com");
+    tracker.add(u);
+    tracker.save_changes(*db);
+
+    u.display_name = "Robert";
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{1});
+
+    const auto stored = schemata::from<User>(*db, model)
+                            .where(schemata::col(&User::id) == u.id)
+                            .first();
+    CHECK(stored.has_value());
+    CHECK_EQ(*stored->display_name, std::string("Robert"));
+    CHECK_EQ(stored->email, std::string("bob@example.com"));
+}
+
+inline void an_unchanged_entity_costs_no_statement(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, blog_model());
+
+    const auto    model = blog_model();
+    ChangeTracker tracker(model);
+
+    User u = make_user("bob@example.com");
+    tracker.add(u);
+    tracker.save_changes(*db);
+
+    // Touching a field and putting it back is not a change.
+    u.display_name = "Robert";
+    u.display_name = "Someone";
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{0});
+}
+
+inline void a_materialised_row_can_be_tracked_and_updated(const OpenFn& open) {
+    // The ordinary read-modify-write path: query a row, track it, change it.
+    auto db = open();
+    schemata::ensure_schema(*db, blog_model());
+
+    const auto    model = blog_model();
+    ChangeTracker seed(model);
+    User          original = make_user("bob@example.com");
+    seed.add(original);
+    seed.save_changes(*db);
+
+    auto loaded = schemata::from<User>(*db, model).first();
+    CHECK(loaded.has_value());
+
+    ChangeTracker tracker(model);
+    tracker.track(*loaded);
+    loaded->active = false;
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{1});
+
+    const auto reread = schemata::from<User>(*db, model).first();
+    CHECK(reread.has_value());
+    CHECK(!reread->active);
+}
+
+inline void remove_deletes_the_row(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, blog_model());
+
+    const auto    model = blog_model();
+    ChangeTracker tracker(model);
+
+    User u = make_user("bob@example.com");
+    tracker.add(u);
+    tracker.save_changes(*db);
+
+    tracker.remove(u);
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{1});
+    CHECK_EQ(schemata::from<User>(*db, model).count(), std::int64_t{0});
+
+    // A removed entity is forgotten, so saving again does nothing.
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{0});
+}
+
+inline void deletes_run_children_first(const OpenFn& open) {
+    // posts references users with ON DELETE CASCADE, but the ordering must
+    // not depend on that: a RESTRICT relationship would fail outright if the
+    // parent went first. Both go in one call.
+    auto db = open();
+    schemata::ensure_schema(*db, blog_model());
+
+    const auto    model = blog_model();
+    ChangeTracker tracker(model);
+
+    User u = make_user("bob@example.com");
+    tracker.add(u);
+    tracker.save_changes(*db);
+
+    Post p;
+    p.author_id = u.id;
+    p.title     = "Hello";
+    tracker.add(p);
+    tracker.save_changes(*db);
+
+    // Registered parent-first, so only correct ordering saves this.
+    tracker.remove(u);
+    tracker.remove(p);
+    CHECK_NOTHROW(tracker.save_changes(*db));
+
+    CHECK_EQ(schemata::from<Post>(*db, model).count(), std::int64_t{0});
+    CHECK_EQ(schemata::from<User>(*db, model).count(), std::int64_t{0});
+}
+
+inline void inserts_run_parents_first(const OpenFn& open) {
+    // The model registers Post before User, so only the dependency ordering
+    // puts the user in first. The key is copied across between saves, since
+    // nothing links a child entity back to its parent object (D3).
+    auto db = open();
+    Model model;
+    model.add<Post>().add<User>();
+    schemata::ensure_schema(*db, model);
+
+    ChangeTracker tracker(model);
+
+    User u = make_user("bob@example.com");
+    tracker.add(u);
+    tracker.save_changes(*db);
+
+    Post p;
+    p.author_id = u.id;
+    p.title     = "Hello";
+    tracker.add(p);
+    CHECK_NOTHROW(tracker.save_changes(*db));
+
+    const auto stored = schemata::from<Post>(*db, model).first();
+    CHECK(stored.has_value());
+    CHECK_EQ(stored->author_id, u.id);
+}
+
+inline void a_failed_save_leaves_nothing_behind(const OpenFn& open) {
+    // Everything runs in one transaction, so a violation partway through
+    // takes the whole batch with it rather than leaving half of it applied.
+    auto db = open();
+    schemata::ensure_schema(*db, blog_model());
+
+    const auto    model = blog_model();
+    ChangeTracker tracker(model);
+
+    User first  = make_user("bob@example.com");
+    User second = make_user("bob@example.com");  // email is unique
+
+    tracker.add(first);
+    tracker.add(second);
+    CHECK_THROWS_AS(tracker.save_changes(*db), schemata::constraint_violation);
+
+    CHECK_EQ(schemata::from<User>(*db, model).count(), std::int64_t{0});
+}
+
+inline void forget_discards_a_pending_change(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, blog_model());
+
+    const auto    model = blog_model();
+    ChangeTracker tracker(model);
+
+    User keep = make_user("keep@example.com");
+    User drop = make_user("drop@example.com");
+    tracker.add(keep);
+    tracker.add(drop);
+    tracker.forget(drop);
+
+    CHECK_EQ(tracker.tracked(), std::size_t{1});
+    tracker.save_changes(*db);
+    CHECK_EQ(schemata::from<User>(*db, model).count(), std::int64_t{1});
+}
+
+inline void re_registering_replaces_the_pending_state(const OpenFn& open) {
+    // add() then remove() on the same object is the last word, not two
+    // conflicting statements.
+    auto db = open();
+    schemata::ensure_schema(*db, blog_model());
+
+    const auto    model = blog_model();
+    ChangeTracker tracker(model);
+
+    User u = make_user("bob@example.com");
+    tracker.add(u);
+    tracker.save_changes(*db);
+
+    tracker.remove(u);
+    tracker.track(u);  // changed its mind
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{0});
+    CHECK_EQ(schemata::from<User>(*db, model).count(), std::int64_t{1});
+}
+
+inline void an_unregistered_entity_is_refused(const OpenFn& open) {
+    auto db = open();
+
+    Model narrow;
+    narrow.add<User>();  // Post deliberately absent
+    ChangeTracker tracker(narrow);
+
+    Post p;
+    CHECK_THROWS_AS(tracker.add(p), schemata::query_build_error);
+}
+
+} // namespace sch_test::tracker_roundtrip

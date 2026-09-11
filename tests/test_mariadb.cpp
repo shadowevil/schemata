@@ -117,3 +117,25 @@ MARIADB_QUERY_TEST(a_null_test_finds_the_null_row)
 MARIADB_QUERY_TEST(a_comparand_is_never_interpolated)
 MARIADB_QUERY_TEST(remove_deletes_only_matching_rows)
 MARIADB_QUERY_TEST(an_empty_table_yields_an_empty_vector)
+
+// ---------------------------------------------------------------------------
+// Writing through the change tracker, run identically against every engine
+// ---------------------------------------------------------------------------
+
+#include "tracker_roundtrip.h"
+
+#define MARIADB_TRACKER_TEST(name) TEST(mariadb, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MARIADB_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::tracker_roundtrip::name([&scratch] { return scratch.connect(); }); }
+
+MARIADB_TRACKER_TEST(add_inserts_a_row)
+MARIADB_TRACKER_TEST(a_generated_key_is_read_back_into_the_entity)
+MARIADB_TRACKER_TEST(saving_twice_does_not_repeat_the_insert)
+MARIADB_TRACKER_TEST(a_tracked_change_becomes_a_minimal_update)
+MARIADB_TRACKER_TEST(an_unchanged_entity_costs_no_statement)
+MARIADB_TRACKER_TEST(a_materialised_row_can_be_tracked_and_updated)
+MARIADB_TRACKER_TEST(remove_deletes_the_row)
+MARIADB_TRACKER_TEST(deletes_run_children_first)
+MARIADB_TRACKER_TEST(inserts_run_parents_first)
+MARIADB_TRACKER_TEST(a_failed_save_leaves_nothing_behind)
+MARIADB_TRACKER_TEST(forget_discards_a_pending_change)
+MARIADB_TRACKER_TEST(re_registering_replaces_the_pending_state)
+MARIADB_TRACKER_TEST(an_unregistered_entity_is_refused)

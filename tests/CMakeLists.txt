@@ -7,6 +7,7 @@
 add_executable(sch_tests
     main.cpp
     test_ddl.cpp
+    test_dml.cpp
     test_expr.cpp
     test_query.cpp
     test_validate.cpp

@@ -19,7 +19,7 @@ Only the engine plans need live instances.
 | 3 | `Expr` AST and SQL emitter | done |
 | 4 | Query DSL | done, except `include()` |
 | 5 | Materialiser | done, except join shapes |
-| 6 | Change tracker and `save_changes()` | not started |
+| 6 | Change tracker and `save_changes()` | done |
 | 7 | `SchemaSnapshot` and `Differ` | done |
 | 8 | Migration history and `Migrator` | not started |
 | 9 | `ConnectionPool` and `Context` | not started |
@@ -145,14 +145,25 @@ across child rows.
 
 ## Phase 6 -- change tracker
 
-Snapshot on materialisation, diff on `save_changes()`, emit minimal UPDATEs.
-Explicit `add()`, `update()`, `remove()` alongside.
+Snapshot on `track()`, diff on `save_changes()`, emit minimal UPDATEs.
+Explicit `add()`, `track()`, `remove()` and `forget()` alongside.
 
-Ordering matters: inserts before the rows that reference them, deletes in
-reverse. Topologically sort by FK dependency.
+Ordering follows the foreign keys: inserts parent-first, deletes in reverse.
+Tables in a cycle keep the order they were registered in, since no automatic
+ordering can tell which row of a self-referencing table comes first.
 
-Tests: snapshot diffing, minimal update generation, dependency ordering,
-cycle detection.
+The whole batch runs in one transaction, so a violation partway takes the
+rest with it. A generated key is read back into the entity after its insert.
+
+One thing it deliberately does not do: fill in a child's foreign key from a
+parent added in the same call. Navigations are value containers with no link
+back to the parent object (D3), so nothing can know that `post.author_id` was
+meant to follow `user.id`. Save the parent, assign the key, save the child.
+Deletes have no such gap.
+
+Row statements live in `sql/dml.h` alongside the DDL emitters, take the
+entity as `const void*` through the model's type-erased accessors, and so are
+neither templates nor dependent on a database.
 
 ## Phase 7 -- SchemaSnapshot and Differ
 
