@@ -105,6 +105,18 @@ public:
     using constraint_violation::constraint_violation;
 };
 
+/// A query could not be built, so nothing was sent to the server.
+///
+/// Distinct from `query_error`, which is the server rejecting a statement:
+/// this is Schemata rejecting one first, because a predicate named a member
+/// the model does not map, an ordering named a table the query does not
+/// reach, or the entity was never registered. It carries no native code
+/// because no engine was involved.
+class query_build_error : public error {
+public:
+    using error::error;
+};
+
 /// The live schema is not what the model expects, and healing it was not
 /// permitted -- either because verify_schema() only reports, or because the
 /// diff contained a destructive operation that was not opted into.

@@ -1,0 +1,37 @@
+#pragma once
+
+#include <schemata/core/types.h>
+#include <schemata/core/value.h>
+#include <schemata/driver/driver.h>
+#include <schemata/model/model.h>
+
+namespace schemata {
+
+/// Read one result column as the type the model says it is.
+///
+/// The model's `ColumnType` decides which accessor is called, not the
+/// engine's idea of what it stored. That matters on SQLite, where a column
+/// has an affinity rather than a type and a value written as an integer can
+/// come back declared as anything: asking for what the model declared keeps
+/// the two engines returning the same thing for the same schema.
+///
+/// Conversion to the C++ type happens afterwards, in `ValueConverter`, which
+/// is where a boolean stored as an integer or a timestamp stored as text is
+/// put back together.
+[[nodiscard]] Value read_column(const driver::Statement& row, int index, ColumnType type);
+
+/// Fill one entity from the current row.
+///
+/// Columns are read positionally in the model's declaration order, which is
+/// the order `QueryPlan::select_sql()` names them. Nothing is matched by
+/// name at run time, so a column added to the table out of band cannot shift
+/// the mapping.
+void materialise(const Table& table, const driver::Statement& row, void* entity);
+
+/// Fill an entity of a known type.
+template <typename T>
+void materialise_into(const Table& table, const driver::Statement& row, T& entity) {
+    materialise(table, row, &entity);
+}
+
+} // namespace schemata

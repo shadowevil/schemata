@@ -77,3 +77,27 @@ MYSQL_SCHEMA_TEST(an_explicit_restrict_action_does_not_drift)
 MYSQL_SCHEMA_TEST(a_second_run_over_a_plain_relation_changes_nothing)
 MYSQL_SCHEMA_TEST(a_self_referencing_table_gets_its_foreign_key)
 MYSQL_SCHEMA_TEST(an_invalid_model_is_refused_before_touching_the_database)
+
+// ---------------------------------------------------------------------------
+// Querying, run identically against every engine
+// ---------------------------------------------------------------------------
+
+#include "query_roundtrip.h"
+
+#define MYSQL_QUERY_TEST(name) TEST(mysql, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MYSQL_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::query_roundtrip::name([&scratch] { return scratch.connect(); }); }
+
+MYSQL_QUERY_TEST(every_column_materialises)
+MYSQL_QUERY_TEST(a_null_column_materialises_as_nullopt)
+MYSQL_QUERY_TEST(a_boolean_survives_being_stored_as_a_number)
+MYSQL_QUERY_TEST(a_timestamp_keeps_its_microseconds)
+MYSQL_QUERY_TEST(ordering_is_applied_by_the_database)
+MYSQL_QUERY_TEST(descending_order_reverses_it)
+MYSQL_QUERY_TEST(take_and_skip_page_the_result)
+MYSQL_QUERY_TEST(count_ignores_paging)
+MYSQL_QUERY_TEST(first_returns_nothing_when_no_row_matches)
+MYSQL_QUERY_TEST(composed_predicates_reach_the_database_intact)
+MYSQL_QUERY_TEST(in_and_like_run_against_the_server)
+MYSQL_QUERY_TEST(a_null_test_finds_the_null_row)
+MYSQL_QUERY_TEST(a_comparand_is_never_interpolated)
+MYSQL_QUERY_TEST(remove_deletes_only_matching_rows)
+MYSQL_QUERY_TEST(an_empty_table_yields_an_empty_vector)

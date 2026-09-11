@@ -1,0 +1,152 @@
+#pragma once
+
+#include <cstdint>
+#include <format>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include <schemata/core/error.h>
+#include <schemata/driver/driver.h>
+#include <schemata/model/model.h>
+#include <schemata/query/materialise.h>
+#include <schemata/query/plan.h>
+#include <schemata/sql/expr.h>
+
+namespace schemata {
+
+/// Bind a fragment's parameters to a prepared statement, in order.
+void bind_params(driver::Statement& stmt, const std::vector<Value>& params);
+
+/// A query over one entity type.
+///
+/// Deliberately thin: every method forwards to `QueryPlan`, which is not a
+/// template, so the SQL building is compiled once for the whole program
+/// rather than once per entity. What this layer adds is the entity type --
+/// enough to materialise rows and to make `col(&User::email) == 5` a compile
+/// error.
+///
+/// Execution is eager (D3). `to_vector()` runs the statement and returns
+/// rows; there is no deferred iterator, no identity map and no lazy loading,
+/// so the SQL that runs is predictable from reading the call site.
+template <typename T>
+class Query {
+public:
+    Query(driver::Connection& connection, const Model& model)
+        : connection_(&connection), plan_(make_plan(connection, model)) {}
+
+    /// Narrow the result. Repeated calls are combined with AND.
+    Query& where(const Predicate& predicate) {
+        plan_.filter(predicate);
+        return *this;
+    }
+
+    Query& order_by(Ordering term) {
+        plan_.order(term);
+        return *this;
+    }
+
+    /// Order ascending by a member, for the common case.
+    template <typename C, typename M>
+    Query& order_by(M C::*ptr) {
+        plan_.order(Ordering{member_key(ptr), false});
+        return *this;
+    }
+
+    /// At most `rows` rows.
+    Query& take(std::int64_t rows) {
+        plan_.limit(rows);
+        return *this;
+    }
+
+    /// Skip `rows` rows. Paging without an order is not deterministic on
+    /// either engine, so pair it with `order_by`.
+    Query& skip(std::int64_t rows) {
+        plan_.offset(rows);
+        return *this;
+    }
+
+    [[nodiscard]] std::vector<T> to_vector() const {
+        const auto fragment = plan_.select_sql();
+        auto       stmt     = connection_->prepare(fragment.text);
+        bind_params(*stmt, fragment.params);
+
+        std::vector<T> rows;
+        while (stmt->step()) {
+            T entity{};
+            materialise(plan_.table(), *stmt, &entity);
+            rows.push_back(std::move(entity));
+        }
+        return rows;
+    }
+
+    /// The first matching row, or nothing.
+    ///
+    /// Spelled as an optional rather than as a throwing accessor because a
+    /// row that is not there is an ordinary outcome, not a fault (D11).
+    [[nodiscard]] std::optional<T> first() const {
+        Query copy = *this;
+        copy.take(1);
+        auto rows = copy.to_vector();
+        if (rows.empty()) {
+            return std::nullopt;
+        }
+        return std::move(rows.front());
+    }
+
+    /// How many rows match, ignoring take() and skip().
+    [[nodiscard]] std::int64_t count() const {
+        const auto fragment = plan_.count_sql();
+        auto       stmt     = connection_->prepare(fragment.text);
+        bind_params(*stmt, fragment.params);
+        if (!stmt->step()) {
+            return 0;
+        }
+        return stmt->get_int64(0);
+    }
+
+    [[nodiscard]] bool any() const { return first().has_value(); }
+
+    /// Delete every matching row, returning how many went.
+    ///
+    /// A query with no filter deletes the whole table, which is what the
+    /// call says, so it is not refused -- but it is worth reading twice.
+    std::int64_t remove() {
+        const auto fragment = plan_.delete_sql();
+        auto       stmt     = connection_->prepare(fragment.text);
+        bind_params(*stmt, fragment.params);
+        (void)stmt->step();
+        return connection_->affected_rows();
+    }
+
+    /// The SQL this query would run, without running it.
+    ///
+    /// The seam the emitter tests use, and the one to reach for when a query
+    /// does something unexpected.
+    [[nodiscard]] SqlFragment to_sql() const { return plan_.select_sql(); }
+
+private:
+    static QueryPlan make_plan(driver::Connection& connection, const Model& model) {
+        const Table* table = model.find<T>();
+        if (table == nullptr) {
+            throw query_build_error(
+                "schemata: this entity is not registered in the model; call add<T>() first");
+        }
+        return QueryPlan(model, *table, connection.dialect());
+    }
+
+    driver::Connection* connection_;
+    QueryPlan           plan_;
+};
+
+/// Start a query.
+///
+/// A free function until `Context` arrives to hold the connection and the
+/// model together; the shape of the call does not change when it does.
+template <typename T>
+[[nodiscard]] Query<T> from(driver::Connection& connection, const Model& model) {
+    return Query<T>(connection, model);
+}
+
+} // namespace schemata

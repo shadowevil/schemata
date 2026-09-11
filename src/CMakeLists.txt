@@ -12,12 +12,15 @@ add_library(sch_core STATIC
     core/version.cpp
     driver/driver.cpp
     model/model.cpp
+    query/materialise.cpp
+    query/plan.cpp
+    query/query.cpp
     schema/differ.cpp
     schema/manage.cpp
     schema/reader.cpp
     sql/ddl.cpp
-    sql/expr.cpp
-    sql/dialect.cpp)
+    sql/dialect.cpp
+    sql/expr.cpp)
 
 add_library(Schemata::core ALIAS sch_core)
 set_target_properties(sch_core PROPERTIES OUTPUT_NAME sch_core)

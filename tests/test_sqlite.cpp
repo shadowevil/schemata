@@ -376,3 +376,27 @@ SQLITE_SCHEMA_TEST(an_explicit_restrict_action_does_not_drift)
 SQLITE_SCHEMA_TEST(a_second_run_over_a_plain_relation_changes_nothing)
 SQLITE_SCHEMA_TEST(a_self_referencing_table_gets_its_foreign_key)
 SQLITE_SCHEMA_TEST(an_invalid_model_is_refused_before_touching_the_database)
+
+// ---------------------------------------------------------------------------
+// Querying, run identically against every engine
+// ---------------------------------------------------------------------------
+
+#include "query_roundtrip.h"
+
+#define SQLITE_QUERY_TEST(name) TEST(sqlite, name) { sch_test::query_roundtrip::name([] { return schemata::sqlite(":memory:"); }); }
+
+SQLITE_QUERY_TEST(every_column_materialises)
+SQLITE_QUERY_TEST(a_null_column_materialises_as_nullopt)
+SQLITE_QUERY_TEST(a_boolean_survives_being_stored_as_a_number)
+SQLITE_QUERY_TEST(a_timestamp_keeps_its_microseconds)
+SQLITE_QUERY_TEST(ordering_is_applied_by_the_database)
+SQLITE_QUERY_TEST(descending_order_reverses_it)
+SQLITE_QUERY_TEST(take_and_skip_page_the_result)
+SQLITE_QUERY_TEST(count_ignores_paging)
+SQLITE_QUERY_TEST(first_returns_nothing_when_no_row_matches)
+SQLITE_QUERY_TEST(composed_predicates_reach_the_database_intact)
+SQLITE_QUERY_TEST(in_and_like_run_against_the_server)
+SQLITE_QUERY_TEST(a_null_test_finds_the_null_row)
+SQLITE_QUERY_TEST(a_comparand_is_never_interpolated)
+SQLITE_QUERY_TEST(remove_deletes_only_matching_rows)
+SQLITE_QUERY_TEST(an_empty_table_yields_an_empty_vector)
