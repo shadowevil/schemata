@@ -14,6 +14,7 @@ add_executable(sch_tests
     test_validate.cpp
     test_identifier.cpp
     test_model.cpp
+    test_pool.cpp
     test_value.cpp)
 
 target_link_libraries(sch_tests PRIVATE sch_core)

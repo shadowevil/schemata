@@ -112,6 +112,12 @@ public:
     ///
     /// A query with no filter deletes the whole table, which is what the
     /// call says, so it is not refused -- but it is worth reading twice.
+    ///
+    /// `take()`, `skip()` and `order_by()` are **not** honoured here and are
+    /// refused rather than ignored: SQLite cannot express a limited DELETE,
+    /// so honouring them would mean the same code deleting ten rows on one
+    /// engine and all of them on the other. To delete a bounded set, select
+    /// it first and delete by key.
     std::int64_t remove() {
         const auto fragment = plan_.delete_sql();
         auto       stmt     = connection_->prepare(fragment.text);

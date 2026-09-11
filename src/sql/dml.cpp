@@ -162,9 +162,16 @@ std::optional<SqlFragment> update_statement(const Table& table, const void* enti
 }
 
 SqlFragment delete_statement(const Table& table, const void* entity, Dialect dialect) {
+    return delete_statement(table, capture(table, entity), dialect);
+}
+
+SqlFragment delete_statement(const Table& table, const std::vector<Value>& before,
+                             Dialect dialect) {
+    require_matching_shape(table, before);
+
     SqlFragment out;
     out.text = std::format("DELETE FROM {}", quote_identifier(table.name, dialect));
-    append_key_predicate(out, table, capture(table, entity), dialect);
+    append_key_predicate(out, table, before, dialect);
     return out;
 }
 

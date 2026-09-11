@@ -298,6 +298,57 @@ inline void re_registering_replaces_the_pending_state(const OpenFn& open) {
     CHECK_EQ(schemata::from<User>(*db, model).count(), std::int64_t{1});
 }
 
+inline void a_delete_follows_the_snapshotted_key(const OpenFn& open) {
+    // A key reassigned on a tracked entity must not redirect the delete onto
+    // an unrelated row. The update path refuses the change outright; the
+    // delete path addresses the row the database actually has.
+    auto db = open();
+    schemata::ensure_schema(*db, blog_model());
+
+    const auto    model = blog_model();
+    ChangeTracker tracker(model);
+
+    User doomed   = make_user("doomed@example.com");
+    User bystander = make_user("bystander@example.com");
+    tracker.add(doomed);
+    tracker.add(bystander);
+    tracker.save_changes(*db);
+
+    const auto bystander_id = bystander.id;
+    tracker.remove(doomed);
+    doomed.id = bystander_id;  // reassigned after being marked for deletion
+    tracker.save_changes(*db);
+
+    // The bystander is still there and the intended row is gone.
+    CHECK(schemata::from<User>(*db, model)
+              .where(schemata::col(&User::id) == bystander_id)
+              .first()
+              .has_value());
+    CHECK_EQ(schemata::from<User>(*db, model).count(), std::int64_t{1});
+}
+
+inline void a_save_with_nothing_pending_opens_no_transaction(const OpenFn& open) {
+    // On SQLite that matters beyond the round trip: BEGIN IMMEDIATE takes
+    // the write lock up front, so a no-op save would block other writers for
+    // the busy timeout.
+    auto db = open();
+    schemata::ensure_schema(*db, blog_model());
+
+    const auto    model = blog_model();
+    ChangeTracker tracker(model);
+
+    User u = make_user("bob@example.com");
+    tracker.add(u);
+    tracker.save_changes(*db);
+
+    // Nothing changed since, so nothing at all should be sent -- including
+    // the BEGIN. A second call inside an explicit transaction proves it:
+    // if save_changes opened one, this would fail.
+    db->begin();
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{0});
+    db->rollback();
+}
+
 inline void an_unregistered_entity_is_refused(const OpenFn& open) {
     auto db = open();
 

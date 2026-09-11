@@ -1,0 +1,296 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+
+#include <schemata/context/pool.h>
+#include <schemata/core/converter.h>
+#include <schemata/core/error.h>
+#include <schemata/driver/driver.h>
+#include <schemata/model/model.h>
+#include <schemata/query/query.h>
+#include <schemata/query/tracker.h>
+#include <schemata/schema/differ.h>
+#include <schemata/schema/manage.h>
+
+namespace schemata {
+
+/// A transaction that rolls back unless it is committed.
+///
+/// The RAII shape matters more here than anywhere else in the library: an
+/// early return or a thrown exception between BEGIN and COMMIT would
+/// otherwise leave the connection inside an open transaction, holding locks,
+/// with nothing to close it. Forgetting to commit loses work; forgetting to
+/// roll back corrupts the next thing that connection does.
+///
+/// Not nestable, because neither engine nests: SQLite refuses a second
+/// BEGIN, and MySQL's START TRANSACTION silently commits whatever was in
+/// flight. Use `savepoint()` on the connection for partial rollback.
+class Transaction {
+public:
+    explicit Transaction(driver::Connection& connection) : connection_(&connection) {
+        connection_->begin();
+    }
+
+    Transaction(const Transaction&)            = delete;
+    Transaction& operator=(const Transaction&) = delete;
+
+    Transaction(Transaction&& other) noexcept
+        : connection_(std::exchange(other.connection_, nullptr)),
+          finished_(std::exchange(other.finished_, true)) {}
+
+    Transaction& operator=(Transaction&& other) noexcept {
+        if (this != &other) {
+            rollback();
+            connection_ = std::exchange(other.connection_, nullptr);
+            finished_   = std::exchange(other.finished_, true);
+        }
+        return *this;
+    }
+
+    ~Transaction() { rollback(); }
+
+    void commit() {
+        if (finished_ || connection_ == nullptr) {
+            return;
+        }
+        finished_ = true;
+        connection_->commit();
+    }
+
+    /// Roll back now. Called automatically on destruction, and it never
+    /// throws: a failure here would replace whatever exception is already
+    /// unwinding with a less useful one.
+    void rollback() noexcept {
+        if (finished_ || connection_ == nullptr) {
+            return;
+        }
+        finished_ = true;
+        try {
+            connection_->rollback();
+        } catch (...) {
+        }
+    }
+
+    /// True once committed or rolled back.
+    [[nodiscard]] bool finished() const noexcept { return finished_; }
+
+private:
+    driver::Connection* connection_ = nullptr;
+    bool                finished_   = false;
+};
+
+/// One unit of work: a connection, a model, and the changes pending on it.
+///
+/// The front door. Everything below it -- `Query`, `ChangeTracker`,
+/// `ensure_schema` -- also works standalone, so nothing here is load-bearing
+/// for correctness; it exists so a caller does not have to carry a
+/// connection and a model to every call.
+///
+/// **Single-thread-affine, exactly like EF Core's DbContext** (D9). Change
+/// tracking is inherently per-context state, and any other rule would mean
+/// locking the hot path. Give each thread its own Context over its own
+/// lease; that is what `ConnectionPool` is for.
+///
+/// A Context is cheap to construct: it holds a lease, not a connection of
+/// its own, so making one per unit of work is the intended usage.
+class Context {
+public:
+    /// Borrow a connection the caller owns. The connection must outlive the
+    /// Context.
+    Context(driver::Connection& connection, const Model& model)
+        : connection_(&connection), model_(&model), tracker_(model) {}
+
+    /// Take ownership of a pool lease, returned when the Context is
+    /// destroyed.
+    Context(ConnectionPool::Lease lease, const Model& model)
+        : lease_(std::move(lease)),
+          connection_(&lease_->get()),
+          model_(&model),
+          tracker_(model) {}
+
+    Context(const Context&)            = delete;
+    Context& operator=(const Context&) = delete;
+
+    // -- access ------------------------------------------------------------
+
+    [[nodiscard]] driver::Connection& connection() const noexcept { return *connection_; }
+    [[nodiscard]] const Model&        model() const noexcept { return *model_; }
+    [[nodiscard]] Dialect             dialect() const { return connection_->dialect(); }
+    [[nodiscard]] ChangeTracker&      tracker() noexcept { return tracker_; }
+
+    // -- reading -----------------------------------------------------------
+
+    /// Start a query over one entity.
+    template <typename T>
+    [[nodiscard]] Query<T> query() const {
+        return Query<T>(*connection_, *model_);
+    }
+
+    /// Load a row by primary key, tracking it so changes to it are saved.
+    ///
+    /// Returns `std::optional` rather than throwing, because a row that is
+    /// not there is an ordinary outcome (D11). Note that the returned entity
+    /// is a copy the caller owns -- tracking it means tracking *their* copy,
+    /// so it must outlive the Context or be released with `forget()`.
+    template <typename T, typename V>
+    [[nodiscard]] std::optional<T> find(V&& key) const {
+        const Table* table = model_->find<T>();
+        if (table == nullptr) {
+            throw query_build_error(
+                "schemata: this entity is not registered in the model; call add<T>() first");
+        }
+        const auto keys = table->key_columns();
+        if (keys.size() != 1) {
+            throw query_build_error(
+                "schemata: find() takes a single-column primary key; query by hand for a "
+                "composite one");
+        }
+        return query<T>().where(key_predicate(*keys.front(), std::forward<V>(key))).first();
+    }
+
+    // -- writing -----------------------------------------------------------
+
+    template <typename T>
+    void add(T& entity) {
+        tracker_.add(entity);
+    }
+
+    template <typename T>
+    void track(T& entity) {
+        tracker_.track(entity);
+    }
+
+    template <typename T>
+    void remove(T& entity) {
+        tracker_.remove(entity);
+    }
+
+    template <typename T>
+    void forget(T& entity) {
+        tracker_.forget(entity);
+    }
+
+    /// Apply every pending change.
+    ///
+    /// Opens a transaction of its own unless one is already open on this
+    /// Context, in which case the changes join it and the caller decides
+    /// when to commit.
+    std::size_t save_changes() {
+        return in_transaction_ ? tracker_.save_within(*connection_)
+                               : tracker_.save_changes(*connection_);
+    }
+
+    /// A transaction that also tells its Context it is open.
+    ///
+    /// While one is alive, `save_changes()` joins it instead of opening a
+    /// transaction of its own -- which neither engine would nest anyway.
+    class Scope {
+    public:
+        Scope(Context& context, driver::Connection& connection)
+            : context_(&context), transaction_(connection) {
+            context_->in_transaction_ = true;
+        }
+
+        Scope(const Scope&)            = delete;
+        Scope& operator=(const Scope&) = delete;
+
+        ~Scope() {
+            // Cleared before the rollback, so a Context reused after a failed
+            // transaction does not believe it is still inside one.
+            if (context_ != nullptr) {
+                context_->in_transaction_ = false;
+            }
+        }
+
+        void commit() { transaction_.commit(); }
+        void rollback() noexcept { transaction_.rollback(); }
+        [[nodiscard]] bool finished() const noexcept { return transaction_.finished(); }
+
+    private:
+        Context*    context_;
+        Transaction transaction_;  // destroyed first: rolls back if uncommitted
+    };
+
+    /// Begin a transaction spanning several operations.
+    ///
+    /// Rolls back if it goes out of scope without a commit. Prefer
+    /// `transaction()` where the work fits in a lambda: it cannot forget the
+    /// commit.
+    [[nodiscard]] Scope begin() { return Scope(*this, *connection_); }
+
+    /// Run `body` inside a transaction, committing if it returns normally.
+    ///
+    /// The shape to reach for: it cannot forget the commit, cannot leak the
+    /// transaction on an exception, and keeps the Context's own bookkeeping
+    /// straight.
+    template <typename F>
+    decltype(auto) transaction(F&& body) {
+        Scope scope(*this, *connection_);
+        if constexpr (std::is_void_v<decltype(body())>) {
+            body();
+            scope.commit();
+        } else {
+            auto result = body();
+            scope.commit();
+            return result;
+        }
+    }
+
+    // -- schema ------------------------------------------------------------
+
+    EnsureResult ensure_schema(const DiffOptions& options = {}) {
+        return schemata::ensure_schema(*connection_, *model_, options);
+    }
+
+    [[nodiscard]] SchemaDiff verify_schema() const {
+        return schemata::verify_schema(*connection_, *model_);
+    }
+
+private:
+    /// `column == key`, built without naming the entity's member type.
+    template <typename V>
+    [[nodiscard]] static Predicate key_predicate(const Column& column, V&& key) {
+        return Predicate(detail::make(ExprNode{
+            Binary{BinaryOp::eq, detail::make(ExprNode{ColumnRef{column.member}}),
+                   detail::make(ExprNode{Literal{to_key_value(std::forward<V>(key))}})}}));
+    }
+
+    /// A key as a bound value.
+    ///
+    /// Converted by shape rather than by exact type, because a key is
+    /// normally written as a literal and `find<User>(7)` must work whether
+    /// the column is int32 or int64, just as `find<User>("bob")` must work
+    /// for a char array. Going through `ValueConverter<V>` alone would
+    /// require the caller to spell the exact C++ type the model declared.
+    template <typename V>
+    [[nodiscard]] static Value to_key_value(V&& key) {
+        using Bare = std::remove_cvref_t<V>;
+        if constexpr (std::is_same_v<Bare, Value>) {
+            return std::forward<V>(key);
+        } else if constexpr (std::is_same_v<Bare, bool>) {
+            return Value{key};
+        } else if constexpr (std::is_integral_v<Bare>) {
+            return Value{static_cast<std::int64_t>(key)};
+        } else if constexpr (std::is_floating_point_v<Bare>) {
+            return Value{static_cast<double>(key)};
+        } else if constexpr (std::is_convertible_v<const Bare&, std::string_view>) {
+            return Value{std::string(std::string_view(key))};
+        } else {
+            return ValueConverter<Bare>::to_value(key);
+        }
+    }
+
+    std::optional<ConnectionPool::Lease> lease_;
+    driver::Connection*                  connection_ = nullptr;
+    const Model*                         model_      = nullptr;
+    ChangeTracker                        tracker_;
+    bool                                 in_transaction_ = false;
+};
+
+} // namespace schemata

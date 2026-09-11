@@ -25,9 +25,20 @@
 #include <schemata/driver/driver.h>
 #include <schemata/model/entity.h>
 #include <schemata/model/model.h>
+#include <schemata/context/context.h>
+#include <schemata/context/pool.h>
+#include <schemata/query/materialise.h>
+#include <schemata/query/plan.h>
+#include <schemata/query/query.h>
+#include <schemata/query/tracker.h>
+#include <schemata/scaffold/emit.h>
+#include <schemata/schema/differ.h>
+#include <schemata/schema/manage.h>
+#include <schemata/schema/snapshot.h>
+#include <schemata/sql/ddl.h>
 #include <schemata/sql/dialect.h>
+#include <schemata/sql/dml.h>
+#include <schemata/sql/expr.h>
 
-// Landing here as the design settles:
-//   <schemata/query/query.h>      -- where / order_by / take / to_vector
-//   <schemata/schema/differ.h>    -- ensure_schema, verify_schema, migrate
-//   <schemata/context/context.h>  -- Context, ConnectionPool, transactions
+// Still to land: migrate() -- ordered migrations, schema and data -- and
+// include() for navigations. See docs/plans/00-CORE.md.

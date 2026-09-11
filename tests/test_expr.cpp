@@ -9,6 +9,7 @@
 #include "harness.h"
 #include "sample_model.h"
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -274,3 +275,46 @@ TEST(expr, the_type_rules_asserted_above_hold) {
     // as a case that ran rather than leaving the file looking untested.
     CHECK(true);
 }
+
+// ---------------------------------------------------------------------------
+// Regressions found by review
+// ---------------------------------------------------------------------------
+
+TEST(expr, a_value_too_large_for_the_column_is_refused) {
+    // view_count is int32. A static_cast would make 3000000000 into
+    // -1294967296, so a filter written to match nothing would match every
+    // row -- and that reaches remove() as readily as to_vector().
+    CHECK_THROWS_AS(col(&Post::view_count) > 3000000000LL, schemata::query_build_error);
+    CHECK_THROWS_AS(col(&Post::view_count) == 9000000000LL, schemata::query_build_error);
+    CHECK_THROWS_AS(in(col(&Post::view_count), {3000000000LL}), schemata::query_build_error);
+
+    // A wide literal that does fit is fine: the types alone cannot tell the
+    // two apart, which is why this is checked by value.
+    CHECK_NOTHROW(col(&Post::view_count) == 5LL);
+    CHECK_NOTHROW(col(&User::id) == 9000000000LL);
+}
+
+TEST(expr, a_timestamp_column_compares_against_any_clock_precision) {
+    // system_clock::duration is 100ns on MSVC, 1ns on libstdc++ and
+    // microseconds on libc++. Requiring an exact match would make identical
+    // source compile on one platform and fail on the other two.
+    const auto now = std::chrono::system_clock::now();
+    CHECK_EQ(sql_of(col(&User::created_at) < now),
+             std::string("\"users\".\"created_at\" < ?"));
+
+    const auto lowered = lower(col(&User::created_at) >= now);
+    CHECK(lowered.params.front().kind() == ColumnType::text);
+}
+
+// Character types are integral, but nobody means to compare a count against
+// one: `view_count == 'x'` would otherwise bind 120.
+static_assert(!Comparand<char, std::int32_t>);
+static_assert(!Comparand<wchar_t, std::int64_t>);
+static_assert(!Comparand<std::int32_t, char>);
+
+// A clock reading compares against a timestamp column, whatever its
+// precision; an unrelated duration does not.
+static_assert(Comparand<std::chrono::sys_time<std::chrono::nanoseconds>, schemata::timestamp>);
+static_assert(Comparand<schemata::timestamp, schemata::timestamp>);
+static_assert(!Comparand<std::chrono::seconds, schemata::timestamp>);
+static_assert(!Comparand<std::int64_t, schemata::timestamp>);

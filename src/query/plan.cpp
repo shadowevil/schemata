@@ -129,6 +129,22 @@ SqlFragment QueryPlan::count_sql() const {
 }
 
 SqlFragment QueryPlan::delete_sql() const {
+    if (limit_ || offset_) {
+        // Refused rather than ignored. Silently dropping the bound would
+        // delete the whole matching set from a call that reads as though it
+        // deletes ten rows, and `to_sql()` -- the documented way to check --
+        // would show a LIMIT the DELETE never carried.
+        //
+        // Honouring it is not available either: MySQL accepts
+        // DELETE ... LIMIT, a stock SQLite build does not, so supporting it
+        // would mean the same code doing different things on the two
+        // engines.
+        throw query_build_error(
+            "schemata: take() and skip() do not apply to remove(); SQLite cannot express a "
+            "limited DELETE, so it would mean something different on each engine. Select "
+            "the rows first and delete them by key.");
+    }
+
     SqlFragment out;
     out.text = "DELETE FROM " + quote_identifier(table_->name, dialect_);
     append_where(out);

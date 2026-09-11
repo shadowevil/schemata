@@ -7,6 +7,7 @@
 # abstract interface in <schemata/driver/driver.h>.
 # ==========================================================================
 add_library(sch_core STATIC
+    context/pool.cpp
     core/identifier.cpp
     core/value.cpp
     core/version.cpp

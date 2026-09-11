@@ -9,6 +9,7 @@
 #include "sample_model.h"
 
 #include <cstdint>
+#include <limits>
 #include <string>
 
 #include <schemata/core/error.h>
@@ -196,4 +197,33 @@ TEST(core, filtering_on_an_unmapped_member_is_refused) {
     auto plan = plan_for_users();
     plan.filter(col(&User::posts) == col(&User::posts));
     CHECK_THROWS_AS(plan.select_sql(), schemata::query_build_error);
+}
+
+// ---------------------------------------------------------------------------
+// Regressions found by review
+// ---------------------------------------------------------------------------
+
+TEST(core, a_delete_with_paging_is_refused_rather_than_ignored) {
+    // ".where(inactive).take(10).remove()" reads as though it deletes ten
+    // rows. Dropping the bound silently would delete every inactive user,
+    // and to_sql() -- the documented way to check -- would show a LIMIT the
+    // DELETE never carried. Honouring it is not available either: MySQL
+    // accepts DELETE ... LIMIT and a stock SQLite build does not.
+    auto plan = plan_for_users();
+    plan.filter(col(&User::active) == false);
+    plan.limit(10);
+
+    CHECK_THROWS_AS(plan.delete_sql(), schemata::query_build_error);
+
+    auto skipped = plan_for_users();
+    skipped.offset(5);
+    CHECK_THROWS_AS(skipped.delete_sql(), schemata::query_build_error);
+}
+
+TEST(core, ordering_alone_does_not_block_a_delete) {
+    // An ORDER BY without a limit changes nothing about which rows match, so
+    // there is nothing to refuse.
+    auto plan = plan_for_users();
+    plan.order(asc(&User::id));
+    CHECK_NOTHROW(plan.delete_sql());
 }

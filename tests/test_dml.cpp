@@ -178,6 +178,24 @@ TEST(core, delete_addresses_one_row_by_key) {
 
 // ---------------------------------------------------------------------------
 
+TEST(core, delete_by_snapshot_addresses_the_row_that_is_actually_there) {
+    // The counterpart to the update path. Taking the key from the entity
+    // would address whatever the caller last assigned -- a different row
+    // entirely -- and delete that instead.
+    User       u      = a_user();
+    const auto before = capture(users(), &u);
+
+    u.id = 9;  // the caller reassigned the key after tracking
+
+    const auto sql = delete_statement(users(), before, Dialect::sqlite);
+    CHECK_EQ(sql.params.front().as_int64(), std::int64_t{7});
+
+    // The entity-only overload is for something never tracked, and follows
+    // the entity by design.
+    CHECK_EQ(delete_statement(users(), &u, Dialect::sqlite).params.front().as_int64(),
+             std::int64_t{9});
+}
+
 TEST(core, identity_column_finds_the_generated_key) {
     const Column* id = identity_column(users());
     CHECK(id != nullptr);

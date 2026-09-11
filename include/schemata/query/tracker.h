@@ -40,6 +40,11 @@ class ChangeTracker {
 public:
     explicit ChangeTracker(const Model& model) : model_(&model) {}
 
+    /// A tracker outlives the expression that made it, so a temporary model
+    /// would dangle from the first call onwards. Refused at compile time
+    /// rather than left to surface as a crash somewhere else.
+    explicit ChangeTracker(const Model&&) = delete;
+
     /// Register a new entity to be inserted.
     template <typename T>
     void add(T& entity) {
@@ -111,6 +116,19 @@ public:
     ///          first, so a failed save leaves the database as it was.
     std::size_t save_changes(driver::Connection& connection);
 
+    /// Apply every pending change without opening a transaction.
+    ///
+    /// For a caller that already has one open. Neither engine nests
+    /// transactions, and they fail differently: SQLite refuses a second
+    /// BEGIN, while MySQL's START TRANSACTION silently commits whatever was
+    /// in flight -- so a nested save would quietly end the caller's
+    /// transaction and leave half its work committed.
+    ///
+    /// On failure the entries are left untouched rather than re-baselined,
+    /// so the caller's rollback and a later retry still see the same pending
+    /// changes.
+    std::size_t save_within(driver::Connection& connection);
+
 private:
     struct Entry {
         void*              entity = nullptr;
@@ -118,6 +136,21 @@ private:
         EntityState        state  = EntityState::added;
         std::vector<Value> snapshot;
     };
+
+    /// True when anything is actually pending: an insert, a delete, or a
+    /// tracked entity whose columns differ from its snapshot.
+    [[nodiscard]] bool has_work() const;
+
+    /// Run every pending statement, in order. No transaction of its own.
+    std::size_t apply_all(driver::Connection& connection);
+
+    /// The updates and deletes, once the inserts have landed.
+    std::size_t apply_rest(driver::Connection&             connection,
+                           const std::vector<std::size_t>& order,
+                           std::size_t                     applied);
+
+    /// Mark what was applied as the new baseline and drop what was removed.
+    void rebaseline();
 
     void enter(void* entity, std::type_index type, EntityState state);
     void release(const void* entity) noexcept;

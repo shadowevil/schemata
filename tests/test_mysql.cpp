@@ -123,4 +123,25 @@ MYSQL_TRACKER_TEST(inserts_run_parents_first)
 MYSQL_TRACKER_TEST(a_failed_save_leaves_nothing_behind)
 MYSQL_TRACKER_TEST(forget_discards_a_pending_change)
 MYSQL_TRACKER_TEST(re_registering_replaces_the_pending_state)
+MYSQL_TRACKER_TEST(a_delete_follows_the_snapshotted_key)
+MYSQL_TRACKER_TEST(a_save_with_nothing_pending_opens_no_transaction)
 MYSQL_TRACKER_TEST(an_unregistered_entity_is_refused)
+
+// ---------------------------------------------------------------------------
+// Context and transactions, run identically against every engine
+// ---------------------------------------------------------------------------
+
+#include "context_roundtrip.h"
+
+#define MYSQL_CONTEXT_TEST(name) TEST(mysql, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MYSQL_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::context_roundtrip::name([&scratch] { return scratch.connect(); }); }
+
+MYSQL_CONTEXT_TEST(a_context_builds_and_queries)
+MYSQL_CONTEXT_TEST(find_loads_a_row_by_key)
+MYSQL_CONTEXT_TEST(a_committed_transaction_keeps_its_work)
+MYSQL_CONTEXT_TEST(an_uncommitted_transaction_rolls_back)
+MYSQL_CONTEXT_TEST(save_changes_joins_an_open_transaction)
+MYSQL_CONTEXT_TEST(the_transaction_helper_commits_on_success)
+MYSQL_CONTEXT_TEST(the_transaction_helper_rolls_back_on_a_throw)
+MYSQL_CONTEXT_TEST(the_transaction_helper_returns_a_value)
+MYSQL_CONTEXT_TEST(a_context_over_a_pool_lease_shares_the_database)
+MYSQL_CONTEXT_TEST(a_failed_save_inside_a_transaction_leaves_it_retryable)

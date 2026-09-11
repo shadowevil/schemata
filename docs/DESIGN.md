@@ -187,6 +187,31 @@ faster than any mapping can track.
 Programmer errors -- a malformed identifier, a parameter index out of range
 -- throw `std::invalid_argument` and the like, distinct from database faults.
 
+## Known divergences between engines
+
+Differences Schemata does **not** paper over, listed so they are a decision
+rather than a surprise.
+
+### String comparison follows the engine, not the library
+
+`where(col(&User::email) == "Bob@example.com")` is case-sensitive on SQLite
+and follows the column's collation on MySQL and MariaDB, which for the usual
+`utf8mb4_..._ci` default means case-insensitive. Identical code therefore
+matches on one engine and misses on the other.
+
+Closing this would mean emitting an explicit `COLLATE` on every string
+comparison, which overrides what the schema author chose and defeats any
+index on the column. The honest fix belongs in the schema: declare the
+collation you want on the column. Schemata does not yet model collation,
+which is the real gap.
+
+### `take()` and `skip()` do not apply to `remove()`
+
+MySQL accepts `DELETE ... ORDER BY ... LIMIT n`; a stock SQLite build does
+not, since that needs `SQLITE_ENABLE_UPDATE_DELETE_LIMIT` at compile time.
+Rather than have the same call delete ten rows on one engine and all of them
+on the other, a delete carrying a limit is refused outright.
+
 ## Open questions
 
 ### Licence

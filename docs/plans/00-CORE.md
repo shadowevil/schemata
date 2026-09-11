@@ -22,7 +22,7 @@ Only the engine plans need live instances.
 | 6 | Change tracker and `save_changes()` | done |
 | 7 | `SchemaSnapshot` and `Differ` | done |
 | 8 | Migration history and `Migrator` | not started |
-| 9 | `ConnectionPool` and `Context` | not started |
+| 9 | `ConnectionPool` and `Context` | done |
 | 10 | Scaffold code emitter | done |
 
 ## Phase 0 -- foundation
@@ -196,12 +196,26 @@ fingerprint match and mismatch.
 
 ## Phase 9 -- ConnectionPool and Context
 
-Per D9. Pool owns connections, validates on checkout, evicts idle ones.
-`Context` takes one lease and is single-thread-affine.
+Done. The pool owns connections, validates liveness on checkout, evicts idle
+ones above `min_size`, and hands out RAII leases. A lease may outlive the
+pool: the shared state is kept alive by the leases, so a lease returned
+during shutdown closes its connection rather than writing through a dangling
+pointer.
 
-Tests: pool sizing, checkout and return, validation and reconnect on a dead
-connection, concurrent checkout from multiple threads. Needs a live engine,
-so this is exercised from the engine plans.
+The factory is a callback rather than connection options, which is what keeps
+the pool in sch_core -- it never names an engine, so it needs no vendor
+header and works with whichever archive was linked.
+
+`Context` holds one lease, a model and a change tracker, and is
+single-thread-affine per D9. `Transaction` is the RAII guard; `Context::Scope`
+is the same thing plus the Context's own bookkeeping, so `save_changes()`
+inside one joins the open transaction rather than nesting -- which neither
+engine supports, and which MySQL would fail at silently by committing
+whatever was in flight.
+
+Tests: 14 pool cases against a fake connection, which is the only way to make
+"the server hung up while it was idle" deterministic, plus 10 Context cases
+per engine against a live server.
 
 ## Phase 10 -- scaffold emitter
 

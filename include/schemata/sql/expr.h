@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <concepts>
 #include <functional>
 #include <initializer_list>
@@ -8,10 +9,12 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
 #include <schemata/core/converter.h>
+#include <schemata/core/error.h>
 #include <schemata/core/value.h>
 #include <schemata/model/model.h>
 #include <schemata/sql/dialect.h>
@@ -145,24 +148,58 @@ struct query_operand<std::optional<T>> {
 template <typename T>
 using query_operand_t = typename detail::query_operand<T>::type;
 
+namespace detail {
+
+/// A character type. Integral, but not a number anyone means to compare a
+/// count against: excluding them stops `view_count == 'x'` binding 120.
+template <typename T>
+inline constexpr bool is_character_v =
+    std::same_as<T, char> || std::same_as<T, signed char> || std::same_as<T, unsigned char> ||
+    std::same_as<T, char8_t> || std::same_as<T, char16_t> || std::same_as<T, char32_t> ||
+    std::same_as<T, wchar_t>;
+
+/// Any `std::chrono::sys_time`, whatever its precision.
+template <typename T>
+struct is_sys_time : std::false_type {};
+
+template <typename D>
+struct is_sys_time<std::chrono::sys_time<D>> : std::true_type {};
+
+template <typename T>
+inline constexpr bool is_sys_time_v = is_sys_time<T>::value;
+
+/// An ordinary number: integral or floating, but not bool, not a character.
+template <typename T>
+concept PlainNumber = (std::integral<T> || std::floating_point<T>) &&
+                      !std::same_as<T, bool> && !is_character_v<T>;
+
+} // namespace detail
+
 /// Satisfied when `Given` may be compared against a column holding `Wanted`.
 ///
 /// Deliberately narrower than implicit conversion, because the conversions
 /// C++ performs silently are exactly the ones that produce a query nobody
 /// meant to write: `active == 5` would otherwise compile and compare a
-/// boolean column against `true`, and a pointer would convert to `bool` just
-/// as quietly. Numeric widening between non-boolean numbers is allowed,
-/// since an integer literal compared against a `BIGINT` or a `DOUBLE` column
-/// is ordinary and unambiguous.
+/// boolean column against `true`, a pointer would convert to `bool` just as
+/// quietly, and `view_count == 'x'` would compare against 120.
+///
+/// Conversion between plain numbers is allowed, since an integer literal
+/// against a `BIGINT` or a `DOUBLE` column is ordinary. What that admits --
+/// a value too large for the column's own type -- is caught by
+/// `operand_value` when the predicate is built, because the types alone
+/// cannot tell `view_count == 5LL` from `view_count == 3000000000LL`.
+///
+/// A `sys_time` of any precision compares against a timestamp column, so
+/// `system_clock::now()` works whatever that clock's resolution happens to
+/// be: 100ns on MSVC, 1ns on libstdc++, microseconds on libc++. Requiring an
+/// exact match would make identical source compile on one platform and fail
+/// on the other two.
 template <typename Given, typename Wanted>
 concept Comparand =
     std::same_as<std::remove_cvref_t<Given>, Wanted> ||
     (std::same_as<Wanted, std::string> && std::convertible_to<const Given&, std::string_view>) ||
-    (std::integral<Wanted> && !std::same_as<Wanted, bool> &&
-     std::integral<std::remove_cvref_t<Given>> &&
-     !std::same_as<std::remove_cvref_t<Given>, bool>) ||
-    (std::floating_point<Wanted> && std::is_arithmetic_v<std::remove_cvref_t<Given>> &&
-     !std::same_as<std::remove_cvref_t<Given>, bool>);
+    (detail::PlainNumber<Wanted> && detail::PlainNumber<std::remove_cvref_t<Given>>) ||
+    (std::same_as<Wanted, timestamp> && detail::is_sys_time_v<std::remove_cvref_t<Given>>);
 
 namespace detail {
 
@@ -170,13 +207,41 @@ namespace detail {
     return std::make_shared<const ExprNode>(std::move(node));
 }
 
+/// Refuse an integer the column's type cannot hold.
+///
+/// `static_cast` would wrap it silently, and the result is not merely wrong
+/// but inverted: on an int32 column, `view_count > 3000000000` becomes
+/// `view_count > -1294967296`, so a filter written to match nothing matches
+/// every row -- and that reaches `remove()` as readily as `to_vector()`.
+template <typename Wanted, typename Given>
+void require_representable(const Given& value) {
+    if constexpr (std::integral<Wanted> && std::integral<Given> &&
+                  !std::same_as<Wanted, bool> && !std::same_as<Given, bool>) {
+        if (!std::in_range<Wanted>(value)) {
+            throw query_build_error(
+                "schemata: the value compared against this column does not fit its type, "
+                "and narrowing it would change the query's meaning. Widen the column or "
+                "range-check the value first.");
+        }
+    }
+}
+
 /// Convert a comparand to the column's own type before storing it.
 ///
-/// The cast is what makes `email == "bob"` bind a string rather than a
+/// The conversion is what makes `email == "bob"` bind a string rather than a
 /// pointer, and `id == 5` bind a 64-bit integer rather than an int.
 template <typename Wanted, typename Given>
 [[nodiscard]] Value operand_value(const Given& value) {
-    return ValueConverter<Wanted>::to_value(static_cast<Wanted>(value));
+    if constexpr (std::same_as<Wanted, timestamp> && is_sys_time_v<Given> &&
+                  !std::same_as<Given, timestamp>) {
+        // A coarsening time_point conversion is not a static_cast, and the
+        // clock's own precision varies by standard library.
+        return ValueConverter<timestamp>::to_value(
+            std::chrono::time_point_cast<std::chrono::microseconds>(value));
+    } else {
+        require_representable<Wanted>(value);
+        return ValueConverter<Wanted>::to_value(static_cast<Wanted>(value));
+    }
 }
 
 } // namespace detail

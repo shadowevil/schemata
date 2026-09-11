@@ -44,9 +44,22 @@ namespace schemata {
                                                           const std::vector<Value>& before,
                                                           Dialect                   dialect);
 
-/// `DELETE FROM ... WHERE <key>`.
+/// `DELETE FROM ... WHERE <key>`, addressing the row by the entity's
+/// current key.
+///
+/// For a one-off delete of something that was never tracked.
 [[nodiscard]] SqlFragment delete_statement(const Table& table, const void* entity,
                                            Dialect dialect);
+
+/// `DELETE FROM ... WHERE <key>`, addressing the row by its snapshotted key.
+///
+/// The form to use for a tracked entity, and the counterpart to
+/// `update_statement`: the key in the WHERE has to be the row's key as the
+/// database has it. Taking it from the entity would address whatever the
+/// caller last assigned, which may be an entirely different row.
+[[nodiscard]] SqlFragment delete_statement(const Table&              table,
+                                           const std::vector<Value>& before,
+                                           Dialect                   dialect);
 
 /// The single identity column, if this table has one.
 ///

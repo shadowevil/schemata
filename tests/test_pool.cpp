@@ -1,0 +1,314 @@
+// Connection pool mechanics, against a fake connection.
+//
+// No engine and no server. The pool's job is bookkeeping -- how many
+// connections exist, which are handed out, which are still alive -- and a
+// fake makes every one of those observable and deterministic. Killing a real
+// server's connection on cue to test the liveness check is not something a
+// test can do reliably; setting a bool is.
+
+#include "harness.h"
+
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <schemata/context/pool.h>
+#include <schemata/core/error.h>
+
+using namespace schemata;
+
+namespace {
+
+/// Counters shared by every fake connection a factory produces.
+struct Ledger {
+    std::atomic<int> opened{0};
+    std::atomic<int> closed{0};
+};
+
+class FakeConnection final : public driver::Connection {
+public:
+    explicit FakeConnection(Ledger& ledger) : ledger_(&ledger) { ++ledger_->opened; }
+    ~FakeConnection() override { ++ledger_->closed; }
+
+    [[nodiscard]] Dialect     dialect() const noexcept override { return Dialect::sqlite; }
+    [[nodiscard]] std::string server_version() const override { return "fake"; }
+
+    [[nodiscard]] std::unique_ptr<driver::Statement> prepare(std::string_view) override {
+        throw std::logic_error("fake connection cannot prepare");
+    }
+    void                       execute(std::string_view) override {}
+    [[nodiscard]] std::int64_t affected_rows() const override { return 0; }
+    [[nodiscard]] std::int64_t last_insert_id() const override { return 0; }
+
+    void begin() override {}
+    void commit() override {}
+    void rollback() override {}
+    void savepoint(std::string_view) override {}
+    void release_savepoint(std::string_view) override {}
+    void rollback_to(std::string_view) override {}
+
+    [[nodiscard]] bool is_alive() override { return alive; }
+
+    /// Flipped by a test to simulate a server that hung up while idle.
+    bool alive = true;
+
+private:
+    Ledger* ledger_;
+};
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+
+TEST(core, a_lease_returns_its_connection_on_destruction) {
+    Ledger         ledger;
+    ConnectionPool pool([&] { return std::make_unique<FakeConnection>(ledger); });
+
+    {
+        auto lease = pool.acquire();
+        CHECK(lease.valid());
+        CHECK_EQ(pool.in_use(), std::size_t{1});
+        CHECK_EQ(pool.idle(), std::size_t{0});
+    }
+
+    CHECK_EQ(pool.in_use(), std::size_t{0});
+    CHECK_EQ(pool.idle(), std::size_t{1});
+    CHECK_EQ(ledger.opened.load(), 1);
+}
+
+TEST(core, a_returned_connection_is_reused_rather_than_reopened) {
+    // The whole point of a pool: the second checkout must not pay a
+    // handshake.
+    Ledger         ledger;
+    ConnectionPool pool([&] { return std::make_unique<FakeConnection>(ledger); });
+
+    { auto first = pool.acquire(); }
+    { auto second = pool.acquire(); }
+
+    CHECK_EQ(ledger.opened.load(), 1);
+}
+
+TEST(core, concurrent_leases_get_different_connections) {
+    Ledger         ledger;
+    ConnectionPool pool([&] { return std::make_unique<FakeConnection>(ledger); });
+
+    auto first  = pool.acquire();
+    auto second = pool.acquire();
+
+    CHECK(&first.get() != &second.get());
+    CHECK_EQ(pool.in_use(), std::size_t{2});
+    CHECK_EQ(ledger.opened.load(), 2);
+}
+
+TEST(core, the_pool_stops_opening_at_max_size) {
+    Ledger      ledger;
+    PoolOptions options;
+    options.max_size         = 2;
+    options.checkout_timeout = std::chrono::milliseconds{50};
+
+    ConnectionPool pool([&] { return std::make_unique<FakeConnection>(ledger); }, options);
+
+    auto first  = pool.acquire();
+    auto second = pool.acquire();
+
+    // Nothing free, so this waits and then reports the limit rather than
+    // blocking for ever or silently opening a third.
+    CHECK_THROWS_AS(pool.acquire(), schemata::connection_error);
+    CHECK_EQ(ledger.opened.load(), 2);
+}
+
+TEST(core, a_waiting_checkout_succeeds_once_a_lease_is_returned) {
+    Ledger      ledger;
+    PoolOptions options;
+    options.max_size         = 1;
+    options.checkout_timeout = std::chrono::seconds{5};
+
+    ConnectionPool pool([&] { return std::make_unique<FakeConnection>(ledger); }, options);
+
+    auto held = pool.acquire();
+
+    std::thread releaser([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds{30});
+        held.release();
+    });
+
+    // Blocks until the other thread gives the connection back.
+    auto taken = pool.acquire();
+    CHECK(taken.valid());
+    releaser.join();
+
+    CHECK_EQ(ledger.opened.load(), 1);
+}
+
+TEST(core, a_dead_connection_is_discarded_and_replaced_on_checkout) {
+    // MySQL closes an idle connection after wait_timeout without telling
+    // anyone. Handing one back unchecked would fail on the first statement
+    // after a quiet night, which is the bug the validation exists to stop.
+    Ledger         ledger;
+    ConnectionPool pool([&] { return std::make_unique<FakeConnection>(ledger); });
+
+    {
+        auto lease = pool.acquire();
+        static_cast<FakeConnection&>(lease.get()).alive = false;
+    }
+    CHECK_EQ(pool.idle(), std::size_t{1});
+
+    auto fresh = pool.acquire();
+    CHECK(fresh.valid());
+    CHECK(static_cast<FakeConnection&>(fresh.get()).alive);
+
+    // The dead one was closed and a new one opened in its place.
+    CHECK_EQ(ledger.opened.load(), 2);
+    CHECK_EQ(ledger.closed.load(), 1);
+}
+
+TEST(core, a_discarded_lease_is_closed_rather_than_returned) {
+    // For a connection whose state is no longer known -- a half-consumed
+    // result, an abandoned transaction. Reusing it would spread the problem.
+    Ledger         ledger;
+    ConnectionPool pool([&] { return std::make_unique<FakeConnection>(ledger); });
+
+    {
+        auto lease = pool.acquire();
+        lease.discard();
+    }
+
+    CHECK_EQ(pool.idle(), std::size_t{0});
+    CHECK_EQ(pool.in_use(), std::size_t{0});
+    CHECK_EQ(ledger.closed.load(), 1);
+
+    // The slot came back, so the pool can still open another.
+    auto next = pool.acquire();
+    CHECK(next.valid());
+}
+
+TEST(core, an_idle_connection_past_its_lifetime_is_evicted) {
+    Ledger      ledger;
+    PoolOptions options;
+    options.max_idle = std::chrono::seconds{0};  // expire immediately
+
+    ConnectionPool pool([&] { return std::make_unique<FakeConnection>(ledger); }, options);
+
+    { auto lease = pool.acquire(); }
+    CHECK_EQ(pool.idle(), std::size_t{1});
+
+    auto fresh = pool.acquire();
+    CHECK_EQ(ledger.opened.load(), 2);
+    CHECK_EQ(ledger.closed.load(), 1);
+}
+
+TEST(core, min_size_keeps_connections_open_past_their_idle_lifetime) {
+    // So a bursty workload does not pay the handshake every time it goes
+    // quiet.
+    Ledger      ledger;
+    PoolOptions options;
+    options.min_size = 1;
+    options.max_idle = std::chrono::seconds{0};
+
+    ConnectionPool pool([&] { return std::make_unique<FakeConnection>(ledger); }, options);
+
+    { auto lease = pool.acquire(); }
+    auto reused = pool.acquire();
+    CHECK_EQ(ledger.opened.load(), 1);
+}
+
+TEST(core, close_idle_drops_what_is_not_in_use) {
+    Ledger         ledger;
+    ConnectionPool pool([&] { return std::make_unique<FakeConnection>(ledger); });
+
+    auto held = pool.acquire();
+    { auto spare = pool.acquire(); }
+    CHECK_EQ(pool.idle(), std::size_t{1});
+
+    pool.close_idle();
+    CHECK_EQ(pool.idle(), std::size_t{0});
+    CHECK_EQ(pool.in_use(), std::size_t{1});
+    CHECK(held.valid());
+}
+
+TEST(core, a_factory_that_throws_does_not_leak_the_slot) {
+    // A failed connect must give its reservation back, or the pool counts
+    // down to zero capacity one failure at a time and then refuses for ever.
+    PoolOptions options;
+    options.max_size         = 1;
+    options.checkout_timeout = std::chrono::milliseconds{50};
+
+    bool           fail = true;
+    Ledger         ledger;
+    ConnectionPool pool(
+        [&]() -> std::unique_ptr<driver::Connection> {
+            if (fail) {
+                throw connection_error("refused", Dialect::sqlite, 1);
+            }
+            return std::make_unique<FakeConnection>(ledger);
+        },
+        options);
+
+    CHECK_THROWS_AS(pool.acquire(), schemata::connection_error);
+
+    fail = false;
+    auto lease = pool.acquire();
+    CHECK(lease.valid());
+}
+
+TEST(core, a_lease_may_outlive_its_pool) {
+    // A pool is usually a long-lived member and a lease a local inside a
+    // worker, so shutdown order is easy to get wrong. The shared state is
+    // kept alive by the leases, so returning one after the pool is gone
+    // closes the connection instead of writing through a dangling pointer.
+    Ledger ledger;
+    {
+        ConnectionPool::Lease lease;
+        {
+            ConnectionPool pool([&] { return std::make_unique<FakeConnection>(ledger); });
+            lease = pool.acquire();
+        }
+        CHECK(lease.valid());
+        CHECK_NOTHROW(lease.get().execute("SELECT 1"));
+    }
+    CHECK_EQ(ledger.closed.load(), 1);
+}
+
+TEST(core, many_threads_can_share_one_pool) {
+    Ledger      ledger;
+    PoolOptions options;
+    options.max_size         = 4;
+    options.checkout_timeout = std::chrono::seconds{10};
+
+    ConnectionPool pool([&] { return std::make_unique<FakeConnection>(ledger); }, options);
+
+    std::atomic<int>         acquired{0};
+    std::vector<std::thread> workers;
+    for (int i = 0; i < 8; ++i) {
+        workers.emplace_back([&] {
+            for (int n = 0; n < 25; ++n) {
+                auto lease = pool.acquire();
+                CHECK(lease.valid());
+                ++acquired;
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    CHECK_EQ(acquired.load(), 200);
+    // Never more than the cap, however many threads asked at once.
+    CHECK(ledger.opened.load() <= 4);
+    CHECK(pool.in_use() == std::size_t{0});
+}
+
+TEST(core, a_pool_needs_a_factory_and_a_positive_size) {
+    CHECK_THROWS_AS(ConnectionPool(nullptr), schemata::connection_error);
+
+    PoolOptions options;
+    options.max_size = 0;
+    Ledger ledger;
+    CHECK_THROWS_AS(
+        ConnectionPool([&] { return std::make_unique<FakeConnection>(ledger); }, options),
+        schemata::connection_error);
+}

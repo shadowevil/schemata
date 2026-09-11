@@ -422,4 +422,25 @@ SQLITE_TRACKER_TEST(inserts_run_parents_first)
 SQLITE_TRACKER_TEST(a_failed_save_leaves_nothing_behind)
 SQLITE_TRACKER_TEST(forget_discards_a_pending_change)
 SQLITE_TRACKER_TEST(re_registering_replaces_the_pending_state)
+SQLITE_TRACKER_TEST(a_delete_follows_the_snapshotted_key)
+SQLITE_TRACKER_TEST(a_save_with_nothing_pending_opens_no_transaction)
 SQLITE_TRACKER_TEST(an_unregistered_entity_is_refused)
+
+// ---------------------------------------------------------------------------
+// Context and transactions, run identically against every engine
+// ---------------------------------------------------------------------------
+
+#include "context_roundtrip.h"
+
+#define SQLITE_CONTEXT_TEST(name) TEST(sqlite, name) { sch_test::context_roundtrip::name([] { return schemata::sqlite(":memory:"); }); }
+
+SQLITE_CONTEXT_TEST(a_context_builds_and_queries)
+SQLITE_CONTEXT_TEST(find_loads_a_row_by_key)
+SQLITE_CONTEXT_TEST(a_committed_transaction_keeps_its_work)
+SQLITE_CONTEXT_TEST(an_uncommitted_transaction_rolls_back)
+SQLITE_CONTEXT_TEST(save_changes_joins_an_open_transaction)
+SQLITE_CONTEXT_TEST(the_transaction_helper_commits_on_success)
+SQLITE_CONTEXT_TEST(the_transaction_helper_rolls_back_on_a_throw)
+SQLITE_CONTEXT_TEST(the_transaction_helper_returns_a_value)
+SQLITE_CONTEXT_TEST(a_context_over_a_pool_lease_shares_the_database)
+SQLITE_CONTEXT_TEST(a_failed_save_inside_a_transaction_leaves_it_retryable)
