@@ -52,7 +52,7 @@ every one of these needs a regression test and the tier-1 items are all small.
 | **1** | Pool destroyed under a waiter -- access violation | crash | all | B-D1 | **done** `2be4224` |
 | **2** | `save_changes()` in a transaction baselines before commit | data loss | all | B-D2 | **done** `0be2eb7` |
 | **3** | Nested transactions implicitly commit the outer | data loss | mysql, mariadb | B-D3 | **done** `0be2eb7` |
-| **4** | Float comparands skip the range guard | UB, wrong deletes | all | C-4 | **done** `164b466` |
+| **4** | Float comparands skip the range guard | UB, wrong deletes | all | C-4 | **done** `087685b` |
 | **5** | Scaffolder writes metadata into C++ unescaped | injection, mismap | all | C-1 | |
 | **6** | Shipped package is not self-contained | blocker | all | A-9, B-D7, C-13 | |
 | **7** | Scaffold binary is never installed | blocker | all | (found in review) | |
