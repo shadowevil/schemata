@@ -293,6 +293,28 @@ Model& Model::collation(std::string_view alias, Dialect dialect, std::string_vie
     return *this;
 }
 
+/// A name folded the way the engines fold it when deciding whether two are
+/// the same.
+///
+/// Column names are case-insensitive on every engine here, and so are index
+/// names, so `Foo` and `foo` in one table are not two columns -- they are one
+/// column declared twice, and the model that does it fails at migration time
+/// with a duplicate-name error from the server. validate() is documented to
+/// catch exactly that class of thing before it gets there.
+///
+/// ASCII only, deliberately. Case folding beyond it is locale- and
+/// collation-dependent and the engines do not agree about it; the accidental
+/// duplicate this is here to catch is `Foo`/`foo`, not an eszett.
+[[nodiscard]] std::string folded(std::string_view name) {
+    std::string out(name);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return out;
+}
+
 std::vector<std::string> Model::validate(Dialect dialect) const {
     std::vector<std::string> problems;
 
@@ -329,9 +351,14 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
             if (const auto bad = identifier_problem(c.name, dialect)) {
                 problems.push_back(std::format("{}.{}: {}", table.name, c.name, *bad));
             }
-            if (!seen_columns.insert(c.name).second) {
-                problems.push_back(
-                    std::format("{}.{} is declared more than once", table.name, c.name));
+            if (!seen_columns.insert(folded(c.name)).second) {
+                // Named rather than counted, because the two spellings are
+                // not the same string and the caller has to be told which
+                // pair the server will object to.
+                problems.push_back(std::format(
+                    "{}.{} is declared more than once (column names are case-insensitive "
+                    "on every engine here, so two that differ only in case are one column)",
+                    table.name, c.name));
             }
 
             if (c.identity) {
@@ -649,7 +676,7 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
             // everywhere would mean a model scaffolded from a real MySQL
             // database could not be applied back to the database it came
             // from, which is too high a price for a portability warning.
-            if (dialect == Dialect::sqlite && !seen_indexes.insert(index.name).second) {
+            if (dialect == Dialect::sqlite && !seen_indexes.insert(folded(index.name)).second) {
                 problems.push_back(std::format(
                     "index '{}' on '{}' shares its name with another index; SQLite "
                     "keeps index names unique across the whole database, where the "

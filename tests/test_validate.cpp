@@ -50,6 +50,17 @@ struct CollidingRight {
     std::string  b;
 };
 
+/// Three columns that are one column. Every engine here folds column names
+/// for comparison, so these collide at CREATE TABLE time with a duplicate
+/// name error from the server -- which is exactly the class of thing
+/// validate() exists to catch first.
+struct CaseOnlyColumns {
+    std::int64_t id = 0;
+    std::string  Foo;
+    std::string  foo;
+    std::string  FOO;
+};
+
 /// A unique column on a table long enough that the implied index name
 /// overruns the identifier limit.
 struct LongUnique {
@@ -606,4 +617,28 @@ TEST(core, remapping_a_collation_replaces_it_rather_than_adding_a_second) {
     if (name != nullptr) {
         CHECK_EQ(*name, std::string("utf8mb4_0900_ai_ci"));
     }
+}
+
+template <>
+struct schemata::Entity<CaseOnlyColumns> {
+    static void describe(schemata::EntityBuilder<CaseOnlyColumns>& e) {
+        e.table("case_only");
+        e.key("id", &CaseOnlyColumns::id);
+        e.prop("Foo", &CaseOnlyColumns::Foo).max_length(16);
+        e.prop("foo", &CaseOnlyColumns::foo).max_length(16);
+        e.prop("FOO", &CaseOnlyColumns::FOO).max_length(16);
+    }
+};
+
+TEST(core, columns_differing_only_in_case_are_reported) {
+    // Passed validate() on every dialect and then failed the migration:
+    // "Duplicate column name 'foo'" from MySQL, "duplicate column name: foo"
+    // from SQLite. Model::validate is documented to catch duplicate columns
+    // that would otherwise surface as a failed migration, and this is that.
+    Model m;
+    m.add<CaseOnlyColumns>();
+
+    CHECK(reports(m.validate(Dialect::sqlite), "declared more than once"));
+    CHECK(reports(m.validate(Dialect::mysql), "declared more than once"));
+    CHECK(reports(m.validate(Dialect::mariadb), "declared more than once"));
 }

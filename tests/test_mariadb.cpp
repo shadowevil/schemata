@@ -96,6 +96,7 @@ MARIADB_SCHEMA_TEST(a_second_run_over_a_plain_relation_changes_nothing)
 MARIADB_SCHEMA_TEST(a_self_referencing_table_gets_its_foreign_key)
 MARIADB_SCHEMA_TEST(a_live_schema_scaffolds_back_into_entities)
 MARIADB_SCHEMA_TEST(an_invalid_model_is_refused_before_touching_the_database)
+MARIADB_SCHEMA_TEST(verify_and_ensure_agree_about_an_invalid_model)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine

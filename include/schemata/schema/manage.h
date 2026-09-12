@@ -52,6 +52,13 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
 /// fingerprint shortcut, because the point of attestation is to check the
 /// database rather than to trust a hash that says it was checked before.
 ///
+/// Validates the model first, and throws if it does not hold up -- the same
+/// gate `ensure_schema()` applies. An invalid model is not drift and cannot
+/// honestly be reported as none: a gate that passes what the deploy will
+/// then refuse is worse than one that fails.
+///
+/// 	hrows schema_error if the model is invalid for this dialect.
+///
 /// Suitable as a deploy gate or a startup assertion:
 ///
 ///     const auto drift = schemata::verify_schema(db, model);

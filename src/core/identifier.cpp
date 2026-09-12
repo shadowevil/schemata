@@ -47,9 +47,23 @@ std::optional<std::string> identifier_problem(std::string_view name, Dialect d) 
         return "identifier is empty";
     }
 
-    const auto limit = max_identifier_length(d);
-    if (name.size() > limit) {
-        return std::format("identifier is {} bytes, limit is {}", name.size(), limit);
+    // Counted the way the servers count. MySQL and MariaDB cap an identifier
+    // at 64 *characters*, so measuring bytes refused names both engines
+    // accept -- a 64-character name of two-byte characters is 128 bytes and
+    // perfectly legal, and scaffolding a database containing one produced a
+    // model that ensure_schema then would not apply.
+    //
+    // Continuation bytes are the ones that do not start a character, so
+    // skipping them counts characters without decoding anything. Invalid
+    // UTF-8 cannot make this over-count: a stray continuation byte is skipped
+    // and a truncated sequence still starts exactly one character.
+    const auto limit      = max_identifier_length(d);
+    std::size_t characters = 0;
+    for (const unsigned char c : name) {
+        characters += (c & 0xC0) != 0x80 ? 1 : 0;
+    }
+    if (characters > limit) {
+        return std::format("identifier is {} characters, limit is {}", characters, limit);
     }
 
     if (name.find('\0') != std::string_view::npos) {
@@ -65,6 +79,11 @@ std::optional<std::string> identifier_problem(std::string_view name, Dialect d) 
     // MySQL rejects trailing spaces outright. SQLite tolerates them, but a
     // name that differs from another only by invisible whitespace is a
     // defect wherever it appears, so the stricter rule applies everywhere.
+    //
+    // Only trailing, and that asymmetry is the engines' rather than an
+    // oversight: a leading space is legal in a quoted identifier on both
+    // families, so refusing it would reject a name the servers accept. Odd
+    // is not the same as wrong.
     if (name.back() == ' ') {
         return "identifier ends with a space";
     }

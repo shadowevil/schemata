@@ -280,6 +280,13 @@ std::string recorded_fingerprint(driver::Connection& c) {
 }
 
 SchemaDiff verify_schema(driver::Connection& connection, const Model& model) {
+    // The same gate ensure_schema applies, and for the same reason. Without
+    // it the two disagreed about whether a model was usable at all: a schema
+    // could be read, scaffolded correctly, attested here as a perfect match,
+    // and then refused outright by ensure_schema. A deploy gate that passes
+    // what the deploy will reject is worse than one that fails.
+    guard_model(model, connection.dialect());
+
     const auto snapshot = read_schema(connection);
     return diff_schema(model, snapshot, connection.dialect());
 }

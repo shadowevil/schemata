@@ -61,13 +61,13 @@ every one of these needs a regression test and the tier-1 items are all small.
 | **10** | SQLite `on_update_now()` unmodelled end to end | silent drift | sqlite | A-11, B-D4, C-7 | **done** |
 | **11** | `ensure_schema()` takes no cross-process lock | startup crash | mysql, mariadb | B-D6 | **done** |
 | **12** | SQLite pool cold start races on `PRAGMA journal_mode=WAL` | startup failure | sqlite | B-D5 | **done** |
-| **13** | Case-sensitivity gaps in `validate()` | failed migration | all | A-1, C-11 | |
+| **13** | Case-sensitivity gaps in `validate()` | failed migration | all | A-1, C-11 | **done** |
 | **14** | Scaffolder emits non-compiling / colliding C++ | build failure, lost table | all | C-5 | |
-| **15** | `verify_schema` does not validate; `ensure_schema` does | inconsistency | all | C-9 | |
-| **16** | `identifier_problem` counts bytes, servers count characters | false refusal | mysql, mariadb | C-10 | |
+| **15** | `verify_schema` does not validate; `ensure_schema` does | inconsistency | all | C-9 | **done** |
+| **16** | `identifier_problem` counts bytes, servers count characters | false refusal | mysql, mariadb | C-10 | **done** |
 | **17** | ENUM `\\` not un-escaped by `read_schema` | wrong API result | mysql, mariadb | C-8 | **done** |
 | **18** | 4-byte UTF-8 in metadata drifts permanently | red gate | mysql, mariadb | C-12 | |
-| **19** | `int8_t`/`uint8_t` columns cannot be compared | usability | all | C-13 | |
+| **19** | `int8_t`/`uint8_t` columns cannot be compared | usability | all | C-13 | **done** |
 | **20** | Documentation corrections | docs | -- | A, B-D8, C-14 | |
 
 Items 1, 2, 3, 4, 5, 6, 8 and 11 were **confirmed statically against the

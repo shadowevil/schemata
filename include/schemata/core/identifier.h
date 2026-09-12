@@ -61,12 +61,13 @@ namespace schemata {
 ///          of the problem.
 [[nodiscard]] std::optional<std::string> collation_problem(std::string_view name);
 
-/// Longest identifier the dialect accepts, in bytes.
+/// Longest identifier the dialect accepts, in characters.
 ///
-/// MySQL and MariaDB cap identifiers at 64 characters. SQLite imposes no
-/// limit of its own beyond the statement length limit, so Schemata applies
-/// the MySQL cap everywhere by default: a model that stays portable is
-/// worth more than a few extra characters in a column name.
+/// MySQL and MariaDB cap identifiers at 64 characters -- characters, not
+/// bytes, so a name of 64 two-byte characters is 128 bytes and still legal.
+/// SQLite imposes no limit of its own beyond the statement length limit, so
+/// Schemata applies the MySQL cap everywhere by default: a model that stays
+/// portable is worth more than a few extra characters in a column name.
 [[nodiscard]] constexpr std::size_t max_identifier_length(Dialect) noexcept {
     return 64;
 }

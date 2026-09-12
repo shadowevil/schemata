@@ -164,3 +164,32 @@ TEST(core, an_absurd_version_number_saturates_rather_than_wrapping) {
     // Wrapping would compare as older than everything and gate the wrong way.
     CHECK(parse_server_version("999999999999.0.0").major > 0);
 }
+
+TEST(core, the_identifier_limit_counts_characters_not_bytes) {
+    // MySQL and MariaDB cap an identifier at 64 characters. Measuring bytes
+    // refused names both servers accept -- and worse, scaffolding a database
+    // that contained one produced a model ensure_schema would then not apply.
+    const std::string ascii(64, 'a');
+    CHECK(!identifier_problem(ascii, Dialect::mysql).has_value());
+    CHECK(identifier_problem(ascii + "a", Dialect::mysql).has_value());
+
+    // 64 two-byte characters: 128 bytes, and legal.
+    std::string wide;
+    for (int i = 0; i < 64; ++i) {
+        wide += "\u00e9";  // e-acute, two bytes in UTF-8
+    }
+    CHECK_EQ(wide.size(), std::size_t{128});
+    CHECK(!identifier_problem(wide, Dialect::mysql).has_value());
+    CHECK(!identifier_problem(wide, Dialect::sqlite).has_value());
+
+    // 65 of them is one too many, by characters.
+    CHECK(identifier_problem(wide + "\u00e9", Dialect::mysql).has_value());
+
+    // Four-byte characters count as one each too.
+    std::string wider;
+    for (int i = 0; i < 64; ++i) {
+        wider += "\U0001F600";
+    }
+    CHECK_EQ(wider.size(), std::size_t{256});
+    CHECK(!identifier_problem(wider, Dialect::mysql).has_value());
+}

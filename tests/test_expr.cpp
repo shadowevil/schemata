@@ -26,10 +26,19 @@ using sample::User;
 
 namespace {
 
+/// Narrow integer columns. On MSVC these member types are spelled `signed
+/// char` and `unsigned char`, which is the whole point.
+struct Narrow {
+    std::int64_t id    = 0;
+    std::int8_t  tiny  = 0;
+    std::uint8_t utiny = 0;
+};
+
+
 const Model& model() {
     static const Model instance = [] {
         Model m;
-        m.add<User>().add<Post>();
+        m.add<User>().add<Post>().add<Narrow>();
         return m;
     }();
     return instance;
@@ -63,6 +72,17 @@ std::string sql_of(const Predicate& predicate, Dialect dialect = Dialect::sqlite
 }
 
 } // namespace
+
+template <>
+struct schemata::Entity<Narrow> {
+    static void describe(schemata::EntityBuilder<Narrow>& e) {
+        e.table("narrow");
+        e.key("id", &Narrow::id);
+        e.prop("tiny", &Narrow::tiny);
+        e.prop("utiny", &Narrow::utiny);
+    }
+};
+
 
 // ---------------------------------------------------------------------------
 // Operators
@@ -356,6 +376,27 @@ TEST(expr, a_floating_value_the_column_cannot_hold_is_refused) {
     CHECK_THROWS_AS(col(&Post::view_count) == 3000000000LL, schemata::query_build_error);
     CHECK_NOTHROW(detail::require_representable<double>(1.0e300));
     CHECK_NOTHROW(detail::require_representable<double>(nan));
+}
+
+TEST(expr, a_narrow_integer_column_can_be_compared) {
+    // is_character_v excluded signed char and unsigned char, which on MSVC
+    // *are* int8_t and uint8_t -- so prop() mapped such a column happily and
+    // then every predicate over it failed to compile, including one against a
+    // literal of the column's own type. The exclusion is aimed at char, and
+    // caught the fixed-width aliases as collateral.
+    CHECK_NOTHROW(col(&Narrow::tiny) == std::int8_t{5});
+    CHECK_NOTHROW(col(&Narrow::tiny) > std::int8_t{0});
+    CHECK_NOTHROW(col(&Narrow::utiny) == std::uint8_t{200});
+    CHECK_NOTHROW(in(col(&Narrow::tiny), {std::int8_t{1}, std::int8_t{2}}));
+
+    // And an ordinary integer literal still works against it, with the range
+    // guard still doing its job.
+    CHECK_NOTHROW(col(&Narrow::tiny) == 5);
+    CHECK_THROWS_AS(col(&Narrow::tiny) == 300, schemata::query_build_error);
+
+    // A char column is still not a number: that is what the exclusion is for.
+    CHECK_EQ(sql_of(col(&Narrow::tiny) == std::int8_t{5}),
+             std::string("\"narrow\".\"tiny\" = ?"));
 }
 
 TEST(expr, a_timestamp_column_compares_against_any_clock_precision) {

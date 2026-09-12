@@ -394,4 +394,18 @@ inline void an_invalid_model_is_refused_before_touching_the_database(const OpenF
     CHECK(schemata::read_schema(*db).find("posts") == nullptr);
 }
 
+inline void verify_and_ensure_agree_about_an_invalid_model(const OpenFn& open) {
+    // They disagreed: verify_schema did not validate and ensure_schema did,
+    // so a model could be attested as a perfect match and then refused
+    // outright by the very next call. A deploy gate that passes what the
+    // deploy will reject is worse than one that fails.
+    auto db = open();
+
+    Model bad;
+    bad.add<Post>();  // User deliberately absent, so the FK cannot resolve
+
+    CHECK_THROWS_AS(schemata::verify_schema(*db, bad), schemata::schema_error);
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, bad), schemata::schema_error);
+}
+
 } // namespace sch_test::schema_roundtrip

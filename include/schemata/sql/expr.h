@@ -154,11 +154,17 @@ namespace detail {
 
 /// A character type. Integral, but not a number anyone means to compare a
 /// count against: excluding them stops `view_count == 'x'` binding 120.
+///
+/// The list is the types a character literal can actually have. `signed char`
+/// and `unsigned char` are deliberately absent even though they are narrow
+/// integers, because on MSVC they *are* `std::int8_t` and `std::uint8_t`:
+/// excluding them mapped such a column happily and then refused to compare it
+/// against anything at all, including a literal of its own type. Nobody
+/// writes `signed char` meaning a letter; they write `char`.
 template <typename T>
 inline constexpr bool is_character_v =
-    std::same_as<T, char> || std::same_as<T, signed char> || std::same_as<T, unsigned char> ||
-    std::same_as<T, char8_t> || std::same_as<T, char16_t> || std::same_as<T, char32_t> ||
-    std::same_as<T, wchar_t>;
+    std::same_as<T, char> || std::same_as<T, char8_t> || std::same_as<T, char16_t> ||
+    std::same_as<T, char32_t> || std::same_as<T, wchar_t>;
 
 /// Any `std::chrono::sys_time`, whatever its precision.
 template <typename T>
