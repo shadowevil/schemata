@@ -1,5 +1,7 @@
 #include <schemata/schema/manage.h>
 
+#include "schema_lock.h"
+
 #include <format>
 #include <set>
 #include <vector>
@@ -297,6 +299,15 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
         result.skipped_by_fingerprint = true;
         return result;
     }
+
+    // Held for the read and everything that follows from it. Without it two
+    // replicas starting together both read the same schema, both compute the
+    // same work, and both do it -- and the losers surface a raw engine error
+    // from a call the documentation recommends leaving on in production,
+    // which is exactly the configuration that runs it on every replica at
+    // once. migrate() has always taken this; ensure_schema took nothing.
+    const detail::SchemaLock lock(connection, options.lock_timeout_seconds,
+                                  "building the schema of");
 
     const auto snapshot = read_schema(connection);
     result.diff         = diff_schema(model, snapshot, dialect, options);

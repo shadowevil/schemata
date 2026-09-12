@@ -1,8 +1,11 @@
 #include <schemata/sqlite.h>
 
+#include <algorithm>
+#include <chrono>
 #include <format>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 #include <schemata/core/error.h>
@@ -366,6 +369,40 @@ void exec_raw(sqlite3* db, const char* sql) {
     }
 }
 
+/// Switch the file into WAL mode, waiting out whoever is already doing it.
+///
+/// The switch takes an exclusive lock on the file, and SQLite does not run
+/// the busy handler for it -- so `sqlite3_busy_timeout`, set just above and
+/// covering every other statement, does nothing here. A pool opening its
+/// first connections on a fresh file therefore had several of them fail at
+/// once with SQLITE_BUSY, which is a cold start and a first deploy rather
+/// than anything that recurs: once the file is in WAL mode the pragma is a
+/// no-op and never contends again.
+///
+/// Waiting is the whole fix. Whoever holds the lock is setting the same mode
+/// this connection wants, so losing the race is not a failure, it is being
+/// second.
+void enable_wal(sqlite3* db, std::chrono::milliseconds budget) {
+    const auto deadline = std::chrono::steady_clock::now() + budget;
+
+    for (auto pause = std::chrono::milliseconds{1};; pause = std::min(pause * 2,
+                                                                     std::chrono::milliseconds{50})) {
+        char*     message = nullptr;
+        const int rc      = sqlite3_exec(db, "PRAGMA journal_mode=WAL", nullptr, nullptr, &message);
+        sqlite3_free(message);
+
+        if (rc == SQLITE_OK) {
+            return;
+        }
+        if ((rc != SQLITE_BUSY && rc != SQLITE_LOCKED) ||
+            std::chrono::steady_clock::now() >= deadline) {
+            raise(db, sqlite3_extended_errcode(db),
+                  "executing 'PRAGMA journal_mode=WAL'");
+        }
+        std::this_thread::sleep_for(pause);
+    }
+}
+
 } // namespace
 
 std::unique_ptr<driver::Connection> sqlite(SqliteOptions options) {
@@ -399,7 +436,7 @@ std::unique_ptr<driver::Connection> sqlite(SqliteOptions options) {
     if (options.wal && options.path != ":memory:") {
         // An in-memory database has no WAL to enable and reports a journal
         // mode of "memory"; asking anyway is harmless but pointless.
-        exec_raw(handle, "PRAGMA journal_mode=WAL");
+        enable_wal(handle, options.busy_timeout);
     }
 
     if (options.foreign_keys) {

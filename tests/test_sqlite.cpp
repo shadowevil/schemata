@@ -1,13 +1,18 @@
 #include "harness.h"
 
+#include <atomic>
+
 #include <schemata/schema/snapshot.h>
 #include <schemata/sqlite.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 using namespace schemata;
@@ -770,6 +775,61 @@ TEST(sqlite, a_trigger_the_model_no_longer_asks_for_is_reported) {
     // Destructive on purpose: the trigger has been rewriting that column, so
     // a model that merely forgot to declare it is asking to stop.
     CHECK(diff.has_destructive());
+}
+
+TEST(sqlite, a_cold_pool_on_a_fresh_file_does_not_race_into_wal) {
+    // Switching the journal mode takes an exclusive lock on the file, and
+    // SQLite does not run the busy handler for it -- so the busy timeout set
+    // immediately before, which covers every other statement, did nothing
+    // here. Eight threads opening a fresh file therefore had several fail at
+    // once with SQLITE_BUSY. It is a cold start only: once the file is in WAL
+    // mode the pragma is a no-op and never contends again, which is why it
+    // survived this long.
+    const auto      path = std::filesystem::temp_directory_path() /
+                      "schemata_wal_race.sqlite";
+    std::error_code stale;
+    std::filesystem::remove(path, stale);
+    std::filesystem::remove(path.string() + "-wal", stale);
+    std::filesystem::remove(path.string() + "-shm", stale);
+
+    schemata::SqliteOptions options;
+    options.path = path.string();
+    options.wal  = true;
+
+    schemata::PoolOptions pool_options;
+    pool_options.max_size = 8;
+
+    std::atomic<int> failures{0};
+    {
+        schemata::ConnectionPool pool([options] { return schemata::sqlite(options); },
+                                      pool_options);
+
+        std::vector<std::thread> threads;
+        threads.reserve(8);
+
+        for (int i = 0; i < 8; ++i) {
+            threads.emplace_back([&] {
+                try {
+                    auto lease = pool.acquire();
+                    auto stmt  = lease.get().prepare("PRAGMA journal_mode");
+                    CHECK(stmt->step());
+                } catch (const std::exception&) {
+                    ++failures;
+                }
+            });
+        }
+        for (auto& thread : threads) {
+            thread.join();
+        }
+    }
+
+    CHECK_EQ(failures.load(), 0);
+
+    // The pool is gone, so every handle is closed and the sidecars can go.
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(path.string() + "-wal", ignored);
+    std::filesystem::remove(path.string() + "-shm", ignored);
 }
 
 // ---------------------------------------------------------------------------

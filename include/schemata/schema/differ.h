@@ -106,6 +106,15 @@ struct DiffOptions {
     /// drift. Set this when healing out-of-band changes is the point --
     /// `verify_schema()` always reads and is unaffected.
     bool ignore_fingerprint = false;
+
+    /// How long to wait for another process that is already changing this
+    /// schema, on the engines that have an advisory lock.
+    ///
+    /// Schema changes run one at a time: two replicas starting together would
+    /// otherwise both compute the same work and both do it. The loser waits
+    /// this long and then says so, rather than failing with whatever the
+    /// engine happened to raise first.
+    int lock_timeout_seconds = 30;
 };
 
 /// Compare the model against a live schema.

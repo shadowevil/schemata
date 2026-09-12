@@ -1,0 +1,90 @@
+#pragma once
+
+// The advisory lock that serialises schema changes to one database.
+//
+// Internal: not installed, not part of the public surface. It exists so that
+// `migrate()` and `ensure_schema()` -- the two entry points that change a
+// schema -- take the same lock rather than each having their own idea of
+// whether one is needed.
+
+#include <format>
+#include <string_view>
+
+#include <schemata/core/error.h>
+#include <schemata/driver/driver.h>
+#include <schemata/sql/dialect.h>
+
+namespace schemata::detail {
+
+/// Hold the schema lock for as long as this object lives.
+///
+/// Without it two replicas starting together both read the same schema, both
+/// compute the same work, and both do it. For `migrate()` that means a
+/// backfill running twice against a history that reads perfectly clean
+/// afterwards. For `ensure_schema()` it means the losers throwing a raw
+/// engine error -- `Table 'x' already exists` -- from a startup path the
+/// documentation recommends leaving on in production, which is precisely the
+/// configuration that runs it on every replica at once.
+///
+/// The MySQL family gets `GET_LOCK`. SQLite needs nothing: the database has a
+/// single write lock, taken at BEGIN IMMEDIATE, and how long a second process
+/// waits for it is that connection's busy timeout.
+class SchemaLock {
+public:
+    SchemaLock(driver::Connection& c, int timeout_seconds, std::string_view purpose) : c_(c) {
+        if (!is_mysql_family(c.dialect())) {
+            return;
+        }
+
+        auto stmt = c.prepare(std::format("SELECT GET_LOCK({}, ?)", lock_name_sql));
+        stmt->bind(0, static_cast<std::int64_t>(timeout_seconds));
+
+        // GET_LOCK returns 1 when it has the lock, 0 on timeout, NULL on
+        // error. Only 1 is good enough to go on.
+        const bool held = stmt->step() && !stmt->is_null(0) && stmt->get_int64(0) == 1;
+        if (!held) {
+            throw schema_error(std::format(
+                "schemata: another process is {} this database and did not finish within "
+                "{}s. Schema changes run one at a time, so that two replicas starting "
+                "together cannot both apply the same one.",
+                purpose, timeout_seconds));
+        }
+        held_ = true;
+    }
+
+    ~SchemaLock() {
+        if (!held_) {
+            return;
+        }
+        try {
+            auto stmt = c_.prepare(std::format("SELECT RELEASE_LOCK({})", lock_name_sql));
+            (void)stmt->step();
+        } catch (...) {
+            // The lock is held by the connection and goes when it does, so a
+            // failure here outlives nothing. Throwing from a destructor would
+            // replace whatever actually went wrong during the run.
+        }
+    }
+
+    SchemaLock(const SchemaLock&)            = delete;
+    SchemaLock& operator=(const SchemaLock&) = delete;
+
+private:
+    /// Named after the schema, not the server. `GET_LOCK` names are
+    /// server-wide, so without this two databases on one server could not
+    /// change schema at the same time. Hashed because a lock name is capped
+    /// at 64 characters and a schema name can be 64 on its own.
+    ///
+    /// Deliberately the same name `migrate()` has always used, so migrating
+    /// and ensuring exclude each other as well as themselves -- they are both
+    /// rewriting the same schema, and a migration running against a database
+    /// another process is mid-way through building is the worst of the three
+    /// orderings.
+    static constexpr std::string_view lock_name_sql =
+        "CONCAT('schemata_migrate_', MD5(IFNULL(DATABASE(), '')))";
+
+    driver::Connection& c_;
+    bool                held_ = false;
+};
+
+} // namespace schemata::detail

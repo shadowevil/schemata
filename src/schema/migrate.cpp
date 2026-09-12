@@ -1,5 +1,7 @@
 #include <schemata/schema/migrate.h>
 
+#include "schema_lock.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -449,66 +451,6 @@ std::size_t apply_one(driver::Connection& c, const Migration& migration, std::si
     return ran;
 }
 
-/// Hold off every other process for the length of the run.
-///
-/// Without this, two replicas starting together both read the same unfinished
-/// migration, both compute no progress against it, and both apply it. A
-/// backfill runs twice and the history reads perfectly clean afterwards.
-class MigrationLock {
-public:
-    MigrationLock(driver::Connection& c, const MigrateOptions& options) : c_(c) {
-        if (!is_mysql_family(c.dialect())) {
-            // SQLite takes the database's write lock at BEGIN IMMEDIATE, which
-            // `migrate()` has already done -- one writer at a time is what the
-            // file format guarantees. How long a second process waits for it
-            // is the connection's own busy timeout.
-            return;
-        }
-
-        auto stmt = c.prepare(std::format("SELECT GET_LOCK({}, ?)", lock_name_sql));
-        stmt->bind(0, static_cast<std::int64_t>(options.lock_timeout_seconds));
-
-        // GET_LOCK returns 1 when it has the lock, 0 on timeout, NULL on
-        // error. Only 1 is good enough to go on.
-        const bool held = stmt->step() && !stmt->is_null(0) && stmt->get_int64(0) == 1;
-        if (!held) {
-            throw schema_error(std::format(
-                "schemata: another process is applying migrations to this database and "
-                "did not finish within {}s. Migrations run one at a time, so that two "
-                "replicas starting together cannot both apply the same one.",
-                options.lock_timeout_seconds));
-        }
-        held_ = true;
-    }
-
-    ~MigrationLock() {
-        if (!held_) {
-            return;
-        }
-        try {
-            auto stmt = c_.prepare(std::format("SELECT RELEASE_LOCK({})", lock_name_sql));
-            (void)stmt->step();
-        } catch (...) {
-            // The lock is held by the connection and goes when it does, so a
-            // failure here outlives nothing. Throwing from a destructor would
-            // replace whatever actually went wrong during the run.
-        }
-    }
-
-    MigrationLock(const MigrationLock&)            = delete;
-    MigrationLock& operator=(const MigrationLock&) = delete;
-
-private:
-    /// Named after the schema, not the server. `GET_LOCK` names are
-    /// server-wide, so without this two databases on one server could not
-    /// migrate at the same time. Hashed because a lock name is capped at 64
-    /// characters and a schema name can be 64 on its own.
-    static constexpr std::string_view lock_name_sql =
-        "CONCAT('schemata_migrate_', MD5(IFNULL(DATABASE(), '')))";
-
-    driver::Connection& c_;
-    bool                held_ = false;
-};
 
 } // namespace
 
@@ -660,7 +602,8 @@ MigrateResult migrate(driver::Connection& c, const std::vector<Migration>& migra
     }
 
     if (is_mysql_family(c.dialect())) {
-        const MigrationLock lock(c, options);
+        const detail::SchemaLock lock(c, options.lock_timeout_seconds,
+                                      "applying migrations to");
         return migrate_locked(c, migrations, options);
     }
 

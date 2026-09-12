@@ -11,9 +11,16 @@
 #include "harness.h"
 
 #include <schemata/schema/snapshot.h>
+#include <schemata/schema/manage.h>
+#include <schemata/model/model.h>
 
+#include "sample_model.h"
+
+#include <atomic>
 #include <cstddef>
 #include <span>
+#include <thread>
+#include <vector>
 #include <string>
 #include <vector>
 
@@ -532,6 +539,47 @@ inline void enum_backslash_is_unescaped_when_read(std::string_view p, std::uint1
     const auto expected = "a" + std::string(1, '\\') + "b";
     CHECK_EQ(kind->allowed.back(), expected);
     CHECK_EQ(kind->allowed.back().size(), std::size_t{3});
+}
+
+inline void concurrent_ensure_schema_does_not_collide(std::string_view p, std::uint16_t port,
+                                                      const ConnectFn& c) {
+    // migrate() has always taken an advisory lock, and the header explains at
+    // length why: two replicas starting together both read the same schema,
+    // both compute the same work, and both do it. ensure_schema took nothing,
+    // while being documented as cheap enough to leave on in production --
+    // which is exactly the configuration that runs it on every replica at
+    // once. Two of three replicas threw a raw "Table already exists".
+    auto s = scratch(p, port, c);
+
+    schemata::Model model;
+    model.add<sample::User>().add<sample::Post>();
+
+    std::atomic<int>         failures{0};
+    std::vector<std::thread> threads;
+    threads.reserve(4);
+
+    for (int i = 0; i < 4; ++i) {
+        threads.emplace_back([&] {
+            try {
+                // A connection each, as separate replicas would have.
+                auto db = s.connect();
+                schemata::DiffOptions options;
+                options.ignore_fingerprint = true;  // every one really looks
+                schemata::ensure_schema(*db, model, options);
+            } catch (const std::exception&) {
+                ++failures;
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+
+    CHECK_EQ(failures.load(), 0);
+
+    // And the end state is the one the model asked for, once.
+    auto& db = s.db();
+    CHECK(schemata::verify_schema(db, model).empty());
 }
 
 } // namespace sch_test::mysql_family

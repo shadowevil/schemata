@@ -59,8 +59,8 @@ every one of these needs a regression test and the tier-1 items are all small.
 | **8** | `one_of()` + `max_length()` never converges | phantom drift | mysql, mariadb | C-2 | **done** |
 | **9** | Named UNIQUE indexes lost in round trip | phantom drift | all | C-6 | **done** |
 | **10** | SQLite `on_update_now()` unmodelled end to end | silent drift | sqlite | A-11, B-D4, C-7 | **done** |
-| **11** | `ensure_schema()` takes no cross-process lock | startup crash | mysql, mariadb | B-D6 | |
-| **12** | SQLite pool cold start races on `PRAGMA journal_mode=WAL` | startup failure | sqlite | B-D5 | |
+| **11** | `ensure_schema()` takes no cross-process lock | startup crash | mysql, mariadb | B-D6 | **done** |
+| **12** | SQLite pool cold start races on `PRAGMA journal_mode=WAL` | startup failure | sqlite | B-D5 | **done** |
 | **13** | Case-sensitivity gaps in `validate()` | failed migration | all | A-1, C-11 | |
 | **14** | Scaffolder emits non-compiling / colliding C++ | build failure, lost table | all | C-5 | |
 | **15** | `verify_schema` does not validate; `ensure_schema` does | inconsistency | all | C-9 | |
