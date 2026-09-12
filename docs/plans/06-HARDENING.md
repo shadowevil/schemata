@@ -79,12 +79,14 @@ violation, items 2 and 3 fail on all three engines, and item 4's fails on its
 first assertion. Full suite after the fixes, against SQLite, MySQL 8.4.8 and
 MariaDB 12.3.3: **735 passed, 0 failed, 0 skipped**.
 
-One thing the fix deliberately leaves alone: a **fractional** comparand
-against an integral column still truncates toward zero, so
-`view_count < 2147483647.9` becomes `< 2147483647` and quietly excludes a row
-the written predicate includes. That is a change of meaning rather than an
-out-of-range conversion, it is what the cast itself does, and refusing it
-would reject code that works today -- so it is noted here and not changed.
+Item 4 grew a second half afterwards. A **fractional** comparand against an
+integral column was left alone at first -- it is what the cast itself does,
+and refusing it rejects code that compiles today -- but it is the same defect
+one step quieter: `view_count < 10.5` becomes `< 10` and stops matching the
+10 the written predicate includes. Nothing is out of range and nothing is
+undefined; the query just means something else. An integral column now takes
+whole numbers only, whatever type they arrive as, so `count == 5.0` still
+works and `count == 5.5` does not.
 
 ---
 

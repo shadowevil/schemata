@@ -240,8 +240,15 @@ template <typename F>
 ///
 /// A floating value against an integral column is the same hazard with worse
 /// footing: out of range there is undefined behaviour rather than wrapping,
-/// and NaN fits nothing at all. Both arrive here because `Comparand` admits
-/// any plain number against any other, which is what makes `id == 5` ordinary.
+/// and NaN fits nothing at all. A fractional one is the same hazard again,
+/// quieter still -- the cast truncates toward zero, so `count < 10.5` becomes
+/// `count < 10` and stops matching a row the written predicate includes, and
+/// `count > -3.5` becomes `count > -3` and stops matching -3. Nothing is out
+/// of range and nothing is undefined; the query simply means something else.
+///
+/// So an integral column takes whole numbers only, whatever type they arrive
+/// as. All of it arrives here because `Comparand` admits any plain number
+/// against any other, which is what makes `id == 5` ordinary.
 template <typename Wanted, typename Given>
 void require_representable(const Given& value) {
     constexpr bool integral_column = std::integral<Wanted> && !std::same_as<Wanted, bool>;
@@ -254,21 +261,36 @@ void require_representable(const Given& value) {
                 "range-check the value first.");
         }
     } else if constexpr (integral_column && std::floating_point<Given>) {
-        // The cast truncates toward zero, so it is the truncated value that
-        // has to fit. The bound is the column's maximum plus one rather than
-        // the maximum itself: that is a power of two and survives the trip
-        // into Given exactly, where the maximum may round up and quietly
-        // admit the one value past the end.
+        // Ordered so each case gets the complaint that fits it. NaN is not
+        // fractional and not out of range, it is simply not a number; and
+        // -2147483648.5 is refused for being fractional, which is the thing
+        // the caller can act on, rather than for a range it truncates into.
+        if (!std::isfinite(value)) {
+            throw query_build_error(
+                "schemata: the value compared against this column is not a finite number, "
+                "so it has no defined conversion to the column's type and the comparison "
+                "cannot be built.");
+        }
+        if (std::trunc(value) != value) {
+            throw query_build_error(
+                "schemata: this column holds whole numbers, and the value compared against "
+                "it is not one. Converting it would truncate toward zero and change which "
+                "rows match -- 'x < 10.5' would ask for 'x < 10', which excludes 10. Round "
+                "the value the way the comparison means it and pass a whole number.");
+        }
+
+        // The bound is the column's maximum plus one rather than the maximum
+        // itself: that is a power of two and survives the trip into Given
+        // exactly, where the maximum may round up and quietly admit the one
+        // value past the end.
         constexpr Given limit  = two_to_the<Given>(std::numeric_limits<Wanted>::digits);
         constexpr Given bottom = std::is_signed_v<Wanted> ? -limit : Given{0};
 
-        const Given truncated = std::trunc(value);
-        if (!std::isfinite(value) || truncated < bottom || truncated >= limit) {
+        if (value < bottom || value >= limit) {
             throw query_build_error(
-                "schemata: the value compared against this column does not fit its type. A "
-                "value that is not finite, or that falls outside the column's range, has no "
-                "defined conversion to it, so the comparison cannot be built. Widen the "
-                "column or range-check the value first.");
+                "schemata: the value compared against this column does not fit its type, "
+                "and narrowing it would change the query's meaning. Widen the column or "
+                "range-check the value first.");
         }
     }
 }

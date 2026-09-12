@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <schemata/core/error.h>
@@ -363,10 +364,11 @@ TEST(expr, a_floating_value_the_column_cannot_hold_is_refused) {
     CHECK_THROWS_AS(detail::require_representable<std::uint64_t>(-1.0),
                     schemata::query_build_error);
 
-    // -0.5 is not out of range: the conversion truncates toward zero first,
-    // and zero is something an unsigned column can hold. The check follows
-    // the conversion rather than second-guessing it.
-    CHECK_NOTHROW(detail::require_representable<std::uint64_t>(-0.5));
+    // -0.5 is in range -- it truncates to zero, which an unsigned column
+    // holds perfectly well -- and is refused anyway, for being fractional.
+    // That is the point: following the conversion is what loses the meaning.
+    CHECK_THROWS_AS(detail::require_representable<std::uint64_t>(-0.5),
+                    schemata::query_build_error);
     CHECK_NOTHROW(detail::require_representable<std::uint32_t>(4294967295.0));
     CHECK_THROWS_AS(detail::require_representable<std::uint32_t>(4294967296.0),
                     schemata::query_build_error);
@@ -376,6 +378,43 @@ TEST(expr, a_floating_value_the_column_cannot_hold_is_refused) {
     CHECK_THROWS_AS(col(&Post::view_count) == 3000000000LL, schemata::query_build_error);
     CHECK_NOTHROW(detail::require_representable<double>(1.0e300));
     CHECK_NOTHROW(detail::require_representable<double>(nan));
+}
+
+TEST(expr, a_fractional_value_against_a_whole_number_column_is_refused) {
+    // The quietest member of the family. Nothing is out of range and nothing
+    // is undefined -- the cast simply truncates toward zero, so the predicate
+    // ends up meaning something the caller did not write. `view_count <
+    // 10.5` asks for `< 10`, which excludes the 10 the written form includes;
+    // `> -3.5` asks for `> -3`, which excludes the -3 it includes.
+    CHECK_THROWS_AS(col(&Post::view_count) < 10.5, schemata::query_build_error);
+    CHECK_THROWS_AS(col(&Post::view_count) > -3.5, schemata::query_build_error);
+    CHECK_THROWS_AS(col(&Post::view_count) == 3.5, schemata::query_build_error);
+    CHECK_THROWS_AS(col(&Post::view_count) >= 0.1f, schemata::query_build_error);
+    CHECK_THROWS_AS(in(col(&Post::view_count), {1.5}), schemata::query_build_error);
+    CHECK_THROWS_AS(col(&User::id) <= 1.0e9 + 0.5, schemata::query_build_error);
+
+    // A whole number that happens to arrive as a double is still a whole
+    // number, and still ordinary. This is what keeps `count == 5.0` working
+    // and stops the rule being about the type rather than the value.
+    CHECK_NOTHROW(col(&Post::view_count) == 5.0);
+    CHECK_NOTHROW(col(&Post::view_count) < -7.0);
+    CHECK_NOTHROW(col(&Post::view_count) == 0.0);
+    CHECK_NOTHROW(col(&Post::view_count) == -0.0);
+    CHECK_NOTHROW(col(&Post::view_count) >= 2147483647.0);
+    CHECK_NOTHROW(col(&User::id) == 5.0f);
+
+    // And a floating column takes whatever it is given: nothing is narrowed,
+    // so there is nothing to lose.
+    CHECK_NOTHROW(detail::require_representable<double>(10.5));
+    CHECK_NOTHROW(detail::require_representable<float>(-0.5));
+
+    // The complaint names the actual problem rather than the range.
+    try {
+        (void)(col(&Post::view_count) < 10.5);
+        CHECK(false);
+    } catch (const schemata::query_build_error& e) {
+        CHECK(std::string_view(e.what()).find("whole numbers") != std::string_view::npos);
+    }
 }
 
 TEST(expr, a_narrow_integer_column_can_be_compared) {
