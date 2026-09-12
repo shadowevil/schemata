@@ -51,9 +51,28 @@ jobs:
         run: ctest --test-dir build -C Debug --output-on-failure
 
   # The engine suites need live servers. Service containers give both.
+  #
+  # Split by engine because the two client libraries cannot coexist:
+  # `libmariadb-dev` declares Conflicts and Breaks against
+  # `libmysqlclient-dev`, so apt refuses to install both and the job dies
+  # before it compiles anything. That is not a packaging quirk to work
+  # around -- it is what an implementer meets, since each archive links one
+  # client. Each job therefore installs one client, builds the matching
+  # archive, and lets the other engine's tests skip for want of credentials.
   engines:
-    name: mysql + mariadb
+    name: ${{ matrix.engine }}
     runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: mysql
+            package: libmysqlclient-dev
+            cmake_flags: -DSCHEMATA_BUILD_MARIADB=OFF
+          - engine: mariadb
+            package: libmariadb-dev
+            cmake_flags: -DSCHEMATA_BUILD_MYSQL=OFF
 
     services:
       mysql:
@@ -77,14 +96,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install client libraries
+      - name: Install client library
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsqlite3-dev libmysqlclient-dev libmariadb-dev
+          sudo apt-get install -y libsqlite3-dev ${{ matrix.package }}
 
       - name: Configure
         run: |
-          cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug -DSCHEMATA_WERROR=ON
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug -DSCHEMATA_WERROR=ON             ${{ matrix.cmake_flags }}
 
       - name: Build
         run: cmake --build build --parallel

@@ -28,12 +28,30 @@ function(schemata_configure_target target)
     else()
         target_compile_options(${target} PRIVATE
             -Wall -Wextra -Wpedantic
-            -Wshadow
             -Wnon-virtual-dtor
             -Wcast-align
             -Wunused
             -Woverloaded-virtual
             -Wdouble-promotion)
+
+        # Shadowing: locals only.
+        #
+        # GCC's plain -Wshadow also reports a scoped enumerator that shares a
+        # name with something at namespace scope, so `ColumnType::timestamp`
+        # is flagged for shadowing the `schemata::timestamp` alias. Nothing
+        # can confuse the two -- an enum class enumerator is unreachable
+        # unqualified -- and the alternative is renaming one of them to suit
+        # one compiler. Clang and MSVC do not report it at all.
+        #
+        # -Wshadow=local keeps the case that finds real bugs, a local hiding
+        # another local or a parameter, and drops the namespace-scope case
+        # that only produces this false positive here.
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU")
+            target_compile_options(${target} PRIVATE -Wshadow=local)
+        else()
+            target_compile_options(${target} PRIVATE -Wshadow)
+        endif()
+
         if(SCHEMATA_WERROR)
             target_compile_options(${target} PRIVATE -Werror)
         endif()

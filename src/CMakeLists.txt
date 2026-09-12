@@ -28,7 +28,9 @@ add_library(sch_core STATIC
     sql/expr.cpp)
 
 add_library(Schemata::core ALIAS sch_core)
-set_target_properties(sch_core PROPERTIES OUTPUT_NAME sch_core)
+set_target_properties(sch_core PROPERTIES
+    OUTPUT_NAME sch_core
+    EXPORT_NAME core)
 
 target_include_directories(sch_core PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
@@ -119,7 +121,9 @@ if(SCHEMATA_BUILD_SQLITE)
     if(_sqlite_dep)
         add_library(sch_sqlite STATIC drivers/sqlite/sqlite_driver.cpp)
         add_library(Schemata::sqlite ALIAS sch_sqlite)
-        set_target_properties(sch_sqlite PROPERTIES OUTPUT_NAME sch_sqlite)
+        set_target_properties(sch_sqlite PROPERTIES
+    OUTPUT_NAME sch_sqlite
+    EXPORT_NAME sqlite)
 
         target_link_libraries(sch_sqlite PUBLIC sch_core PRIVATE ${_sqlite_dep})
 
@@ -145,7 +149,9 @@ if(SCHEMATA_BUILD_MYSQL)
     if(MySQLClient_FOUND)
         add_library(sch_mysql STATIC drivers/mysql/mysql_driver.cpp)
         add_library(Schemata::mysql ALIAS sch_mysql)
-        set_target_properties(sch_mysql PROPERTIES OUTPUT_NAME sch_mysql)
+        set_target_properties(sch_mysql PROPERTIES
+    OUTPUT_NAME sch_mysql
+    EXPORT_NAME mysql)
 
         target_link_libraries(sch_mysql PUBLIC sch_core PRIVATE MySQL::client)
         target_compile_definitions(sch_mysql PRIVATE SCHEMATA_FLAVOUR_MYSQL)
@@ -167,7 +173,9 @@ if(SCHEMATA_BUILD_MARIADB)
     if(MariaDBClient_FOUND)
         add_library(sch_mariadb STATIC drivers/mysql/mysql_driver.cpp)
         add_library(Schemata::mariadb ALIAS sch_mariadb)
-        set_target_properties(sch_mariadb PROPERTIES OUTPUT_NAME sch_mariadb)
+        set_target_properties(sch_mariadb PROPERTIES
+    OUTPUT_NAME sch_mariadb
+    EXPORT_NAME mariadb)
 
         target_link_libraries(sch_mariadb PUBLIC sch_core PRIVATE MariaDB::client)
         target_compile_definitions(sch_mariadb PRIVATE SCHEMATA_FLAVOUR_MARIADB)

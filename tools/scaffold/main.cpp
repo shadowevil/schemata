@@ -54,7 +54,15 @@ void usage() {
     std::printf("machine and are kept in shell history.\n");
 }
 
-[[nodiscard]] std::string env_or(const char* name, std::string fallback) {
+/// Read an environment variable, or fall back.
+///
+/// `maybe_unused` because both callers sit inside the MySQL and MariaDB
+/// branches: a build with neither client library compiles them out and
+/// leaves this defined and uncalled, which Clang treats as an error under
+/// -Werror. Guarding the definition with the same two macros would leave
+/// the next caller to rediscover why it is conditional.
+[[nodiscard, maybe_unused]] std::string env_or(const char* name,
+                                               std::string fallback) {
     const char* value = std::getenv(name);
     return (value == nullptr || *value == '\0') ? std::move(fallback) : std::string(value);
 }
