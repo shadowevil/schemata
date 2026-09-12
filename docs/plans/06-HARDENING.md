@@ -57,7 +57,7 @@ every one of these needs a regression test and the tier-1 items are all small.
 | **6** | Shipped package is not self-contained | blocker | all | A-9, B-D7, C-13 | **done** `9116342` |
 | **7** | Scaffold binary is never installed | blocker | all | (found in review) | **done** `9116342` |
 | **8** | `one_of()` + `max_length()` never converges | phantom drift | mysql, mariadb | C-2 | **done** |
-| **9** | Named UNIQUE indexes lost in round trip | phantom drift | all | C-6 | |
+| **9** | Named UNIQUE indexes lost in round trip | phantom drift | all | C-6 | **done** |
 | **10** | SQLite `on_update_now()` unmodelled end to end | silent drift | sqlite | A-11, B-D4, C-7 | |
 | **11** | `ensure_schema()` takes no cross-process lock | startup crash | mysql, mariadb | B-D6 | |
 | **12** | SQLite pool cold start races on `PRAGMA journal_mode=WAL` | startup failure | sqlite | B-D5 | |

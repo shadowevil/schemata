@@ -455,3 +455,52 @@ TEST(core, metadata_is_escaped_into_the_generated_source) {
     }
     CHECK(rung.find("a" + std::string(1, BS) + "0071") != std::string::npos);
 }
+
+TEST(core, a_unique_index_keeps_the_name_the_database_gave_it) {
+    // .unique() renders as an index named by convention, so scaffolding a
+    // hand-named unique constraint to .unique() asked for a different index
+    // than the one that was read. Diffed back against the schema it came from
+    // that is a create and a drop, both destructive, so ensure_schema refuses
+    // the whole diff and verify_schema never goes clean -- for a model
+    // scaffolded from that very database. Real schemas name their unique
+    // constraints, so this is the ordinary case rather than the exotic one.
+    SchemaSnapshot snapshot;
+
+    SnapshotTable table;
+    table.name = "challenges";
+
+    auto id = column("id", ColumnType::int64);
+    id.primary_key = true;
+    table.columns.push_back(id);
+    table.columns.push_back(column("name", ColumnType::text));
+    table.columns.push_back(column("slug", ColumnType::text));
+
+    SnapshotIndex named;
+    named.name    = "uq_challenge_name";
+    named.unique  = true;
+    named.columns = {"name"};
+    table.indexes.push_back(named);
+
+    // The other one is named exactly as .unique() would render it, so it
+    // should still scaffold to .unique() rather than to a redundant index.
+    SnapshotIndex conventional;
+    conventional.name    = "UX_challenges_slug";
+    conventional.unique  = true;
+    conventional.columns = {"slug"};
+    table.indexes.push_back(conventional);
+
+    snapshot.tables.push_back(table);
+
+    std::string all;
+    for (const auto& file : emit(snapshot, {})) {
+        all += file.content;
+    }
+
+    // The database's own name survives, as a declared index.
+    CHECK(all.find("\"uq_challenge_name\"") != std::string::npos);
+
+    // And the one the convention already covers stays a column option, so
+    // nothing is said twice.
+    CHECK(all.find("UX_challenges_slug") == std::string::npos);
+    CHECK(all.find(".unique()") != std::string::npos);
+}

@@ -1,4 +1,5 @@
 #include <schemata/scaffold/emit.h>
+#include <schemata/sql/ddl.h>
 
 #include <algorithm>
 #include <format>
@@ -160,11 +161,20 @@ void append_members(std::string& out, const SnapshotTable& table) {
 /// it as an index, which is also how the DDL emitter writes it. Reading it
 /// back the same way is what keeps a scaffolded model from drifting against
 /// the database it was scaffolded from.
+/// Whether a single-column unique index on `column` is one `.unique()` would
+/// reproduce exactly -- name included.
+///
+/// `.unique()` renders as an index named by convention, so saying it about an
+/// index the database named something else loses the name and asks for a
+/// different index. Diffed back against the very schema it was read from,
+/// that is a create and a drop, both destructive, so ensure_schema refuses
+/// the lot and verify_schema never goes clean. Real schemas name their unique
+/// constraints; this was found against two.
 [[nodiscard]] bool column_is_unique(const SnapshotTable& table, std::string_view column) {
     for (const auto& index : table.indexes) {
         if (index.unique && !index.primary && index.columns.size() == 1 &&
             index.columns.front() == column) {
-            return true;
+            return index.name == implicit_unique_index_name(table.name, column);
         }
     }
     return false;
@@ -457,8 +467,9 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& snapshot, const Options& o
             if (index.primary || index.constraint_backed) {
                 continue;
             }
-            if (index.unique && index.columns.size() == 1) {
-                continue;  // emitted as .unique() on the column
+            if (index.unique && index.columns.size() == 1 &&
+                index.name == implicit_unique_index_name(table.name, index.columns.front())) {
+                continue;  // exactly what .unique() on the column renders
             }
             ctx += "        e.index({";
             for (std::size_t i = 0; i < index.columns.size(); ++i) {
