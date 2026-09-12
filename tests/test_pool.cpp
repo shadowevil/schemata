@@ -312,3 +312,67 @@ TEST(core, a_pool_needs_a_factory_and_a_positive_size) {
         ConnectionPool([&] { return std::make_unique<FakeConnection>(ledger); }, options),
         schemata::connection_error);
 }
+
+TEST(core, a_waiter_survives_the_pool_being_destroyed) {
+    // The other half of "a lease may outlive its pool", and the half that
+    // rule does not cover: a thread blocked in acquire() holds no lease, so
+    // nothing it owns keeps the pool's shared state reachable. acquire()
+    // used to read the pool's own member across the wait, which meant a
+    // woken thread dereferenced a destroyed object -- along with the mutex
+    // it was about to relock.
+    //
+    // The outstanding lease here keeps the *state* alive on purpose: the
+    // fault was never about the state going away, it was about reading the
+    // pointer to it out of a pool that had.
+    Ledger      ledger;
+    PoolOptions options;
+    options.max_size         = 1;
+    options.checkout_timeout = std::chrono::seconds{10};
+
+    auto pool = std::make_unique<ConnectionPool>(
+        [&] { return std::make_unique<FakeConnection>(ledger); }, options);
+
+    auto held = pool->acquire();
+
+    std::atomic<bool> waiting{false};
+    std::atomic<bool> threw{false};
+    std::atomic<bool> returned{false};
+
+    std::thread waiter([&] {
+        waiting = true;
+        try {
+            auto taken = pool->acquire();
+        } catch (const connection_error&) {
+            threw = true;
+        }
+        returned = true;
+    });
+
+    while (!waiting) {
+        std::this_thread::yield();
+    }
+    // Long enough that the waiter is parked in wait_until rather than still
+    // on its way there, and far short of the ten-second checkout timeout.
+    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+
+    const auto destroyed_at = std::chrono::steady_clock::now();
+    pool.reset();
+
+    waiter.join();
+    const auto waited = std::chrono::steady_clock::now() - destroyed_at;
+
+    CHECK(returned.load());
+    CHECK(threw.load());
+
+    // Woken by the destructor rather than left to time out. Without the
+    // notify this passes only after the full checkout_timeout, which is the
+    // difference between a clean shutdown and a ten-second stall.
+    CHECK(waited < std::chrono::seconds{5});
+
+    // The lease still works, and still closes its connection, exactly as
+    // a_lease_may_outlive_its_pool requires.
+    CHECK(held.valid());
+    CHECK_NOTHROW(held.get().execute("SELECT 1"));
+    held.release();
+    CHECK_EQ(ledger.closed.load(), 1);
+}

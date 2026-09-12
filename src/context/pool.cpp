@@ -35,6 +35,15 @@ struct ConnectionPool::Lease::State {
     /// idle connection is still a connection the server is holding open.
     std::size_t total = 0;
 
+    /// Set once the pool object itself is gone.
+    ///
+    /// The state outlives the pool whenever anything still references it, so
+    /// "the pool is destroyed" is not something a waiter can otherwise tell.
+    /// Returning a lease into a closed pool is fine and documented; taking a
+    /// new one out of it is not, and a thread already blocked waiting for one
+    /// has to be told rather than left to time out.
+    bool closed = false;
+
     /// Drop idle connections that have been sitting longer than max_idle,
     /// keeping min_size of them however long they have been quiet.
     void evict_expired() {
@@ -136,22 +145,47 @@ ConnectionPool::ConnectionPool(ConnectionFactory factory, PoolOptions options)
     state_->options = options;
 }
 
-ConnectionPool::~ConnectionPool() = default;
+ConnectionPool::~ConnectionPool() {
+    // A waiter holds no lease, so it is the one participant "the leases keep
+    // the shared state alive" does not cover. acquire() takes its own
+    // reference for exactly that reason, which keeps the state alive under a
+    // blocked thread; this tells that thread the pool is gone so it fails
+    // with something true instead of blocking out its whole checkout_timeout
+    // against a pool that no longer exists.
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->closed = true;
+    }
+    state_->available.notify_all();
+}
 
 ConnectionPool::Lease ConnectionPool::acquire() {
-    std::unique_lock<std::mutex> lock(state_->mutex);
+    // Held for the duration, so the state survives the pool being destroyed
+    // while this thread is blocked below. Reading the member across the wait
+    // would dereference the pool itself, which by then may be gone -- and the
+    // mutex the wait reacquires along with it.
+    const std::shared_ptr<Lease::State> state = state_;
 
-    const auto deadline = std::chrono::steady_clock::now() + state_->options.checkout_timeout;
+    std::unique_lock<std::mutex> lock(state->mutex);
+
+    const auto deadline = std::chrono::steady_clock::now() + state->options.checkout_timeout;
 
     for (;;) {
-        state_->evict_expired();
+        if (state->closed) {
+            throw connection_error(
+                "schemata: the connection pool was destroyed while this thread was waiting "
+                "for a connection. A pool has to outlive every thread that acquires from it.",
+                Dialect::sqlite, 0);
+        }
+
+        state->evict_expired();
 
         // Prefer a connection that is already open, newest first: the one
         // returned most recently is the least likely to have been closed by
         // the server behind our back.
-        while (!state_->idle.empty()) {
-            auto entry = std::move(state_->idle.back());
-            state_->idle.pop_back();
+        while (!state->idle.empty()) {
+            auto entry = std::move(state->idle.back());
+            state->idle.pop_back();
 
             // Validated with the lock released, since is_alive() may talk to
             // the server and must not stall every other thread.
@@ -160,51 +194,51 @@ ConnectionPool::Lease ConnectionPool::acquire() {
             lock.lock();
 
             if (alive) {
-                return Lease(state_, std::move(entry.connection));
+                return Lease(state, std::move(entry.connection));
             }
             // Dead: the server hung up while it was idle, which MySQL does
             // after wait_timeout without telling anyone. Drop it and look
             // for another.
             entry.connection.reset();
-            --state_->total;
+            --state->total;
         }
 
-        if (state_->total < state_->options.max_size) {
+        if (state->total < state->options.max_size) {
             // Reserve the slot before releasing the lock, so two threads
             // cannot both decide there is room for the last connection.
-            ++state_->total;
+            ++state->total;
             lock.unlock();
 
             std::unique_ptr<driver::Connection> opened;
             try {
-                opened = state_->factory();
+                opened = state->factory();
             } catch (...) {
                 lock.lock();
-                --state_->total;
+                --state->total;
                 lock.unlock();
-                state_->available.notify_one();
+                state->available.notify_one();
                 throw;
             }
 
             if (opened == nullptr) {
                 lock.lock();
-                --state_->total;
+                --state->total;
                 lock.unlock();
-                state_->available.notify_one();
+                state->available.notify_one();
                 throw connection_error("schemata: the connection factory returned nothing",
                                        Dialect::sqlite, 0);
             }
-            return Lease(state_, std::move(opened));
+            return Lease(state, std::move(opened));
         }
 
-        if (state_->available.wait_until(lock, deadline) == std::cv_status::timeout &&
-            state_->idle.empty() && state_->total >= state_->options.max_size) {
+        if (state->available.wait_until(lock, deadline) == std::cv_status::timeout &&
+            state->idle.empty() && state->total >= state->options.max_size) {
             throw connection_error(
                 std::format("schemata: no connection came free within {} ms; the pool is at "
                             "its limit of {}. Either the work outlives its lease or the "
                             "pool is too small.",
-                            state_->options.checkout_timeout.count(),
-                            state_->options.max_size),
+                            state->options.checkout_timeout.count(),
+                            state->options.max_size),
                 Dialect::sqlite, 0);
         }
     }

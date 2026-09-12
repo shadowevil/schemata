@@ -64,6 +64,10 @@ public:
     /// A lease may outlive the pool. The shared state is kept alive by the
     /// leases themselves, so a connection returned after the pool is gone is
     /// simply closed rather than writing through a dangling pointer.
+    ///
+    /// A thread blocked in `acquire()` holds no lease and so is not covered
+    /// by that; it keeps the state alive with a reference of its own and is
+    /// woken by the pool's destructor.
     class Lease {
     public:
         Lease() = default;
@@ -104,9 +108,14 @@ public:
 
     /// Take a connection, opening one if the pool is below `max_size`.
     ///
+    /// Safe against the pool being destroyed while this call is blocked: it
+    /// takes its own reference to the shared state, since a thread waiting
+    /// for a connection is the one participant holding no lease.
+    ///
     /// \throws connection_error if nothing comes free within
     ///         `checkout_timeout`, naming the limit rather than leaving the
-    ///         caller to guess why it blocked.
+    ///         caller to guess why it blocked, or if the pool was destroyed
+    ///         while this call was waiting.
     [[nodiscard]] Lease acquire();
 
     /// Connections open and not currently leased.
