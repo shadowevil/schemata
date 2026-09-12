@@ -33,6 +33,15 @@ enum class EntityState {
 /// to be known to the tracker. The consequence is the one rule here: a
 /// tracked entity must outlive the tracker, or be released with `forget()`.
 ///
+/// Worth stating plainly, because breaking it is quiet. Nothing detects a
+/// tracked entity going out of scope -- there is no identity map to notice
+/// and no proxy to intercept -- so the next `save_changes()` reads whatever
+/// now occupies that memory and sends an UPDATE built from it. The statement
+/// succeeds. The shape that does it is an ordinary-looking loop that declares
+/// its entity inside the body and tracks it, and the fix is to keep the
+/// entities alive for as long as the tracker refers to them: a vector that
+/// outlives the loop, or `forget()` before each one goes.
+///
 /// What it does hold is a snapshot of each tracked entity's column values,
 /// taken when it was tracked. That is what makes the UPDATE minimal: at save
 /// time the current values are compared against the snapshot and only the

@@ -185,11 +185,21 @@ TEST(core, the_identifier_limit_counts_characters_not_bytes) {
     // 65 of them is one too many, by characters.
     CHECK(identifier_problem(wide + "\u00e9", Dialect::mysql).has_value());
 
-    // Four-byte characters count as one each too.
+    // Four-byte characters count as one each too -- on SQLite, which can
+    // describe them. The MySQL family refuses them for an unrelated reason:
+    // their schema metadata is utf8mb3 and renders one as a question mark, so
+    // such a name could be created and then never read back.
     std::string wider;
     for (int i = 0; i < 64; ++i) {
         wider += "\U0001F600";
     }
     CHECK_EQ(wider.size(), std::size_t{256});
-    CHECK(!identifier_problem(wider, Dialect::mysql).has_value());
+    CHECK(!identifier_problem(wider, Dialect::sqlite).has_value());
+
+    const auto refused = identifier_problem(wider, Dialect::mysql);
+    CHECK(refused.has_value());
+    if (refused) {
+        // Refused for what it holds, not for how long it is.
+        CHECK(refused->find("Basic Multilingual Plane") != std::string::npos);
+    }
 }

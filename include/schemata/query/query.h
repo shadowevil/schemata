@@ -174,11 +174,15 @@ public:
     /// A query with no filter deletes the whole table, which is what the
     /// call says, so it is not refused -- but it is worth reading twice.
     ///
-    /// `take()`, `skip()` and `order_by()` are **not** honoured here and are
-    /// refused rather than ignored: SQLite cannot express a limited DELETE,
-    /// so honouring them would mean the same code deleting ten rows on one
-    /// engine and all of them on the other. To delete a bounded set, select
-    /// it first and delete by key.
+    /// `take()` and `skip()` are refused rather than ignored: SQLite cannot
+    /// express a limited DELETE, so honouring them would mean the same code
+    /// deleting ten rows on one engine and all of them on the other. To
+    /// delete a bounded set, select it first and delete by key.
+    ///
+    /// `order_by()` is accepted and does nothing. Without a bound it changes
+    /// nothing about which rows match, so there is nothing to refuse -- and
+    /// refusing it would break the ordinary shape of building one query and
+    /// both reading from it and deleting through it.
     std::int64_t remove() {
         const auto fragment = plan_.delete_sql();
         auto       stmt     = connection_->prepare(fragment.text);

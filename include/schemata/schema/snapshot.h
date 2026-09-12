@@ -150,7 +150,11 @@ struct SchemaSnapshot {
 /// header.
 ///
 /// Schemata's own bookkeeping tables and the engines' internal tables are
-/// excluded, so the differ never proposes dropping them.
+/// excluded, so the differ never proposes dropping them. So are views: a
+/// model describes tables, and a view is not one -- reporting them would have
+/// the differ propose dropping every view in the schema. They are invisible
+/// here rather than protected, so nothing else in the library knows about
+/// them either.
 [[nodiscard]] SchemaSnapshot read_schema(driver::Connection& connection);
 
 /// The granularity at which two types can be told apart on this engine.

@@ -119,8 +119,7 @@ struct DiffOptions {
 
 /// Compare the model against a live schema.
 ///
-/// The one engine behind `ensure_schema()`, `verify_schema()` and the
-/// migration generator (D4).
+/// The one engine behind `ensure_schema()` and `verify_schema()`.
 ///
 /// Column defaults are deliberately **not** compared. Engines rewrite them on
 /// the way in -- quoting them, reformatting them, resolving expressions --

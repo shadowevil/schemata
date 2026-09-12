@@ -458,6 +458,20 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                             "different stored values that read back the same",
                             table.name, c.name, value));
                     }
+                    if (is_mysql_family(dialect) &&
+                        std::any_of(value.begin(), value.end(), [](unsigned char c) {
+                            return c >= 0xF0;
+                        })) {
+                        // An enumeration's values *are* its type, so they live
+                        // in the schema metadata rather than in a column, and
+                        // these servers describe that in utf8mb3. The value
+                        // reads back as '?' and the column drifts for good.
+                        problems.push_back(std::format(
+                            "{}.{}: one_of() value '{}' contains a character outside the "
+                            "Basic Multilingual Plane, which MySQL and MariaDB cannot "
+                            "describe in their own schema metadata",
+                            table.name, c.name, value));
+                    }
                     if (value.find('\'') != std::string::npos ||
                         value.find('\\') != std::string::npos) {
                         // The engines do not agree about escaping: MySQL treats

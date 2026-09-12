@@ -70,6 +70,27 @@ std::optional<std::string> identifier_problem(std::string_view name, Dialect d) 
         return "identifier contains a NUL byte";
     }
 
+    // A character outside the Basic Multilingual Plane -- an emoji, most
+    // often -- can be stored in a utf8mb4 column perfectly well, but these
+    // servers describe their own schema in utf8mb3: information_schema and
+    // SHOW CREATE TABLE both render it as a question mark. So the name can be
+    // created and then never read back, and the differ compares what the
+    // model says against a '?' forever, proposing a change that cannot settle
+    // it. MariaDB refuses such an identifier outright anyway (error 1300).
+    //
+    // Refusing here turns a permanently red deploy gate into one message. It
+    // is only the *metadata* that cannot carry these: stored values are
+    // untouched by this, and round-trip byte for byte.
+    if (is_mysql_family(d)) {
+        for (const unsigned char c : name) {
+            if (c >= 0xF0) {
+                return "identifier contains a character outside the Basic Multilingual "
+                       "Plane, which MySQL and MariaDB cannot describe in their own "
+                       "schema metadata even though they can store it in a column";
+            }
+        }
+    }
+
     for (const char c : name) {
         if (is_control(c)) {
             return "identifier contains a control character";

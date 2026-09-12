@@ -61,12 +61,17 @@ enum class ColumnType {
     date,
 };
 
-/// The most characters a `VARCHAR` can declare on the MySQL family.
+/// Where a declared length stops meaning `VARCHAR(n)` on the MySQL family.
 ///
 /// A row is capped at 65535 bytes and utf8mb4 spends four per character, so
-/// this is where a declared length stops meaning `VARCHAR(n)` and starts
-/// selecting a size variant instead. Not a Schemata limit: the server refuses
-/// `VARCHAR(20000)` outright.
+/// beyond this a declared length selects a size variant instead. Not a
+/// Schemata limit: the server refuses `VARCHAR(20000)` outright.
+///
+/// It is a ceiling on the *type*, not a length any real table can reach. The
+/// row cap applies to the whole row, so `VARCHAR(16383)` fits only in a table
+/// that has nothing else in it -- add a `BIGINT` key and the server refuses
+/// the table. Around 16381 is the practical limit for a column with company,
+/// and less again as the row grows.
 inline constexpr int max_varchar_length = 16383;
 
 /// Storage ceilings for the TEXT and BLOB families, in bytes.

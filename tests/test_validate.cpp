@@ -16,6 +16,7 @@
 #include <vector>
 
 #include <schemata/core/error.h>
+#include <schemata/core/identifier.h>
 #include <schemata/model/entity.h>
 #include <schemata/model/model.h>
 
@@ -641,4 +642,27 @@ TEST(core, columns_differing_only_in_case_are_reported) {
     CHECK(reports(m.validate(Dialect::sqlite), "declared more than once"));
     CHECK(reports(m.validate(Dialect::mysql), "declared more than once"));
     CHECK(reports(m.validate(Dialect::mariadb), "declared more than once"));
+}
+
+TEST(core, an_identifier_these_servers_cannot_describe_is_reported) {
+    // A character outside the Basic Multilingual Plane stores fine in a
+    // utf8mb4 column, but MySQL and MariaDB describe their own schema in
+    // utf8mb3: information_schema and SHOW CREATE TABLE both render it as a
+    // question mark. So the column could be created and then never read back,
+    // and the differ compared the model against '?' forever -- an un-appliable
+    // destructive diff on every run, or on a column name, ensure_schema
+    // throwing every time. MariaDB refuses such an identifier outright.
+    //
+    // A clear refusal beats a permanently red gate. SQLite has no such
+    // trouble and is left alone.
+    const std::string emoji = "a😀b";
+
+    CHECK(identifier_problem(emoji, Dialect::mysql).has_value());
+    CHECK(identifier_problem(emoji, Dialect::mariadb).has_value());
+    CHECK(!identifier_problem(emoji, Dialect::sqlite).has_value());
+
+    // Ordinary non-ASCII is fine everywhere: this is about what the servers
+    // can describe, not about being English.
+    CHECK(!identifier_problem("café", Dialect::mysql).has_value());
+    CHECK(!identifier_problem("日本語", Dialect::mysql).has_value());
 }

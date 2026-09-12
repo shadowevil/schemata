@@ -56,6 +56,16 @@ public:
     /// For text and blob columns. The engine picks the narrowest type that
     /// holds it: `VARCHAR(n)` up to `max_varchar_length`, then `TEXT`,
     /// `MEDIUMTEXT` or `LONGTEXT`. Absent renders as `TEXT` or `BLOB`.
+    ///
+    /// Only enforced, and only compared, on the MySQL family. SQLite gives
+    /// every textual column TEXT affinity whatever length is declared, so a
+    /// length that changes there produces no statement and no drift -- the
+    /// declared type in the stored DDL simply stays as it was first written.
+    /// Treat it as documentation of intent on SQLite and as a constraint on
+    /// the other two.
+    ///
+    /// Ignored entirely alongside `one_of()` on the MySQL family, where the
+    /// values are the type: `ENUM` declares no length.
     ColumnBuilder& max_length(int length) {
         col().max_length = length;
         return *this;
@@ -98,9 +108,13 @@ public:
     /// Fractional-second digits for a timestamp column, 0 to 6.
     ///
     /// Defaults to 6, which keeps everything `schemata::timestamp` holds.
-    /// Declaring fewer asks the MySQL family to round on the way in -- SQLite
-    /// stores a timestamp as text and writes all six regardless, which is a
-    /// divergence rather than something to emulate: see DESIGN.md.
+    /// Declaring fewer asks the MySQL family to round on the way in. SQLite
+    /// stores a timestamp as text and ignores the declared precision, which
+    /// is a divergence rather than something to emulate: see DESIGN.md.
+    ///
+    /// A value written by hand keeps whatever it was given. What the
+    /// `on_update_now()` trigger writes for itself is three digits, not six:
+    /// `strftime` offers `%f` and nothing finer.
     ColumnBuilder& precision(int digits) {
         col().precision = digits;
         return *this;
