@@ -1,7 +1,9 @@
 # hbw -- a real schema, scaffolded
 
 114 tables and 1147 columns across six databases, scaffolded from a live
-MariaDB server with `schemata scaffold` and committed unedited.
+MariaDB server with `schemata scaffold`. Two lines of the output were changed
+afterwards, both because the source schema says something one of the other two
+engines cannot; see [Portability](#portability) below.
 
 It is here as evidence rather than as a tutorial. A library can claim a type
 vocabulary is sufficient; what settles it is a schema nobody designed to be
@@ -25,16 +27,55 @@ answer means the round trip closed -- the DDL Schemata emitted reads back as
 the model that emitted it. SQLite because backends are chosen at link time and
 that is the one needing no server, no credentials and no network.
 
-Five of the six do exactly that. `logistics` is refused before any DDL runs,
-because the source schema names an index `idx_ts` on four different tables --
-ordinary where index names are per-table, impossible where they are
-per-database. That refusal is the library working: the alternative is finding
-out from SQLite, halfway through.
+All six do exactly that: 228 statements, no drift.
 
-The same six were applied once to a live MySQL 8.4.8 during development, where
-five report no drift and `characters` is refused for one column:
-`character_prefs.ui_layout` is `TEXT NOT NULL DEFAULT ''` on MariaDB, and
-MySQL cannot give a TEXT column a default at any version.
+They were also applied to a live MySQL 8.4.8 and a live MariaDB 12.3.3, into a
+scratch database dropped afterwards. All six round-trip on both, which is the
+stronger claim -- the six schemas go into *one* database there, so a name that
+collides across schemas would have shown up as well.
+
+## Portability
+
+Getting to that point took two edits, and what they were is more interesting
+than the result. Both are cases where the source schema says something legal on
+MariaDB and impossible somewhere else, and both were found by `validate()`
+before a single statement ran -- which is the alternative to finding out from
+the server, halfway through a migration.
+
+**Six index names in `logistics` were qualified with their table.** The source
+names an index `idx_ts` on seven different tables, and five more names on two
+or three each -- 18 declarations sharing six names. Index names are per-table
+on the MySQL family and per-database on SQLite, so `idx_ts` is ordinary in one
+schema and impossible in the other. Each of the 18 is now `<table>_<name>`, the
+form the diagnostic suggests.
+
+This one has a price, and there is no version of it that does not: the names
+have to differ on SQLite and are identical on MariaDB, so no single model can
+match both. Applying this model back to the database it came from would propose
+dropping 18 indexes and creating 18 others -- destructive, and refused unless
+opted into. The rename is the right trade for a model that has to run
+everywhere; it is the wrong one for a model that only ever runs where it was
+read.
+
+**`character_prefs.ui_layout` lost its default.** It is
+`TEXT NOT NULL DEFAULT ''` on MariaDB, and MySQL cannot give a TEXT column a
+default at any version -- not as a literal, and not in the parenthesised
+expression form, which records the client connection's character set into the
+default and so reads back differently depending on how the connection was made.
+
+`validate()` offers two ways out: bound the column so it renders as
+`VARCHAR(n)`, or drop the default. **Dropping the default is the one to take,
+and the reason is worth knowing.** A declared length is compared by the differ;
+a default deliberately is not, because engines rewrite defaults on the way in
+and comparing them reports drift on a database that matches. So bounding the
+column would trade a validate-time refusal on MySQL for a permanently refused
+destructive diff on MariaDB -- unbounded to bounded can truncate -- while
+dropping the default costs nothing the differ can see. What it does cost is an
+`INSERT` written by hand outside Schemata, which must now name the column;
+every insert Schemata generates names every column anyway.
+
+Both edits are marked in the file they were made in, because those files carry
+`Re-running the scaffold overwrites this file` at the top and mean it.
 
 ## Fidelity
 
@@ -81,13 +122,25 @@ SCHEMATA_PASSWORD=... schemata scaffold \
     --context commerceSchema
 ```
 
-Nothing here is hand-edited, so a regeneration should produce the same files.
-That is the other thing this directory checks: if a change to the emitter makes
-these files different, the diff says exactly how. When collation support
-landed, a regeneration changed four of the 121 generated files and left the
-rest byte-identical.
+A regeneration should produce the same files bar the two edits above. That is
+the other thing this directory checks: if a change to the emitter makes these
+files different, the diff says exactly how. When collation support landed, a
+regeneration changed four of the 121 generated files and left the rest
+byte-identical.
 
-The one thing that is *not* generated is the collation claim in `main.cpp`,
+**Reapply the two portability edits afterwards.** Both are in files that say
+`Re-running the scaffold overwrites this file` and both are marked at the top
+of the file they are in:
+
+- `logistics/logisticsSchema.h` -- qualify every index name shared by more than
+  one table as `<table>_<name>` (six names, 18 declarations).
+- `characters/charactersSchema.h` -- drop `.default_sql("''")` from
+  `character_prefs.ui_layout`.
+
+`hbw_check` catches it if you forget, which is the only reason a two-line
+manual step is tolerable here at all.
+
+The other thing that is *not* generated is the collation claim in `main.cpp`,
 and that is the point: re-scaffolding overwrites everything it produced, and a
 claim about what this data means on another engine is not something a tool
 read out of a database.

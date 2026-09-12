@@ -5,6 +5,12 @@
 // that reference each other cannot both include the other.
 //
 // Re-running the scaffold overwrites this file.
+//
+// EDITED AFTER SCAFFOLDING. `character_prefs.ui_layout` is
+// `TEXT NOT NULL DEFAULT ''` on MariaDB, and MySQL cannot give a TEXT column
+// a default at any version. The default is dropped here rather than the
+// column bounded, because a length is compared and a default is not.
+// Reapply after regenerating; see the README.
 
 #pragma once
 
@@ -217,7 +223,7 @@ struct schemata::Entity<hbw::characters::CharacterPref> {
         SCH_PROP(e, new_item_pos_enabled).default_sql("0");
         SCH_PROP(e, new_item_pos_x).default_sql("-1");
         SCH_PROP(e, new_item_pos_y).default_sql("-1");
-        SCH_PROP(e, ui_layout).default_sql("''");
+        SCH_PROP(e, ui_layout);
         e.belongs_to<hbw::characters::Character>(&hbw::characters::CharacterPref::character_id)
             .on_delete(schemata::ReferentialAction::cascade)
             .on_update(schemata::ReferentialAction::restrict_)

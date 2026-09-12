@@ -131,12 +131,13 @@ int apply_and_verify(const std::vector<Named>& models, const std::string& path) 
     int  bad = 0;
 
     for (const auto& [name, model] : models) {
-        // A model this engine cannot take is reported rather than fatal. One
-        // of these six genuinely is not portable to SQLite: the source schema
-        // names an index `idx_ts` on four different tables, which is ordinary
-        // where index names are per-table and impossible where they are
-        // per-database. Surfacing that before any DDL runs is the library
-        // working rather than failing, so the run carries on to the rest.
+        // A model this engine cannot take is reported rather than fatal, and
+        // the guard stays even though all six now pass it. It is what caught
+        // the two places the source schema said something SQLite or MySQL
+        // cannot -- six index names shared across tables, and a default on a
+        // TEXT column -- before a single statement ran. See Portability in
+        // the README for what each cost to fix. A regeneration that loses
+        // those edits lands here again rather than halfway through the DDL.
         const auto problems = model.validate(db->dialect());
         if (!problems.empty()) {
             std::printf("  %-16s not portable here: %zu problem(s)\n", name,
@@ -174,7 +175,8 @@ int main(int argc, char** argv) {
 
     // Reported, not counted. A model one engine cannot take is a fact about
     // the schema rather than a defect in it; what must never happen is drift,
-    // which --apply is what checks.
+    // which --apply is what checks. All six are clean on all three dialects
+    // as committed, so anything printed here is a regression or a lost edit.
     validate_everywhere(models);
     int bad = 0;
 

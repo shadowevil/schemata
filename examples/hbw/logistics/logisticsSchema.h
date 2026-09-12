@@ -5,6 +5,12 @@
 // that reference each other cannot both include the other.
 //
 // Re-running the scaffold overwrites this file.
+//
+// EDITED AFTER SCAFFOLDING. The source schema names an index `idx_ts` on
+// seven different tables, which is ordinary where index names are per-table
+// and impossible where they are per-database. Each is renamed here to
+// `<table>_idx_ts`, the form `validate()` suggests, so this model can be
+// applied to SQLite as well. Reapply after regenerating; see the README.
 
 #pragma once
 
@@ -48,7 +54,7 @@ struct schemata::Entity<hbw::logistics::AdminAudit> {
         SCH_PROP(e, ip).max_length(16);
         e.index({"actor", "ts"}, false, "idx_actor");
         e.index({"target_type", "target_id", "ts"}, false, "idx_target");
-        e.index({"ts"}, false, "idx_ts");
+        e.index({"ts"}, false, "admin_audit_idx_ts");
     }
 };
 
@@ -104,8 +110,8 @@ struct schemata::Entity<hbw::logistics::DisenchantEvent> {
         SCH_PROP(e, max_lifespan);
         e.index({"action", "ts"}, false, "idx_action_ts");
         e.index({"char_name", "ts"}, false, "idx_char_ts");
-        e.index({"item_id", "ts"}, false, "idx_item_ts");
-        e.index({"ts"}, false, "idx_ts");
+        e.index({"item_id", "ts"}, false, "disenchant_events_idx_item_ts");
+        e.index({"ts"}, false, "disenchant_events_idx_ts");
     }
 };
 
@@ -132,11 +138,11 @@ struct schemata::Entity<hbw::logistics::DropEvent> {
         SCH_PROP(e, ench_primary);
         SCH_PROP(e, ench_secondary);
         SCH_PROP(e, rarity).max_length(16);
-        e.index({"item_id", "ts"}, false, "idx_item_ts");
-        e.index({"killer", "ts"}, false, "idx_killer_ts");
+        e.index({"item_id", "ts"}, false, "drop_events_idx_item_ts");
+        e.index({"killer", "ts"}, false, "drop_events_idx_killer_ts");
         e.index({"mob", "item_id"}, false, "idx_mob_item");
         e.index({"rarity", "ts"}, false, "idx_rarity_ts");
-        e.index({"ts"}, false, "idx_ts");
+        e.index({"ts"}, false, "drop_events_idx_ts");
     }
 };
 
@@ -226,9 +232,9 @@ struct schemata::Entity<hbw::logistics::ItemLife> {
         SCH_PROP(e, limit_ms);
         e.index({"actor", "ts"}, false, "idx_actor_ts");
         e.index({"event", "ts"}, false, "idx_event_ts");
-        e.index({"item_id", "ts"}, false, "idx_item_ts");
-        e.index({"map_id", "ts"}, false, "idx_map_ts");
-        e.index({"ts"}, false, "idx_ts");
+        e.index({"item_id", "ts"}, false, "item_life_idx_item_ts");
+        e.index({"map_id", "ts"}, false, "item_life_idx_map_ts");
+        e.index({"ts"}, false, "item_life_idx_ts");
     }
 };
 
@@ -246,10 +252,10 @@ struct schemata::Entity<hbw::logistics::KillEvent> {
         SCH_PROP(e, y);
         SCH_PROP(e, killer).max_length(24);
         SCH_PROP(e, killer_level);
-        e.index({"killer", "ts"}, false, "idx_killer_ts");
-        e.index({"map_id", "ts"}, false, "idx_map_ts");
+        e.index({"killer", "ts"}, false, "kill_events_idx_killer_ts");
+        e.index({"map_id", "ts"}, false, "kill_events_idx_map_ts");
         e.index({"mob", "ts"}, false, "idx_mob_ts");
-        e.index({"ts"}, false, "idx_ts");
+        e.index({"ts"}, false, "kill_events_idx_ts");
     }
 };
 
@@ -370,9 +376,9 @@ struct schemata::Entity<hbw::logistics::ServerLog> {
         SCH_PROP(e, tag).max_length(32);
         SCH_PROP(e, message);
         e.index({"channel", "ts"}, false, "idx_channel_ts");
-        e.index({"severity", "ts"}, false, "idx_severity_ts");
-        e.index({"tag", "ts"}, false, "idx_tag_ts");
-        e.index({"ts"}, false, "idx_ts");
+        e.index({"severity", "ts"}, false, "server_log_idx_severity_ts");
+        e.index({"tag", "ts"}, false, "server_log_idx_tag_ts");
+        e.index({"ts"}, false, "server_log_idx_ts");
     }
 };
 
@@ -386,9 +392,9 @@ struct schemata::Entity<hbw::logistics::ServerSession> {
         SCH_PROP(e, channel).max_length(24);
         SCH_PROP(e, tag).max_length(32);
         SCH_PROP(e, message);
-        e.index({"severity", "ts"}, false, "idx_severity_ts");
-        e.index({"tag", "ts"}, false, "idx_tag_ts");
-        e.index({"ts"}, false, "idx_ts");
+        e.index({"severity", "ts"}, false, "server_session_idx_severity_ts");
+        e.index({"tag", "ts"}, false, "server_session_idx_tag_ts");
+        e.index({"ts"}, false, "server_session_idx_ts");
     }
 };
 

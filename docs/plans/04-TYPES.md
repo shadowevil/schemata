@@ -214,6 +214,12 @@ Verified end to end on both engines:
 Both refusals are real properties of the schema rather than defects in it, and
 both are reported with a message naming the column and what to do about it.
 
+*Later:* both have since been answered in the example -- the index names
+qualified with their tables, the default dropped -- so all six now apply and
+report no drift on SQLite, MySQL 8.4.8 and MariaDB 12.3.3. What each fix cost
+is written up under Portability in `examples/hbw/README.md`; the paragraph
+above stands as the record of what this plan found.
+
 ### What the exercise found
 
 Seven faults, none of which the hand-written test schemas had reached:
