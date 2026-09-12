@@ -181,9 +181,19 @@ std::string Model::fingerprint() const {
             h.add(c.max_length ? std::to_string(*c.max_length) : "");
             h.add(c.default_sql.value_or(""));
 
-            // The collation alias, so that remapping one -- which changes how
-            // every column wearing it compares -- invalidates the fast path.
+            // Everything else that reaches the database. Left out, a model
+            // whose only change is .precision(3) to .precision(6) hashes the
+            // same as the one before it, and ensure_schema takes the fast
+            // path past the very drift it was asked to heal.
+            h.add(c.fixed_length ? "fixed" : "");
+            h.add(c.precision ? std::to_string(*c.precision) : "");
+            h.add(c.scale ? std::to_string(*c.scale) : "");
+            h.add(c.on_update_now ? "onupdate" : "");
             h.add(c.collation);
+            for (const auto& value : c.allowed) {
+                h.add("V");
+                h.add(value);
+            }
         }
 
         // Indexes and foreign keys are hashed in name order: unlike columns,

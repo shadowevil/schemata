@@ -305,6 +305,89 @@ TEST(core, fingerprint_changes_when_the_schema_changes) {
     CHECK(wider.fingerprint() != before);
 }
 
+namespace {
+
+/// Which shape `Shaped::describe()` should produce.
+///
+/// A model is built by a static `describe()`, so two models differing in one
+/// property would ordinarily need two entity types. One type that can be
+/// asked keeps the test to the property under examination.
+int shaped_variant = 0;
+
+struct Shaped {
+    std::int64_t        id     = 0;
+    std::string         label;
+    double              amount = 0.0;
+    schemata::timestamp at;
+};
+
+} // namespace
+
+template <>
+struct schemata::Entity<Shaped> {
+    static void describe(schemata::EntityBuilder<Shaped>& e) {
+        e.table("shaped");
+        e.key("id", &Shaped::id);
+
+        auto label  = e.prop("label", &Shaped::label).max_length(40);
+        auto amount = e.prop("amount", &Shaped::amount).decimal(8, 2);
+        auto at     = e.prop("at", &Shaped::at);
+
+        switch (shaped_variant) {
+            case 1: label.fixed_length(); break;
+            case 2: amount.decimal(8, 4); break;   // same type, different scale
+            case 3: amount.decimal(10, 2); break;  // same type, more digits
+            case 4: at.precision(3); break;
+            case 5: at.on_update_now(); break;
+            case 6: label.one_of({"a", "b"}); break;
+            case 7: label.collation("ci"); break;
+            default: break;
+        }
+    }
+};
+
+TEST(core, fingerprint_covers_every_shape_a_column_can_have) {
+    // The fingerprint is what lets ensure_schema skip reading the live
+    // schema, so anything it leaves out is a change that can be made,
+    // recorded as already applied, and then never applied. It used to cover
+    // name, type, nullability, keys and length and nothing else -- so a model
+    // whose only change was .precision(3) to .precision(6) hashed the same as
+    // the one before it and the fast path stepped straight over the drift it
+    // was meant to heal.
+    const auto hash = [](int variant) {
+        shaped_variant = variant;
+        Model m;
+        m.add<Shaped>();
+        m.collation("ci", Dialect::mysql, "utf8mb4_bin");
+        const auto fp  = m.fingerprint();
+        shaped_variant = 0;
+        return fp;
+    };
+
+    const auto base = hash(0);
+    for (int variant = 1; variant <= 7; ++variant) {
+        CHECK(hash(variant) != base);
+    }
+}
+
+TEST(core, fingerprint_covers_what_an_alias_maps_to) {
+    // The column still says "ci" in both. What changed is the claim about
+    // what "ci" means on this engine, which is as much a schema change as
+    // changing the column's type.
+    const auto hash = [](std::string_view name) {
+        shaped_variant = 7;
+        Model m;
+        m.add<Shaped>();
+        m.collation("ci", Dialect::mysql, name);
+        m.collation("ci", Dialect::sqlite, "NOCASE");
+        const auto fp  = m.fingerprint();
+        shaped_variant = 0;
+        return fp;
+    };
+
+    CHECK(hash("utf8mb4_bin") != hash("utf8mb4_general_ci"));
+}
+
 TEST(core, fingerprint_is_sixteen_hex_digits) {
     const auto fp = sample_model().fingerprint();
     CHECK_EQ(fp.size(), std::size_t{16});
