@@ -109,6 +109,61 @@ struct Index {
     bool                     unique = false;
 };
 
+struct Table;
+
+namespace driver {
+class Statement;
+}
+
+namespace detail {
+
+/// Fill one entity from the current row.
+///
+/// Defined with the materialiser in the query layer and declared here so a
+/// navigation's `attach` can be built inside `describe()` without the model
+/// headers pulling in the driver and query headers.
+void materialise_row(const Table& table, const driver::Statement& row, void* entity);
+
+} // namespace detail
+
+/// A related entity reachable from this one.
+///
+/// Not a column, and nothing about it reaches the schema: the foreign key is
+/// the truth (D3) and a navigation is a plain value container that stays
+/// empty unless an explicit `include()` fills it. There is no identity map,
+/// no lazy loading and no proxying, so the SQL a query runs is predictable
+/// from reading the call site.
+struct Navigation {
+    std::string name;
+
+    /// The navigation member on the declaring entity.
+    MemberKey member{std::type_index(typeid(void)), 0};
+
+    /// The entity on the other side.
+    std::type_index target{typeid(void)};
+
+    /// The member holding the foreign key. Always on the *dependent* side,
+    /// whichever side declared the navigation.
+    MemberKey foreign_key{std::type_index(typeid(void)), 0};
+
+    /// True for `std::vector<Other>`, false for a single related entity.
+    ///
+    /// Also says which side holds the key: a collection means the key is on
+    /// the target, a reference means it is on this entity.
+    bool collection = false;
+
+    /// Empty the navigation, so filling it twice does not duplicate.
+    std::function<void(void*)> clear;
+
+    /// Materialise one row of the target's table and attach it.
+    ///
+    /// Type-erased here rather than templated at the call site, so the query
+    /// layer can fill a navigation without knowing either entity type.
+    std::function<void(void* owner, const Table& target_table,
+                       const driver::Statement& row)>
+        attach;
+};
+
 /// One mapped entity type.
 struct Table {
     std::string     name;
@@ -118,7 +173,11 @@ struct Table {
     std::vector<ForeignKey> foreign_keys;
     std::vector<Index>      indexes;
 
+    /// Related entities reachable from this one. Not part of the schema.
+    std::vector<Navigation> navigations;
+
     [[nodiscard]] const Column* find_column(std::string_view wanted) const;
+    [[nodiscard]] const Navigation* find_navigation(const MemberKey& key) const;
     [[nodiscard]] const Column* find_member(const MemberKey& key) const;
 
     /// Primary key columns in declaration order. Empty for a keyless table.

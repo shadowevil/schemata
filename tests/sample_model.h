@@ -30,6 +30,11 @@ struct Post {
     std::string                title;
     std::optional<std::string> body;
     std::int32_t               view_count = 0;
+
+    /// The other side of the same relationship. Optional rather than a plain
+    /// User so that "nobody loaded it" and "a user full of defaults" are not
+    /// the same object.
+    std::optional<User> author;
 };
 
 /// A second pair, deliberately declared the way the first one is not.
@@ -56,6 +61,12 @@ struct Employee {
     std::int64_t                id = 0;
     std::string                 name;
     std::optional<std::int64_t> manager_id;
+
+    /// A collection navigation onto the same entity, over a nullable key.
+    /// Legal where a reference one would not be: a vector of an incomplete
+    /// type is fine, an optional of one is not -- and an Employee holding an
+    /// Employee by value has no size.
+    std::vector<Employee> reports;
 };
 
 } // namespace sample
@@ -69,6 +80,9 @@ struct schemata::Entity<sample::User> {
         SCH_PROP(e, display_name).max_length(120);
         SCH_PROP(e, active).default_sql("1");
         SCH_PROP(e, created_at);
+
+        // A navigation, not a column: nothing about it reaches the schema.
+        e.has_many("posts", &sample::User::posts, &sample::Post::author_id);
     }
 };
 
@@ -85,6 +99,8 @@ struct schemata::Entity<sample::Post> {
         // Declared on the dependent side. User need not be registered yet.
         e.belongs_to<sample::User>(&sample::Post::author_id)
             .on_delete(schemata::ReferentialAction::cascade);
+
+        e.has_one("author", &sample::Post::author, &sample::Post::author_id);
     }
 };
 
@@ -99,6 +115,8 @@ struct schemata::Entity<sample::Employee> {
         // Points at its own table, so creation order can never satisfy it.
         e.belongs_to<sample::Employee>(&sample::Employee::manager_id)
             .on_delete(schemata::ReferentialAction::set_null);
+
+        e.has_many("reports", &sample::Employee::reports, &sample::Employee::manager_id);
     }
 };
 

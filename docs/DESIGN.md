@@ -46,6 +46,44 @@ populated only by an explicit `include()`. No identity map, no handles, no
 lazy loading, no deferred iterator. SQL is always predictable from reading
 the call site.
 
+A navigation is declared in `describe()` alongside the columns:
+
+    e.has_many("posts", &User::posts, &Post::author_id);   // std::vector<Post>
+    e.has_one("author", &Post::author, &Post::author_id);  // std::optional<User>
+
+and nothing about it reaches the database. It is not a column, so it is
+absent from the DDL, the model fingerprint, every INSERT and every SELECT --
+which is why adding one can never cause drift. A reference navigation is
+spelled `std::optional<T>` rather than a plain `T` on purpose: otherwise
+"nobody loaded it" and "a related row full of defaults" would be the same
+object.
+
+**Loading a navigation.** `include()` runs a second statement rather than a
+join:
+
+    SELECT <parents> FROM users WHERE ...
+    SELECT <children> FROM posts WHERE posts.author_id IN (?, ?, ?) ORDER BY posts.id
+
+A join would repeat every parent once per child, leaving the materialiser to
+collapse the duplicates and the caller to pay for the parent's wide columns
+again on every row; two collection navigations would multiply against each
+other. Two statements cost one extra round trip and stay two statements
+whatever the fan-out, and both are plain enough to recognise in a slow query
+log. The `IN` list is chunked at 500 keys, because every engine has a ceiling
+on placeholders per statement and a list in the tens of thousands stops the
+planner using the index it was meant to use.
+
+Distinct keys only, nulls skipped -- an absent foreign key points at nothing,
+and nothing compares equal to `NULL` anyway. Each navigation is cleared
+before it is filled, so including twice replaces rather than appends. Related
+rows come back ordered by the target's key, so a collection holds the same
+rows in the same order on every engine.
+
+The one thing this shape gives up is the single round trip. It is not a
+cartesian product, a `DISTINCT`, or a window function away from being one:
+the parent keys have to be known before the children can be asked for. Where
+that round trip matters, write the join by hand.
+
 ### D4 -- One differ, three front doors
 
     ensure_schema()   build and heal: apply the diff now

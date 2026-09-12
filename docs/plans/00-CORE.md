@@ -17,8 +17,8 @@ Only the engine plans need live instances.
 | 1 | Value model and type mapping | done |
 | 2 | Entity metadata: `describe()`, `EntityBuilder`, `Model` | done |
 | 3 | `Expr` AST and SQL emitter | done |
-| 4 | Query DSL | done, except `include()` |
-| 5 | Materialiser | done, except join shapes |
+| 4 | Query DSL | done |
+| 5 | Materialiser | done |
 | 6 | Change tracker and `save_changes()` | done |
 | 7 | `SchemaSnapshot` and `Differ` | done |
 | 8 | Migration history and `Migrator` | not started |
@@ -121,18 +121,23 @@ compile. Use concepts for the constraint so the diagnostic is one line.
 `include()` populates value navigations (D3). No lazy loading, no cursors.
 
 Done: `where`, `order_by`/`asc`/`desc`, `take`, `skip`, `to_vector`, `first`,
-`count`, `any`, `remove`, `to_sql`. `QueryPlan` holds everything that does not
-depend on the entity type, so the SQL building is compiled once rather than
-once per entity, and is testable without naming an entity.
+`count`, `any`, `remove`, `to_sql`, `include`. `QueryPlan` holds everything
+that does not depend on the entity type, so the SQL building is compiled once
+rather than once per entity, and is testable without naming an entity.
 
-Outstanding: `include()`. It needs the join emitter and the duplicate-parent
-collapsing in phase 5, so the two land together.
+`include()` runs a second statement rather than a join -- a deliberate
+departure from what phase 5 first assumed. See "Loading a navigation" in
+DESIGN.md for why.
+
+Navigations are declared in `describe()` with `has_many` and `has_one`. They
+are recorded on the `Table` beside the columns but are not columns: they do
+not reach the DDL, the fingerprint, an INSERT or a SELECT, which is why
+declaring one can never cause drift.
 
 ## Phase 5 -- materialiser
 
-Result rows to entities, writing through member pointers. Needs to handle
-nullability, converters, and `include()`-shaped joins where one parent row
-arrives repeated across child rows.
+Result rows to entities, writing through member pointers, handling
+nullability and converters.
 
 Done: scalar materialisation, reading positionally in the model's declaration
 order so a column added out of band cannot shift the mapping. Covered against
@@ -140,8 +145,13 @@ all three live engines, including the cases where the engine stores something
 differently from how C++ spells it -- a boolean as a number, a timestamp as
 text with microseconds, a null as distinct from empty.
 
-Outstanding: `include()`-shaped joins, where one parent row arrives repeated
-across child rows.
+The join shape this phase originally reserved -- one parent row arriving
+repeated across its children, to be collapsed on the way in -- is not needed.
+`include()` fetches related rows in their own statement, so every row the
+materialiser sees belongs to exactly one entity and nothing has to be
+de-duplicated. Related rows go through the same `materialise()` as a
+top-level query, reached through the type-erased `attach` the navigation
+carries.
 
 ## Phase 6 -- change tracker
 

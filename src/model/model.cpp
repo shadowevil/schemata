@@ -42,6 +42,12 @@ const Column* Table::find_column(std::string_view wanted) const {
     return it == columns.end() ? nullptr : &*it;
 }
 
+const Navigation* Table::find_navigation(const MemberKey& key) const {
+    const auto it = std::find_if(navigations.begin(), navigations.end(),
+                                 [&](const Navigation& n) { return n.member == key; });
+    return it == navigations.end() ? nullptr : &*it;
+}
+
 const Column* Table::find_member(const MemberKey& key) const {
     const auto it = std::find_if(columns.begin(), columns.end(),
                                  [&](const Column& c) { return c.member == key; });

@@ -19,6 +19,15 @@ namespace schemata {
 /// Bind a fragment's parameters to a prepared statement, in order.
 void bind_params(driver::Statement& stmt, const std::vector<Value>& params);
 
+/// Fill the navigations named by `includes` on already-materialised entities.
+///
+/// Not a template: it works entirely through the type-erased accessors the
+/// model records, so the second query is compiled once for the program
+/// rather than once per entity type.
+void load_included(driver::Connection& connection, const Model& model, const Table& table,
+                   const std::vector<MemberKey>& includes,
+                   const std::vector<void*>&     entities);
+
 /// A query over one entity type.
 ///
 /// Deliberately thin: every method forwards to `QueryPlan`, which is not a
@@ -54,6 +63,33 @@ public:
         return *this;
     }
 
+    /// Also load a related entity, in a second statement.
+    ///
+    /// Two queries rather than a join (D3). A join would repeat every parent
+    /// once per child, leaving the materialiser to collapse the duplicates
+    /// and the caller to pay for the wide columns again on every row; with
+    /// two children navigations it would multiply them together. Instead the
+    /// parents are read, their keys collected, and the related rows fetched
+    /// with a single `IN` -- two statements whatever the fan-out, and both
+    /// of them plain enough to recognise in a slow query log.
+    ///
+    /// Including the same navigation twice replaces what it held rather than
+    /// appending to it.
+    template <typename M>
+    Query& include(M T::*ptr) {
+        const MemberKey key = member_key(ptr);
+        if (plan_.table().find_navigation(key) == nullptr) {
+            // Checked here rather than when the query runs, so the message
+            // arrives at the include() that is wrong.
+            throw query_build_error(std::format(
+                "schemata: include() names a member of '{}' that describe() does not "
+                "declare as a navigation; add has_many() or has_one() for it",
+                plan_.table().name));
+        }
+        includes_.push_back(key);
+        return *this;
+    }
+
     /// At most `rows` rows.
     Query& take(std::int64_t rows) {
         plan_.limit(rows);
@@ -69,14 +105,30 @@ public:
 
     [[nodiscard]] std::vector<T> to_vector() const {
         const auto fragment = plan_.select_sql();
-        auto       stmt     = connection_->prepare(fragment.text);
-        bind_params(*stmt, fragment.params);
 
         std::vector<T> rows;
-        while (stmt->step()) {
-            T entity{};
-            materialise(plan_.table(), *stmt, &entity);
-            rows.push_back(std::move(entity));
+        {
+            // Scoped so the statement is closed before any include() runs
+            // its own. Both drivers buffer a result set, so overlapping
+            // statements would work -- but not having to rely on that keeps
+            // the two engines doing the same thing.
+            auto stmt = connection_->prepare(fragment.text);
+            bind_params(*stmt, fragment.params);
+
+            while (stmt->step()) {
+                T entity{};
+                materialise(plan_.table(), *stmt, &entity);
+                rows.push_back(std::move(entity));
+            }
+        }
+
+        if (!includes_.empty() && !rows.empty()) {
+            std::vector<void*> entities;
+            entities.reserve(rows.size());
+            for (T& row : rows) {
+                entities.push_back(&row);
+            }
+            load_included(*connection_, plan_.model(), plan_.table(), includes_, entities);
         }
         return rows;
     }
@@ -142,8 +194,9 @@ private:
         return QueryPlan(model, *table, connection.dialect());
     }
 
-    driver::Connection* connection_;
-    QueryPlan           plan_;
+    driver::Connection*    connection_;
+    QueryPlan              plan_;
+    std::vector<MemberKey> includes_;
 };
 
 /// Start a query.

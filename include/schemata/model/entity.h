@@ -1,10 +1,12 @@
 #pragma once
 
 #include <format>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <schemata/core/converter.h>
 #include <schemata/model/model.h>
@@ -173,6 +175,62 @@ public:
         return ForeignKeyBuilder{*table_, table_->foreign_keys.size() - 1};
     }
 
+    /// Declare a collection navigation: the many side of a one-to-many.
+    ///
+    /// `&User::posts` is a `std::vector<Post>` that `describe()` never maps
+    /// as a column, and `&Post::author_id` names the foreign key linking the
+    /// two. Nothing here reaches the schema -- the key itself is still
+    /// declared with `belongs_to` on the dependent side -- and the vector
+    /// stays empty unless a query asks for it with `include()` (D3). There
+    /// is no lazy loading, so an untouched navigation costs nothing and
+    /// never surprises anyone with a statement they did not write.
+    ///
+    /// The related entity does not have to be registered yet; it is looked
+    /// up when a query includes the navigation.
+    template <typename Child, typename K>
+    void has_many(std::string name, std::vector<Child> T::*ptr, K Child::*fk) {
+        Navigation nav;
+        nav.name        = std::move(name);
+        nav.member      = member_key(ptr);
+        nav.target      = std::type_index(typeid(Child));
+        nav.foreign_key = member_key(fk);
+        nav.collection  = true;
+
+        nav.clear  = [ptr](void* owner) { (static_cast<T*>(owner)->*ptr).clear(); };
+        nav.attach = [ptr](void* owner, const Table& target, const driver::Statement& row) {
+            Child child{};
+            detail::materialise_row(target, row, &child);
+            (static_cast<T*>(owner)->*ptr).push_back(std::move(child));
+        };
+
+        add_navigation(std::move(nav));
+    }
+
+    /// Declare a reference navigation: the one side of a one-to-many.
+    ///
+    /// Spelled `std::optional<User>` rather than a plain `User`, because
+    /// otherwise a navigation nobody loaded and a related row full of
+    /// defaults would be the same object. The foreign key is on this entity,
+    /// which is the dependent side.
+    template <typename Other, typename K>
+    void has_one(std::string name, std::optional<Other> T::*ptr, K T::*fk) {
+        Navigation nav;
+        nav.name        = std::move(name);
+        nav.member      = member_key(ptr);
+        nav.target      = std::type_index(typeid(Other));
+        nav.foreign_key = member_key(fk);
+        nav.collection  = false;
+
+        nav.clear  = [ptr](void* owner) { (static_cast<T*>(owner)->*ptr).reset(); };
+        nav.attach = [ptr](void* owner, const Table& target, const driver::Statement& row) {
+            Other value{};
+            detail::materialise_row(target, row, &value);
+            static_cast<T*>(owner)->*ptr = std::move(value);
+        };
+
+        add_navigation(std::move(nav));
+    }
+
     /// Create an index over one or more columns, named automatically when no
     /// name is given.
     void index(std::vector<std::string> columns, bool unique = false,
@@ -189,6 +247,23 @@ public:
     }
 
 private:
+    void add_navigation(Navigation nav) {
+        if (table_->find_member(nav.member) != nullptr) {
+            throw std::logic_error(std::format(
+                "schemata: '{}' on table '{}' is mapped as a column as well as a "
+                "navigation; a navigation is not stored and must not be a column",
+                nav.name, table_->name));
+        }
+        for (const Navigation& existing : table_->navigations) {
+            if (existing.member == nav.member || existing.name == nav.name) {
+                throw std::logic_error(std::format(
+                    "schemata: table '{}' declares the navigation '{}' twice",
+                    table_->name, nav.name));
+            }
+        }
+        table_->navigations.push_back(std::move(nav));
+    }
+
     template <typename M>
     ColumnBuilder add_column(std::string name, M T::*ptr, bool is_key) {
         using Conv = ValueConverter<M>;

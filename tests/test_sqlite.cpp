@@ -444,3 +444,26 @@ SQLITE_CONTEXT_TEST(the_transaction_helper_rolls_back_on_a_throw)
 SQLITE_CONTEXT_TEST(the_transaction_helper_returns_a_value)
 SQLITE_CONTEXT_TEST(a_context_over_a_pool_lease_shares_the_database)
 SQLITE_CONTEXT_TEST(a_failed_save_inside_a_transaction_leaves_it_retryable)
+
+// ---------------------------------------------------------------------------
+// Loading navigations with include(), run identically against every engine
+// ---------------------------------------------------------------------------
+
+#include "include_roundtrip.h"
+
+#define SQLITE_INCLUDE_TEST(name) TEST(sqlite, name) { sch_test::include_roundtrip::name([] { return schemata::sqlite(":memory:"); }); }
+
+SQLITE_INCLUDE_TEST(a_navigation_stays_empty_without_include)
+SQLITE_INCLUDE_TEST(a_collection_navigation_loads_its_children)
+SQLITE_INCLUDE_TEST(a_child_row_materialises_in_full)
+SQLITE_INCLUDE_TEST(a_reference_navigation_loads_the_parent)
+SQLITE_INCLUDE_TEST(including_twice_replaces_rather_than_appends)
+SQLITE_INCLUDE_TEST(include_applies_to_the_page_that_was_taken)
+SQLITE_INCLUDE_TEST(first_loads_its_navigations_too)
+SQLITE_INCLUDE_TEST(an_empty_result_runs_no_second_query)
+SQLITE_INCLUDE_TEST(a_self_referencing_collection_loads)
+SQLITE_INCLUDE_TEST(a_null_foreign_key_leaves_the_reference_empty)
+SQLITE_INCLUDE_TEST(a_row_with_a_null_foreign_key_joins_no_collection)
+SQLITE_INCLUDE_TEST(a_predicate_still_narrows_the_parents)
+SQLITE_INCLUDE_TEST(including_a_column_is_refused_at_the_call)
+SQLITE_INCLUDE_TEST(an_unregistered_related_entity_is_refused)

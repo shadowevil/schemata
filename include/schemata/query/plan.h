@@ -59,6 +59,7 @@ public:
     [[nodiscard]] SqlFragment delete_sql() const;
 
     [[nodiscard]] const Table& table() const noexcept { return *table_; }
+    [[nodiscard]] const Model& model() const noexcept { return *model_; }
 
 private:
     [[nodiscard]] std::string        qualified(const MemberKey& member) const;

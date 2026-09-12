@@ -68,4 +68,12 @@ void materialise(const Table& table, const driver::Statement& row, void* entity)
     }
 }
 
+namespace detail {
+
+void materialise_row(const Table& table, const driver::Statement& row, void* entity) {
+    materialise(table, row, entity);
+}
+
+} // namespace detail
+
 } // namespace schemata

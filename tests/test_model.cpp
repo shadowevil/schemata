@@ -6,6 +6,9 @@
 
 #include <stdexcept>
 #include <string>
+#include <vector>
+
+#include <schemata/sql/ddl.h>
 
 using namespace schemata;
 using sample::Post;
@@ -35,6 +38,25 @@ struct BadIdentity {
     std::string  label;
 };
 
+/// Two entities over the same table and the same columns, one of which also
+/// declares a navigation. Used to show the navigation changes no schema.
+struct Plain {
+    std::int64_t id = 0;
+    std::string  name;
+};
+
+struct Navigated {
+    std::int64_t              id = 0;
+    std::string               name;
+    std::vector<sample::Post> posts;
+};
+
+/// Declares the same navigation twice.
+struct TwiceNavigated {
+    std::int64_t              id = 0;
+    std::vector<sample::Post> posts;
+};
+
 /// Declares a relationship on a member it never mapped.
 struct DanglingRelation {
     std::int64_t id = 0;
@@ -46,6 +68,35 @@ struct DanglingRelation {
 template <>
 struct schemata::Entity<Unnamed> {
     static void describe(schemata::EntityBuilder<Unnamed>& e) { SCH_KEY(e, id); }
+};
+
+template <>
+struct schemata::Entity<Plain> {
+    static void describe(schemata::EntityBuilder<Plain>& e) {
+        e.table("thing");
+        SCH_KEY(e, id);
+        SCH_PROP(e, name).max_length(40);
+    }
+};
+
+template <>
+struct schemata::Entity<Navigated> {
+    static void describe(schemata::EntityBuilder<Navigated>& e) {
+        e.table("thing");
+        SCH_KEY(e, id);
+        SCH_PROP(e, name).max_length(40);
+        e.has_many("posts", &Navigated::posts, &sample::Post::author_id);
+    }
+};
+
+template <>
+struct schemata::Entity<TwiceNavigated> {
+    static void describe(schemata::EntityBuilder<TwiceNavigated>& e) {
+        e.table("twice");
+        SCH_KEY(e, id);
+        e.has_many("posts", &TwiceNavigated::posts, &sample::Post::author_id);
+        e.has_many("posts", &TwiceNavigated::posts, &sample::Post::author_id);
+    }
 };
 
 template <>
@@ -288,4 +339,82 @@ TEST(core, an_unregistered_foreign_key_target_is_reported) {
     m.add<Post>();  // User deliberately absent
     const auto problems = m.validate(Dialect::mysql);
     CHECK(!problems.empty());
+}
+
+// ---------------------------------------------------------------------------
+// Navigations
+// ---------------------------------------------------------------------------
+
+TEST(core, a_navigation_is_recorded_without_becoming_a_column) {
+    const auto   model = sample_model();
+    const Table& users = *model.find<User>();
+
+    CHECK_EQ(users.navigations.size(), std::size_t{1});
+    CHECK_EQ(users.navigations.front().name, std::string("posts"));
+
+    // The same member is not a column, so nothing has to exclude it from a
+    // SELECT, an INSERT or the fingerprint.
+    CHECK(users.find_member(member_key(&User::posts)) == nullptr);
+    CHECK(users.find_column("posts") == nullptr);
+}
+
+TEST(core, a_navigation_records_the_target_and_the_side_holding_the_key) {
+    const auto   model = sample_model();
+    const Table& users = *model.find<User>();
+    const Table& posts = *model.find<Post>();
+
+    const Navigation* many = users.find_navigation(member_key(&User::posts));
+    CHECK(many != nullptr);
+    CHECK(many->collection);
+    CHECK(many->target == std::type_index(typeid(Post)));
+    CHECK(many->foreign_key == member_key(&Post::author_id));
+
+    const Navigation* one = posts.find_navigation(member_key(&Post::author));
+    CHECK(one != nullptr);
+    CHECK(!one->collection);
+    CHECK(one->target == std::type_index(typeid(User)));
+    CHECK(one->foreign_key == member_key(&Post::author_id));
+}
+
+TEST(core, a_navigation_carries_accessors_for_both_directions) {
+    const auto   model = sample_model();
+    const Table& users = *model.find<User>();
+
+    const Navigation& nav = users.navigations.front();
+    CHECK(static_cast<bool>(nav.clear));
+    CHECK(static_cast<bool>(nav.attach));
+
+    // clear() reaches the right member through the type erasure.
+    User u;
+    u.posts.emplace_back();
+    nav.clear(&u);
+    CHECK(u.posts.empty());
+}
+
+TEST(core, declaring_the_same_navigation_twice_is_refused) {
+    Model m;
+    CHECK_THROWS_AS(m.add<TwiceNavigated>(), std::logic_error);
+}
+
+TEST(core, a_navigation_does_not_reach_the_ddl) {
+    // The foreign key is the truth; the navigation is a container the query
+    // layer fills. Nothing about it is stored, so nothing about it is
+    // created -- which is also why it cannot cause drift.
+    const auto  model = sample_model();
+    const auto  sql   = create_table_sql(*model.find<User>(), Dialect::sqlite);
+    CHECK(sql.find("posts") == std::string::npos);
+}
+
+TEST(core, navigations_do_not_reach_the_fingerprint) {
+    // Two entities over the same table and the same columns, one of which
+    // also declares a navigation. The schema is identical, so the hash that
+    // decides whether startup reads the live schema must be too -- otherwise
+    // adding a navigation would cost every process a migration check.
+    Model plain;
+    plain.add<Plain>();
+
+    Model navigated;
+    navigated.add<Navigated>();
+
+    CHECK_EQ(plain.fingerprint(), navigated.fingerprint());
 }

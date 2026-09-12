@@ -8,11 +8,11 @@ it, heals drift, attests that a live database matches, and can scaffold
 entities back out of a database that already exists.
 
 > **Status: usable, not yet stable.** Drivers, model, DDL, schema reader and
-> differ, `ensure_schema`/`verify_schema`, the query DSL, the materialiser,
-> the change tracker and the scaffolder all work and are tested against live
-> SQLite, MySQL and MariaDB. Still outstanding: `include()` for navigations,
-> the migration history, and the connection pool and `Context` that will sit
-> in front of the rest. See [docs/plans](docs/plans).
+> differ, `ensure_schema`/`verify_schema`, the query DSL with `include()`,
+> the materialiser, the change tracker, the connection pool and `Context`,
+> and the scaffolder all work and are tested against live SQLite, MySQL and
+> MariaDB. Still outstanding: the migration history, and the SQLite table
+> rebuild behind a destructive change. See [docs/plans](docs/plans).
 
 ## Why
 
@@ -79,6 +79,38 @@ tracker.save_changes(*db);        // fresh.id now holds the generated key
 fresh.display_name = "Bob";
 tracker.save_changes(*db);        // UPDATE users SET display_name = ? WHERE id = ?
 ```
+
+### Relationships
+
+The foreign key is the truth; a navigation is a plain value container that
+stays empty unless a query asks for it.
+
+```cpp
+struct Post {
+    std::int64_t        id{};
+    std::int64_t        author_id{};
+    std::string         title;
+    std::optional<User> author;      // reference navigation
+};
+
+// in User::describe()
+e.has_many("posts", &User::posts, &Post::author_id);
+// in Post::describe()
+e.belongs_to<User>(&Post::author_id).on_delete(schemata::ReferentialAction::cascade);
+e.has_one("author", &Post::author, &Post::author_id);
+```
+
+```cpp
+auto authors = schemata::from<User>(*db, model)
+                   .where(col(&User::active) == true)
+                   .include(&User::posts)
+                   .to_vector();
+```
+
+`include()` runs a second statement rather than a join, so a parent is never
+repeated across its children and two navigations never multiply against each
+other. Nothing is lazy: a navigation nobody included costs no statement, and
+a navigation is not a column, so declaring one cannot change the schema.
 
 ### Schema management
 
