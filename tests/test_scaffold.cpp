@@ -16,6 +16,13 @@ using namespace schemata::scaffold;
 
 namespace {
 
+/// Characters this file has to put *into* names to prove they come back
+/// out escaped. Named rather than written, so the test source is not
+/// itself a puzzle about how many backslashes deep it is.
+constexpr char BS = '\\';  // backslash
+constexpr char DQ = '\"';  // double quote
+constexpr char NL = '\n';  // newline
+
 SnapshotColumn column(std::string name, ColumnType type, bool nullable = false) {
     SnapshotColumn c;
     c.name     = std::move(name);
@@ -373,4 +380,78 @@ TEST(core, a_schema_with_no_deliberate_collation_scaffolds_none) {
     const auto& ctx   = file(files, "Schema.h");
 
     CHECK(!has(ctx, "collation("));
+}
+
+TEST(core, metadata_is_escaped_into_the_generated_source) {
+    // Every name here comes from a database the emitter did not write, and a
+    // name is only a name to the server. Written through verbatim, a quote
+    // ends the string literal and the rest of the name is compiled as code --
+    // a column could carry a payload and the generated header would run it.
+    // The quieter one is worse: a single backslash produced a header that
+    // still compiled and still mapped a column, just not the one it read.
+    SchemaSnapshot snapshot;
+
+    SnapshotTable table;
+
+    // The table name reaches a comment as well as a literal, and a comment
+    // ends at the first newline -- so this one would close the comment and
+    // leave the rest of itself as code.
+    table.name = "quo" + std::string(1, DQ) + "te" + std::string(1, NL) + "struct Boom {};";
+
+    auto id = column("id", ColumnType::int64);
+    id.primary_key = true;
+    table.columns.push_back(id);
+
+    table.columns.push_back(column("back" + std::string(1, BS) + "slash", ColumnType::text));
+    table.columns.push_back(column("new" + std::string(1, NL) + "line", ColumnType::text));
+
+    auto kind = column("kind", ColumnType::text);
+    kind.allowed = {"pl" + std::string(1, DQ) + "ain", "b" + std::string(1, BS) + "s"};
+    table.columns.push_back(kind);
+
+    SnapshotIndex index;
+    index.name    = "idx" + std::string(1, DQ) + "name";
+    index.columns = {"back" + std::string(1, BS) + "slash"};
+    table.indexes.push_back(index);
+
+    snapshot.tables.push_back(table);
+
+    std::string all;
+    for (const auto& file : emit(snapshot, {})) {
+        all += file.content;
+    }
+
+    // The payload never begins a line of its own, in a literal or a comment.
+    CHECK(all.find(std::string(1, NL) + "struct Boom") == std::string::npos);
+
+    // Column names reach only literals and identifiers, so the raw form must
+    // be absent outright. Neither can occur inside its own escaped form: the
+    // escape puts a character between two the raw name has adjacent.
+    CHECK(all.find("back" + std::string(1, BS) + "slash") == std::string::npos);
+    CHECK(all.find("new" + std::string(1, NL) + "line") == std::string::npos);
+
+    // Each one is there, escaped.
+    CHECK(all.find("back" + std::string(2, BS) + "slash") != std::string::npos);
+    CHECK(all.find("new" + std::string(1, BS) + "nline") != std::string::npos);
+    CHECK(all.find("pl" + std::string(1, BS) + std::string(1, DQ) + "ain") != std::string::npos);
+    CHECK(all.find("b" + std::string(2, BS) + "s") != std::string::npos);
+    CHECK(all.find("idx" + std::string(1, BS) + std::string(1, DQ) + "name") != std::string::npos);
+
+    // A control byte goes out as three octal digits rather than a hex escape,
+    // which in C++ takes as many hex digits as follow and would swallow the
+    // next character of the name.
+    SchemaSnapshot bell;
+    SnapshotTable  bt;
+    bt.name = "t";
+    auto key = column("id", ColumnType::int64);
+    key.primary_key = true;
+    bt.columns.push_back(key);
+    bt.columns.push_back(column("a" + std::string(1, char{7}) + "1", ColumnType::text));
+    bell.tables.push_back(bt);
+
+    std::string rung;
+    for (const auto& file : emit(bell, {})) {
+        rung += file.content;
+    }
+    CHECK(rung.find("a" + std::string(1, BS) + "0071") != std::string::npos);
 }

@@ -10,6 +10,8 @@
 #include "db_config.h"
 #include "harness.h"
 
+#include <schemata/schema/snapshot.h>
+
 #include <cstddef>
 #include <span>
 #include <string>
@@ -499,6 +501,37 @@ inline void ddl_causes_implicit_commit(std::string_view p,
     auto sel = db.prepare("SELECT COUNT(*) FROM t");
     CHECK(sel->step());
     CHECK_EQ(sel->get_int64(0), std::int64_t{1});
+}
+
+inline void enum_backslash_is_unescaped_when_read(std::string_view p, std::uint16_t port,
+                                                  const ConnectFn& c) {
+    // These engines treat a backslash as an escape inside a string literal
+    // and render a stored one doubled in information_schema, so reading the
+    // declared type verbatim reported two characters where the column has
+    // one. SnapshotColumn::allowed is public API, so that was a wrong answer
+    // rather than an inconvenience.
+    //
+    // Schemata refuses to declare such a value itself -- the engines disagree
+    // about escaping, so validate() rejects it -- which is exactly why this
+    // goes in as raw DDL. Reading a schema it did not write is the case the
+    // reader exists for.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (kind ENUM('plain', 'a\\\\b') NOT NULL) ENGINE=InnoDB");
+
+    const auto snapshot = schemata::read_schema(db);
+    const auto* table   = snapshot.find("t");
+    CHECK(table != nullptr);
+
+    const auto* kind = table->find_column("kind");
+    CHECK(kind != nullptr);
+    CHECK_EQ(kind->allowed.size(), std::size_t{2});
+    CHECK_EQ(kind->allowed.front(), std::string("plain"));
+
+    // One backslash, as stored -- not the two the server spells it with.
+    const auto expected = "a" + std::string(1, '\\') + "b";
+    CHECK_EQ(kind->allowed.back(), expected);
+    CHECK_EQ(kind->allowed.back().size(), std::size_t{3});
 }
 
 } // namespace sch_test::mysql_family

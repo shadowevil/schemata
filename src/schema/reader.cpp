@@ -141,7 +141,15 @@ namespace {
 /// literal is one quote, which is how both engines write one -- Schemata
 /// itself refuses to declare such a value, but it may well be reading a
 /// schema it did not write.
-[[nodiscard]] std::vector<std::string> parse_quoted_list(std::string_view text) {
+///
+/// Where they differ is the backslash. MySQL and MariaDB treat it as an
+/// escape in a string literal and render a stored one doubled, so
+/// `information_schema` reports a value holding one backslash as two; SQLite
+/// gives it no meaning at all, and doubling it there would be reading a
+/// backslash that is not in the value. Hence `backslash_escapes`, which is
+/// true for exactly the engines that have them.
+[[nodiscard]] std::vector<std::string> parse_quoted_list(std::string_view text,
+                                                         bool backslash_escapes) {
     std::vector<std::string> values;
 
     std::size_t at = 0;
@@ -162,6 +170,18 @@ namespace {
                 }
                 ++at;  // closing quote
                 break;
+            }
+            if (backslash_escapes && text[at] == '\\' && at + 1 < text.size()) {
+                // Only the two the servers actually emit. Anything else keeps
+                // its backslash: guessing at `\\n` would invent a newline that
+                // may not be in the value, and these engines write a real one
+                // as the byte itself.
+                const char next = text[at + 1];
+                if (next == '\\' || next == '\'') {
+                    value += next;
+                    at += 2;
+                    continue;
+                }
             }
             value += text[at];
             ++at;
@@ -195,7 +215,7 @@ namespace {
         return {};
     }
 
-    return parse_quoted_list(ddl.substr(from, close - from));
+    return parse_quoted_list(ddl.substr(from, close - from), false);
 }
 
 /// A copy of `text` with the *contents* of every quoted run and comment
@@ -952,7 +972,7 @@ void read_mysql_columns(driver::Connection& c, SnapshotTable& table) {
             // text with a set of allowed values rather than as a kind of its
             // own, so that everything already true of a text column stays
             // true of this one.
-            column.allowed    = parse_quoted_list(column.declared_type);
+            column.allowed    = parse_quoted_list(column.declared_type, true);
             column.max_length = std::nullopt;
         }
 
