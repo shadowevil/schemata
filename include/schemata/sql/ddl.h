@@ -59,6 +59,10 @@ namespace schemata {
 
 [[nodiscard]] std::string drop_table_sql(std::string_view table, Dialect dialect);
 
+/// `ALTER TABLE ... RENAME TO ...`. The one ALTER all three engines agree on.
+[[nodiscard]] std::string rename_table_sql(std::string_view from, std::string_view to,
+                                           Dialect dialect);
+
 /// `ALTER TABLE ... ADD COLUMN`.
 ///
 /// SQLite restricts this more than MySQL does: the column cannot be a

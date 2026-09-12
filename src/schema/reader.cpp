@@ -245,6 +245,26 @@ void read_sqlite_indexes(driver::Connection& c, SnapshotTable& table) {
     }
 }
 
+/// The primary key columns of a table, in key order.
+[[nodiscard]] std::vector<std::string> sqlite_primary_key(driver::Connection& c,
+                                                          const std::string&  table) {
+    std::vector<std::pair<std::int64_t, std::string>> keys;
+
+    auto stmt = c.prepare("SELECT name, pk FROM pragma_table_info(?) WHERE pk > 0");
+    stmt->bind(0, std::string_view{table});
+    while (stmt->step()) {
+        keys.emplace_back(stmt->get_int64(1), stmt->get_string(0));
+    }
+    std::sort(keys.begin(), keys.end());
+
+    std::vector<std::string> names;
+    names.reserve(keys.size());
+    for (auto& [position, name] : keys) {
+        names.push_back(std::move(name));
+    }
+    return names;
+}
+
 void read_sqlite_foreign_keys(driver::Connection& c, SnapshotTable& table) {
     struct Row {
         std::int64_t id;
@@ -282,6 +302,15 @@ void read_sqlite_foreign_keys(driver::Connection& c, SnapshotTable& table) {
             ++i;
         }
 
+        // A reference written without naming the target columns points at the
+        // referenced table's primary key, and pragma_foreign_key_list reports
+        // NULL for it rather than filling it in. Leaving it empty would make
+        // the key match nothing in the model, which since the rebuild landed
+        // means silently rebuilding the table on every single run.
+        if (fk.referenced_columns.empty() && !fk.referenced_table.empty()) {
+            fk.referenced_columns = sqlite_primary_key(c, fk.referenced_table);
+        }
+
         // SQLite does not report constraint names at all. Synthesising the
         // same name the emitter would have chosen lets the differ match a key
         // it created rather than proposing to drop and recreate it forever.
@@ -289,6 +318,19 @@ void read_sqlite_foreign_keys(driver::Connection& c, SnapshotTable& table) {
                               fk.columns.empty() ? "" : fk.columns.front());
 
         table.foreign_keys.push_back(std::move(fk));
+    }
+}
+
+/// The CREATE TRIGGER text of every trigger on a table.
+///
+/// Read so the rebuild can put them back: DROP TABLE takes its triggers with
+/// it, and Schemata does not model them, so nothing else would.
+void read_sqlite_triggers(driver::Connection& c, SnapshotTable& table) {
+    auto stmt = c.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' "
+                          "AND tbl_name = ? AND sql IS NOT NULL");
+    stmt->bind(0, std::string_view{table.name});
+    while (stmt->step()) {
+        table.triggers.push_back(stmt->get_string(0));
     }
 }
 
@@ -302,6 +344,7 @@ void read_sqlite_foreign_keys(driver::Connection& c, SnapshotTable& table) {
         read_sqlite_columns(c, table);
         read_sqlite_indexes(c, table);
         read_sqlite_foreign_keys(c, table);
+        read_sqlite_triggers(c, table);
         snapshot.tables.push_back(std::move(table));
     }
     return snapshot;

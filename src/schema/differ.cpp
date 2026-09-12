@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <format>
+#include <iterator>
 #include <map>
 #include <set>
 
+#include <schemata/core/identifier.h>
 #include <schemata/sql/ddl.h>
 
 namespace schemata {
@@ -107,6 +109,20 @@ namespace {
                comparable_action(actual.on_update, dialect);
 }
 
+/// One thing about a table that SQLite cannot change in place.
+///
+/// Collected rather than emitted, because a rebuild is a whole-table
+/// operation: two column changes and a foreign key change are one rebuild,
+/// not three, and emitting them separately would copy the table three times.
+struct RebuildReason {
+    std::string description;
+    Severity    severity = Severity::destructive;
+};
+
+[[nodiscard]] Severity worst(Severity a, Severity b) noexcept {
+    return static_cast<int>(a) >= static_cast<int>(b) ? a : b;
+}
+
 void add_create_table(SchemaDiff& diff, const Table& table, Dialect dialect,
                       bool include_foreign_keys) {
     SchemaOperation op;
@@ -134,7 +150,7 @@ void add_create_table(SchemaDiff& diff, const Table& table, Dialect dialect,
 }
 
 void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
-                  Dialect dialect) {
+                  Dialect dialect, std::vector<RebuildReason>* rebuild) {
     for (const auto& column : wanted.columns) {
         const SnapshotColumn* live = actual.find_column(column.name);
 
@@ -165,16 +181,15 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
             std::format("alter column '{}.{}': {} -> {}", wanted.name, column.name,
                         to_string(live->type), to_string(column.type));
 
-        if (is_mysql_family(dialect)) {
-            op.kind = OperationKind::alter_column;
-            op.statements.push_back(modify_column_sql(wanted.name, column, dialect));
-        } else {
+        if (rebuild != nullptr) {
             // SQLite has no ALTER COLUMN at all, so any change to an existing
             // column means rebuilding the table around it.
-            op.kind      = OperationKind::rebuild_table;
-            op.severity  = Severity::destructive;
-            op.description += " (requires a table rebuild on SQLite)";
+            rebuild->push_back(RebuildReason{std::move(op.description), op.severity});
+            continue;
         }
+
+        op.kind = OperationKind::alter_column;
+        op.statements.push_back(modify_column_sql(wanted.name, column, dialect));
         diff.operations.push_back(std::move(op));
     }
 
@@ -274,7 +289,7 @@ void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
 }
 
 void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
-                       Dialect dialect) {
+                       Dialect dialect, std::vector<RebuildReason>* rebuild) {
     for (const auto& fk : wanted.foreign_keys) {
         if (fk.referenced_table.empty()) {
             continue;  // unresolved; Model::validate reports it
@@ -283,17 +298,12 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         if (live != nullptr && foreign_key_matches(fk, *live, dialect)) {
             continue;
         }
-        if (!is_mysql_family(dialect)) {
+        if (rebuild != nullptr) {
             // SQLite cannot add or drop a constraint on an existing table.
-            SchemaOperation op;
-            op.kind        = OperationKind::rebuild_table;
-            op.severity    = Severity::destructive;
-            op.table       = wanted.name;
-            op.object      = fk.name;
-            op.description = std::format(
-                "foreign key '{}' on '{}' differs; SQLite requires a table rebuild",
-                fk.name, wanted.name);
-            diff.operations.push_back(std::move(op));
+            rebuild->push_back(RebuildReason{
+                std::format("{} foreign key '{}'", live != nullptr ? "change" : "add",
+                            fk.name),
+                Severity::destructive});  // can fail on existing orphan rows
             continue;
         }
 
@@ -311,6 +321,125 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
                                      wanted.name);
         diff.operations.push_back(std::move(op));
     }
+
+    // Keys the database has and the model does not. Reported rather than
+    // ignored: a constraint nobody declared still refuses writes, and
+    // attesting to a schema means saying so.
+    for (const auto& live : actual.foreign_keys) {
+        const bool in_model =
+            std::any_of(wanted.foreign_keys.begin(), wanted.foreign_keys.end(),
+                        [&](const ForeignKey& fk) {
+                            return find_live_foreign_key(fk, actual, dialect) == &live;
+                        });
+        if (in_model) {
+            continue;
+        }
+
+        if (rebuild != nullptr) {
+            rebuild->push_back(RebuildReason{
+                std::format("drop foreign key '{}' (not in the model)", live.name),
+                Severity::destructive});
+            continue;
+        }
+
+        SchemaOperation op;
+        op.kind     = OperationKind::drop_foreign_key;
+        op.severity = Severity::destructive;
+        op.table    = wanted.name;
+        op.object   = live.name;
+        op.statements.push_back(drop_foreign_key_sql(wanted.name, live.name, dialect));
+        op.description = std::format("drop foreign key '{}' on '{}' (not in the model)",
+                                     live.name, wanted.name);
+        diff.operations.push_back(std::move(op));
+    }
+}
+
+/// The twelve-step table rebuild, as the statements it is made of.
+///
+/// SQLite's only table alterations are RENAME, ADD COLUMN and DROP COLUMN.
+/// Anything else -- a type, a nullability, a key, a constraint -- means
+/// building the table again beside the old one, copying the rows across and
+/// swapping them over. The scaffolding that has to sit outside a transaction
+/// -- foreign_keys off, foreign_key_check, foreign_keys back on -- belongs to
+/// whoever applies this, because a PRAGMA that changes foreign key
+/// enforcement is a no-op inside one.
+[[nodiscard]] SchemaOperation rebuild_operation(const Table&                      wanted,
+                                                const SnapshotTable&              actual,
+                                                Dialect                           dialect,
+                                                const std::vector<RebuildReason>& reasons,
+                                                const SchemaDiff& superseded) {
+    SchemaOperation op;
+    op.kind     = OperationKind::rebuild_table;
+    op.table    = wanted.name;
+    op.severity = Severity::additive;
+
+    std::string detail;
+    for (const auto& reason : reasons) {
+        op.severity = worst(op.severity, reason.severity);
+        detail += detail.empty() ? "" : "; ";
+        detail += reason.description;
+    }
+    // Everything the rebuild absorbs counts towards how dangerous it is: a
+    // rebuild that also drops a column is as destructive as the drop.
+    for (const auto& other : superseded.operations) {
+        op.severity = worst(op.severity, other.severity);
+        detail += "; " + other.description;
+    }
+    op.description = std::format("rebuild table '{}' ({})", wanted.name, detail);
+
+    // A name in Schemata's reserved space, so it cannot collide with anything
+    // a user schema contains and the leftovers of a rebuild that died halfway
+    // are recognisable for what they are.
+    const std::string staging = std::format("{}rebuild_{}", internal_table_prefix,
+                                            wanted.name);
+
+    Table staged = wanted;
+    staged.name  = staging;
+    op.statements.push_back(create_table_sql(staged, dialect));
+
+    // Only the columns both sides have can be carried over. A column the
+    // model adds arrives at its default, and one the model dropped is left
+    // behind -- which is exactly what the superseded add and drop operations
+    // would have done.
+    std::string carried;
+    for (const auto& column : wanted.columns) {
+        if (actual.find_column(column.name) == nullptr) {
+            continue;
+        }
+        carried += carried.empty() ? "" : ", ";
+        carried += quote_identifier(column.name, dialect);
+    }
+    if (!carried.empty()) {
+        op.statements.push_back(std::format("INSERT INTO {} ({}) SELECT {} FROM {}",
+                                            quote_identifier(staging, dialect), carried,
+                                            carried,
+                                            quote_identifier(wanted.name, dialect)));
+    }
+
+    op.statements.push_back(drop_table_sql(wanted.name, dialect));
+
+    // Without this, SQLite 3.25 and later rewrites references to the renamed
+    // table inside views and triggers -- and errors outright on a view left
+    // pointing at the table just dropped. The rename here is a rename and
+    // nothing else.
+    op.statements.push_back("PRAGMA legacy_alter_table=ON");
+    op.statements.push_back(rename_table_sql(staging, wanted.name, dialect));
+    op.statements.push_back("PRAGMA legacy_alter_table=OFF");
+
+    // Indexes go in after the rename, under the real table name: index names
+    // are unique across the whole schema, so they cannot be created while the
+    // old table still holds them.
+    for (auto& statement : table_index_statements(wanted, dialect)) {
+        op.statements.push_back(std::move(statement));
+    }
+
+    // DROP TABLE took the triggers with it. Schemata does not model them, so
+    // they go back exactly as they were found.
+    for (const auto& trigger : actual.triggers) {
+        op.statements.push_back(trigger);
+    }
+
+    return op;
 }
 
 } // namespace
@@ -516,9 +645,28 @@ SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Diale
         if (live == nullptr) {
             continue;
         }
-        diff_columns(diff, table, *live, dialect);
-        diff_indexes(diff, table, *live, dialect);
-        diff_foreign_keys(diff, table, *live, dialect);
+
+        // Built aside, so a change SQLite cannot make in place can absorb the
+        // rest of the table's work rather than running beside it.
+        SchemaDiff                 table_diff;
+        std::vector<RebuildReason> reasons;
+        auto* rebuild = is_mysql_family(dialect) ? nullptr : &reasons;
+
+        diff_columns(table_diff, table, *live, dialect, rebuild);
+        diff_indexes(table_diff, table, *live, dialect);
+        diff_foreign_keys(table_diff, table, *live, dialect, rebuild);
+
+        if (reasons.empty()) {
+            diff.operations.insert(diff.operations.end(),
+                                   std::make_move_iterator(table_diff.operations.begin()),
+                                   std::make_move_iterator(table_diff.operations.end()));
+            continue;
+        }
+
+        // The rebuild creates the table exactly as the model describes it,
+        // indexes included, so everything else proposed for it is redundant.
+        diff.operations.push_back(
+            rebuild_operation(table, *live, dialect, reasons, table_diff));
     }
 
     // Tables the database has and the model does not.

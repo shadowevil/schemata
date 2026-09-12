@@ -10,6 +10,7 @@ add_executable(sch_tests
     test_dml.cpp
     test_expr.cpp
     test_query.cpp
+    test_rebuild.cpp
     test_scaffold.cpp
     test_validate.cpp
     test_identifier.cpp

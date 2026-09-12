@@ -15,9 +15,9 @@ much slower to find against a server.
 | 1 | Connect, WAL, busy timeout, foreign keys | done |
 | 2 | Prepared statements: bind, step, column | done |
 | 3 | Transactions and savepoints | done |
-| 4 | Schema reader | not started |
-| 5 | Type affinity normalisation | not started |
-| 6 | DDL emitter, including table rebuild | not started |
+| 4 | Schema reader | done |
+| 5 | Type affinity normalisation | done |
+| 6 | DDL emitter, including table rebuild | done |
 
 ## Phase 1 -- connect
 
@@ -147,8 +147,37 @@ The differ must therefore produce a *rebuild plan*, not just a list of
 `ALTER` statements. Design phase 7 of the core plan with this in mind: if the
 operation list assumes ALTERs, SQLite will not fit it.
 
-Tests: every operation kind through a rebuild, with data present, asserting
-the data survived. Indexes and triggers recreated. Foreign keys intact.
+Done, with two departures from the list above.
+
+**Step 7 is pinned to legacy behaviour.** `PRAGMA legacy_alter_table=ON`
+brackets the rename. Without it SQLite 3.25 and later rewrites references to
+the renamed table inside views and triggers, and errors outright on a view
+left pointing at the table just dropped -- so the documented procedure needs
+the flag that turns the clever rename back into a plain one.
+
+**Steps 3 and 8 cover triggers, not views.** Triggers are read into the
+snapshot as their `CREATE TRIGGER` text and replayed after the rename,
+because `DROP TABLE` takes them with it and Schemata does not model them, so
+nothing else would put them back. Views are untouched: SQLite stores a view
+as text and never validates it until it is used, so one over a rebuilt table
+keeps working by itself.
+
+The differ produces the rebuild plan, which is what phase 7 of the core plan
+was told to leave room for. All of a table's differences fold into a *single*
+rebuild operation: two column changes and a foreign key change are one copy
+of the table, not three, and the rebuild's severity is the worst of
+everything it absorbs, so one that also drops a column is refused like the
+drop would be. The scaffolding that cannot live in a statement list --
+`foreign_keys` off, `foreign_key_check`, `foreign_keys` back on -- belongs to
+`ensure_schema`, because the pragma is a no-op inside a transaction.
+
+Tests: `test_rebuild.cpp` pins the statement order without a database (copy
+before drop, drop before rename, rename before the indexes, since index names
+are schema-wide). `rebuild_sqlite.h` runs the whole thing live with data
+present: a widening change, a dropped column, a foreign key added and
+removed, a trigger recreated and re-fired, an identity key that keeps
+generating, a rebuild that would orphan rows rolled back, and enforcement
+restored on both the success and the failure path.
 
 ## Test environment
 

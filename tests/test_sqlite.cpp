@@ -467,3 +467,24 @@ SQLITE_INCLUDE_TEST(a_row_with_a_null_foreign_key_joins_no_collection)
 SQLITE_INCLUDE_TEST(a_predicate_still_narrows_the_parents)
 SQLITE_INCLUDE_TEST(including_a_column_is_refused_at_the_call)
 SQLITE_INCLUDE_TEST(an_unregistered_related_entity_is_refused)
+
+// ---------------------------------------------------------------------------
+// The table rebuild. SQLite only: no other engine needs one
+// ---------------------------------------------------------------------------
+
+#include "rebuild_sqlite.h"
+
+#define SQLITE_REBUILD_TEST(name) TEST(sqlite, name) { sch_test::rebuild_sqlite::name([] { return schemata::sqlite(":memory:"); }); }
+
+SQLITE_REBUILD_TEST(a_widening_change_rebuilds_and_keeps_every_row)
+SQLITE_REBUILD_TEST(a_rebuild_leaves_the_schema_matching_the_model)
+SQLITE_REBUILD_TEST(a_rebuild_keeps_the_indexes_the_model_declares)
+SQLITE_REBUILD_TEST(a_rebuild_puts_a_trigger_back)
+SQLITE_REBUILD_TEST(a_rebuild_that_drops_a_column_needs_the_opt_in)
+SQLITE_REBUILD_TEST(adding_a_foreign_key_rebuilds_the_dependent_table)
+SQLITE_REBUILD_TEST(a_foreign_key_the_model_dropped_is_rebuilt_away)
+SQLITE_REBUILD_TEST(a_rebuild_that_would_orphan_rows_is_rolled_back)
+SQLITE_REBUILD_TEST(foreign_key_enforcement_survives_a_rebuild)
+SQLITE_REBUILD_TEST(foreign_key_enforcement_is_restored_after_a_failed_rebuild)
+SQLITE_REBUILD_TEST(a_rebuild_leaves_no_staging_table_behind)
+SQLITE_REBUILD_TEST(a_rebuild_keeps_the_identity_key_generating)

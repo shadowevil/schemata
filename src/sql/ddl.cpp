@@ -186,6 +186,11 @@ std::string drop_table_sql(std::string_view table, Dialect dialect) {
     return std::format("DROP TABLE {}", quote(table, dialect));
 }
 
+std::string rename_table_sql(std::string_view from, std::string_view to, Dialect dialect) {
+    return std::format("ALTER TABLE {} RENAME TO {}", quote(from, dialect),
+                       quote(to, dialect));
+}
+
 // ---------------------------------------------------------------------------
 // Indexes
 // ---------------------------------------------------------------------------

@@ -1,5 +1,6 @@
 #include <schemata/schema/manage.h>
 
+#include <algorithm>
 #include <format>
 
 #include <schemata/core/error.h>
@@ -88,17 +89,16 @@ void guard_model(const Model& model, Dialect dialect) {
 
 /// Apply every statement, reporting how many ran.
 ///
-/// A rebuild operation carries no statements yet, and is treated as a defect
-/// rather than silently skipped: reporting success for work that did not
-/// happen is worse than failing.
+/// An operation with nothing to run is treated as a defect rather than
+/// silently skipped: reporting success for work that did not happen is worse
+/// than failing.
 std::size_t apply(driver::Connection& c, const SchemaDiff& diff) {
     std::size_t applied = 0;
     for (const auto& op : diff.operations) {
         if (op.statements.empty()) {
             throw schema_error(std::format(
-                "schemata: cannot apply '{}' on '{}' -- {}. "
-                "SQLite table rebuilds are not implemented yet; recreate the table, "
-                "or make the change on a MySQL or MariaDB target.",
+                "schemata: operation '{}' on '{}' carries no statements -- {}. "
+                "This is a defect in the differ, not something the schema did.",
                 to_string(op.kind), op.table, op.description));
         }
         for (const auto& statement : op.statements) {
@@ -107,6 +107,50 @@ std::size_t apply(driver::Connection& c, const SchemaDiff& diff) {
         }
     }
     return applied;
+}
+
+[[nodiscard]] bool has_rebuild(const SchemaDiff& diff) {
+    return std::any_of(diff.operations.begin(), diff.operations.end(),
+                       [](const SchemaOperation& op) {
+                           return op.kind == OperationKind::rebuild_table;
+                       });
+}
+
+/// Whether SQLite is currently enforcing foreign keys on this connection.
+///
+/// Asked rather than assumed, so that restoring the setting afterwards puts
+/// back what was there rather than turning enforcement on for a caller who
+/// had deliberately turned it off.
+[[nodiscard]] bool foreign_keys_enabled(driver::Connection& c) {
+    auto stmt = c.prepare("PRAGMA foreign_keys");
+    return stmt->step() && stmt->get_int64(0) != 0;
+}
+
+/// Step 9 of the rebuild: prove nothing was orphaned on the way through.
+///
+/// Enforcement is off while a rebuild runs -- it has to be, since the table
+/// is dropped and recreated -- so this is the only thing standing between a
+/// rebuild and a quietly broken relationship. Run inside the transaction, so
+/// a violation rolls the whole thing back.
+void check_foreign_keys(driver::Connection& c) {
+    auto stmt = c.prepare("PRAGMA foreign_key_check");
+
+    std::string  detail;
+    std::size_t  found = 0;
+    while (stmt->step()) {
+        ++found;
+        if (found <= 5) {
+            detail += std::format("  - row {} of '{}' has no parent in '{}'\n",
+                                  stmt->get_int64(1), stmt->get_string(0),
+                                  stmt->get_string(2));
+        }
+    }
+    if (found == 0) {
+        return;
+    }
+    throw schema_error(std::format(
+        "schemata: the table rebuild left {} row(s) with no parent row, so it has been "
+        "rolled back:\n{}", found, detail));
 }
 
 } // namespace
@@ -177,19 +221,50 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
     }
 
     // SQLite runs DDL inside a transaction, so the whole diff is atomic.
-    connection.begin();
+    //
+    // A rebuild needs more than that. It drops and recreates a table, which
+    // under live enforcement would either fail or cascade the rows away, so
+    // foreign keys go off for the duration and a foreign_key_check proves
+    // afterwards that nothing was orphaned. Both pragmas sit outside the
+    // transaction, because foreign_keys is a no-op inside one.
+    const bool rebuilding = has_rebuild(result.diff);
+    const bool restore_fk = rebuilding && foreign_keys_enabled(connection);
+
+    if (restore_fk) {
+        connection.execute("PRAGMA foreign_keys=OFF");
+    }
+
     try {
-        result.applied = apply(connection, result.diff);
-        create_meta_table(connection);
-        record_fingerprint(connection, wanted);
-        connection.commit();
-    } catch (...) {
+        connection.begin();
         try {
-            connection.rollback();
+            result.applied = apply(connection, result.diff);
+            if (rebuilding) {
+                check_foreign_keys(connection);
+            }
+            create_meta_table(connection);
+            record_fingerprint(connection, wanted);
+            connection.commit();
         } catch (...) {
-            // The original failure is the one worth reporting.
+            try {
+                connection.rollback();
+            } catch (...) {
+                // The original failure is the one worth reporting.
+            }
+            throw;
+        }
+    } catch (...) {
+        if (restore_fk) {
+            try {
+                connection.execute("PRAGMA foreign_keys=ON");
+            } catch (...) {
+                // Likewise.
+            }
         }
         throw;
+    }
+
+    if (restore_fk) {
+        connection.execute("PRAGMA foreign_keys=ON");
     }
 
     return result;

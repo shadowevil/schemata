@@ -11,8 +11,8 @@ entities back out of a database that already exists.
 > differ, `ensure_schema`/`verify_schema`, the query DSL with `include()`,
 > the materialiser, the change tracker, the connection pool and `Context`,
 > and the scaffolder all work and are tested against live SQLite, MySQL and
-> MariaDB. Still outstanding: the migration history, and the SQLite table
-> rebuild behind a destructive change. See [docs/plans](docs/plans).
+> MariaDB, including the SQLite table rebuild. Still outstanding: the
+> migration history. See [docs/plans](docs/plans).
 
 ## Why
 

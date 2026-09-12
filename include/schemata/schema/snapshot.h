@@ -75,6 +75,14 @@ struct SnapshotTable {
     std::vector<SnapshotIndex>      indexes;
     std::vector<SnapshotForeignKey> foreign_keys;
 
+    /// `CREATE TRIGGER` statements attached to this table, verbatim.
+    ///
+    /// SQLite only, and read for one reason: a table rebuild drops the table,
+    /// which drops its triggers with it, so the procedure has to put them
+    /// back. Schemata does not model triggers and never diffs them -- this is
+    /// what it takes not to destroy one silently.
+    std::vector<std::string> triggers;
+
     [[nodiscard]] const SnapshotColumn*     find_column(std::string_view wanted) const;
     [[nodiscard]] const SnapshotIndex*      find_index(std::string_view wanted) const;
     [[nodiscard]] const SnapshotForeignKey* find_foreign_key(std::string_view wanted) const;

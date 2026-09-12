@@ -185,9 +185,27 @@ engine plan supplies a reader that produces one.
 The safety rail from D4 lives here: classify each operation as additive,
 widening, or destructive, and refuse the destructive ones unless opted in.
 
+Done, including the rebuild plan the SQLite plan asked this phase to leave
+room for. An operation carries a *list* of statements rather than one, so a
+table rebuild is an operation like any other: on the MySQL family a column
+change is an `ALTER`, and on SQLite everything a table needs folds into a
+single `rebuild_table` whose statements create the table beside the old one,
+copy the rows across and swap them over. A rebuild's severity is the worst of
+everything it absorbs, so one that also drops a column is refused like the
+drop would be.
+
+A foreign key the database has and the model does not is reported too, on
+both families: a constraint nobody declared still refuses writes, and
+attesting to a schema means saying so.
+
+What cannot live in a statement list is the scaffolding around a SQLite
+rebuild -- `foreign_keys` off, `foreign_key_check`, `foreign_keys` back on --
+because that pragma is a no-op inside a transaction. `ensure_schema` owns it.
+
 Tests: hand-built `Model` against hand-built `SchemaSnapshot`, no database.
 Every operation kind, plus the no-drift case, which must produce an empty
 diff -- the phantom-drift bug class is the one that makes a differ useless.
+The rebuild's statement order is pinned separately in `test_rebuild.cpp`.
 
 ## Phase 8 -- migration history and Migrator
 
