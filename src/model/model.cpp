@@ -10,6 +10,35 @@
 
 namespace schemata {
 
+namespace {
+
+/// InnoDB's ceiling on one index entry, in bytes.
+///
+/// 3072 for the DYNAMIC row format both servers default to. SQLite has no
+/// such limit, and neither does any other part of Schemata.
+constexpr int innodb_max_key_bytes = 3072;
+
+/// What one column costs inside an index entry, at utf8mb4's four bytes a
+/// character. Absent when the column cannot be indexed whole at all.
+[[nodiscard]] std::optional<int> index_key_bytes(const Column& column) {
+    switch (column.type) {
+        case ColumnType::boolean:   return 1;
+        case ColumnType::int32:     return 4;
+        case ColumnType::int64:     return 8;
+        case ColumnType::real:      return 8;
+        case ColumnType::date:      return 3;
+        case ColumnType::timestamp: return 8;  // DATETIME(6)
+        case ColumnType::text:
+            return column.max_length ? std::optional<int>{*column.max_length * 4}
+                                     : std::nullopt;
+        case ColumnType::blob:
+            return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
 // ---------------------------------------------------------------------------
 // Table
 // ---------------------------------------------------------------------------
@@ -266,7 +295,74 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                 table.name));
         }
 
+        // An index entry the MySQL family cannot store as declared.
+        //
+        // Worth catching in the model rather than at migration time, because
+        // the two servers fail differently and only one of them fails
+        // loudly: MySQL refuses outright (1170 for an unbounded column, 1071
+        // for an over-long key), while MariaDB accepts the statement and
+        // quietly substitutes something else -- a hash index for a unique
+        // one, a 768-byte prefix for the rest. Neither substitution is what
+        // the model asked for, and neither shows up as drift afterwards,
+        // since an index type and a prefix length are not part of the
+        // snapshot.
+        const auto check_key_length = [&](std::string_view             index_name,
+                                          const std::vector<std::string>& columns) {
+            if (!is_mysql_family(dialect)) {
+                return;
+            }
+
+            int total = 0;
+            for (const auto& name : columns) {
+                const Column* c = table.find_column(name);
+                if (c == nullptr) {
+                    continue;  // already reported
+                }
+                const auto bytes = index_key_bytes(*c);
+                if (!bytes) {
+                    problems.push_back(std::format(
+                        "index '{}' covers '{}.{}', which is {} with no declared "
+                        "length; MySQL refuses to index one at all and MariaDB "
+                        "silently indexes something else. Give the column a "
+                        "max_length, or leave it out of the index",
+                        index_name, table.name, c->name,
+                        c->type == ColumnType::blob ? "a blob" : "unbounded text"));
+                    return;
+                }
+                total += *bytes;
+            }
+
+            if (total > innodb_max_key_bytes) {
+                problems.push_back(std::format(
+                    "index '{}' on '{}' needs {} bytes an entry at four bytes a "
+                    "character, over InnoDB's {}-byte limit; MySQL refuses it and "
+                    "MariaDB silently indexes something else. Shorten the columns or "
+                    "index fewer of them",
+                    index_name, table.name, total, innodb_max_key_bytes));
+            }
+        };
+
+        // The primary key is an index too, and the commonest place to put a
+        // string that turns out to have no length.
+        {
+            std::vector<std::string> key_names;
+            for (const Column* c : table.key_columns()) {
+                key_names.push_back(c->name);
+            }
+            if (!key_names.empty()) {
+                check_key_length("PRIMARY", key_names);
+            }
+        }
+
+        for (const auto& c : table.columns) {
+            if (c.unique) {
+                check_key_length(implicit_unique_index_name(table.name, c.name), {c.name});
+            }
+        }
+
         for (const auto& index : table.indexes) {
+            check_key_length(index.name, index.columns);
+
             if (const auto bad = identifier_problem(index.name, dialect)) {
                 problems.push_back(std::format("index '{}': {}", index.name, *bad));
             }
@@ -285,6 +381,41 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                         "index '{}' names column '{}', which {} does not have",
                         index.name, column, table.name));
                 }
+            }
+        }
+
+        // Navigations reach no schema, so nothing here can cause drift --
+        // but every one of these mistakes would otherwise wait until someone
+        // called include() and then throw from inside a query.
+        for (const auto& nav : table.navigations) {
+            const Table* target = find(nav.target);
+            if (target == nullptr) {
+                // Not a problem with the model. A navigation reaches no
+                // schema, so a model that maps only one side of a
+                // relationship is a perfectly ordinary narrow model -- the
+                // missing entity costs nothing until something calls
+                // include(), which says so there.
+                continue;
+            }
+
+            // A collection hangs off the principal and its key lives on the
+            // target; a reference is the other way round.
+            const Table& dependent = nav.collection ? *target : table;
+            const Table& principal = nav.collection ? table : *target;
+
+            if (dependent.find_member(nav.foreign_key) == nullptr) {
+                problems.push_back(std::format(
+                    "the foreign key behind navigation '{}' on '{}' is not mapped as a "
+                    "column of '{}'; declare it with prop() first",
+                    nav.name, table.name, dependent.name));
+                continue;
+            }
+
+            if (principal.key_columns().size() != 1) {
+                problems.push_back(std::format(
+                    "navigation '{}' on '{}' matches against '{}', whose primary key is "
+                    "{} column(s); include() can only follow a single-column key",
+                    nav.name, table.name, principal.name, principal.key_columns().size()));
             }
         }
 

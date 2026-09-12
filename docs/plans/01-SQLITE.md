@@ -162,6 +162,14 @@ nothing else would put them back. Views are untouched: SQLite stores a view
 as text and never validates it until it is used, so one over a rebuilt table
 keeps working by itself.
 
+**What a rebuild cannot preserve.** Implicit rowids. Copying the rows gives
+every one of them a new rowid, so anything keyed on `rowid` rather than on a
+declared key -- an FTS5 external-content index, a replayed trigger that reads
+it -- points somewhere else afterwards. Schemata models none of those, and
+the AUTOINCREMENT high-water mark of a declared integer key *is* preserved
+(read from `sqlite_sequence` into the snapshot and put back after the
+rename), so this only bites a table whose key is not an integer.
+
 The differ produces the rebuild plan, which is what phase 7 of the core plan
 was told to leave room for. All of a table's differences fold into a *single*
 rebuild operation: two column changes and a foreign key change are one copy

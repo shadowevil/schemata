@@ -1,7 +1,9 @@
 #include <schemata/query/query.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
+#include <cstdint>
 #include <format>
 #include <span>
 #include <string>
@@ -74,11 +76,17 @@ std::string group_key(const Value& value) {
         case 2:
             return "i" + std::to_string(value.as_int64());
         case 3:
-            return "d" + std::to_string(value.as_real());
+            // The bits, not the digits. std::to_string gives six decimal
+            // places, so two keys a millionth apart would land in the same
+            // group and swap their children.
+            return "d" + std::format("{:016x}", std::bit_cast<std::uint64_t>(value.as_real()));
         case 4:
             return "t" + value.as_text();
         case 5: {
             const Blob& bytes = value.as_blob();
+            if (bytes.empty()) {
+                return "b";  // data() may be null, which reinterpret_cast is not
+            }
             return "b" + std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
         }
         default:
@@ -88,10 +96,14 @@ std::string group_key(const Value& value) {
 
 /// The column on the principal side that a foreign key points at.
 ///
-/// Read from the declared foreign key when there is one, so a key that
-/// references a unique column rather than the primary key still lines up.
-/// Falls back to the principal's single primary key column, which is what a
-/// navigation declared without a matching `belongs_to` has to mean.
+/// Read from the declared foreign key when there is one. Today that always
+/// resolves to the principal's primary key -- `belongs_to` has no way to
+/// name another column, so `resolve_references` fills it from
+/// `key_columns()` -- but reading it rather than assuming it keeps the
+/// navigation correct if it ever can.
+///
+/// The fallback is the principal's single primary key column, which is what
+/// a navigation declared without a matching `belongs_to` has to mean.
 const Column* referenced_column(const Table& dependent, const Table& principal,
                                 const Column& foreign_key) {
     for (const ForeignKey& fk : dependent.foreign_keys) {
@@ -169,7 +181,7 @@ void load_one(driver::Connection& connection, const Model& model, const Table& t
     const std::string quoted_target = quote_identifier(target->name, dialect);
 
     std::string columns;
-    std::size_t remote_index = 0;
+    std::size_t remote_index = target->columns.size();
     for (std::size_t i = 0; i < target->columns.size(); ++i) {
         if (i != 0) {
             columns += ", ";
@@ -181,6 +193,16 @@ void load_one(driver::Connection& connection, const Model& model, const Table& t
             // lookup by name.
             remote_index = i;
         }
+    }
+    if (remote_index == target->columns.size()) {
+        // Unreachable as the model is built -- both sides of `remote` are
+        // interior pointers into this table's columns -- but the cost of
+        // being wrong is every related row silently attaching to whichever
+        // entity holds column zero, so it is asked rather than assumed.
+        throw query_build_error(std::format(
+            "schemata: navigation '{}' matches on '{}.{}', which is not one of the "
+            "columns being selected; the model is inconsistent",
+            nav.name, target->name, remote.name));
     }
 
     // Related rows come back in key order rather than whatever the engine
@@ -222,7 +244,20 @@ void load_one(driver::Connection& connection, const Model& model, const Table& t
             }
             const auto slot = by_key.find(group_key(key));
             if (slot == by_key.end()) {
-                continue;  // the engine matched something nobody asked for
+                // The engine matched a row whose key is not one of the values
+                // asked for, which on the MySQL family means the column's
+                // collation compared equal what C++ does not: `utf8mb4_..._ci`
+                // ignores case and accents, and a PAD SPACE collation ignores
+                // trailing spaces. There is no way to tell which entity the
+                // row belongs to, and guessing would put a child under the
+                // wrong parent -- so it is refused rather than dropped.
+                throw query_build_error(std::format(
+                    "schemata: loading navigation '{}' read a row of '{}' whose '{}' is "
+                    "not one of the values the query asked for. The column's collation "
+                    "compares values equal that the library does not -- case, accents "
+                    "or trailing spaces. Key the relationship on an integer, or give "
+                    "'{}.{}' a binary or case-sensitive collation.",
+                    nav.name, target->name, remote.name, target->name, remote.name));
             }
             for (void* entity : slot->second) {
                 nav.attach(entity, *target, *stmt);

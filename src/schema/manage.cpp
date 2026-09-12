@@ -1,7 +1,7 @@
 #include <schemata/schema/manage.h>
 
-#include <algorithm>
 #include <format>
+#include <vector>
 
 #include <schemata/core/error.h>
 #include <schemata/core/identifier.h>
@@ -109,11 +109,15 @@ std::size_t apply(driver::Connection& c, const SchemaDiff& diff) {
     return applied;
 }
 
-[[nodiscard]] bool has_rebuild(const SchemaDiff& diff) {
-    return std::any_of(diff.operations.begin(), diff.operations.end(),
-                       [](const SchemaOperation& op) {
-                           return op.kind == OperationKind::rebuild_table;
-                       });
+/// The tables this diff rebuilds, in the order it rebuilds them.
+[[nodiscard]] std::vector<std::string> rebuilt_tables(const SchemaDiff& diff) {
+    std::vector<std::string> tables;
+    for (const auto& op : diff.operations) {
+        if (op.kind == OperationKind::rebuild_table) {
+            tables.push_back(op.table);
+        }
+    }
+    return tables;
 }
 
 /// Whether SQLite is currently enforcing foreign keys on this connection.
@@ -132,19 +136,29 @@ std::size_t apply(driver::Connection& c, const SchemaDiff& diff) {
 /// is dropped and recreated -- so this is the only thing standing between a
 /// rebuild and a quietly broken relationship. Run inside the transaction, so
 /// a violation rolls the whole thing back.
-void check_foreign_keys(driver::Connection& c) {
-    auto stmt = c.prepare("PRAGMA foreign_key_check");
+///
+/// Scoped to the tables that were actually rebuilt. The bare
+/// `PRAGMA foreign_key_check` walks the entire database, so one orphan row
+/// left in an unrelated table -- by another tool, or by a period with
+/// enforcement switched off -- would blame the rebuild for it and block
+/// every future schema change with a message naming the wrong table.
+void check_foreign_keys(driver::Connection& c, const std::vector<std::string>& tables) {
+    std::string detail;
+    std::size_t found = 0;
 
-    std::string  detail;
-    std::size_t  found = 0;
-    while (stmt->step()) {
-        ++found;
-        if (found <= 5) {
-            detail += std::format("  - row {} of '{}' has no parent in '{}'\n",
-                                  stmt->get_int64(1), stmt->get_string(0),
-                                  stmt->get_string(2));
+    for (const auto& table : tables) {
+        auto stmt = c.prepare(std::format("PRAGMA foreign_key_check({})",
+                                          quote_identifier(table, c.dialect())));
+        while (stmt->step()) {
+            ++found;
+            if (found <= 5) {
+                detail += std::format("  - row {} of '{}' has no parent in '{}'\n",
+                                      stmt->get_int64(1), stmt->get_string(0),
+                                      stmt->get_string(2));
+            }
         }
     }
+
     if (found == 0) {
         return;
     }
@@ -227,19 +241,53 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
     // foreign keys go off for the duration and a foreign_key_check proves
     // afterwards that nothing was orphaned. Both pragmas sit outside the
     // transaction, because foreign_keys is a no-op inside one.
-    const bool rebuilding = has_rebuild(result.diff);
-    const bool restore_fk = rebuilding && foreign_keys_enabled(connection);
+    const auto rebuilding = rebuilt_tables(result.diff);
+    const bool restore_fk  = !rebuilding.empty() && foreign_keys_enabled(connection);
 
-    if (restore_fk) {
-        connection.execute("PRAGMA foreign_keys=OFF");
+    if (!rebuilding.empty()) {
+        // Both of these are connection state rather than schema, so neither
+        // belongs in an operation's statement list: a pragma left behind by a
+        // statement that threw is not undone by a rollback, and a connection
+        // handed back to the pool would carry it into unrelated work.
+        //
+        // foreign_keys, because a rebuild drops and recreates a table and
+        // live enforcement would either refuse it or cascade the rows away.
+        // It sits outside the transaction, being a no-op inside one.
+        //
+        // legacy_alter_table, because from 3.25 onwards SQLite rewrites
+        // references to a renamed table inside views and triggers, and errors
+        // outright on a view left pointing at the table just dropped. The
+        // rename in a rebuild has to be a rename and nothing else.
+        if (restore_fk) {
+            connection.execute("PRAGMA foreign_keys=OFF");
+        }
+        connection.execute("PRAGMA legacy_alter_table=ON");
     }
+
+    const auto restore_pragmas = [&] {
+        if (rebuilding.empty()) {
+            return;
+        }
+        try {
+            connection.execute("PRAGMA legacy_alter_table=OFF");
+        } catch (...) {
+            // The original failure, if there is one, is what matters.
+        }
+        if (restore_fk) {
+            try {
+                connection.execute("PRAGMA foreign_keys=ON");
+            } catch (...) {
+                // Likewise.
+            }
+        }
+    };
 
     try {
         connection.begin();
         try {
             result.applied = apply(connection, result.diff);
-            if (rebuilding) {
-                check_foreign_keys(connection);
+            if (!rebuilding.empty()) {
+                check_foreign_keys(connection, rebuilding);
             }
             create_meta_table(connection);
             record_fingerprint(connection, wanted);
@@ -253,20 +301,11 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
             throw;
         }
     } catch (...) {
-        if (restore_fk) {
-            try {
-                connection.execute("PRAGMA foreign_keys=ON");
-            } catch (...) {
-                // Likewise.
-            }
-        }
+        restore_pragmas();
         throw;
     }
 
-    if (restore_fk) {
-        connection.execute("PRAGMA foreign_keys=ON");
-    }
-
+    restore_pragmas();
     return result;
 }
 

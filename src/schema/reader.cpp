@@ -250,7 +250,12 @@ void read_sqlite_indexes(driver::Connection& c, SnapshotTable& table) {
                                                           const std::string&  table) {
     std::vector<std::pair<std::int64_t, std::string>> keys;
 
-    auto stmt = c.prepare("SELECT name, pk FROM pragma_table_info(?) WHERE pk > 0");
+    // Declaration order (`cid`), deliberately, not the key's own ordinal
+    // (`pk`). This list is compared against the model's `key_columns()`,
+    // which is in declaration order, so a table declaring
+    // `PRIMARY KEY (b, a)` over columns declared `a, b` has to line up the
+    // same way on both sides or it drifts forever.
+    auto stmt = c.prepare("SELECT name, cid FROM pragma_table_info(?) WHERE pk > 0");
     stmt->bind(0, std::string_view{table});
     while (stmt->step()) {
         keys.emplace_back(stmt->get_int64(1), stmt->get_string(0));
@@ -321,6 +326,23 @@ void read_sqlite_foreign_keys(driver::Connection& c, SnapshotTable& table) {
     }
 }
 
+/// The AUTOINCREMENT high-water mark, when there is one.
+///
+/// `sqlite_sequence` only exists once some table has been created with
+/// AUTOINCREMENT, so its absence is an ordinary answer rather than a fault.
+void read_sqlite_sequence(driver::Connection& c, SnapshotTable& table) {
+    try {
+        auto stmt = c.prepare("SELECT seq FROM sqlite_sequence WHERE name = ?");
+        stmt->bind(0, std::string_view{table.name});
+        if (stmt->step() && !stmt->is_null(0)) {
+            table.identity_sequence = stmt->get_int64(0);
+        }
+    } catch (const database_error&) {
+        // No sqlite_sequence at all: nothing in this database is
+        // AUTOINCREMENT, so there is no high-water mark to preserve.
+    }
+}
+
 /// The CREATE TRIGGER text of every trigger on a table.
 ///
 /// Read so the rebuild can put them back: DROP TABLE takes its triggers with
@@ -345,6 +367,7 @@ void read_sqlite_triggers(driver::Connection& c, SnapshotTable& table) {
         read_sqlite_indexes(c, table);
         read_sqlite_foreign_keys(c, table);
         read_sqlite_triggers(c, table);
+        read_sqlite_sequence(c, table);
         snapshot.tables.push_back(std::move(table));
     }
     return snapshot;

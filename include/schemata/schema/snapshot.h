@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -74,6 +75,15 @@ struct SnapshotTable {
     std::vector<SnapshotColumn>     columns;
     std::vector<SnapshotIndex>      indexes;
     std::vector<SnapshotForeignKey> foreign_keys;
+
+    /// The AUTOINCREMENT high-water mark, when the table has one.
+    ///
+    /// SQLite keeps it in `sqlite_sequence`, and `DROP TABLE` deletes the row
+    /// along with the table. A rebuild that did not put it back would let the
+    /// next insert reuse an id a deleted row once had -- which is the one
+    /// thing AUTOINCREMENT exists to prevent, and the reason Schemata emits
+    /// it rather than settling for a plain rowid alias.
+    std::optional<std::int64_t> identity_sequence;
 
     /// `CREATE TRIGGER` statements attached to this table, verbatim.
     ///

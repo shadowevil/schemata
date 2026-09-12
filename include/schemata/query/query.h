@@ -158,7 +158,16 @@ public:
         return stmt->get_int64(0);
     }
 
-    [[nodiscard]] bool any() const { return first().has_value(); }
+    /// Whether anything matches.
+    ///
+    /// Drops any `include()` first: the answer is a bool, and loading the
+    /// related rows of the one entity it looks at would be a statement per
+    /// navigation spent on something nobody is going to read.
+    [[nodiscard]] bool any() const {
+        Query copy = *this;
+        copy.includes_.clear();
+        return copy.first().has_value();
+    }
 
     /// Delete every matching row, returning how many went.
     ///
@@ -201,8 +210,14 @@ private:
 
 /// Start a query.
 ///
-/// A free function until `Context` arrives to hold the connection and the
-/// model together; the shape of the call does not change when it does.
+/// A free function alongside `Context::query<T>()`, which is the same thing
+/// with the connection and the model already in hand.
+///
+/// **Lifetime.** The returned `Query` keeps a pointer to both arguments and
+/// copies neither. Chaining straight through to `to_vector()` in one
+/// expression is always safe -- a temporary model lives to the end of it --
+/// but a `Query` kept in a variable needs a model and a connection that
+/// outlive it. `Context` is the way not to have to think about that.
 template <typename T>
 [[nodiscard]] Query<T> from(driver::Connection& connection, const Model& model) {
     return Query<T>(connection, model);

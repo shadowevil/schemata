@@ -418,3 +418,15 @@ TEST(core, navigations_do_not_reach_the_fingerprint) {
 
     CHECK_EQ(plain.fingerprint(), navigated.fingerprint());
 }
+
+TEST(core, a_model_that_maps_only_one_side_of_a_relationship_validates_clean) {
+    // A navigation reaches no schema, so mapping only the entity you care
+    // about is an ordinary thing to do. Reporting the unregistered target
+    // here would make every narrow model illegal; include() is where the
+    // absence actually matters, and it says so there.
+    Model narrow;
+    narrow.add<User>();  // User declares has_many<Post>, Post is not added
+
+    CHECK(narrow.validate(Dialect::sqlite).empty());
+    CHECK(narrow.validate(Dialect::mysql).empty());
+}

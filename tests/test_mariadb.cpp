@@ -184,6 +184,9 @@ MARIADB_INCLUDE_TEST(a_row_with_a_null_foreign_key_joins_no_collection)
 MARIADB_INCLUDE_TEST(a_predicate_still_narrows_the_parents)
 MARIADB_INCLUDE_TEST(including_a_column_is_refused_at_the_call)
 MARIADB_INCLUDE_TEST(an_unregistered_related_entity_is_refused)
+MARIADB_INCLUDE_TEST(a_key_the_engine_matches_but_the_library_cannot_is_refused)
+MARIADB_INCLUDE_TEST(a_text_key_that_matches_exactly_still_loads)
+MARIADB_INCLUDE_TEST(any_does_not_pay_for_an_include)
 
 // ---------------------------------------------------------------------------
 // Ordered migrations, run identically against every engine

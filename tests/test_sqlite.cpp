@@ -467,6 +467,9 @@ SQLITE_INCLUDE_TEST(a_row_with_a_null_foreign_key_joins_no_collection)
 SQLITE_INCLUDE_TEST(a_predicate_still_narrows_the_parents)
 SQLITE_INCLUDE_TEST(including_a_column_is_refused_at_the_call)
 SQLITE_INCLUDE_TEST(an_unregistered_related_entity_is_refused)
+SQLITE_INCLUDE_TEST(a_key_the_engine_matches_but_the_library_cannot_is_refused)
+SQLITE_INCLUDE_TEST(a_text_key_that_matches_exactly_still_loads)
+SQLITE_INCLUDE_TEST(any_does_not_pay_for_an_include)
 
 // ---------------------------------------------------------------------------
 // The table rebuild. SQLite only: no other engine needs one
@@ -488,6 +491,11 @@ SQLITE_REBUILD_TEST(foreign_key_enforcement_survives_a_rebuild)
 SQLITE_REBUILD_TEST(foreign_key_enforcement_is_restored_after_a_failed_rebuild)
 SQLITE_REBUILD_TEST(a_rebuild_leaves_no_staging_table_behind)
 SQLITE_REBUILD_TEST(a_rebuild_keeps_the_identity_key_generating)
+SQLITE_REBUILD_TEST(an_orphan_in_an_unrelated_table_does_not_block_a_rebuild)
+SQLITE_REBUILD_TEST(a_rebuild_leaves_the_rename_behaviour_as_it_found_it)
+SQLITE_REBUILD_TEST(a_failed_rebuild_leaves_the_rename_behaviour_as_it_found_it)
+SQLITE_REBUILD_TEST(a_rebuild_does_not_let_a_generated_key_be_reused)
+SQLITE_REBUILD_TEST(a_staging_table_left_by_a_crash_is_cleared)
 
 // ---------------------------------------------------------------------------
 // Ordered migrations, run identically against every engine

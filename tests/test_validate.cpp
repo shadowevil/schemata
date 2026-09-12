@@ -55,6 +55,39 @@ struct LongUnique {
     std::string  a_column_name_that_is_also_rather_long_indeed;
 };
 
+/// A unique index over a string with no declared length.
+struct UnboundedUnique {
+    std::int64_t id = 0;
+    std::string  body;
+};
+
+/// A composite index whose columns together overrun InnoDB's key limit:
+/// 800 characters at four bytes each is 3200, against a ceiling of 3072.
+struct OverlongIndex {
+    std::int64_t id = 0;
+    std::string  a;
+    std::string  b;
+};
+
+/// The same columns, one character shorter each, which fits.
+struct FittingIndex {
+    std::int64_t id = 0;
+    std::string  a;
+    std::string  b;
+};
+
+/// An unbounded string that nobody indexes: the ordinary case.
+struct UnindexedText {
+    std::int64_t id = 0;
+    std::string  body;
+};
+
+/// A string primary key with no declared length.
+struct UnboundedKey {
+    std::string label;
+    std::int64_t count = 0;
+};
+
 /// A referential action InnoDB parses and then rejects.
 struct DefaultingParent {
     std::int64_t id = 0;
@@ -150,6 +183,55 @@ bool reports(const std::vector<std::string>& problems, std::string_view fragment
 
 } // namespace
 
+template <>
+struct schemata::Entity<UnboundedUnique> {
+    static void describe(schemata::EntityBuilder<UnboundedUnique>& e) {
+        e.table("unbounded_unique");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, body).unique();  // no max_length
+    }
+};
+
+template <>
+struct schemata::Entity<OverlongIndex> {
+    static void describe(schemata::EntityBuilder<OverlongIndex>& e) {
+        e.table("overlong_index");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, a).max_length(400);
+        SCH_PROP(e, b).max_length(400);
+        e.index({"a", "b"});
+    }
+};
+
+template <>
+struct schemata::Entity<FittingIndex> {
+    static void describe(schemata::EntityBuilder<FittingIndex>& e) {
+        e.table("fitting_index");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, a).max_length(384);
+        SCH_PROP(e, b).max_length(384);
+        e.index({"a", "b"});
+    }
+};
+
+template <>
+struct schemata::Entity<UnindexedText> {
+    static void describe(schemata::EntityBuilder<UnindexedText>& e) {
+        e.table("unindexed_text");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, body);
+    }
+};
+
+template <>
+struct schemata::Entity<UnboundedKey> {
+    static void describe(schemata::EntityBuilder<UnboundedKey>& e) {
+        e.table("unbounded_key");
+        SCH_KEY(e, label);  // no max_length
+        SCH_PROP(e, count);
+    }
+};
+
 TEST(core, a_nullable_primary_key_is_reported) {
     Model m;
     m.add<OptionalKey>();
@@ -196,4 +278,68 @@ TEST(core, set_default_is_reported_on_the_mysql_family_only) {
 
     // SQLite implements it.
     CHECK(!reports(m.validate(Dialect::sqlite), "SET DEFAULT"));
+}
+
+// ---------------------------------------------------------------------------
+// Index key limits on the MySQL family
+//
+// Verified against both servers: MySQL refuses an unbounded column outright
+// (1170) and an over-long key outright (1071), while MariaDB 12.3 accepts
+// both statements and quietly indexes something else -- a hash index for a
+// unique one, a 768-byte prefix for the rest. Neither substitution is what
+// the model asked for, and neither shows up as drift afterwards, because an
+// index type and a prefix length are not part of the snapshot.
+// ---------------------------------------------------------------------------
+
+TEST(core, indexing_an_unbounded_string_is_reported_on_the_mysql_family) {
+    Model m;
+    m.add<UnboundedUnique>();
+
+    CHECK(reports(m.validate(Dialect::mysql), "unbounded text with no declared length"));
+    CHECK(reports(m.validate(Dialect::mariadb), "unbounded text with no declared length"));
+
+    // SQLite stores whatever it is given and has no key limit at all.
+    CHECK(m.validate(Dialect::sqlite).empty());
+}
+
+TEST(core, an_unbounded_string_primary_key_is_reported) {
+    // The commonest place to put a string that turns out to have no length,
+    // and the one where the failure is a CREATE TABLE rather than a
+    // CREATE INDEX.
+    Model m;
+    m.add<UnboundedKey>();
+
+    CHECK(reports(m.validate(Dialect::mysql), "PRIMARY"));
+    CHECK(m.validate(Dialect::sqlite).empty());
+}
+
+TEST(core, an_index_over_innodbs_key_limit_is_reported) {
+    Model m;
+    m.add<OverlongIndex>();
+
+    // 800 characters at four bytes each.
+    CHECK(reports(m.validate(Dialect::mysql), "3200 bytes an entry"));
+    CHECK(reports(m.validate(Dialect::mariadb), "3200 bytes an entry"));
+    CHECK(m.validate(Dialect::sqlite).empty());
+}
+
+TEST(core, an_index_that_fits_is_not_reported) {
+    // 768 characters at four bytes each is exactly the ceiling. The rule has
+    // to be off by nothing, or it refuses schemas that work.
+    Model m;
+    m.add<FittingIndex>();
+
+    CHECK(m.validate(Dialect::mysql).empty());
+    CHECK(m.validate(Dialect::mariadb).empty());
+    CHECK(m.validate(Dialect::sqlite).empty());
+}
+
+TEST(core, an_unindexed_unbounded_string_is_perfectly_fine) {
+    // The rule is about indexes, not about columns. A TEXT body nobody
+    // indexes is the ordinary case and must stay silent.
+    Model m;
+    m.add<UnindexedText>();
+
+    CHECK(m.validate(Dialect::mysql).empty());
+    CHECK(m.validate(Dialect::mariadb).empty());
 }

@@ -249,6 +249,23 @@ index on the column. The honest fix belongs in the schema: declare the
 collation you want on the column. Schemata does not yet model collation,
 which is the real gap.
 
+### A text key `include()` follows is compared twice, by two rules
+
+`include()` asks the engine for the related rows with `IN (...)` and then
+attributes each row to an entity in C++, by value. The engine compares under
+the column's collation; C++ compares bytes. For an integer key the two always
+agree. For a text key on the MySQL family they do not: `utf8mb4_..._ci`
+ignores case and accents, and a PAD SPACE collation ignores trailing spaces,
+so a query can return a row whose key is not one of the values asked for.
+
+There is no way to say which entity such a row belongs to, and guessing would
+file a child under the wrong parent -- so it is refused with a message naming
+the collation, rather than dropped. SQLite compares text as bytes and simply
+returns nothing, which is the same relationship reading as empty.
+
+The fix in a schema is either a key that is not text, or a binary or
+case-sensitive collation on the key column -- which is the real gap below.
+
 ### `take()` and `skip()` do not apply to `remove()`
 
 MySQL accepts `DELETE ... ORDER BY ... LIMIT n`; a stock SQLite build does

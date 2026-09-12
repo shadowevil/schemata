@@ -119,6 +119,24 @@ struct RebuildReason {
     Severity    severity = Severity::destructive;
 };
 
+/// A table name as a single-quoted SQL literal.
+///
+/// Needed only for `sqlite_sequence`, which is keyed on the table's name as
+/// text rather than by identifier. Quotes are doubled rather than trusted to
+/// be absent: `Model::validate` refuses them, but `diff_schema` is reachable
+/// without it through `verify_schema`.
+[[nodiscard]] std::string sql_literal(std::string_view text) {
+    std::string out = "'";
+    for (const char c : text) {
+        if (c == '\'') {
+            out += '\'';
+        }
+        out += c;
+    }
+    out += '\'';
+    return out;
+}
+
 [[nodiscard]] Severity worst(Severity a, Severity b) noexcept {
     return static_cast<int>(a) >= static_cast<int>(b) ? a : b;
 }
@@ -325,15 +343,44 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
     // Keys the database has and the model does not. Reported rather than
     // ignored: a constraint nobody declared still refuses writes, and
     // attesting to a schema means saying so.
-    for (const auto& live : actual.foreign_keys) {
-        const bool in_model =
-            std::any_of(wanted.foreign_keys.begin(), wanted.foreign_keys.end(),
-                        [&](const ForeignKey& fk) {
-                            return find_live_foreign_key(fk, actual, dialect) == &live;
-                        });
-        if (in_model) {
+    //
+    // Each live key is claimed by at most one model key. Asking "does any
+    // model key resolve to this one" instead would let two model keys of the
+    // same shape both resolve to the first live key -- SQLite matches by
+    // shape, having no names to match by -- leaving the second live key
+    // permanently unclaimed and the table rebuilt on every single run.
+    //
+    // An unresolved key stops the reporting for the whole table. It has no
+    // target and no name -- both are filled in by resolve_references -- so
+    // there is nothing to match it to a live key by, and guessing would
+    // propose dropping a constraint the model does declare. Model::validate
+    // already names the real problem, which is the unregistered entity.
+    const bool unresolved =
+        std::any_of(wanted.foreign_keys.begin(), wanted.foreign_keys.end(),
+                    [](const ForeignKey& fk) { return fk.referenced_table.empty(); });
+    if (unresolved) {
+        return;
+    }
+
+    std::vector<bool> claimed(actual.foreign_keys.size(), false);
+    for (const auto& fk : wanted.foreign_keys) {
+        for (std::size_t i = 0; i < actual.foreign_keys.size(); ++i) {
+            if (claimed[i]) {
+                continue;
+            }
+            if (find_live_foreign_key(fk, actual, dialect) == &actual.foreign_keys[i] ||
+                (is_mysql_family(dialect) && actual.foreign_keys[i].name == fk.name)) {
+                claimed[i] = true;
+                break;
+            }
+        }
+    }
+
+    for (std::size_t i = 0; i < actual.foreign_keys.size(); ++i) {
+        if (claimed[i]) {
             continue;
         }
+        const auto& live = actual.foreign_keys[i];
 
         if (rebuild != nullptr) {
             rebuild->push_back(RebuildReason{
@@ -393,6 +440,13 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
     const std::string staging = std::format("{}rebuild_{}", internal_table_prefix,
                                             wanted.name);
 
+    // Leftovers are rare -- the whole rebuild is one transaction -- but they
+    // are invisible to the snapshot, which filters the internal prefix out,
+    // so without this a crashed rebuild would leave the next one failing on
+    // a bare "table already exists" with nothing able to see why.
+    op.statements.push_back(std::format("DROP TABLE IF EXISTS {}",
+                                        quote_identifier(staging, dialect)));
+
     Table staged = wanted;
     staged.name  = staging;
     op.statements.push_back(create_table_sql(staged, dialect));
@@ -414,17 +468,33 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
                                             quote_identifier(staging, dialect), carried,
                                             carried,
                                             quote_identifier(wanted.name, dialect)));
+    } else if (!actual.columns.empty()) {
+        // Nothing in common, so there is nothing to bring across and the
+        // table comes back empty. Said out loud rather than left for the
+        // reader to infer from a missing statement, and destructive whatever
+        // the individual differences were.
+        op.severity = Severity::destructive;
+        op.description += " -- no column survives the change, so every row is discarded";
     }
 
     op.statements.push_back(drop_table_sql(wanted.name, dialect));
-
-    // Without this, SQLite 3.25 and later rewrites references to the renamed
-    // table inside views and triggers -- and errors outright on a view left
-    // pointing at the table just dropped. The rename here is a rename and
-    // nothing else.
-    op.statements.push_back("PRAGMA legacy_alter_table=ON");
     op.statements.push_back(rename_table_sql(staging, wanted.name, dialect));
-    op.statements.push_back("PRAGMA legacy_alter_table=OFF");
+
+    // DROP TABLE took the AUTOINCREMENT high-water mark with it, and the copy
+    // re-derived it from the rows that survived. Put the old one back, or the
+    // next insert reuses an id a deleted row once had -- which is the only
+    // thing AUTOINCREMENT buys over a plain rowid alias. Two statements
+    // because the row exists only if something was copied.
+    if (actual.identity_sequence) {
+        const auto name = sql_literal(wanted.name);
+        op.statements.push_back(std::format(
+            "INSERT INTO sqlite_sequence (name, seq) SELECT {}, {} "
+            "WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = {})",
+            name, *actual.identity_sequence, name));
+        op.statements.push_back(std::format(
+            "UPDATE sqlite_sequence SET seq = {} WHERE name = {} AND seq < {}",
+            *actual.identity_sequence, name, *actual.identity_sequence));
+    }
 
     // Indexes go in after the rename, under the real table name: index names
     // are unique across the whole schema, so they cannot be created while the

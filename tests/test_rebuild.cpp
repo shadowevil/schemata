@@ -82,7 +82,7 @@ std::size_t index_of(const std::vector<std::string>& statements, std::string_vie
 
 namespace {
 
-/// A widget entity matching `wanted_table()`, so a real Model can be built.
+/// The widget entity the model side of every diff here is built from.
 struct Widget {
     std::int64_t               id = 0;
     std::optional<std::string> label;
@@ -96,6 +96,26 @@ struct schemata::Entity<Widget> {
         e.table("widgets");
         e.key("id", &Widget::id).identity();
         e.prop("label", &Widget::label).indexed("IX_widgets_label");
+    }
+};
+
+namespace {
+
+/// A dependent whose principal is never registered.
+struct Orphan {
+    std::int64_t id       = 0;
+    std::int64_t owner_id = 0;
+};
+
+} // namespace
+
+template <>
+struct schemata::Entity<Orphan> {
+    static void describe(schemata::EntityBuilder<Orphan>& e) {
+        e.table("orphans");
+        e.key("id", &Orphan::id).identity();
+        e.prop("owner_id", &Orphan::owner_id);
+        e.belongs_to<Widget>(&Orphan::owner_id);
     }
 };
 
@@ -146,16 +166,28 @@ TEST(core, a_rebuild_runs_its_steps_in_the_order_that_keeps_the_data) {
     const auto  diff       = rebuild_diff();
     const auto& statements = diff.operations.front().statements;
 
+    const auto clear  = index_of(statements, "DROP TABLE IF EXISTS");
     const auto create = index_of(statements, "CREATE TABLE");
     const auto copy   = index_of(statements, "INSERT INTO");
-    const auto drop   = index_of(statements, "DROP TABLE");
+    const auto drop   = index_of(statements, "DROP TABLE \"widgets\"");
     const auto rename = index_of(statements, "RENAME TO");
     const auto index  = index_of(statements, "CREATE INDEX");
 
+    CHECK(clear < create);  // any leftover staging table goes first
     CHECK(create < copy);
     CHECK(copy < drop);    // copy first, or there is nothing left to copy
     CHECK(drop < rename);  // the name has to be free before it can be taken
     CHECK(rename < index); // index names are schema-wide, not table-scoped
+}
+
+TEST(core, a_rebuild_clears_a_staging_table_a_crash_left_behind) {
+    // The snapshot filters the internal prefix out, so a leftover is
+    // invisible to the differ: without this the next rebuild fails on a bare
+    // "table already exists" and nothing can see why.
+    const auto  diff       = rebuild_diff();
+    const auto& statements = diff.operations.front().statements;
+    CHECK(statements.front().find("DROP TABLE IF EXISTS") != std::string::npos);
+    CHECK(statements.front().find("__schemata_rebuild_widgets") != std::string::npos);
 }
 
 TEST(core, a_rebuild_stages_under_the_reserved_prefix) {
@@ -178,17 +210,113 @@ TEST(core, a_rebuild_copies_only_the_columns_both_sides_have) {
     CHECK(copy.find("legacy") == std::string::npos);
 }
 
-TEST(core, a_rebuild_pins_the_rename_to_legacy_behaviour) {
-    // Without this, SQLite 3.25 and later rewrites references to the renamed
-    // table inside views and triggers, and errors outright on a view left
-    // pointing at the table just dropped.
+TEST(core, a_rebuild_carries_no_connection_state) {
+    // legacy_alter_table and foreign_keys both have to be set for a rebuild,
+    // and neither belongs in a statement list: a pragma left behind by a
+    // statement that threw is not undone by a rollback, and a connection
+    // handed back to a pool would carry it into unrelated work. They belong
+    // to whoever applies the diff, which can put them back on every path.
+    //
+    // It also keeps the diff printable: a caller who dumps these statements
+    // as a migration script gets schema, not session settings.
     const auto  diff       = rebuild_diff();
     const auto& statements = diff.operations.front().statements;
-    CHECK(mentions(statements, "PRAGMA legacy_alter_table=ON"));
-    CHECK(mentions(statements, "PRAGMA legacy_alter_table=OFF"));
-    CHECK(index_of(statements, "legacy_alter_table=ON") < index_of(statements, "RENAME TO"));
-    CHECK(index_of(statements, "RENAME TO") < index_of(statements, "legacy_alter_table=OFF"));
+    CHECK(!mentions(statements, "PRAGMA"));
 }
+
+TEST(core, a_rebuild_puts_the_autoincrement_high_water_mark_back) {
+    // DROP TABLE deletes the sqlite_sequence row and the copy re-derives it
+    // from the surviving rows, so without this the next insert reuses an id a
+    // deleted row once had -- the only thing AUTOINCREMENT buys over a plain
+    // rowid alias.
+    auto live              = live_table();
+    live.identity_sequence = 41;
+
+    const auto diff = diff_schema(widget_model(), snapshot_of(std::move(live)),
+                                  Dialect::sqlite, DiffOptions{.allow_destructive = true});
+    const auto& statements = diff.operations.front().statements;
+
+    CHECK(mentions(statements, "sqlite_sequence"));
+    CHECK(mentions(statements, "41"));
+    CHECK(index_of(statements, "RENAME TO") < index_of(statements, "sqlite_sequence"));
+}
+
+TEST(core, a_table_with_no_generated_key_needs_no_sequence_restored) {
+    const auto  diff       = rebuild_diff();  // live_table() records no sequence
+    const auto& statements = diff.operations.front().statements;
+    CHECK(!mentions(statements, "sqlite_sequence"));
+}
+
+TEST(core, a_rebuild_that_can_carry_nothing_says_so) {
+    // Every column renamed, plus one change SQLite cannot make in place. The
+    // absorbed drops already make it destructive; what was missing was any
+    // hint in the description that the table comes back empty.
+    SnapshotTable live;
+    live.name = "widgets";
+
+    SnapshotColumn old_key;
+    old_key.name        = "widget_id";
+    old_key.type        = ColumnType::int64;
+    old_key.primary_key = true;
+    old_key.identity    = true;
+    live.columns.push_back(old_key);
+
+    SnapshotColumn old_label;
+    old_label.name     = "caption";
+    old_label.type     = ColumnType::text;
+    old_label.nullable = false;
+    live.columns.push_back(old_label);
+
+    // A foreign key the model does not declare, so a rebuild is required.
+    live.foreign_keys.push_back(
+        SnapshotForeignKey{"FK_widgets_other_widget_id", {"widget_id"}, "other", {"id"}});
+
+    const auto diff = diff_schema(widget_model(), snapshot_of(std::move(live)),
+                                  Dialect::sqlite, DiffOptions{.allow_destructive = true});
+
+    CHECK_EQ(diff.operations.size(), std::size_t{1});
+
+    const auto& op = diff.operations.front();
+    CHECK_EQ(to_string(op.severity), std::string_view("destructive"));
+    CHECK(op.description.find("every row is discarded") != std::string::npos);
+    CHECK(!mentions(op.statements, "INSERT INTO"));
+}
+
+TEST(core, an_unresolved_foreign_key_does_not_propose_dropping_the_live_one) {
+    // verify_schema does not validate the model first, so a model missing the
+    // entity on the other end of a relationship still reaches the differ. The
+    // live key is the model's -- it just could not be resolved -- and
+    // proposing to drop it with nothing putting it back would turn a
+    // modelling slip into a report that says to delete the constraint.
+    SnapshotTable live;
+    live.name = "orphans";
+
+    SnapshotColumn id;
+    id.name        = "id";
+    id.type        = ColumnType::int64;
+    id.primary_key = true;
+    id.identity    = true;
+    live.columns.push_back(id);
+
+    SnapshotColumn owner;
+    owner.name = "owner_id";
+    owner.type = ColumnType::int64;
+    live.columns.push_back(owner);
+
+    live.foreign_keys.push_back(
+        SnapshotForeignKey{"FK_orphans_widgets_owner_id", {"owner_id"}, "widgets", {"id"}});
+
+    Model m;
+    m.add<Orphan>();  // the referenced entity is deliberately absent
+
+    for (const auto& op : diff_schema(m, snapshot_of(std::move(live), Dialect::mysql),
+                                      Dialect::mysql)
+                              .operations) {
+        CHECK(op.kind != OperationKind::drop_foreign_key);
+        CHECK(op.kind != OperationKind::rebuild_table);
+    }
+}
+
 
 TEST(core, a_rebuild_recreates_the_triggers_it_is_about_to_drop) {
     // Schemata does not model triggers, so if the rebuild did not put them

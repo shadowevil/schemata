@@ -403,4 +403,89 @@ inline void a_rebuild_keeps_the_identity_key_generating(const OpenFn& open) {
     CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM widgets"), std::int64_t{4});
 }
 
+inline void an_orphan_in_an_unrelated_table_does_not_block_a_rebuild(const OpenFn& open) {
+    // foreign_key_check with no argument walks the whole database. A single
+    // orphan row left by another tool, or by a period with enforcement
+    // switched off, would then blame every future rebuild for it and block
+    // the schema permanently with a message naming the wrong table.
+    auto db = open();
+    schemata::ensure_schema(*db, linked_relation_model());
+    seed_widgets(*db);
+
+    // A table Schemata does not manage, holding a broken relationship.
+    exec(*db, "CREATE TABLE notes (id INTEGER NOT NULL PRIMARY KEY, "
+              "widget_id INTEGER REFERENCES widgets(id))");
+    exec(*db, "PRAGMA foreign_keys=OFF");
+    exec(*db, "INSERT INTO notes (id, widget_id) VALUES (1, 404)");
+    exec(*db, "PRAGMA foreign_keys=ON");
+
+    // A rebuild of an entirely different table still goes through.
+    CHECK_NOTHROW(schemata::ensure_schema(*db, relaxed_model()));
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM widgets"), std::int64_t{3});
+
+    // And the orphan is still there, untouched and unmentioned.
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM notes"), std::int64_t{1});
+}
+
+inline void a_rebuild_leaves_the_rename_behaviour_as_it_found_it(const OpenFn& open) {
+    // legacy_alter_table is connection state, not schema: a rollback does not
+    // undo it and a pooled connection would carry it into unrelated work,
+    // where it silently stops ALTER TABLE ... RENAME rewriting references in
+    // views and triggers.
+    auto db = open();
+    CHECK_EQ(scalar(*db, "PRAGMA legacy_alter_table"), std::int64_t{0});
+
+    schemata::ensure_schema(*db, strict_model());
+    seed_widgets(*db);
+    schemata::ensure_schema(*db, relaxed_model());
+    CHECK_EQ(scalar(*db, "PRAGMA legacy_alter_table"), std::int64_t{0});
+}
+
+inline void a_failed_rebuild_leaves_the_rename_behaviour_as_it_found_it(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, loose_relation_model());
+    seed_widgets(*db);
+    exec(*db, "INSERT INTO parts (id, widget_id, name) VALUES (1, 99, 'orphan')");
+
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, linked_relation_model(),
+                                            schemata::DiffOptions{.allow_destructive = true}),
+                    schemata::schema_error);
+
+    CHECK_EQ(scalar(*db, "PRAGMA legacy_alter_table"), std::int64_t{0});
+}
+
+inline void a_rebuild_does_not_let_a_generated_key_be_reused(const OpenFn& open) {
+    // AUTOINCREMENT buys exactly one thing over a plain rowid alias: an id is
+    // never handed out twice. DROP TABLE deletes the sqlite_sequence row and
+    // the copy re-derives it from the rows that survived, so without putting
+    // the old mark back, deleting the last row and rebuilding would reissue
+    // its id -- and anything holding that id outside the database, a log line
+    // or an export, would then point at a different row.
+    auto db = open();
+    schemata::ensure_schema(*db, strict_model());
+    seed_widgets(*db);
+    exec(*db, "DELETE FROM widgets WHERE id = 3");
+
+    CHECK_EQ(scalar(*db, "SELECT seq FROM sqlite_sequence WHERE name = 'widgets'"),
+             std::int64_t{3});
+
+    schemata::ensure_schema(*db, relaxed_model());
+
+    exec(*db, "INSERT INTO widgets (label, quantity) VALUES ('new', 40)");
+    CHECK_EQ(scalar(*db, "SELECT MAX(id) FROM widgets"), std::int64_t{4});
+}
+
+inline void a_staging_table_left_by_a_crash_is_cleared(const OpenFn& open) {
+    // The snapshot filters the internal prefix out, so a leftover is
+    // invisible to the differ and the next rebuild would fail on a bare
+    // "table already exists" with nothing able to explain it.
+    auto db = open();
+    schemata::ensure_schema(*db, strict_model());
+    seed_widgets(*db);
+
+    exec(*db, "CREATE TABLE __schemata_rebuild_widgets (nonsense INTEGER)");
+    CHECK_NOTHROW(schemata::ensure_schema(*db, relaxed_model()));
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM widgets"), std::int64_t{3});
+}
+
 } // namespace sch_test::rebuild_sqlite

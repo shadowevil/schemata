@@ -44,7 +44,52 @@ struct Member {
     std::optional<Team> team;
 };
 
+/// A relationship keyed on text rather than on an integer, which is where
+/// the engines stop agreeing about what "the same value" means.
+struct Firm {
+    std::string code;
+    std::string name;
+
+    std::vector<struct Staff> staff;
+};
+
+struct Staff {
+    std::int64_t id = 0;
+    std::string  firm_code;
+    std::string  name;
+
+    std::optional<Firm> firm;
+};
+
 } // namespace sch_test::include_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::include_roundtrip::Firm> {
+    static void describe(schemata::EntityBuilder<sch_test::include_roundtrip::Firm>& e) {
+        using F = sch_test::include_roundtrip::Firm;
+        e.table("firms");
+        e.key("code", &F::code).max_length(16);
+        e.prop("name", &F::name).max_length(80);
+        e.has_many("staff", &F::staff, &sch_test::include_roundtrip::Staff::firm_code);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::include_roundtrip::Staff> {
+    static void describe(schemata::EntityBuilder<sch_test::include_roundtrip::Staff>& e) {
+        using S = sch_test::include_roundtrip::Staff;
+        e.table("staff");
+        e.key("id", &S::id).identity();
+        e.prop("firm_code", &S::firm_code).max_length(16).indexed();
+        e.prop("name", &S::name).max_length(80);
+
+        // Deliberately no belongs_to: the row this test needs is one the
+        // engines disagree about, and SQLite would refuse it as an orphan
+        // while the MySQL family accepts it under a case-insensitive
+        // collation. The navigation falls back to the principal's key.
+        e.has_one("firm", &S::firm, &S::firm_code);
+    }
+};
 
 template <>
 struct schemata::Entity<sch_test::include_roundtrip::Team> {
@@ -363,6 +408,86 @@ inline void an_unregistered_related_entity_is_refused(const OpenFn& open) {
 
     CHECK_THROWS_AS(schemata::from<User>(*db, narrow).include(&User::posts).to_vector(),
                     schemata::query_build_error);
+}
+
+inline Model firm_model() {
+    Model m;
+    m.add<Firm>().add<Staff>();
+    return m;
+}
+
+inline void a_key_the_engine_matches_but_the_library_cannot_is_refused(const OpenFn& open) {
+    // The IN list is compared by the engine under the column's collation;
+    // the rows that come back are attributed to parents in C++, by value.
+    // On the MySQL family the two do not agree: utf8mb4_..._ci compares
+    // 'ACME' and 'acme' equal, so the query returns a row whose key is not
+    // one of the values asked for and nothing can say which entity it
+    // belongs to. Guessing would file a child under the wrong parent, so it
+    // is refused; SQLite compares text as bytes and simply matches nothing.
+    //
+    // This is a real divergence, recorded rather than papered over: see
+    // "Known divergences" in DESIGN.md.
+    auto db = open();
+    schemata::ensure_schema(*db, firm_model());
+
+    exec(*db, "INSERT INTO firms (code, name) VALUES ('ACME', 'Acme Works')");
+    exec(*db, "INSERT INTO staff (id, firm_code, name) VALUES (1, 'acme', 'Ann')");
+
+    // The model is named rather than built inline: a Query holds a pointer to
+    // it, so one kept in a variable needs a model that outlives it.
+    const auto model = firm_model();
+
+    auto query = schemata::from<Staff>(*db, model);
+    query.include(&Staff::firm);
+
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        const auto rows = query.to_vector();
+        CHECK_EQ(rows.size(), std::size_t{1});
+        CHECK(!rows.front().firm.has_value());
+        return;
+    }
+
+    CHECK_THROWS_AS(query.to_vector(), schemata::query_build_error);
+}
+
+inline void a_text_key_that_matches_exactly_still_loads(const OpenFn& open) {
+    // The refusal above must not cost the ordinary case: a text key spelled
+    // the same on both sides works everywhere.
+    auto db = open();
+    schemata::ensure_schema(*db, firm_model());
+
+    exec(*db, "INSERT INTO firms (code, name) VALUES ('ACME', 'Acme Works')");
+    exec(*db, "INSERT INTO staff (id, firm_code, name) VALUES (1, 'ACME', 'Ann'), "
+              "(2, 'ACME', 'Ben')");
+
+    const auto rows = schemata::from<Firm>(*db, firm_model())
+                          .include(&Firm::staff)
+                          .to_vector();
+    CHECK_EQ(rows.size(), std::size_t{1});
+    CHECK_EQ(rows.front().staff.size(), std::size_t{2});
+
+    const auto staff = schemata::from<Staff>(*db, firm_model())
+                           .include(&Staff::firm)
+                           .order_by(schemata::asc(&Staff::id))
+                           .to_vector();
+    CHECK_EQ(staff.size(), std::size_t{2});
+    CHECK(staff.front().firm.has_value());
+    CHECK_EQ(staff.front().firm->name, std::string("Acme Works"));
+}
+
+inline void any_does_not_pay_for_an_include(const OpenFn& open) {
+    // The answer is a bool. Loading the related rows of the one entity it
+    // looks at would be a statement per navigation spent on nothing.
+    auto db = open();
+    seed_blog(*db);
+
+    CHECK(schemata::from<User>(*db, blog_model()).include(&User::posts).any());
+
+    // And with the related entity absent from the model, which include()
+    // would otherwise fail on, proving no second query ran.
+    Model narrow;
+    narrow.add<User>();
+    CHECK(schemata::from<User>(*db, narrow).include(&User::posts).any());
 }
 
 } // namespace sch_test::include_roundtrip
