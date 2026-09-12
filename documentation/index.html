@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Schemata &mdash; documentation</title>
+<meta name="description" content="Code-first relational mapping and schema management for C++20. SQLite, MySQL and MariaDB.">
+<link rel="stylesheet" href="assets/style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>&#128451;</text></svg>">
+</head>
+<body>
+
+<a class="skip" href="#content">Skip to content</a>
+
+<header class="topbar">
+  <button class="icon-btn nav-toggle" id="navToggle" aria-label="Toggle navigation" aria-expanded="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+  </button>
+
+  <a class="brand" href="#/overview">
+    <span class="brand-mark" aria-hidden="true">&#9636;</span>
+    <span class="brand-name">Schemata</span>
+    <span class="brand-version" id="brandVersion">0.1.0</span>
+  </a>
+
+  <div class="search-wrap">
+    <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+    <input type="search" id="search" placeholder="Search the documentation" autocomplete="off"
+           spellcheck="false" aria-label="Search documentation" aria-expanded="false"
+           aria-controls="searchResults" role="combobox">
+    <kbd class="search-hint">/</kbd>
+    <div class="search-results" id="searchResults" role="listbox" hidden></div>
+  </div>
+
+  <button class="icon-btn" id="themeToggle" aria-label="Switch colour theme" title="Switch colour theme">
+    <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/></svg>
+    <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 019.5 4a8.5 8.5 0 108.9 12.5 8.6 8.6 0 011.6-2z"/></svg>
+  </button>
+</header>
+
+<div class="shell">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation sections">
+    <div class="sidebar-inner" id="navTree"></div>
+  </nav>
+
+  <div class="backdrop" id="backdrop" hidden></div>
+
+  <main id="content" class="content" tabindex="-1">
+    <article id="page" class="page"></article>
+    <nav class="pager" id="pager" aria-label="Previous and next page"></nav>
+    <footer class="page-footer">
+      <p>Schemata is a code-first relational mapper and schema manager for C++20, targeting
+         SQLite, MySQL and MariaDB. It ships no vendor libraries: the client library for your
+         engine is supplied by you.</p>
+    </footer>
+  </main>
+
+  <aside class="toc" id="toc" aria-label="On this page"></aside>
+</div>
+
+<script src="assets/highlight.js"></script>
+<script src="assets/content/01-start.js"></script>
+<script src="assets/content/02-modelling.js"></script>
+<script src="assets/content/03-types.js"></script>
+<script src="assets/content/04-data.js"></script>
+<script src="assets/content/05-schema.js"></script>
+<script src="assets/content/06-reference.js"></script>
+<script src="assets/search.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

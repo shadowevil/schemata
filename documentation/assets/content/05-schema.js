@@ -1,0 +1,1029 @@
+window.SCHEMATA_DOCS = window.SCHEMATA_DOCS || [];
+
+/* ===================================================================== *
+ * Schema management
+ * ===================================================================== */
+
+window.SCHEMATA_DOCS.push({
+  id: 'ensure',
+  category: 'Schema management',
+  title: 'Ensuring and verifying',
+  summary: 'ensure_schema() builds and heals; verify_schema() attests. What each costs, what each refuses, and where to put them.',
+  keywords: ['ensure_schema', 'verify_schema', 'EnsureResult', 'DiffOptions', 'fingerprint',
+             'skipped_by_fingerprint', 'allow_destructive', 'drop_extra_tables',
+             'ignore_fingerprint', 'self-healing', 'drift', 'startup', 'meta_table',
+             'recorded_fingerprint', 'atomicity'],
+  body: String.raw`
+<h2 id="two">Two functions, two jobs</h2>
+
+<div class="grid-cards">
+  <a class="card" href="#/ensure/ensure">
+    <h4>ensure_schema()</h4>
+    <p>Build and heal. Applies additive and widening changes; refuses destructive ones unless
+       you opt in for that call.</p>
+  </a>
+  <a class="card" href="#/ensure/verify">
+    <h4>verify_schema()</h4>
+    <p>Attest only. Reads the live schema every time and changes nothing. A deploy gate or a
+       startup assertion.</p>
+  </a>
+</div>
+
+<h2 id="ensure">ensure_schema()</h2>
+
+<div class="api">
+  <div class="api-sig">EnsureResult ensure_schema(driver::Connection&amp; connection,
+                           const Model&amp;        model,
+                           const DiffOptions&amp;  options = {});
+
+<span class="tok-comment">// Or from a Context, with both already in hand:</span>
+EnsureResult Context::ensure_schema(const DiffOptions&amp; options = {});</div>
+  <div class="api-body">
+    <p>Brings the database in line with the model. Additive and widening operations are
+    applied; destructive ones are refused with a <code>schema_error</code> naming <em>every
+    one of them</em>, unless <code>allow_destructive</code> is set for that call.</p>
+    <p><strong>Nothing is applied when the diff is refused.</strong> It is all or nothing,
+    not best effort. <span class="pill pill-throws">throws</span></p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp"><span class="tok-key">const</span> <span class="tok-key">auto</span> result = db.ensure_schema();
+
+<span class="tok-key">if</span> (result.skipped_by_fingerprint) {
+    std::println(<span class="tok-str">"schema already aligned to this model"</span>);
+} <span class="tok-key">else</span> {
+    std::println(<span class="tok-str">"{} statement(s) applied"</span>, result.applied);
+}</code></pre>
+
+<h3 id="result">EnsureResult</h3>
+
+<div class="api">
+  <div class="api-sig">struct schemata::EnsureResult {
+    SchemaDiff  diff;                    <span class="tok-comment">// the differences found; empty when it matched</span>
+    std::size_t applied = 0;             <span class="tok-comment">// statements actually executed</span>
+    bool        skipped_by_fingerprint = false;
+};</div>
+  <div class="api-body">
+    <p>There is no <code>refused</code> count, because a refusal is not a partial outcome: a
+    destructive operation that was not opted into throws.</p>
+  </div>
+</div>
+
+<h2 id="fingerprint">The startup cost</h2>
+
+<p>The model's fingerprint is recorded in <code>__schemata_meta</code>. When it still
+matches, <strong>the live schema is not read at all</strong> and the call costs one query.
+That is what makes it reasonable to leave <code>ensure_schema()</code> on in production
+rather than something to reason about disabling.</p>
+
+<div class="api">
+  <div class="api-sig">inline constexpr std::string_view schemata::meta_table = "__schemata_meta";
+
+[[nodiscard]] std::string recorded_fingerprint(driver::Connection&amp; connection);
+[[nodiscard]] std::string Model::fingerprint() const;</div>
+  <div class="api-body">
+    <p>Sixteen hex digits of FNV-1a over everything in the model that reaches the database:
+    every table and column name, type, nullability, key and identity flags, uniqueness,
+    lengths, fixed length, precision, scale, allowed values, the on-update flag, the collation
+    alias, the default; every index and foreign key; and the collation alias table.</p>
+    <p>It excludes anything that does not reach the database, such as navigations.</p>
+  </div>
+</div>
+
+<div class="warn">
+  <span class="note-title">The fingerprint records which model, not which database</span>
+  <p>It cannot know that something <em>else</em> has changed the database since. So the fast
+  path will happily skip a run that would have healed real drift. Set
+  <code>ignore_fingerprint</code> when healing out-of-band changes is the point &mdash; and
+  note that <code>verify_schema()</code> always reads, so it is unaffected.</p>
+</div>
+
+<h2 id="options">DiffOptions</h2>
+
+<div class="api">
+  <div class="api-sig">struct schemata::DiffOptions {
+    bool allow_destructive   = false;
+    bool drop_extra_tables   = false;
+    bool ignore_fingerprint  = false;
+};</div>
+  <div class="api-body">
+    <ul>
+      <li><strong><code>allow_destructive</code></strong> &mdash; permits operations
+          classified destructive. Deliberately <em>per-run</em> rather than per-context:
+          dropping a column is the sort of thing that should be decided at the moment it
+          happens, not configured once and forgotten.</li>
+      <li><strong><code>drop_extra_tables</code></strong> &mdash; propose dropping tables
+          that exist in the database but not in the model. Off by default, because a database
+          routinely holds tables that are none of Schemata's business: other applications,
+          other tools, migration leftovers.</li>
+      <li><strong><code>ignore_fingerprint</code></strong> &mdash; read the live schema even
+          when the recorded fingerprint matches.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="atomicity">Atomicity</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Engine</th><th>What happens on a failure partway</th></tr></thead>
+<tbody>
+<tr><td>SQLite</td>
+    <td>The whole diff runs inside a transaction, so <strong>nothing is left
+        half-applied</strong>.</td></tr>
+<tr><td>MySQL, MariaDB</td>
+    <td>It cannot be: DDL there causes an implicit commit. Statements land one at a time and
+        a failure partway leaves the earlier ones in place.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>On both, the fingerprint is only recorded <em>once every statement has succeeded</em>, so
+the next run re-reads the live schema and finishes the job.</p>
+
+<h2 id="verify">verify_schema()</h2>
+
+<div class="api">
+  <div class="api-sig">[[nodiscard]] SchemaDiff verify_schema(driver::Connection&amp;, const Model&amp;);
+[[nodiscard]] SchemaDiff Context::verify_schema() const;</div>
+  <div class="api-body">
+    <p>Reports drift without changing anything. <strong>Always reads the live schema</strong>
+    &mdash; there is no fingerprint shortcut, because the point of attestation is to check
+    the database rather than to trust a hash that says it was checked before.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp"><span class="tok-key">const</span> <span class="tok-key">auto</span> drift = schemata::verify_schema(*connection, model);
+
+<span class="tok-key">if</span> (!drift.empty()) {
+    std::fputs(drift.report().c_str(), stderr);
+    <span class="tok-key">return</span> <span class="tok-num">1</span>;                <span class="tok-comment">// fail the deploy</span>
+}</code></pre>
+
+<h2 id="startup">Where to put them</h2>
+
+<p>The usual shape of a startup is both, in order: <a href="#/migrations">migrations</a>
+first for the steps only a person could know about, then <code>ensure_schema()</code> to
+build and heal the rest.</p>
+
+<pre><code data-lang="cpp"><span class="tok-key">int</span> main() {
+    <span class="tok-key">auto</span>       connection = schemata::sqlite(<span class="tok-str">"app.db"</span>);
+    <span class="tok-key">const</span> <span class="tok-key">auto</span> model      = build_model();
+
+    <span class="tok-comment">// 1. Refuse to start on a model that cannot be expressed here.</span>
+    <span class="tok-key">for</span> (<span class="tok-key">const</span> <span class="tok-key">auto</span>&amp; problem : model.validate(connection-&gt;dialect())) {
+        std::println(stderr, <span class="tok-str">"model: {}"</span>, problem);
+        <span class="tok-key">return</span> <span class="tok-num">1</span>;
+    }
+
+    <span class="tok-comment">// 2. The steps a differ could never work out.</span>
+    schemata::migrate(*connection, migrations());
+
+    <span class="tok-comment">// 3. Build and heal everything else.</span>
+    schemata::ensure_schema(*connection, model);
+
+    run(*connection, model);
+}</code></pre>
+
+<div class="tip">
+  <span class="note-title">In production, prefer verify to ensure</span>
+  <p>Have the deploy pipeline run <code>ensure_schema()</code> once, deliberately, and have
+  the application call <code>verify_schema()</code> and refuse to start on drift. That way a
+  schema change is a step someone took rather than something that happened during a rolling
+  restart.</p>
+</div>
+
+<h2 id="destructive">When a destructive operation is refused</h2>
+
+<pre><code data-lang="cpp"><span class="tok-key">try</span> {
+    db.ensure_schema();
+} <span class="tok-key">catch</span> (<span class="tok-key">const</span> schemata::schema_error&amp; e) {
+    std::println(stderr, <span class="tok-str">"{}"</span>, e.what());
+
+    <span class="tok-comment">// Look at exactly what it wanted to do before allowing any of it.</span>
+    <span class="tok-key">const</span> <span class="tok-key">auto</span> drift = db.verify_schema();
+    <span class="tok-key">for</span> (<span class="tok-key">const</span> schemata::SchemaOperation* op : drift.destructive()) {
+        std::println(stderr, <span class="tok-str">"  {}"</span>, op-&gt;description);
+    }
+}</code></pre>
+
+<p>If the change really is intended, opt in for that one call:</p>
+
+<pre><code data-lang="cpp">schemata::DiffOptions options;
+options.allow_destructive = <span class="tok-key">true</span>;
+db.ensure_schema(options);</code></pre>
+`
+});
+
+/* ===================================================================== */
+
+window.SCHEMATA_DOCS.push({
+  id: 'diff',
+  category: 'Schema management',
+  title: 'The differ',
+  summary: 'SchemaDiff, the operation kinds, how severity is classified, and the two failure modes the whole design is arranged around.',
+  keywords: ['diff_schema', 'SchemaDiff', 'SchemaOperation', 'OperationKind', 'Severity',
+             'additive', 'widening', 'destructive', 'report', 'statements', 'phantom drift',
+             'creation_order', 'rebuild_table', 'comparable_type', 'comparable_action',
+             'defaults'],
+  body: String.raw`
+<h2 id="failure-modes">Two ways a differ can fail you</h2>
+
+<div class="grid-cards">
+  <a class="card" href="#/diff/phantom">
+    <h4>Phantom drift</h4>
+    <p>Proposing a change to a database that already matches. Every run wants to alter the
+       same column; nobody can tell a real change from noise any more.</p>
+  </a>
+  <a class="card" href="#/diff/silent">
+    <h4>Silent destruction</h4>
+    <p>Emitting a statement that discards something the model does not know about. A
+       collation, a trigger, an identity sequence.</p>
+  </a>
+</div>
+
+<p>Almost every decision in the differ is arranged around one of those two.</p>
+
+<h2 id="diff-schema">diff_schema()</h2>
+
+<div class="api">
+  <div class="api-sig">[[nodiscard]] SchemaDiff diff_schema(const Model&amp;          desired,
+                                     const SchemaSnapshot&amp; actual,
+                                     Dialect               dialect,
+                                     const DiffOptions&amp;    options = {});</div>
+  <div class="api-body">
+    <p>The one engine behind <code>ensure_schema()</code>, <code>verify_schema()</code> and
+    the migration generator. It takes a snapshot rather than a connection, so every
+    comparison rule is testable against a fixture with no database present.</p>
+  </div>
+</div>
+
+<h2 id="operations">SchemaOperation</h2>
+
+<div class="api">
+  <div class="api-sig">struct schemata::SchemaOperation {
+    OperationKind            kind;
+    Severity                 severity;
+    std::string              table;
+    std::string              object;        <span class="tok-comment">// column/index/constraint; empty for table-level</span>
+    std::vector&lt;std::string&gt; statements;    <span class="tok-comment">// in order</span>
+    std::string              description;   <span class="tok-comment">// fit for a drift report</span>
+};</div>
+  <div class="api-body">
+    <p><code>statements</code> is usually one. A table rebuild is many, and creating a table
+    carries its indexes alongside it so <strong>the two can never be applied apart</strong>.</p>
+  </div>
+</div>
+
+<h3 id="kinds">OperationKind</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Kind</th><th>Typical severity</th></tr></thead>
+<tbody>
+<tr><td><code>create_table</code></td><td>additive</td></tr>
+<tr><td><code>drop_table</code></td><td>destructive</td></tr>
+<tr><td><code>add_column</code></td><td>additive</td></tr>
+<tr><td><code>drop_column</code></td><td>destructive</td></tr>
+<tr><td><code>alter_column</code></td><td>widening or destructive, by what changed</td></tr>
+<tr><td><code>create_index</code></td><td>additive, or destructive if unique</td></tr>
+<tr><td><code>drop_index</code></td><td>destructive</td></tr>
+<tr><td><code>add_foreign_key</code></td><td>destructive &mdash; existing rows may violate it</td></tr>
+<tr><td><code>drop_foreign_key</code></td><td>destructive</td></tr>
+<tr><td><code>rebuild_table</code></td><td>by what the rebuild is for &mdash; SQLite's answer to <code>MODIFY COLUMN</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 id="severity">Severity</h2>
+
+<div class="api">
+  <div class="api-sig">enum class schemata::Severity { additive, widening, destructive };</div>
+  <div class="api-body">
+    <ul>
+      <li><strong><code>additive</code></strong> &mdash; creates something that was not there.
+          Nothing can be lost.</li>
+      <li><strong><code>widening</code></strong> &mdash; relaxes a constraint: making a column
+          nullable, lengthening a string, widening an integer. Existing rows stay valid.</li>
+      <li><strong><code>destructive</code></strong> &mdash; can lose data or structure:
+          dropping a column or table, narrowing a type, changing a collation, adding a
+          constraint existing rows might violate.</li>
+    </ul>
+    <p>The safety rail rests entirely on this classification.</p>
+  </div>
+</div>
+
+<h2 id="schemadiff">SchemaDiff</h2>
+
+<div class="api">
+  <div class="api-sig">struct schemata::SchemaDiff {
+    std::vector&lt;SchemaOperation&gt; operations;
+
+    bool empty() const noexcept;
+    bool has_destructive() const noexcept;
+    std::vector&lt;const SchemaOperation*&gt; destructive() const;
+    std::vector&lt;std::string&gt;            statements() const;   <span class="tok-comment">// in application order</span>
+    std::string                         report() const;
+};</div>
+  <div class="api-body">
+    <p><code>report()</code> gives a human-readable account of the drift, which is what you
+    want out of <code>verify_schema()</code>. <code>statements()</code> gives the SQL, which
+    is what you want when generating a migration.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp"><span class="tok-key">const</span> <span class="tok-key">auto</span> drift = schemata::verify_schema(*connection, model);
+
+std::println(<span class="tok-str">"{} operation(s), {} destructive"</span>,
+             drift.operations.size(), drift.destructive().size());
+
+<span class="tok-comment">// Turn drift into a migration you can review and check in:</span>
+schemata::Migration m{.id = <span class="tok-str">"0007_align"</span>, .description = <span class="tok-str">"generated from drift"</span>};
+m.statements = drift.statements();</code></pre>
+
+<h2 id="phantom">What is deliberately not compared</h2>
+
+<h3 id="defaults">Column defaults</h3>
+
+<div class="note">
+  <span class="note-title">Read, emitted on CREATE, never a reason to alter</span>
+  <p>Engines rewrite defaults on the way in &mdash; quoting them, reformatting them, resolving
+  expressions &mdash; so a literal comparison reports drift on a database that matches. That
+  is the exact failure that makes a differ untrustworthy, so defaults stay out of the
+  comparison.</p>
+</div>
+
+<h3 id="folding">Distinctions the engine cannot make</h3>
+
+<p>Both sides of every comparison go through the same fold first. Folding only the value read
+back would trade one permanent drift for another, since a model that asks for the folded form
+explicitly would then never match.</p>
+
+<div class="api">
+  <div class="api-sig">[[nodiscard]] ColumnType        comparable_type(ColumnType, Dialect);
+[[nodiscard]] ReferentialAction comparable_action(ReferentialAction, Dialect);
+[[nodiscard]] std::string       comparable_collation(std::string_view, Dialect);</div>
+  <div class="api-body">
+    <ul>
+      <li><strong><code>comparable_type</code></strong> &mdash; SQLite stores affinities, not
+          types. <code>BOOLEAN</code>, <code>INT</code> and <code>BIGINT</code> are
+          indistinguishable once written, as are <code>TEXT</code>, <code>DATETIME</code> and
+          <code>DATE</code>. Comparing Schemata's own <code>ColumnType</code> there would
+          report drift forever on a database that is in fact correct.</li>
+      <li><strong><code>comparable_action</code></strong> &mdash; InnoDB implements
+          <code>RESTRICT</code> and <code>NO ACTION</code> identically, and the two servers do
+          not even agree on what to call the result: for one constraint written the same way,
+          MySQL reports <code>NO ACTION</code> and MariaDB reports <code>RESTRICT</code>.
+          SQLite does distinguish them, so only the MySQL family is folded.</li>
+      <li><strong><code>comparable_collation</code></strong> &mdash; collation names are
+          case-insensitive on all three engines, so comparison folds case while emission stays
+          verbatim. On SQLite, a column with no <code>COLLATE</code> clause <em>is</em>
+          <code>BINARY</code>, so absent and <code>BINARY</code> must compare equal.
+          What it deliberately does <em>not</em> do is relate one engine's names to another's
+          &mdash; see <a href="#/collations">Collations</a>.</li>
+    </ul>
+  </div>
+</div>
+
+<h3 id="not-objects">Objects that are not separate objects</h3>
+
+<ul>
+  <li><strong>The primary key reported as an index.</strong> Both engines do that. Treating it
+      as a separate index would make the differ drop and recreate the key on every run &mdash;
+      <code>SnapshotIndex::primary</code> marks it.</li>
+  <li><strong>Constraint-backed indexes.</strong> InnoDB creates an index for a foreign key
+      whose columns are not already indexed and names it after the constraint; SQLite creates
+      one for an inline <code>UNIQUE</code>. The model never declares these, the server refuses
+      to drop them while the constraint stands, and diffing them would propose a destructive
+      drop on <em>every run</em> &mdash; which makes <code>ensure_schema</code> refuse the
+      whole diff, legitimate operations included.</li>
+  <li><strong>Schemata's own bookkeeping tables</strong> and the engines' internal tables are
+      excluded from every snapshot.</li>
+</ul>
+
+<h2 id="silent">What a rewrite carries forward</h2>
+
+<p>A SQLite table rebuild drops the table and recreates it. Anything the model does not know
+about goes with it unless the rebuild puts it back:</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Carried</th><th>Because</th></tr></thead>
+<tbody>
+<tr><td>Column collations</td>
+    <td>A <code>MODIFY</code> that omits one resets the column to the table default, and a
+        rebuild regenerates the table without it.</td></tr>
+<tr><td>Triggers</td>
+    <td>Dropping the table drops its triggers. Schemata does not model triggers and never
+        diffs them; the snapshot keeps their <code>CREATE</code> text so the rebuild can put
+        them back.</td></tr>
+<tr><td><code>AUTOINCREMENT</code> high-water mark</td>
+    <td><code>DROP TABLE</code> deletes the <code>sqlite_sequence</code> row with it. A
+        rebuild that did not restore it would let the next insert reuse an id a deleted row
+        once had &mdash; the one thing <code>AUTOINCREMENT</code> exists to prevent.</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="warn">
+  <span class="note-title">Known divergence: an index's own collation</span>
+  <p>SQLite lets an index declare a collation separate from the column's, and reports it
+  through no pragma. A rebuild regenerates the index from the model and drops it &mdash; as it
+  does a partial index's <code>WHERE</code> clause. Do not let Schemata rebuild a table whose
+  indexes rely on either.</p>
+</div>
+
+<h2 id="ordering">creation_order()</h2>
+
+<div class="api">
+  <div class="api-sig">[[nodiscard]] std::vector&lt;const Table*&gt;
+creation_order(const Model&amp; model, std::vector&lt;std::string&gt;* cyclic);</div>
+  <div class="api-body">
+    <p>Orders tables so every foreign key's target is created first.</p>
+    <p>A cycle cannot be ordered, so the names involved come back through
+    <code>cyclic</code> &mdash; the caller then creates those tables without their foreign
+    keys and adds the constraints afterwards.</p>
+  </div>
+</div>
+`
+});
+
+/* ===================================================================== */
+
+window.SCHEMATA_DOCS.push({
+  id: 'migrations',
+  category: 'Schema management',
+  title: 'Migrations',
+  summary: 'For the changes a differ can never work out: renames and backfills. Ordering, checksums, locking, and why resuming is engine-specific.',
+  keywords: ['Migration', 'migrate', 'MigrateOptions', 'MigrateResult', 'AppliedMigration',
+             'checksum', 'pending_migrations', 'applied_migrations', 'dry_run',
+             'allow_changed', 'allow_out_of_order', 'lock_timeout_seconds', 'rename',
+             'backfill', 'idempotent', 'migrations_table', 'GET_LOCK'],
+  body: String.raw`
+<h2 id="why">What migrations are for</h2>
+
+<p>A differ sees two schemas and no history. So a <strong>rename</strong> is indistinguishable
+from a drop plus an add, and a <strong>backfill</strong> is invisible to it entirely. Those
+are written by hand, run once, in a fixed order, and recorded.</p>
+
+<p>Everything a differ <em>can</em> work out stays with <a href="#/ensure">ensure_schema()</a>
+&mdash; which is why a migration here is plain SQL rather than a second schema definition.</p>
+
+<h2 id="migration">Migration</h2>
+
+<div class="api">
+  <div class="api-sig">struct schemata::Migration {
+    std::string              id;            <span class="tok-comment">// identity and order in one</span>
+    std::string              description;   <span class="tok-comment">// for a log; not recorded</span>
+    std::vector&lt;std::string&gt; statements;    <span class="tok-comment">// in order, one statement each</span>
+};</div>
+  <div class="api-body">
+    <p><code>id</code> is sorted <strong>as text</strong>, so a numeric prefix is the usual
+    shape: <code>"0001_initial"</code>, <code>"0002_split_display_name"</code>. It is recorded
+    in the database, so <strong>it must not change once a migration has run anywhere</strong>.</p>
+    <p>At most <code>max_migration_id_length</code> = <strong>190</strong> characters. The key
+    column is <code>VARCHAR(190)</code>: 190 characters of utf8mb4 is 760 bytes, well inside
+    InnoDB's 3072-byte index key limit. A longer id is accepted by SQLite and rejected outright
+    by the MySQL family, which is a divergence worth catching before anything has run.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp">std::vector&lt;schemata::Migration&gt; migrations() {
+    <span class="tok-key">return</span> {
+        {
+            .id          = <span class="tok-str">"0001_split_display_name"</span>,
+            .description = <span class="tok-str">"display_name becomes first_name + last_name"</span>,
+            .statements  = {
+                <span class="tok-str">"ALTER TABLE users ADD COLUMN first_name VARCHAR(64)"</span>,
+                <span class="tok-str">"ALTER TABLE users ADD COLUMN last_name VARCHAR(64)"</span>,
+                <span class="tok-str">"UPDATE users SET first_name = SUBSTR(display_name, 1, "</span>
+                <span class="tok-str">"INSTR(display_name, ' ') - 1) WHERE first_name IS NULL"</span>,
+            },
+        },
+    };
+}</code></pre>
+
+<div class="warn">
+  <span class="note-title">One statement per string</span>
+  <p>SQLite would run <code>"A; B"</code> as two statements and the MySQL family would reject
+  it outright, so it is refused here instead &mdash; that divergence is exactly the kind this
+  library exists to remove. It also keeps the recorded step count meaning what it says.</p>
+</div>
+
+<h2 id="migrate">migrate()</h2>
+
+<div class="api">
+  <div class="api-sig">MigrateResult migrate(driver::Connection&amp;              connection,
+                      const std::vector&lt;Migration&gt;&amp;    migrations,
+                      const MigrateOptions&amp;            options = {});
+
+struct schemata::MigrateResult {
+    std::vector&lt;std::string&gt; applied;      <span class="tok-comment">// ids, in the order they ran</span>
+    std::size_t              statements;   <span class="tok-comment">// zero for a dry run</span>
+};</div>
+  <div class="api-body">
+    <p>Applies every pending migration, in id order. A migration is marked complete only once
+    all of its statements have run.</p>
+  </div>
+</div>
+
+<h3 id="throws">What it refuses <span class="pill pill-throws">throws schema_error</span></h3>
+
+<ul>
+  <li>Two migrations sharing an id, or ids differing only in case.</li>
+  <li>A migration that has already run with <strong>different statements</strong>.</li>
+  <li>A new migration that sorts <strong>before</strong> one already applied.</li>
+  <li>An id too long to record.</li>
+  <li>A statement string holding more than one statement.</li>
+  <li>Another process holding the lock.</li>
+  <li>A failing statement &mdash; carrying the engine's own message.</li>
+</ul>
+
+<h2 id="options">MigrateOptions</h2>
+
+<div class="api">
+  <div class="api-sig">struct schemata::MigrateOptions {
+    bool dry_run              = false;
+    bool allow_changed        = false;
+    bool allow_out_of_order   = false;
+    int  lock_timeout_seconds = 30;
+};</div>
+  <div class="api-body">
+    <p><strong><code>allow_changed</code></strong> &mdash; accepts a migration whose statements
+    no longer hash to what was recorded. Off by default: a changed checksum means the database
+    and the source have quietly diverged &mdash; the database holds what the migration
+    <em>used to</em> say, and nothing will ever apply the difference. A migration that had
+    stopped partway starts again from its first statement, because the recorded step count
+    counted statements of a version that no longer exists.</p>
+    <p><strong><code>allow_out_of_order</code></strong> &mdash; accepts a migration whose id
+    sorts before one already run. Off by default. Two people branching at the same time is the
+    ordinary way this happens: one writes <code>0005_add_index</code>, the other
+    <code>0006_drop_column</code>, and whichever merges second would otherwise run out of order
+    on a database the first has already changed &mdash; leaving a state a fresh build would
+    never produce.</p>
+    <p><strong><code>lock_timeout_seconds</code></strong> &mdash; how long to wait for another
+    process that is already migrating. Zero fails immediately, which is what a deploy that
+    would rather retry wants. <em>MySQL family only</em>: SQLite's lock is the database's own
+    write lock, so how long a second process waits for it is the connection's
+    <code>busy_timeout</code>.</p>
+  </div>
+</div>
+
+<h2 id="locking">Only one process at a time</h2>
+
+<div class="danger-note">
+  <span class="note-title">Why the lock exists</span>
+  <p>Without it, two replicas starting together both read an unfinished migration, both decide
+  it has no progress, and both apply it. <strong>A backfill runs twice and the history looks
+  perfectly clean afterwards.</strong></p>
+  <p>The run takes a lock for its whole duration: <code>GET_LOCK()</code> on the MySQL family,
+  the write lock an immediate transaction already holds on SQLite.</p>
+</div>
+
+<h2 id="atomicity">Resuming, and the window you have to close yourself</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Engine</th><th>On failure</th></tr></thead>
+<tbody>
+<tr><td>SQLite</td>
+    <td>The <strong>entire run</strong> is one transaction, so a failure anywhere leaves the
+        database exactly as it started &mdash; history row included.</td></tr>
+<tr><td>MySQL, MariaDB</td>
+    <td>It cannot be: DDL causes an implicit commit. Progress is recorded after every
+        statement, and a failed migration resumes from the statement after the last one
+        <em>recorded</em>.</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="danger-note">
+  <span class="note-title">Write MySQL-family migration statements so running one twice is harmless</span>
+  <p>"Recorded" is not quite "succeeded". A process killed between executing a statement and
+  recording it will run that statement a second time on the next attempt.</p>
+  <p>There is no way to close that window from the client side: a statement and the record of
+  it are two round trips, and DDL will not sit inside a transaction with them. So:
+  <code>CREATE TABLE IF NOT EXISTS</code>, <code>INSERT &hellip; ON DUPLICATE KEY UPDATE</code>,
+  an <code>UPDATE</code> with a guard in its <code>WHERE</code>.</p>
+</div>
+
+<h2 id="inspecting">Inspecting history</h2>
+
+<div class="api">
+  <div class="api-sig">[[nodiscard]] std::vector&lt;AppliedMigration&gt;
+applied_migrations(driver::Connection&amp; connection);
+
+[[nodiscard]] std::vector&lt;std::string&gt;
+pending_migrations(driver::Connection&amp;, const std::vector&lt;Migration&gt;&amp;);
+
+[[nodiscard]] std::string migration_checksum(const Migration&amp;);
+
+inline constexpr std::string_view migrations_table = "__schemata_migrations";</div>
+  <div class="api-body">
+    <p><code>applied_migrations()</code> returns an empty list when the history table does not
+    exist yet, which is simply the state before the first migration has ever run.</p>
+    <p><code>pending_migrations()</code> returns <em>ids</em> rather than pointers, so the
+    commonest way to call it &mdash; passing a list built on the spot &mdash; cannot hand back
+    references to a vector that has already gone. A migration that died partway is pending: it
+    still has statements left.</p>
+    <p><code>migration_checksum()</code> is exposed so a tool can show <em>why</em> a migration
+    is reported as changed.</p>
+  </div>
+</div>
+
+<div class="api">
+  <div class="api-sig">struct schemata::AppliedMigration {
+    std::string id;
+    std::string applied_at;   <span class="tok-comment">// YYYY-MM-DD HH:MM:SS.ffffff, UTC</span>
+    std::string checksum;
+    std::size_t steps = 0;    <span class="tok-comment">// statements recorded as run</span>
+    bool        complete = false;
+};</div>
+  <div class="api-body">
+    <p><code>steps</code> is only ever 0 or all of them on SQLite, where the whole run is one
+    transaction. On the MySQL family it is what lets a migration that died partway pick up
+    where it stopped.</p>
+  </div>
+</div>
+
+<h2 id="dry-run">Checking before running</h2>
+
+<pre><code data-lang="cpp">schemata::MigrateOptions options;
+options.dry_run = <span class="tok-key">true</span>;
+
+<span class="tok-key">const</span> <span class="tok-key">auto</span> plan = schemata::migrate(*connection, migrations(), options);
+<span class="tok-key">for</span> (<span class="tok-key">const</span> <span class="tok-key">auto</span>&amp; id : plan.applied) {
+    std::println(<span class="tok-str">"would apply {}"</span>, id);
+}
+
+<span class="tok-comment">// Or just ask:</span>
+<span class="tok-key">for</span> (<span class="tok-key">const</span> <span class="tok-key">auto</span>&amp; id : schemata::pending_migrations(*connection, migrations())) {
+    std::println(<span class="tok-str">"pending: {}"</span>, id);
+}</code></pre>
+`
+});
+
+/* ===================================================================== */
+
+window.SCHEMATA_DOCS.push({
+  id: 'snapshot',
+  category: 'Schema management',
+  title: 'Reading a live schema',
+  summary: 'SchemaSnapshot and read_schema(): what Schemata can see of a database, and what it deliberately keeps that it does not model.',
+  keywords: ['SchemaSnapshot', 'read_schema', 'SnapshotTable', 'SnapshotColumn',
+             'SnapshotIndex', 'SnapshotForeignKey', 'declared_type', 'identity_sequence',
+             'triggers', 'information_schema', 'pragma', 'constraint_backed',
+             'internal_table_prefix'],
+  body: String.raw`
+<h2 id="read">read_schema()</h2>
+
+<div class="api">
+  <div class="api-sig">[[nodiscard]] SchemaSnapshot read_schema(driver::Connection&amp; connection);</div>
+  <div class="api-body">
+    <p>Reads the live schema through a connection. Implemented entirely in terms of SQL over
+    the abstract <code>Connection</code> &mdash; <code>information_schema</code> on the MySQL
+    family, <code>pragma_*</code> on SQLite &mdash; so it lives in <code>sch_core</code>
+    rather than in an engine archive, and needs no vendor header.</p>
+    <p>Schemata's own bookkeeping tables and the engines' internal tables are excluded, so the
+    differ never proposes dropping them.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp"><span class="tok-key">const</span> <span class="tok-key">auto</span> snapshot = schemata::read_schema(*connection);
+
+std::println(<span class="tok-str">"{} tables on {}"</span>,
+             snapshot.tables.size(), schemata::to_string(snapshot.dialect));
+
+<span class="tok-key">if</span> (<span class="tok-key">const</span> <span class="tok-key">auto</span>* users = snapshot.find(<span class="tok-str">"users"</span>)) {
+    <span class="tok-key">for</span> (<span class="tok-key">const</span> <span class="tok-key">auto</span>&amp; c : users-&gt;columns) {
+        std::println(<span class="tok-str">"  {} {}{}"</span>, c.name, c.declared_type,
+                     c.nullable ? <span class="tok-str">""</span> : <span class="tok-str">" NOT NULL"</span>);
+    }
+}</code></pre>
+
+<h2 id="snapshot">SchemaSnapshot</h2>
+
+<div class="api">
+  <div class="api-sig">struct schemata::SchemaSnapshot {
+    Dialect                    dialect;
+    std::vector&lt;SnapshotTable&gt; tables;
+
+    const SnapshotTable* find(std::string_view wanted) const;
+};</div>
+</div>
+
+<h2 id="table">SnapshotTable</h2>
+
+<div class="api">
+  <div class="api-sig">struct schemata::SnapshotTable {
+    std::string                     name;
+    std::vector&lt;SnapshotColumn&gt;     columns;
+    std::vector&lt;SnapshotIndex&gt;      indexes;
+    std::vector&lt;SnapshotForeignKey&gt; foreign_keys;
+
+    std::optional&lt;std::int64_t&gt; identity_sequence;
+    std::string                 collation;      <span class="tok-comment">// table default; scaffolder only</span>
+    std::vector&lt;std::string&gt;    triggers;       <span class="tok-comment">// SQLite; verbatim CREATE text</span>
+
+    const SnapshotColumn*     find_column(std::string_view) const;
+    const SnapshotIndex*      find_index(std::string_view) const;
+    const SnapshotForeignKey* find_foreign_key(std::string_view) const;
+    std::vector&lt;const SnapshotColumn*&gt; key_columns() const;
+};</div>
+  <div class="api-body">
+    <p>The last three fields are read for things Schemata does <em>not</em> model, and exist so
+    that a rebuild does not destroy them.</p>
+  </div>
+</div>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Field</th><th>Read for</th></tr></thead>
+<tbody>
+<tr><td><code>identity_sequence</code></td>
+    <td>SQLite's <code>AUTOINCREMENT</code> high-water mark, kept in
+        <code>sqlite_sequence</code>. <code>DROP TABLE</code> deletes the row with the table,
+        so a rebuild has to put it back &mdash; otherwise the next insert reuses an id a
+        deleted row once had.</td></tr>
+<tr><td><code>collation</code></td>
+    <td>The table default. <strong>Never diffed</strong> &mdash; Schemata models a column's
+        collation, not a table's. It is what lets the scaffolder tell a deliberate column from
+        one that merely inherits. Empty on SQLite, which has no table default.</td></tr>
+<tr><td><code>triggers</code></td>
+    <td>SQLite only. A rebuild drops the table, which drops its triggers with it. Schemata does
+        not model triggers and never diffs them; this is what it takes not to destroy one
+        silently.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 id="column">SnapshotColumn</h2>
+
+<div class="api">
+  <div class="api-sig">struct schemata::SnapshotColumn {
+    std::string name;
+    ColumnType  type;             <span class="tok-comment">// normalised into Schemata's vocabulary</span>
+    std::string declared_type;    <span class="tok-comment">// exactly as the engine spelled it</span>
+
+    bool nullable, primary_key, identity;
+
+    std::optional&lt;int&gt;         max_length;
+    std::optional&lt;std::string&gt; default_sql;
+
+    bool                     fixed_length;
+    std::optional&lt;int&gt;       precision;
+    std::optional&lt;int&gt;       scale;
+    std::vector&lt;std::string&gt; allowed;
+    bool                     on_update_now;
+
+    std::string collation;        <span class="tok-comment">// as the engine spells it; not normalised</span>
+};</div>
+  <div class="api-body">
+    <p><code>type</code> is necessarily lossy on SQLite, which has affinities rather than types
+    and cannot distinguish a boolean from an integer or a timestamp from any other text. The
+    differ compares at whatever granularity the engine can actually represent &mdash; see
+    <code>comparable_type</code>.</p>
+    <p><code>declared_type</code> is kept because <code>VARCHAR(255)</code> and
+    <code>TEXT</code> normalise to the same <code>ColumnType</code>, but only one of them is
+    what the database actually says. The scaffolder needs the difference.</p>
+    <p><strong>Every field from <code>fixed_length</code> down has to survive the round
+    trip</strong>, or the differ sees drift on a database that already matches.</p>
+    <p><code>collation</code> is the one thing here that is <em>not</em> normalised into a
+    Schemata vocabulary, because there is no portable one to normalise into.</p>
+  </div>
+</div>
+
+<h2 id="index">SnapshotIndex</h2>
+
+<div class="api">
+  <div class="api-sig">struct schemata::SnapshotIndex {
+    std::string              name;
+    std::vector&lt;std::string&gt; columns;
+    bool                     unique;
+    bool                     primary;             <span class="tok-comment">// it is the primary key</span>
+    bool                     constraint_backed;   <span class="tok-comment">// it exists only to back a constraint</span>
+};</div>
+  <div class="api-body">
+    <p>Those last two flags are what stop the differ churning. Both engines report the primary
+    key as an index; treating it as one would make the differ drop and recreate it every run.</p>
+    <p>A constraint-backed index is one InnoDB created for a foreign key whose columns were not
+    already indexed, or one SQLite created for an inline <code>UNIQUE</code>. The model never
+    declares it, the server refuses to drop it while the constraint stands, and diffing it
+    would propose a destructive drop on every run &mdash; which makes
+    <code>ensure_schema</code> refuse the whole diff, legitimate operations included.</p>
+  </div>
+</div>
+
+<h2 id="fk">SnapshotForeignKey</h2>
+
+<div class="api">
+  <div class="api-sig">struct schemata::SnapshotForeignKey {
+    std::string              name;
+    std::vector&lt;std::string&gt; columns;
+    std::string              referenced_table;
+    std::vector&lt;std::string&gt; referenced_columns;
+    ReferentialAction        on_delete;
+    ReferentialAction        on_update;
+};</div>
+</div>
+
+<h2 id="internal">Schemata's own tables</h2>
+
+<div class="api">
+  <div class="api-sig">inline constexpr std::string_view internal_table_prefix = "__schemata_";
+inline constexpr std::string_view meta_table       = "__schemata_meta";
+inline constexpr std::string_view migrations_table = "__schemata_migrations";</div>
+  <div class="api-body">
+    <p>Excluded from every snapshot. Anything under the prefix is Schemata's and the differ
+    leaves it alone.</p>
+  </div>
+</div>
+`
+});
+
+/* ===================================================================== */
+
+window.SCHEMATA_DOCS.push({
+  id: 'scaffolding',
+  category: 'Schema management',
+  title: 'Scaffolding',
+  summary: 'Reverse-engineering a live database into C++ entities: the CLI, the naming rules, what it can and cannot infer, and how to keep regenerating.',
+  keywords: ['scaffold', 'reverse engineer', 'CLI', 'schemata scaffold', '--from', '--out',
+             '--namespace', '--context', '--custom-hooks', '--dry-run', 'entity_name',
+             'identifier', 'cpp_type', 'GeneratedFile', 'singularise', 'SCHEMATA_PASSWORD',
+             'custom.inl', 'emit'],
+  body: String.raw`
+<h2 id="cli">The tool</h2>
+
+<pre><code data-lang="text">schemata scaffold --from &lt;connection&gt; --out &lt;dir&gt; [options]
+
+connection:
+  sqlite:&lt;path&gt;
+  mysql://&lt;user&gt;@&lt;host&gt;[:&lt;port&gt;]/&lt;database&gt;
+  mariadb://&lt;user&gt;@&lt;host&gt;[:&lt;port&gt;]/&lt;database&gt;
+
+options:
+  --namespace &lt;ns&gt;   namespace for the entities (default: model)
+  --context &lt;name&gt;   context file and factory name (default: Schema)
+  --custom-hooks     emit an #include "&lt;Entity&gt;.custom.inl" hook
+  --dry-run          list what would be written, write nothing
+  --version          print the version and exit</code></pre>
+
+<div class="danger-note">
+  <span class="note-title">The password comes from SCHEMATA_PASSWORD</span>
+  <p>It is deliberately <strong>not</strong> a command-line option: arguments are visible to
+  every process on the machine and are kept in shell history.</p>
+</div>
+
+<pre><code data-lang="bash">export SCHEMATA_PASSWORD='...'
+schemata scaffold --from 'mysql://app@db.internal/shop' \
+                  --out src/model --namespace shop --context ShopSchema</code></pre>
+
+<pre><code data-lang="bash"># See what it would do first.
+schemata scaffold --from 'sqlite:app.db' --out src/model --dry-run</code></pre>
+
+<h2 id="output">What it writes</h2>
+
+<p>One header per entity, plus one context header.</p>
+
+<pre><code data-lang="text">src/model/
+  User.h            struct User { ... };
+  Post.h            struct Post { ... };
+  ShopSchema.h      every describe(), plus make_shop_schema_model()</code></pre>
+
+<div class="note">
+  <span class="note-title">Why every describe() lives in the context header</span>
+  <p>Not only because it is EF Core's shape, but because it is the shape that works in C++:
+  <code>belongs_to&lt;Parent&gt;</code> needs <code>Parent</code> to be a complete type, and two
+  entities that reference each other cannot both include the other. Collecting the descriptions
+  in one file that includes them all removes the ordering problem entirely.</p>
+</div>
+
+<h2 id="overwrite">Regenerating safely</h2>
+
+<div class="tip">
+  <span class="note-title">The tool refuses to overwrite a file it did not write</span>
+  <p>Every generated file starts with a marker line. A file without it is left alone, and the
+  tool checks <em>every</em> target before writing any of them &mdash; so a collision leaves
+  the directory as it was rather than half-rewritten.</p>
+</div>
+
+<h3 id="hooks">--custom-hooks</h3>
+
+<div class="api">
+  <div class="api-sig">bool schemata::scaffold::Options::custom_hooks = false;</div>
+  <div class="api-body">
+    <p>Emits an <code>#include "&lt;Entity&gt;.custom.inl"</code> inside each generated struct.
+    C++ has no partial classes, so there is no clean way to add a member to a generated type
+    and keep regenerating it. The hook is the least bad option: re-scaffolding overwrites the
+    generated file and leaves the <code>.inl</code> alone.</p>
+    <p>Off by default, because an include of a file that does not exist is a build error, and
+    most callers never edit.</p>
+  </div>
+</div>
+
+<h2 id="library">The library behind it</h2>
+
+<div class="api">
+  <div class="api-sig">namespace schemata::scaffold {
+
+struct Options {
+    std::string name_space   = "model";
+    std::string context      = "Schema";
+    bool        custom_hooks = false;
+};
+
+struct GeneratedFile { std::string path, content; };
+
+[[nodiscard]] std::vector&lt;GeneratedFile&gt; emit(const SchemaSnapshot&amp; snapshot,
+                                              const Options&amp; options = {});
+}</div>
+  <div class="api-body">
+    <p><strong>Pure text production from a snapshot.</strong> Nothing here opens a connection,
+    so every naming rule, type mapping and relationship inference is testable against a fixture
+    with no database present.</p>
+    <p>It also shares the reader with the differ, so what is scaffolded and what is diffed can
+    never disagree about what the database contains.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp"><span class="tok-key">const</span> <span class="tok-key">auto</span> snapshot = schemata::read_schema(*connection);
+
+schemata::scaffold::Options options;
+options.name_space = <span class="tok-str">"shop"</span>;
+options.context    = <span class="tok-str">"ShopSchema"</span>;
+
+<span class="tok-key">for</span> (<span class="tok-key">const</span> <span class="tok-key">auto</span>&amp; file : schemata::scaffold::emit(snapshot, options)) {
+    std::println(<span class="tok-str">"=== {} ==="</span>, file.path);
+    std::println(<span class="tok-str">"{}"</span>, file.content);
+}</code></pre>
+
+<h2 id="naming">Naming rules</h2>
+
+<div class="api">
+  <div class="api-sig">[[nodiscard]] std::string entity_name(std::string_view table);
+[[nodiscard]] std::string identifier(std::string_view name);
+[[nodiscard]] std::string cpp_type(const SnapshotColumn&amp; column);</div>
+  <div class="api-body">
+    <p>Exposed because the rules are worth testing directly.</p>
+  </div>
+</div>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Database</th><th>Generated</th></tr></thead>
+<tbody>
+<tr><td><code>blog_posts</code></td><td><code>struct BlogPost</code></td></tr>
+<tr><td><code>order-items</code></td><td>member <code>order_items</code></td></tr>
+<tr><td><code>2fa_secret</code></td><td>member <code>_2fa_secret</code></td></tr>
+<tr><td><code>class</code></td><td>member <code>class_</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="warn">
+  <span class="note-title">Singularisation is a heuristic and will get names wrong</span>
+  <p>It is a rule set over English plurals, not a dictionary. That is tolerable for generated
+  code a human reads once and renames &mdash; and the alternative is worse.</p>
+</div>
+
+<p>Whatever a member ends up called, <strong>the database name is still what
+<code>describe()</code> emits</strong>, so the mapping stays correct however the identifier is
+spelled.</p>
+
+<h2 id="collations">Collations in scaffolded output</h2>
+
+<p>A <code>.collation(&hellip;)</code> is emitted only where a column <strong>deviates from its
+table default</strong>, and an alias block is generated with the source dialect filled in and
+the other two commented out for you to complete.</p>
+
+<pre><code data-lang="cpp">m.collation(<span class="tok-str">"utf8mb4_bin"</span>, schemata::Dialect::mariadb, <span class="tok-str">"utf8mb4_bin"</span>);
+<span class="tok-comment">// m.collation("utf8mb4_bin", schemata::Dialect::mysql,  "...");
+// m.collation("utf8mb4_bin", schemata::Dialect::sqlite, "...");</span></code></pre>
+
+<p>See <a href="#/collations">Collations</a> for why it is deviations only.</p>
+
+<h2 id="after">After scaffolding</h2>
+
+<ol>
+  <li><strong>Run <code>validate()</code> for every dialect you intend to support.</strong> A
+      schema that works on the engine it came from may not be expressible on another &mdash;
+      duplicate index names and unbounded indexed text are the two usual finds.</li>
+  <li><strong>Run <code>verify_schema()</code> against the source database.</strong> An empty
+      diff is the proof that the round trip closed. Anything it reports is a place the model
+      does not say what the database says.</li>
+  <li><strong>Rename what the heuristics got wrong</strong>, and fill in the collation aliases
+      for the dialects you did not scaffold from.</li>
+</ol>
+
+<pre><code data-lang="cpp"><span class="tok-comment">// The test worth writing straight after a scaffold:</span>
+<span class="tok-key">const</span> <span class="tok-key">auto</span> model = shop::make_shop_schema_model();
+
+<span class="tok-key">for</span> (<span class="tok-key">const</span> <span class="tok-key">auto</span>&amp; problem : model.validate(connection-&gt;dialect())) {
+    std::println(stderr, <span class="tok-str">"{}"</span>, problem);
+}
+
+<span class="tok-key">const</span> <span class="tok-key">auto</span> drift = schemata::verify_schema(*connection, model);
+std::println(<span class="tok-str">"round trip: {} operation(s)"</span>, drift.operations.size());</code></pre>
+`
+});

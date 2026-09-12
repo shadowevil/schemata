@@ -1,0 +1,1207 @@
+window.SCHEMATA_DOCS = window.SCHEMATA_DOCS || [];
+
+/* ===================================================================== *
+ * Data access
+ * ===================================================================== */
+
+window.SCHEMATA_DOCS.push({
+  id: 'connecting',
+  category: 'Data access',
+  title: 'Connecting',
+  summary: 'Opening a connection to each engine, what the options mean, and why the dialect comes from the server rather than the archive you linked.',
+  keywords: ['connect', 'sqlite', 'mysql', 'mariadb', 'SqliteOptions', 'MySqlOptions',
+             'MariaDbOptions', 'WAL', 'busy_timeout', 'foreign_keys', 'charset', 'utf8mb4',
+             'socket', 'dialect', 'server_version', 'connection_error', 'memory'],
+  body: String.raw`
+<h2 id="factories">One factory per engine</h2>
+
+<p>Each backend archive exports exactly one factory. Include its header, link its archive,
+and you get a <code>std::unique_ptr&lt;driver::Connection&gt;</code>. There is no
+preprocessor switch and no runtime registry: the backend you get is the archive you
+linked.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Engine</th><th>Header</th><th>Archive</th><th>Factory</th></tr></thead>
+<tbody>
+<tr><td>SQLite</td><td><code>&lt;schemata/sqlite.h&gt;</code></td><td><code>sch_sqlite</code></td><td><code>schemata::sqlite(&hellip;)</code></td></tr>
+<tr><td>MySQL</td><td><code>&lt;schemata/mysql.h&gt;</code></td><td><code>sch_mysql</code></td><td><code>schemata::mysql(&hellip;)</code></td></tr>
+<tr><td>MariaDB</td><td><code>&lt;schemata/mariadb.h&gt;</code></td><td><code>sch_mariadb</code></td><td><code>schemata::mariadb(&hellip;)</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="tip">
+  <span class="note-title">Including a header without linking its archive is a link error</span>
+  <p>And the link error names the missing factory. That is the failure mode worth having:
+  a silent misconfiguration would surface much later, as a program that does not speak to
+  the database you thought it did.</p>
+</div>
+
+<h2 id="sqlite">SQLite</h2>
+
+<div class="api">
+  <div class="api-sig">struct schemata::SqliteOptions {
+    std::string path;                            <span class="tok-comment">// file, or ":memory:"</span>
+    bool        wal          = true;
+    std::chrono::milliseconds busy_timeout{5000};
+    bool        foreign_keys = true;
+};
+
+std::unique_ptr&lt;driver::Connection&gt; sqlite(SqliteOptions options);
+std::unique_ptr&lt;driver::Connection&gt; sqlite(std::string path);   <span class="tok-comment">// defaults for the rest</span></div>
+  <div class="api-body">
+    <ul>
+      <li><strong><code>wal</code></strong> &mdash; on by default. The rollback journal
+          permits one reader <em>or</em> one writer at a time, which makes any concurrent use
+          fail with <code>SQLITE_BUSY</code>. WAL allows concurrent readers alongside a single
+          writer, which is what a connection pool needs to be useful at all.</li>
+      <li><strong><code>busy_timeout</code></strong> &mdash; how long a blocked statement
+          waits for a competing writer. Without one, contention surfaces as an immediate
+          error rather than a short wait.</li>
+      <li><strong><code>foreign_keys</code></strong> &mdash; on by default. SQLite leaves
+          these <em>off</em> for backwards compatibility, which silently turns every declared
+          relationship into documentation.</li>
+    </ul>
+  </div>
+</div>
+
+<pre><code data-lang="cpp"><span class="tok-pp">#include</span> <span class="tok-str">&lt;schemata/sqlite.h&gt;</span>
+
+<span class="tok-key">auto</span> db = schemata::sqlite(<span class="tok-str">"app.db"</span>);
+
+<span class="tok-comment">// Or with options spelled out:</span>
+schemata::SqliteOptions options;
+options.path         = <span class="tok-str">"app.db"</span>;
+options.busy_timeout = std::chrono::seconds{30};
+<span class="tok-key">auto</span> patient = schemata::sqlite(options);
+
+<span class="tok-comment">// A private in-memory database, which vanishes with the connection.
+// Ideal for tests; note that each connection gets its own.</span>
+<span class="tok-key">auto</span> scratch = schemata::sqlite(<span class="tok-str">":memory:"</span>);</code></pre>
+
+<h2 id="mysql">MySQL and MariaDB</h2>
+
+<div class="api">
+  <div class="api-sig">struct schemata::MySqlOptions {
+    std::string   host     = "localhost";
+    std::uint16_t port     = 3306;
+    std::string   user;
+    std::string   password;
+    std::string   database;
+    std::string   charset  = "utf8mb4";
+    std::string   socket;          <span class="tok-comment">// used instead of TCP when non-empty</span>
+};
+
+using schemata::MariaDbOptions = MySqlOptions;
+
+std::unique_ptr&lt;driver::Connection&gt; mysql(MySqlOptions options);
+std::unique_ptr&lt;driver::Connection&gt; mariadb(MariaDbOptions options);</div>
+  <div class="api-body">
+    <p>MariaDB shares MySQL's connection parameters, so the options type is an alias rather
+    than a copy. The two drivers are built from the same source: the client libraries export
+    the same <code>mysql_*</code> API, so only the linked library and a handful of server
+    dialect differences separate them.</p>
+    <p><strong><code>charset</code></strong> defaults to <code>utf8mb4</code>, not
+    <code>utf8</code>. MySQL's "utf8" is a three-byte subset that cannot represent anything
+    outside the basic multilingual plane, so emoji and a good deal of CJK silently fail to
+    round-trip.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp"><span class="tok-pp">#include</span> <span class="tok-str">&lt;schemata/mysql.h&gt;</span>
+
+schemata::MySqlOptions options;
+options.host     = <span class="tok-str">"db.internal"</span>;
+options.port     = <span class="tok-num">3306</span>;
+options.user     = <span class="tok-str">"app"</span>;
+options.password = std::getenv(<span class="tok-str">"DB_PASSWORD"</span>);
+options.database = <span class="tok-str">"shop"</span>;
+
+<span class="tok-key">auto</span> db = schemata::mysql(options);</code></pre>
+
+<div class="warn">
+  <span class="note-title">Credentials belong in the environment</span>
+  <p>Not in source, not in a preset, not in the CMake cache. Schemata's own test suite takes
+  them from environment variables and skips rather than fails when none are set, which is
+  the shape worth copying.</p>
+</div>
+
+<h2 id="dialect">The dialect comes from the server</h2>
+
+<div class="api">
+  <div class="api-sig">Dialect     Connection::dialect() const noexcept;
+std::string Connection::server_version() const;</div>
+  <div class="api-body">
+    <p>Determined at connect time from what the server says about itself, not from which
+    archive was linked. <code>sch_mysql</code> pointed at a MariaDB server reports
+    <code>Dialect::mariadb</code>, because the wire protocol is compatible but the DDL is
+    not &mdash; and the DDL is what Schemata has to get right.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp">std::println(<span class="tok-str">"connected to {} ({})"</span>,
+             schemata::to_string(db-&gt;dialect()),
+             db-&gt;server_version());
+<span class="tok-comment">// connected to mariadb (12.3.1-MariaDB-log)</span></code></pre>
+
+<h3 id="version">Gating on a version</h3>
+
+<div class="api">
+  <div class="api-sig">struct schemata::ServerVersion { int major, minor, patch; bool known() const noexcept; };
+ServerVersion parse_server_version(std::string_view reported);</div>
+  <div class="api-body">
+    <p>The two families report a version differently &mdash; <code>8.4.0</code>,
+    <code>5.7.44-log</code>, <code>10.11.6-MariaDB</code>,
+    <code>12.3.1-MariaDB-log</code> &mdash; but both put the numbers first, so the numbers
+    are what this keeps. Anything after them is ignored.</p>
+    <p><code>known()</code> is false when nothing could be parsed, which is the only honest
+    answer for a server that reported something unexpected. <strong>Gate on a known version
+    or not at all &mdash; never on a guess.</strong></p>
+  </div>
+</div>
+
+<h2 id="lifetime">Lifetime and threading</h2>
+
+<div class="danger-note">
+  <span class="note-title">A Connection is not thread-safe</span>
+  <p>And must not be shared between threads. That is not a restriction Schemata invents: the
+  MySQL C API requires one connection per thread, and SQLite's threading modes make sharing a
+  handle a runtime configuration question rather than a guarantee.</p>
+  <p>Concurrency is served by giving each thread its own connection &mdash; which is what
+  <a href="#/pool"><code>ConnectionPool</code></a> is for.</p>
+</div>
+`
+});
+
+/* ===================================================================== */
+
+window.SCHEMATA_DOCS.push({
+  id: 'pool',
+  category: 'Data access',
+  title: 'ConnectionPool',
+  summary: 'Sharing connections between threads with leases, what the options tune, and why liveness is checked on every checkout.',
+  keywords: ['pool', 'ConnectionPool', 'PoolOptions', 'Lease', 'acquire', 'release', 'discard',
+             'max_size', 'min_size', 'max_idle', 'checkout_timeout', 'thread', 'concurrency',
+             'wait_timeout', 'idle', 'in_use', 'ConnectionFactory'],
+  body: String.raw`
+<h2 id="shape">Connections, not threads</h2>
+
+<p>Schemata owns connections and leaves threads to you. An async or thread-pool API would
+infect every signature in the library for no benefit, because the real concurrency problem is
+<em>which connection a statement runs on</em>, not where the threads come from.</p>
+
+<p>So: the pool is thread-safe, a <code>Connection</code> is not, and a lease is what gives
+one thread exclusive use of one connection.</p>
+
+<h2 id="constructing">Constructing one</h2>
+
+<div class="api">
+  <div class="api-sig">using schemata::ConnectionFactory =
+    std::function&lt;std::unique_ptr&lt;driver::Connection&gt;()&gt;;
+
+explicit ConnectionPool(ConnectionFactory factory, PoolOptions options = {});</div>
+  <div class="api-body">
+    <p>It takes a <em>factory</em> rather than connection options, and that is what keeps the
+    pool in <code>sch_core</code>: it never names an engine, so it needs no vendor header and
+    works with whichever archive you linked.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp"><span class="tok-pp">#include</span> <span class="tok-str">&lt;schemata/context/pool.h&gt;</span>
+<span class="tok-pp">#include</span> <span class="tok-str">&lt;schemata/sqlite.h&gt;</span>
+
+schemata::ConnectionPool pool([] { <span class="tok-key">return</span> schemata::sqlite(<span class="tok-str">"app.db"</span>); });</code></pre>
+
+<pre><code data-lang="cpp"><span class="tok-comment">// Capturing options by value, so the factory outlives the scope that made it:</span>
+schemata::MySqlOptions options{ .host = <span class="tok-str">"db.internal"</span>, .user = <span class="tok-str">"app"</span>,
+                                .password = secret, .database = <span class="tok-str">"shop"</span> };
+
+schemata::PoolOptions pool_options;
+pool_options.max_size         = <span class="tok-num">16</span>;
+pool_options.min_size         = <span class="tok-num">2</span>;
+pool_options.checkout_timeout = std::chrono::seconds{<span class="tok-num">2</span>};
+
+schemata::ConnectionPool pool(
+    [options] { <span class="tok-key">return</span> schemata::mysql(options); }, pool_options);</code></pre>
+
+<h2 id="options">PoolOptions</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Field</th><th>Default</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>max_size</code></td><td><code>8</code></td>
+    <td>Most connections open at once. A checkout beyond this waits.</td></tr>
+<tr><td><code>min_size</code></td><td><code>0</code></td>
+    <td>Connections kept open when nothing is using them. Held past
+        <code>max_idle</code>, unlike the rest, so a bursty workload does not pay the
+        handshake every time it goes quiet.</td></tr>
+<tr><td><code>max_idle</code></td><td><code>300s</code></td>
+    <td>How long an idle connection above <code>min_size</code> is kept before closing.</td></tr>
+<tr><td><code>checkout_timeout</code></td><td><code>5000ms</code></td>
+    <td>How long <code>acquire()</code> waits for one to come free before giving up.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 id="acquire">Taking a connection</h2>
+
+<div class="api">
+  <div class="api-sig">[[nodiscard]] Lease ConnectionPool::acquire();
+std::size_t         idle() const;
+std::size_t         in_use() const;
+void                close_idle();</div>
+  <div class="api-body">
+    <p><code>acquire()</code> opens a new connection if the pool is below
+    <code>max_size</code>, otherwise waits for one to come back.</p>
+    <p>It throws <code>connection_error</code> if nothing comes free within
+    <code>checkout_timeout</code>, <strong>naming the limit</strong> rather than leaving the
+    caller to guess why it blocked. <span class="pill pill-throws">throws</span></p>
+    <p><code>close_idle()</code> closes every idle connection; leased ones are closed when
+    they come back.</p>
+  </div>
+</div>
+
+<h2 id="lease">Lease</h2>
+
+<div class="api">
+  <div class="api-sig">class ConnectionPool::Lease {
+    driver::Connection&amp; operator*()  const;
+    driver::Connection* operator-&gt;() const;
+    driver::Connection&amp; get()        const;
+
+    bool valid() const noexcept;
+    explicit operator bool() const noexcept;
+
+    void release();    <span class="tok-comment">// give it back now</span>
+    void discard();    <span class="tok-comment">// give it back closed</span>
+};</div>
+  <div class="api-body">
+    <p>Move-only. Returns the connection to the pool on destruction, so the ordinary usage is
+    to let it go out of scope.</p>
+    <p><strong><code>discard()</code></strong> is for when something has gone wrong on the
+    connection and its state is no longer known &mdash; a half-consumed result, an abandoned
+    transaction. The connection is closed rather than handed to the next caller in an unknown
+    state.</p>
+  </div>
+</div>
+
+<div class="tip">
+  <span class="note-title">A lease may outlive the pool</span>
+  <p>The shared state is kept alive by the leases themselves, so a connection returned after
+  the pool is gone is simply closed rather than written through a dangling pointer.</p>
+</div>
+
+<h2 id="liveness">Liveness is checked on checkout</h2>
+
+<div class="note">
+  <span class="note-title">This is what makes the pool correct rather than merely convenient</span>
+  <p>MySQL closes an idle connection after <code>wait_timeout</code> &mdash; eight hours by
+  default &mdash; <em>without telling anyone</em>. A pool that handed one back unchecked
+  would fail on the first statement after a quiet night, and would do it from inside
+  whatever unlucky request happened to be first.</p>
+</div>
+
+<h2 id="pattern">The shape to copy</h2>
+
+<pre><code data-lang="cpp">schemata::ConnectionPool pool([] { <span class="tok-key">return</span> schemata::sqlite(<span class="tok-str">"app.db"</span>); });
+<span class="tok-key">const</span> <span class="tok-key">auto</span> model = build_model();
+
+<span class="tok-key">auto</span> handle_request = [&amp;](<span class="tok-key">const</span> Request&amp; request) {
+    <span class="tok-comment">// One lease, one Context, one unit of work, all scoped to the request.</span>
+    schemata::Context db(pool.acquire(), model);
+
+    <span class="tok-key">auto</span> user = db.find&lt;User&gt;(request.user_id);
+    <span class="tok-key">if</span> (!user) { <span class="tok-key">return</span> not_found(); }
+
+    db.track(*user);
+    user-&gt;last_seen = now();
+    db.save_changes();
+
+    <span class="tok-key">return</span> ok(*user);
+};   <span class="tok-comment">// the Context goes; the lease goes; the connection comes back</span></code></pre>
+
+<p>One <code>Context</code> per unit of work is the intended usage. A <code>Context</code> is
+cheap: it holds a lease, not a connection of its own.</p>
+`
+});
+
+/* ===================================================================== */
+
+window.SCHEMATA_DOCS.push({
+  id: 'context',
+  category: 'Data access',
+  title: 'Context and transactions',
+  summary: 'The front door: one connection, one model, the changes pending on it, and RAII transactions that cannot be left open.',
+  keywords: ['Context', 'DbContext', 'transaction', 'Transaction', 'Scope', 'begin', 'commit',
+             'rollback', 'save_changes', 'find', 'query', 'add', 'track', 'remove', 'forget',
+             'savepoint', 'RAII', 'unit of work'],
+  body: String.raw`
+<h2 id="what">One unit of work</h2>
+
+<p>A <code>Context</code> carries a connection, a model, and the changes pending on them.
+It is the front door &mdash; but nothing under it depends on it.
+<code>Query</code>, <code>ChangeTracker</code> and <code>ensure_schema</code> all work
+standalone, so the <code>Context</code> exists so that you do not have to carry a connection
+and a model to every call, not because anything needs it to be correct.</p>
+
+<div class="api">
+  <div class="api-sig"><span class="tok-comment">// Borrow a connection you own. It must outlive the Context.</span>
+Context(driver::Connection&amp; connection, const Model&amp; model);
+
+<span class="tok-comment">// Take ownership of a pool lease, returned when the Context is destroyed.</span>
+Context(ConnectionPool::Lease lease, const Model&amp; model);</div>
+  <div class="api-body">
+    <p>Move-only and non-copyable. Cheap to construct, so one per unit of work is the
+    intended usage.</p>
+  </div>
+</div>
+
+<div class="danger-note">
+  <span class="note-title">Single-thread-affine, exactly like EF Core's DbContext</span>
+  <p>Change tracking is inherently per-context state, and any other rule would mean locking
+  the hot path. Give each thread its own <code>Context</code> over its own lease.</p>
+</div>
+
+<h2 id="access">Access</h2>
+
+<div class="api">
+  <div class="api-sig">driver::Connection&amp; connection() const noexcept;
+const Model&amp;        model()      const noexcept;
+Dialect             dialect()    const;
+ChangeTracker&amp;      tracker()    noexcept;</div>
+  <div class="api-body">
+    <p>Everything the <code>Context</code> is holding, in case you need to drop to a layer
+    below it. Nothing here is a copy.</p>
+  </div>
+</div>
+
+<h2 id="reading">Reading</h2>
+
+<div class="api">
+  <div class="api-sig">template &lt;typename T&gt;
+[[nodiscard]] Query&lt;T&gt; query() const;
+
+template &lt;typename T, typename V&gt;
+[[nodiscard]] std::optional&lt;T&gt; find(V&amp;&amp; key) const;</div>
+  <div class="api-body">
+    <p><code>query&lt;T&gt;()</code> starts a <a href="#/queries">query</a> over one entity.</p>
+    <p><code>find&lt;T&gt;(key)</code> loads a row by primary key. It returns
+    <code>std::optional</code> rather than throwing, because a row that is not there is an
+    ordinary outcome.</p>
+    <p>The key is converted <em>by shape</em> rather than by exact type, so
+    <code>find&lt;User&gt;(7)</code> works whether the column is <code>int32</code> or
+    <code>int64</code>, and <code>find&lt;User&gt;("bob")</code> works for a character
+    array.</p>
+    <p>Throws <code>query_build_error</code> if the entity is not registered, or if the
+    primary key has more than one column &mdash; query by hand for a composite key.
+    <span class="pill pill-throws">throws</span></p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp"><span class="tok-key">auto</span> user = db.find&lt;User&gt;(<span class="tok-num">7</span>);
+<span class="tok-key">if</span> (user) { std::println(<span class="tok-str">"{}"</span>, user-&gt;email); }
+
+<span class="tok-key">auto</span> recent = db.query&lt;Order&gt;()
+                .where(col(&amp;Order::placed_at) &gt;= cutoff)
+                .order_by(desc(&amp;Order::placed_at))
+                .take(<span class="tok-num">20</span>)
+                .to_vector();</code></pre>
+
+<div class="warn">
+  <span class="note-title">find() gives you a copy, and tracking tracks that copy</span>
+  <p>There is no identity map. <code>db.track(*user)</code> registers the object
+  <em>you</em> hold, so it must outlive the <code>Context</code> or be released with
+  <code>forget()</code>.</p>
+</div>
+
+<h2 id="writing">Writing</h2>
+
+<div class="api">
+  <div class="api-sig">template &lt;typename T&gt; void add(T&amp; entity);      <span class="tok-comment">// INSERT on save</span>
+template &lt;typename T&gt; void track(T&amp; entity);    <span class="tok-comment">// snapshot; UPDATE what differs</span>
+template &lt;typename T&gt; void remove(T&amp; entity);   <span class="tok-comment">// DELETE on save</span>
+template &lt;typename T&gt; void forget(T&amp; entity);   <span class="tok-comment">// stop tracking, discard the change</span>
+
+std::size_t save_changes();</div>
+  <div class="api-body">
+    <p>Straight through to the <a href="#/tracking">change tracker</a>.</p>
+    <p><code>save_changes()</code> opens a transaction of its own <strong>unless one is
+    already open on this Context</strong>, in which case the changes join it and you decide
+    when to commit.</p>
+  </div>
+</div>
+
+<h2 id="transactions">Transactions</h2>
+
+<p>The RAII shape matters more here than anywhere else in the library. An early return or a
+thrown exception between <code>BEGIN</code> and <code>COMMIT</code> would otherwise leave the
+connection inside an open transaction, holding locks, with nothing to close it.
+<strong>Forgetting to commit loses work; forgetting to roll back corrupts the next thing that
+connection does.</strong></p>
+
+<h3 id="transaction-fn">transaction() &mdash; the shape to reach for</h3>
+
+<div class="api">
+  <div class="api-sig">template &lt;typename F&gt;
+decltype(auto) Context::transaction(F&amp;&amp; body);</div>
+  <div class="api-body">
+    <p>Runs <code>body</code> inside a transaction, committing if it returns normally and
+    rolling back if it throws. It cannot forget the commit, cannot leak the transaction on an
+    exception, and keeps the Context's own bookkeeping straight.</p>
+    <p>Returns whatever <code>body</code> returns, including nothing.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp">db.transaction([&amp;] {
+    db.add(order);
+    db.save_changes();              <span class="tok-comment">// joins the open transaction</span>
+
+    <span class="tok-key">for</span> (<span class="tok-key">auto</span>&amp; line : lines) {
+        line.order_id = order.id;
+        db.add(line);
+    }
+    db.save_changes();
+});                                 <span class="tok-comment">// committed here, or rolled back on a throw</span>
+
+<span class="tok-comment">// It forwards a return value, too:</span>
+<span class="tok-key">const</span> <span class="tok-key">auto</span> total = db.transaction([&amp;] {
+    db.add(order);
+    db.save_changes();
+    <span class="tok-key">return</span> order.id;
+});</code></pre>
+
+<h3 id="begin">begin() &mdash; when the work does not fit a lambda</h3>
+
+<div class="api">
+  <div class="api-sig">[[nodiscard]] Context::Scope Context::begin();
+
+class Context::Scope {
+    void commit();
+    void rollback() noexcept;
+    bool finished() const noexcept;
+};</div>
+  <div class="api-body">
+    <p>Rolls back if it goes out of scope without a commit. While one is alive,
+    <code>save_changes()</code> joins it instead of opening a transaction of its own.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp">{
+    <span class="tok-key">auto</span> tx = db.begin();
+
+    db.add(invoice);
+    db.save_changes();
+
+    <span class="tok-key">if</span> (!approve(invoice)) {
+        <span class="tok-key">return</span>;             <span class="tok-comment">// rolled back by ~Scope</span>
+    }
+
+    tx.commit();
+}</code></pre>
+
+<h3 id="raw-transaction">Transaction</h3>
+
+<div class="api">
+  <div class="api-sig">class schemata::Transaction {
+    explicit Transaction(driver::Connection&amp; connection);   <span class="tok-comment">// BEGIN</span>
+    ~Transaction();                                          <span class="tok-comment">// ROLLBACK unless committed</span>
+
+    void commit();
+    void rollback() noexcept;
+    bool finished() const noexcept;
+};</div>
+  <div class="api-body">
+    <p>The guard underneath <code>Scope</code>, usable directly on a bare connection when
+    there is no <code>Context</code> in play. Move-only.</p>
+    <p><code>rollback()</code> never throws: a failure there would replace whatever exception
+    is already unwinding with a less useful one.</p>
+  </div>
+</div>
+
+<div class="warn">
+  <span class="note-title">Transactions do not nest, because neither engine nests them</span>
+  <p>SQLite refuses a second <code>BEGIN</code>. MySQL's <code>START TRANSACTION</code>
+  <em>silently commits whatever was in flight</em> &mdash; so a nested transaction would
+  quietly end the outer one and leave half its work committed. Use
+  <code>Connection::savepoint()</code> for partial rollback.</p>
+</div>
+
+<div class="warn">
+  <span class="note-title">DDL commits implicitly on the MySQL family</span>
+  <p>Schema changes cannot participate in a transaction there at all. That is why the
+  <a href="#/migrations">Migrator</a> records progress per statement rather than relying on
+  one.</p>
+</div>
+
+<h2 id="schema">Schema, from the Context</h2>
+
+<div class="api">
+  <div class="api-sig">EnsureResult ensure_schema(const DiffOptions&amp; options = {});
+[[nodiscard]] SchemaDiff verify_schema() const;</div>
+  <div class="api-body">
+    <p>The same free functions, with the connection and model already in hand. See
+    <a href="#/ensure">Ensuring the schema</a>.</p>
+  </div>
+</div>
+`
+});
+
+/* ===================================================================== */
+
+window.SCHEMATA_DOCS.push({
+  id: 'queries',
+  category: 'Data access',
+  title: 'Queries',
+  summary: 'Query<T> end to end: filtering, ordering, paging, counting, including related rows, and reading the SQL before you run it.',
+  keywords: ['Query', 'where', 'order_by', 'take', 'skip', 'to_vector', 'first', 'count',
+             'any', 'remove', 'to_sql', 'include', 'from', 'SqlFragment', 'paging', 'eager',
+             'QueryPlan', 'Ordering', 'asc', 'desc'],
+  body: String.raw`
+<h2 id="shape">One template deep</h2>
+
+<p><code>Query&lt;T&gt;</code> is deliberately thin. Every method forwards to
+<code>QueryPlan</code>, which is <em>not</em> a template, so the SQL building is compiled once
+for the whole program rather than once per entity. What the typed layer adds is enough type
+information to materialise rows and to make <code>col(&amp;User::email) == 5</code> a compile
+error.</p>
+
+<div class="note">
+  <span class="note-title">Execution is eager</span>
+  <p><code>to_vector()</code> runs the statement and returns rows. There is no deferred
+  iterator, no identity map and no lazy loading, so the SQL that runs is predictable from
+  reading the call site &mdash; and a query that turns out to be slow is a query you can see.</p>
+</div>
+
+<h2 id="starting">Starting one</h2>
+
+<div class="api">
+  <div class="api-sig"><span class="tok-comment">// From a Context, with the connection and model already in hand:</span>
+template &lt;typename T&gt; Query&lt;T&gt; Context::query() const;
+
+<span class="tok-comment">// Or standalone:</span>
+template &lt;typename T&gt;
+[[nodiscard]] Query&lt;T&gt; schemata::from(driver::Connection&amp;, const Model&amp;);</div>
+  <div class="api-body">
+    <p>Throws <code>query_build_error</code> if the entity is not registered in the model.
+    <span class="pill pill-throws">throws</span></p>
+  </div>
+</div>
+
+<div class="warn">
+  <span class="note-title">from() keeps pointers to both arguments</span>
+  <p>Chaining straight through to <code>to_vector()</code> in one expression is always safe
+  &mdash; a temporary model lives to the end of it &mdash; but a <code>Query</code> kept in a
+  variable needs a model and a connection that outlive it. <code>Context</code> is the way
+  not to have to think about that.</p>
+</div>
+
+<h2 id="filtering">Filtering</h2>
+
+<div class="api">
+  <div class="api-sig">Query&amp; where(const Predicate&amp; predicate);</div>
+  <div class="api-body">
+    <p>Narrows the result. <strong>Repeated calls are combined with AND</strong>, so a filter
+    can be built up in a loop without tracking whether anything has been added yet.</p>
+    <p>See <a href="#/predicates">Predicates</a> for how to write one.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp"><span class="tok-key">using</span> schemata::col;
+
+<span class="tok-key">auto</span> q = db.query&lt;User&gt;();
+
+<span class="tok-key">if</span> (filter.active_only) { q.where(col(&amp;User::active) == <span class="tok-key">true</span>); }
+<span class="tok-key">if</span> (filter.domain)      { q.where(like(col(&amp;User::email), <span class="tok-str">"%@"</span> + *filter.domain)); }
+
+<span class="tok-key">auto</span> rows = q.to_vector();</code></pre>
+
+<h2 id="ordering">Ordering</h2>
+
+<div class="api">
+  <div class="api-sig">Query&amp; order_by(Ordering term);
+
+template &lt;typename C, typename M&gt;
+Query&amp; order_by(M C::*ptr);            <span class="tok-comment">// ascending, for the common case</span>
+
+<span class="tok-comment">// Term builders, from &lt;schemata/query/plan.h&gt;:</span>
+template &lt;typename C, typename M&gt; Ordering asc(M C::*ptr);
+template &lt;typename C, typename M&gt; Ordering desc(M C::*ptr);</div>
+  <div class="api-body">
+    <p>Repeated calls append, so the terms apply in the order you wrote them.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp"><span class="tok-key">using</span> schemata::asc;
+<span class="tok-key">using</span> schemata::desc;
+
+db.query&lt;Order&gt;()
+  .order_by(desc(&amp;Order::placed_at))
+  .order_by(asc(&amp;Order::id))
+  .to_vector();
+
+db.query&lt;User&gt;().order_by(&amp;User::email).to_vector();   <span class="tok-comment">// ascending</span></code></pre>
+
+<h2 id="paging">Paging</h2>
+
+<div class="api">
+  <div class="api-sig">Query&amp; take(std::int64_t rows);    <span class="tok-comment">// LIMIT</span>
+Query&amp; skip(std::int64_t rows);    <span class="tok-comment">// OFFSET</span></div>
+  <div class="api-body">
+    <p>Paging without an order is not deterministic on either engine, so pair
+    <code>skip()</code> with an <code>order_by()</code> that breaks every tie &mdash;
+    usually by ending on the primary key.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp"><span class="tok-key">auto</span> page = db.query&lt;Article&gt;()
+               .where(col(&amp;Article::published) == <span class="tok-key">true</span>)
+               .order_by(desc(&amp;Article::published_at))
+               .order_by(asc(&amp;Article::id))          <span class="tok-comment">// the tiebreaker</span>
+               .skip(page_index * page_size)
+               .take(page_size)
+               .to_vector();</code></pre>
+
+<h2 id="executing">Executing</h2>
+
+<div class="api">
+  <div class="api-sig">[[nodiscard]] std::vector&lt;T&gt;   to_vector() const;
+[[nodiscard]] std::optional&lt;T&gt; first()     const;
+[[nodiscard]] std::int64_t     count()     const;
+[[nodiscard]] bool             any()       const;
+std::int64_t                   remove();</div>
+  <div class="api-body">
+    <ul>
+      <li><strong><code>to_vector()</code></strong> runs the statement and materialises every
+          row.</li>
+      <li><strong><code>first()</code></strong> applies <code>take(1)</code> to a copy and
+          returns <code>std::nullopt</code> when nothing matches &mdash; an optional rather
+          than a throwing accessor, because a row that is not there is an ordinary
+          outcome.</li>
+      <li><strong><code>count()</code></strong> emits <code>SELECT COUNT(*)</code> over the
+          same filter, <em>ignoring</em> <code>take()</code> and <code>skip()</code>. That is
+          what you want for a page count.</li>
+      <li><strong><code>any()</code></strong> drops any <code>include()</code> first: the
+          answer is a bool, and loading the related rows of the one entity it looks at would
+          be a statement per navigation spent on something nobody is going to read.</li>
+    </ul>
+  </div>
+</div>
+
+<h3 id="remove">remove()</h3>
+
+<div class="api">
+  <div class="api-sig">std::int64_t Query::remove();</div>
+  <div class="api-body">
+    <p>Deletes every matching row and returns how many went. A query with no filter deletes
+    the whole table &mdash; which is what the call says, so it is not refused, but it is
+    worth reading twice.</p>
+  </div>
+</div>
+
+<div class="warn">
+  <span class="note-title">take(), skip() and order_by() are refused, not ignored</span>
+  <p>SQLite cannot express a limited <code>DELETE</code>; MySQL can. Honouring the bound
+  would mean the same code deleting ten rows on one engine and all of them on the other, and
+  silently dropping it would mean <code>to_sql()</code> &mdash; the documented way to check
+  &mdash; showing a <code>LIMIT</code> the <code>DELETE</code> never carried.</p>
+  <p>So <code>remove()</code> throws <code>query_build_error</code> instead. To delete a
+  bounded set, select it first and delete by key.</p>
+</div>
+
+<h2 id="include">include() &mdash; loading related rows</h2>
+
+<div class="api">
+  <div class="api-sig">template &lt;typename M&gt;
+Query&amp; include(M T::*ptr);</div>
+  <div class="api-body">
+    <p>Also loads a navigation, <strong>in a second statement</strong>. Including the same
+    navigation twice replaces what it held rather than appending to it.</p>
+    <p>Throws <code>query_build_error</code> at the <code>include()</code> call if the member
+    is not declared as a navigation &mdash; so the message arrives where the mistake is,
+    not when the query runs. <span class="pill pill-throws">throws</span></p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp"><span class="tok-key">auto</span> users = db.query&lt;User&gt;()
+               .where(col(&amp;User::active) == <span class="tok-key">true</span>)
+               .include(&amp;User::posts)
+               .to_vector();
+
+<span class="tok-key">for</span> (<span class="tok-key">const</span> <span class="tok-key">auto</span>&amp; user : users) {
+    std::println(<span class="tok-str">"{} has {} posts"</span>, user.email, user.posts.size());
+}</code></pre>
+
+<div class="note">
+  <span class="note-title">Two queries rather than a join</span>
+  <p>A join repeats every parent once per child, leaving the materialiser to collapse the
+  duplicates and the caller to pay for the wide parent columns again on every row. With two
+  child navigations it multiplies them together.</p>
+  <p>Instead the parents are read, their keys collected, and the related rows fetched with a
+  single <code>IN</code>. Two statements whatever the fan-out &mdash; and both of them plain
+  enough to recognise in a slow query log.</p>
+</div>
+
+<h2 id="to-sql">Reading the SQL</h2>
+
+<div class="api">
+  <div class="api-sig">[[nodiscard]] SqlFragment Query::to_sql() const;
+
+struct schemata::SqlFragment {
+    std::string        text;
+    std::vector&lt;Value&gt; params;    <span class="tok-comment">// bound in order; never interpolated</span>
+};</div>
+  <div class="api-body">
+    <p>The SQL this query would run, without running it. The seam the emitter tests use, and
+    the one to reach for when a query does something unexpected.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp"><span class="tok-key">const</span> <span class="tok-key">auto</span> sql = db.query&lt;User&gt;()
+                 .where(col(&amp;User::active) == <span class="tok-key">true</span> &amp;&amp;
+                        col(&amp;User::email) != std::string{<span class="tok-str">"root@localhost"</span>})
+                 .order_by(asc(&amp;User::id))
+                 .take(<span class="tok-num">10</span>)
+                 .to_sql();
+
+std::println(<span class="tok-str">"{}"</span>, sql.text);
+<span class="tok-comment">// SELECT "id", "email", "active" FROM "users"
+//   WHERE ("active" = ? AND "email" &lt;&gt; ?) ORDER BY "id" ASC LIMIT ?</span></code></pre>
+
+<h2 id="columns">What SELECT names</h2>
+
+<p>Columns are named explicitly and in the model's declaration order &mdash; never
+<code>SELECT *</code>. That lets the materialiser read them positionally without a second
+lookup, and it means a column added to the table out of band cannot shift the mapping
+underneath you.</p>
+`
+});
+
+/* ===================================================================== */
+
+window.SCHEMATA_DOCS.push({
+  id: 'predicates',
+  category: 'Data access',
+  title: 'Predicates',
+  summary: 'col(), the comparison operators, LIKE, IN and null tests — and the conversions the type system deliberately refuses.',
+  keywords: ['predicate', 'col', 'Predicate', 'operator', 'like', 'in', 'not_in', 'is_null',
+             'is_not_null', 'Comparand', 'ColumnExpr', 'and', 'or', 'not', 'binding',
+             'parameter', 'injection', 'ExprNode', 'BinaryOp', 'UnaryOp', 'emit_expr'],
+  body: String.raw`
+<h2 id="depth">Typed at the leaf, untyped above it</h2>
+
+<p>The typed layer is exactly <strong>one template deep</strong>.
+<code>col(&amp;User::email)</code> is typed, so comparing it against the wrong kind of value
+is a compile error. The comparison operators immediately produce an untyped runtime node, and
+everything past that point &mdash; <code>&amp;&amp;</code>, <code>||</code>, the emitter, the
+query builder &mdash; works on plain runtime values.</p>
+
+<p>The templates never nest, so an expression of any size instantiates nothing beyond its
+leaves, and the diagnostics stay short enough to read.</p>
+
+<div class="danger-note">
+  <span class="note-title">Values never reach the SQL text</span>
+  <p>There is deliberately no literal node in the expression tree. Every comparand becomes a
+  bound parameter, which makes sanitisation a property of the design rather than a rule
+  somebody has to remember.</p>
+</div>
+
+<h2 id="col">col()</h2>
+
+<div class="api">
+  <div class="api-sig">template &lt;typename C, typename M&gt;
+[[nodiscard]] ColumnExpr&lt;C, M&gt; col(M C::*ptr);</div>
+  <div class="api-body">
+    <p>Names a mapped member in a predicate. It carries a <code>MemberKey</code> rather than
+    a column name &mdash; <code>col()</code> has no model to consult &mdash; and resolution
+    to a name happens at emit time. That is also what lets one predicate be emitted against
+    more than one dialect.</p>
+  </div>
+</div>
+
+<h2 id="comparisons">Comparisons</h2>
+
+<div class="api">
+  <div class="api-sig">column == value      column == other_column
+column != value      column != other_column
+column &lt;  value      column &lt;  other_column
+column &lt;= value      column &lt;= other_column
+column &gt;  value      column &gt;  other_column
+column &gt;= value      column &gt;= other_column</div>
+  <div class="api-body">
+    <p>Each comparison has two overloads &mdash; column against value, and column against
+    column &mdash; and both collapse to the same runtime node.</p>
+    <p>A column of type <code>std::optional&lt;T&gt;</code> compares against <code>T</code>,
+    so a nullable column needs no special spelling.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp"><span class="tok-key">using</span> schemata::col;
+
+col(&amp;Order::status) == std::string{<span class="tok-str">"shipped"</span>}
+col(&amp;Order::total)  &gt;= <span class="tok-num">100.0</span>
+col(&amp;Order::placed_at) &lt; std::chrono::system_clock::now()
+col(&amp;Order::shipped_at) &gt; col(&amp;Order::placed_at)</code></pre>
+
+<h2 id="comparand">What will not compile, and why</h2>
+
+<p>The <code>Comparand</code> concept is deliberately <strong>narrower than implicit
+conversion</strong>, because the conversions C++ performs silently are exactly the ones that
+produce a query nobody meant to write.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Written</th><th>Result</th><th>Because</th></tr></thead>
+<tbody>
+<tr><td><code>col(&amp;User::active) == 5</code></td><td>compile error</td>
+    <td>It would compare a boolean column against <code>true</code>.</td></tr>
+<tr><td><code>col(&amp;Post::view_count) == 'x'</code></td><td>compile error</td>
+    <td>It would compare against 120.</td></tr>
+<tr><td><code>col(&amp;User::active) == some_pointer</code></td><td>compile error</td>
+    <td>A pointer converts to <code>bool</code> just as quietly.</td></tr>
+<tr><td><code>col(&amp;User::email) == "bob"</code></td><td>fine</td>
+    <td>Anything convertible to <code>string_view</code> compares against a text column.</td></tr>
+<tr><td><code>col(&amp;Order::total) == 5</code></td><td>fine</td>
+    <td>An integer literal against a <code>DOUBLE</code> column is ordinary.</td></tr>
+<tr><td><code>col(&amp;Log::at) == system_clock::now()</code></td><td>fine</td>
+    <td>A <code>sys_time</code> of <em>any</em> precision compares against a timestamp
+        column &mdash; see below.</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="note">
+  <span class="note-title">Why any sys_time precision is accepted</span>
+  <p><code>system_clock</code>'s resolution is 100ns on MSVC, 1ns on libstdc++ and
+  microseconds on libc++. Requiring an exact match would make identical source compile on one
+  platform and fail on the other two. The value is coarsened to microseconds when it is
+  bound.</p>
+</div>
+
+<h3 id="range">Values the column cannot hold</h3>
+
+<div class="danger-note">
+  <span class="note-title">An out-of-range integer throws rather than wrapping</span>
+  <p>Conversion between plain numbers is allowed, which admits a value too large for the
+  column's own type &mdash; the types alone cannot tell <code>view_count == 5LL</code> from
+  <code>view_count == 3000000000LL</code>.</p>
+  <p>A <code>static_cast</code> would wrap it silently, and the result is not merely wrong but
+  <em>inverted</em>: on an <code>int32</code> column,
+  <code>view_count &gt; 3000000000</code> becomes <code>view_count &gt; -1294967296</code>,
+  so a filter written to match nothing matches every row. And that reaches
+  <code>remove()</code> as readily as <code>to_vector()</code>.</p>
+  <p>So building the predicate throws <code>query_build_error</code> instead.</p>
+</div>
+
+<h2 id="combining">Combining</h2>
+
+<div class="api">
+  <div class="api-sig">[[nodiscard]] Predicate operator&amp;&amp;(const Predicate&amp;, const Predicate&amp;);
+[[nodiscard]] Predicate operator||(const Predicate&amp;, const Predicate&amp;);
+[[nodiscard]] Predicate operator!(const Predicate&amp;);</div>
+  <div class="api-body">
+    <p>Plain non-template operations, so an expression of any size instantiates nothing.</p>
+    <p><strong>An empty predicate is the identity</strong>, so a caller building a filter up
+    conditionally does not need a special case for "nothing selected yet".</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp">schemata::Predicate filter;          <span class="tok-comment">// empty: matches everything</span>
+
+<span class="tok-key">if</span> (opts.active)  { filter = filter &amp;&amp; (col(&amp;User::active) == <span class="tok-key">true</span>); }
+<span class="tok-key">if</span> (opts.min_age) { filter = filter &amp;&amp; (col(&amp;User::age) &gt;= *opts.min_age); }
+
+<span class="tok-key">auto</span> rows = db.query&lt;User&gt;().where(filter).to_vector();</code></pre>
+
+<div class="note">
+  <span class="note-title">Parentheses are added only where precedence requires them</span>
+  <p>Which keeps the emitted SQL readable in a test expectation and in a log.</p>
+</div>
+
+<h2 id="like">like()</h2>
+
+<div class="api">
+  <div class="api-sig">template &lt;typename C, typename M&gt;
+    requires std::same_as&lt;query_operand_t&lt;M&gt;, std::string&gt;
+[[nodiscard]] Predicate like(ColumnExpr&lt;C, M&gt; column, std::string_view pattern);</div>
+  <div class="api-body">
+    <p>The pattern is <strong>bound, not interpolated</strong>, so it carries no injection
+    risk whatever it contains.</p>
+    <p>Wildcards are yours to write. Schemata does not escape <code>%</code> or
+    <code>_</code> in the pattern, because a pattern with no wildcards is a literal match and
+    would be better spelled <code>==</code>.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp">like(col(&amp;User::email), <span class="tok-str">"%@example.com"</span>)
+like(col(&amp;Article::title), <span class="tok-str">"How to %"</span>)</code></pre>
+
+<div class="warn">
+  <span class="note-title">A wildcard in user input is still a wildcard</span>
+  <p>Binding the pattern stops injection, not pattern abuse: a search box passed straight
+  through lets someone type <code>%</code> and match every row. Escape the user's own
+  <code>%</code> and <code>_</code> yourself when the input is not meant to carry
+  wildcards.</p>
+</div>
+
+<h2 id="in">in() and not_in()</h2>
+
+<div class="api">
+  <div class="api-sig">template &lt;typename C, typename M, typename V&gt;
+[[nodiscard]] Predicate in(ColumnExpr&lt;C, M&gt;, std::initializer_list&lt;V&gt;);
+[[nodiscard]] Predicate in(ColumnExpr&lt;C, M&gt;, const std::vector&lt;V&gt;&amp;);
+[[nodiscard]] Predicate not_in(ColumnExpr&lt;C, M&gt;, std::initializer_list&lt;V&gt;);
+[[nodiscard]] Predicate not_in(ColumnExpr&lt;C, M&gt;, const std::vector&lt;V&gt;&amp;);</div>
+  <div class="api-body">
+    <p>Every value is bound individually.</p>
+    <p><strong>An empty list is not an error.</strong> It emits a constant &mdash; which is
+    what the predicate means &mdash; rather than <code>IN ()</code>, which is a syntax error
+    on both engines. Refusing it would push the special case onto every caller filtering by a
+    set that happens to be empty.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp">in(col(&amp;Order::status), {<span class="tok-str">"shipped"</span>, <span class="tok-str">"delivered"</span>})
+not_in(col(&amp;User::id), banned_ids)          <span class="tok-comment">// a std::vector</span>
+in(col(&amp;User::id), std::vector&lt;std::int64_t&gt;{})   <span class="tok-comment">// matches nothing, legally</span></code></pre>
+
+<h2 id="null">Null tests</h2>
+
+<div class="api">
+  <div class="api-sig">template &lt;typename C, typename M&gt; Predicate is_null(ColumnExpr&lt;C, M&gt;);
+template &lt;typename C, typename M&gt; Predicate is_not_null(ColumnExpr&lt;C, M&gt;);</div>
+  <div class="api-body">
+    <p>Allowed on <em>any</em> column, not only optional ones: an outer join makes a
+    non-nullable column null on the unmatched side.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp">is_null(col(&amp;Order::shipped_at))
+is_not_null(col(&amp;User::nickname))</code></pre>
+
+<h2 id="tree">The expression tree</h2>
+
+<p>Usually you never see it. It is public because the emitter is testable without a database,
+and because a tool that builds predicates from something other than C++ source has somewhere
+to build them.</p>
+
+<div class="api">
+  <div class="api-sig">enum class BinaryOp { eq, ne, lt, le, gt, ge, like, and_, or_ };
+enum class UnaryOp  { not_, is_null, is_not_null };
+
+struct ColumnRef { MemberKey member; };
+struct Literal   { Value value; };                 <span class="tok-comment">// a bound parameter</span>
+struct Binary    { BinaryOp op; ExprPtr lhs, rhs; };
+struct Unary     { UnaryOp op; ExprPtr operand; };
+struct InList    { ExprPtr operand; std::vector&lt;Value&gt; values; bool negated; };
+
+struct ExprNode {
+    std::variant&lt;ColumnRef, Literal, Binary, Unary, InList&gt; node;
+};
+
+using ExprPtr = std::shared_ptr&lt;const ExprNode&gt;;</div>
+  <div class="api-body">
+    <p>Shared because predicates are copied freely &mdash; combined, stored on a query, reused
+    across runs &mdash; and the nodes are immutable once built.</p>
+  </div>
+</div>
+
+<div class="api">
+  <div class="api-sig">using ColumnResolver = std::function&lt;std::string(const MemberKey&amp;)&gt;;
+
+[[nodiscard]] SqlFragment emit_expr(const ExprNode&amp;      expr,
+                                    Dialect              dialect,
+                                    const ColumnResolver&amp; resolve);</div>
+  <div class="api-body">
+    <p>Lowers an expression to SQL. Taking a <em>callback</em> rather than a
+    <code>Model</code> keeps the emitter free of the model layer, so every operator,
+    precedence rule and quoting decision is testable with a two-line resolver: no database,
+    no entity types, no <code>describe()</code>.</p>
+  </div>
+</div>
+`
+});
+
+/* ===================================================================== */
+
+window.SCHEMATA_DOCS.push({
+  id: 'tracking',
+  category: 'Data access',
+  title: 'Change tracking',
+  summary: 'How add, track and remove become INSERT, UPDATE and DELETE — minimal updates, foreign-key ordering, and the one gap you fill yourself.',
+  keywords: ['ChangeTracker', 'tracking', 'save_changes', 'save_within', 'add', 'track',
+             'remove', 'forget', 'clear', 'EntityState', 'snapshot', 'dirty', 'identity',
+             'last_insert_id', 'ordering', 'rebaseline', 'minimal update'],
+  body: String.raw`
+<h2 id="shape">Pointers, not ownership</h2>
+
+<p>The tracker holds pointers to entities <em>you</em> own. It never copies them and never
+takes ownership. There is no identity map and no proxying: an entity is a plain struct that
+happens to be known to the tracker.</p>
+
+<div class="danger-note">
+  <span class="note-title">The one rule</span>
+  <p>A tracked entity must outlive the tracker, or be released with <code>forget()</code>.
+  Tracking a local that goes out of scope leaves the tracker holding a dangling pointer, and
+  the next <code>save_changes()</code> reads through it.</p>
+</div>
+
+<p>What the tracker <em>does</em> hold is a <strong>snapshot</strong> of each tracked entity's
+column values, taken when it was tracked. That is what makes the UPDATE minimal: at save time
+the current values are compared against the snapshot and only the columns that actually
+differ are sent.</p>
+
+<h2 id="states">EntityState</h2>
+
+<div class="api">
+  <div class="api-sig">enum class schemata::EntityState {
+    added,       <span class="tok-comment">// not in the database yet</span>
+    unchanged,   <span class="tok-comment">// in the database; UPDATE decided at save time</span>
+    removed,     <span class="tok-comment">// in the database, and to be deleted</span>
+};</div>
+  <div class="api-body">
+    <p>There is no <code>modified</code> state, and its absence is the design. Whether a
+    tracked entity needs an <code>UPDATE</code> is decided at save time by comparing against
+    the snapshot &mdash; not by the caller remembering to say so.</p>
+  </div>
+</div>
+
+<h2 id="registering">Registering entities</h2>
+
+<div class="api">
+  <div class="api-sig">explicit ChangeTracker(const Model&amp; model);
+explicit ChangeTracker(const Model&amp;&amp;) = delete;   <span class="tok-comment">// refused at compile time</span>
+
+template &lt;typename T&gt; void add(T&amp; entity);      <span class="tok-comment">// INSERT</span>
+template &lt;typename T&gt; void track(T&amp; entity);    <span class="tok-comment">// snapshot; UPDATE what differs</span>
+template &lt;typename T&gt; void remove(T&amp; entity);   <span class="tok-comment">// DELETE</span>
+template &lt;typename T&gt; void forget(T&amp; entity);   <span class="tok-comment">// stop tracking</span>
+
+std::size_t tracked() const noexcept;
+void        clear() noexcept;</div>
+  <div class="api-body">
+    <p>A tracker outlives the expression that made it, so a temporary model would dangle from
+    the first call onwards. That overload is deleted rather than left to surface as a crash
+    somewhere else.</p>
+    <p><code>track()</code> is what you call after materialising a row you intend to modify.
+    Anything changed on it afterwards becomes the <code>UPDATE</code>.</p>
+    <p><code>forget()</code> discards any pending change to the entity &mdash; the way to
+    release one that is about to go out of scope.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp">User user;
+user.email = <span class="tok-str">"ada@example.com"</span>;
+db.add(user);
+db.save_changes();                <span class="tok-comment">// INSERT; user.id is now the real key</span>
+
+<span class="tok-key">auto</span> found = db.find&lt;User&gt;(user.id);
+db.track(*found);                 <span class="tok-comment">// snapshot taken here</span>
+found-&gt;email = <span class="tok-str">"ada@lovelace.org"</span>;
+db.save_changes();                <span class="tok-comment">// UPDATE users SET email = ? WHERE id = ?</span>
+
+db.remove(*found);
+db.save_changes();                <span class="tok-comment">// DELETE</span></code></pre>
+
+<h2 id="saving">save_changes()</h2>
+
+<div class="api">
+  <div class="api-sig">std::size_t save_changes(driver::Connection&amp; connection);
+std::size_t save_within(driver::Connection&amp; connection);</div>
+  <div class="api-body">
+    <p>Applies every pending change and returns <strong>the number of statements
+    executed</strong>.</p>
+    <p><code>save_changes()</code> opens a transaction of its own.
+    <code>save_within()</code> does not, and is for a caller who already has one open &mdash;
+    which is what <code>Context::save_changes()</code> chooses between for you.</p>
+    <p>Throws anything the driver raises. The transaction is rolled back first, so a failed
+    save leaves the database as it was. <span class="pill pill-throws">throws</span></p>
+  </div>
+</div>
+
+<div class="warn">
+  <span class="note-title">Why save_within() exists rather than nesting</span>
+  <p>Neither engine nests transactions, and they fail differently: SQLite refuses a second
+  <code>BEGIN</code>, while MySQL's <code>START TRANSACTION</code> <em>silently commits
+  whatever was in flight</em>. A nested save would quietly end the caller's transaction and
+  leave half its work committed.</p>
+  <p>On failure <code>save_within()</code> leaves the entries untouched rather than
+  re-baselining, so the caller's rollback and a later retry still see the same pending
+  changes.</p>
+</div>
+
+<h2 id="ordering">Ordering follows the foreign keys</h2>
+
+<ul>
+  <li><strong>Inserts run parent-first</strong>, so a row never references one that does not
+      exist yet.</li>
+  <li><strong>Deletes run in reverse</strong>, so a row is never removed while something still
+      points at it.</li>
+  <li>Within one table, the order entities were registered is preserved.</li>
+</ul>
+
+<p>A generated key is read back into the entity after its insert, so the entity holds the
+row's real identity when <code>save_changes()</code> returns.</p>
+
+<h2 id="fk-gap">The one gap: a child's foreign key</h2>
+
+<div class="danger-note">
+  <span class="note-title">Nothing fills in post.author_id for you</span>
+  <p>Navigations are value containers with no link back to the parent object, so nothing in
+  the tracker can know that <code>post.author_id</code> was meant to follow
+  <code>user.id</code>. Adding both in one call would send whatever <code>author_id</code>
+  happened to hold &mdash; a zero &mdash; and the server would reject it.</p>
+</div>
+
+<pre><code data-lang="cpp">tracker.add(user);
+tracker.save_changes(db);      <span class="tok-comment">// user.id is now the real key</span>
+
+post.author_id = user.id;      <span class="tok-comment">// you assign it</span>
+tracker.add(post);
+tracker.save_changes(db);</code></pre>
+
+<p><strong>Deletes have no such gap.</strong> The keys already exist, so parents and children
+can go in one call and the ordering above handles them.</p>
+
+<h2 id="rebaseline">After a successful save</h2>
+
+<ul>
+  <li>Every <code>added</code> and <code>unchanged</code> entity is tracked as
+      <code>unchanged</code> with a <strong>fresh snapshot</strong>.</li>
+  <li><code>removed</code> entities are forgotten.</li>
+</ul>
+
+<p>So calling <code>save_changes()</code> twice does not repeat the work, and an entity you
+keep working with stays tracked without re-registering it.</p>
+
+<h2 id="dirty">What counts as changed</h2>
+
+<p>A column is sent when its current <code>Value</code> differs from the snapshot, and
+<code>Value</code> equality is by <em>alternative and content</em> &mdash; so a null never
+equals a zero, an empty string or an empty blob. Setting an
+<code>std::optional</code> field back to <code>std::nullopt</code> is a real change, and
+Schemata sends it.</p>
+
+<div class="tip">
+  <span class="note-title">If a freshly loaded row saves as dirty, suspect the converter</span>
+  <p><code>from_value(to_value(x), y)</code> must give back <code>x</code>. A converter that
+  loses a detail on the round trip makes every loaded row look modified. See
+  <a href="#/converters">ValueConverter</a>.</p>
+</div>
+
+<h2 id="standalone">Using it without a Context</h2>
+
+<pre><code data-lang="cpp"><span class="tok-key">const</span> <span class="tok-key">auto</span> model = build_model();      <span class="tok-comment">// a named local: not a temporary</span>
+<span class="tok-key">auto</span> connection = schemata::sqlite(<span class="tok-str">"app.db"</span>);
+
+schemata::ChangeTracker tracker(model);
+
+Order order;
+order.reference = <span class="tok-str">"A-1001"</span>;
+tracker.add(order);
+
+<span class="tok-key">const</span> <span class="tok-key">auto</span> statements = tracker.save_changes(*connection);
+std::println(<span class="tok-str">"{} statement(s)"</span>, statements);</code></pre>
+`
+});

@@ -211,6 +211,16 @@ needs `Parent` complete, and two entities that reference each other cannot
 both include the other. Generated files carry a marker, and the tool refuses
 to overwrite any file that does not have it.
 
+## Documentation
+
+A full reference wiki lives in [`documentation/`](documentation/) -- every
+public type, function and enumeration, with examples, search and a collapsible
+index. It is static HTML with no build step; serve the directory and open it:
+
+```
+python -m http.server 8777 --directory documentation
+```
+
 ## Layout
 
 Four archives. Backends are chosen at **link time**, not by preprocessor
