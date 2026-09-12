@@ -14,9 +14,9 @@ divergent belongs in the MariaDB plan, not here.
 | 1 | Connect, charset, dialect detection | done |
 | 2 | Prepared statements and `MYSQL_BIND` | done |
 | 3 | Transactions | done |
-| 4 | Schema reader | not started |
-| 5 | Type mapping | not started |
-| 6 | DDL emitter and non-transactional DDL | not started |
+| 4 | Schema reader | done |
+| 5 | Type mapping | done |
+| 6 | DDL emitter and non-transactional DDL | done |
 
 ## Phase 1 -- connect
 
@@ -122,8 +122,19 @@ Per D7, plus the cases that bite:
   is the ceiling. Detect and report this at model-build time rather than
   letting migration fail.
 
-Tests: the mapping table both directions, and the `tinyint(1)` versus
-`tinyint` distinction specifically.
+Done. The index key length ceiling is checked in `Model::validate` rather
+than left to fail at migration time, and it covers the primary key and the
+index a `unique()` column implies as well as declared indexes -- because the
+two servers fail differently and only one of them fails loudly. Verified
+against both: MySQL refuses an unbounded column outright (1170) and an
+over-long key outright (1071), while MariaDB 12.3 accepts the statement and
+quietly indexes something else -- `USING HASH` for a unique index, a
+768-byte prefix for the rest. Neither substitution shows up as drift
+afterwards, since an index type and a prefix length are not part of the
+snapshot, which is what makes catching it in the model worth doing.
+
+Tests: the mapping table both directions, the `tinyint(1)` versus `tinyint`
+distinction specifically, and the key limits in `test_validate.cpp`.
 
 ## Phase 6 -- DDL emitter and non-transactional DDL
 
@@ -143,7 +154,13 @@ re-running cheap rather than an error.
 
 Quoting is backtick, doubled to escape -- already handled in `sch_core`.
 
-Tests: every operation kind against a live server, then a deliberately failed
+Done, and phase 8 of the core plan records progress per statement exactly as
+this asks. `CREATE TABLE IF NOT EXISTS` and `DROP TABLE IF EXISTS` are used
+where they apply; the index and constraint forms are deliberately not, since
+MariaDB has them and MySQL does not, and emitting different DDL per engine
+for the same model is the divergence this library exists to remove.
+
+Tests: every operation kind against a live server, and a deliberately failed
 migration asserting that resumption completes it.
 
 ## Test environment

@@ -1,6 +1,7 @@
 #include "harness.h"
 
 #include <schemata/core/identifier.h>
+#include <schemata/sql/dialect.h>
 
 #include <stdexcept>
 #include <string>
@@ -113,4 +114,53 @@ TEST(core, control_characters_are_a_problem) {
 TEST(core, nul_is_a_problem) {
     using namespace std::string_view_literals;
     CHECK(identifier_problem("a\0b"sv, Dialect::mysql).has_value());
+}
+
+// ---------------------------------------------------------------------------
+// Server versions
+//
+// Both families put the numbers first and then whatever they like. A gate
+// that mis-parses one silently applies the wrong rule to the wrong server,
+// so the real strings both of them report are pinned here.
+// ---------------------------------------------------------------------------
+
+TEST(core, a_mysql_version_parses) {
+    const auto v = parse_server_version("8.4.0");
+    CHECK(v.known());
+    CHECK_EQ(v.major, 8);
+    CHECK_EQ(v.minor, 4);
+    CHECK_EQ(v.patch, 0);
+}
+
+TEST(core, a_suffix_after_the_numbers_is_ignored) {
+    CHECK(parse_server_version("5.7.44-log") == (ServerVersion{5, 7, 44}));
+    CHECK(parse_server_version("10.11.6-MariaDB") == (ServerVersion{10, 11, 6}));
+    CHECK(parse_server_version("12.3.1-MariaDB-log") == (ServerVersion{12, 3, 1}));
+    CHECK(parse_server_version("8.0.36-0ubuntu0.22.04.1") == (ServerVersion{8, 0, 36}));
+}
+
+TEST(core, a_short_version_fills_in_zeroes) {
+    CHECK(parse_server_version("11") == (ServerVersion{11, 0, 0}));
+    CHECK(parse_server_version("11.4") == (ServerVersion{11, 4, 0}));
+}
+
+TEST(core, a_version_that_says_nothing_is_unknown_rather_than_zero) {
+    // A server that will not say what it is must not be gated on a guess,
+    // and "unknown" has to be distinguishable from "version 0".
+    CHECK(!parse_server_version("").known());
+    CHECK(!parse_server_version("MariaDB").known());
+    CHECK(!parse_server_version("-8.4.0").known());
+}
+
+TEST(core, versions_order_by_number_not_by_text) {
+    // The whole point: "10.11.6" is newer than "8.4.0", which string
+    // comparison gets backwards.
+    CHECK(parse_server_version("10.11.6") > parse_server_version("8.4.0"));
+    CHECK(parse_server_version("8.0.13") > parse_server_version("8.0.12"));
+    CHECK(!(parse_server_version("8.0.2") > parse_server_version("8.0.12")));
+}
+
+TEST(core, an_absurd_version_number_saturates_rather_than_wrapping) {
+    // Wrapping would compare as older than everything and gate the wrong way.
+    CHECK(parse_server_version("999999999999.0.0").major > 0);
 }

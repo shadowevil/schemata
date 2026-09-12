@@ -13,9 +13,9 @@ here.
 | 1 | Connect and dialect detection | done, shared |
 | 2 | Prepared statements | done, shared |
 | 3 | Transactions | done, shared |
-| 4 | Schema reader divergences | not started |
-| 5 | Type mapping divergences | not started |
-| 6 | Feature gating by version | not started |
+| 4 | Schema reader divergences | done |
+| 5 | Type mapping divergences | done |
+| 6 | Feature gating by version | done, smaller than planned |
 
 ## Why a separate archive at all
 
@@ -97,18 +97,36 @@ done in phase 1.
 
 ## Phase 6 -- feature gating
 
-A small table mapping `(Dialect, version) -> feature` rather than scattered
-version comparisons. Features worth gating initially:
+`ServerVersion` and `parse_server_version` are done and public: the numbers
+come first in what both families report, and everything after them is
+ignored. `Connection::server_version()` handed back a string nothing could
+compare, and string comparison gets `10.11.6` against `8.4.0` backwards.
 
-- `check_constraints`
-- `native_json`
-- `returning_clause`
-- `instant_ddl`
-- `drop_constraint_if_exists`
+**The table is not.** It was to gate five features, and today Schemata emits
+none of them:
 
-Tests: the gate table itself, against parsed version strings from both
-flavours, including the MariaDB strings that embed the name
-(`10.11.6-MariaDB`, `12.3.1-MariaDB-log`).
+- `check_constraints`, `native_json` -- Schemata's type vocabulary has no
+  CHECK and no JSON, so there is nothing to gate.
+- `returning_clause` -- MariaDB only, and `last_insert_id` already reads the
+  generated key from the same round trip, so it would buy a second code path
+  and nothing else.
+- `drop_constraint_if_exists` -- MariaDB only. Emitting DDL one engine
+  understands and the other does not, for the same model, is the divergence
+  this library exists to remove.
+- `instant_ddl` -- `ALGORITHM=INSTANT` is a real win on a large table, but it
+  fails outright for changes it cannot do instantly, so it needs a retry path
+  before it is safe to ask for.
+
+That leaves one thing Schemata actually emits that an older server cannot
+store: a default on a `TEXT` column, which needs MySQL 8.0.13 or MariaDB
+10.2.1. It is checked in `ensure_schema` against the connected server, where
+it names the model rather than letting the CREATE fail with a message about
+the column. One rule is written out rather than tabulated; the comment on it
+says where the table goes when there is a second.
+
+Tests: the parser against the real strings both flavours report, including
+the ones that embed the name (`10.11.6-MariaDB`, `12.3.1-MariaDB-log`) and a
+distribution suffix, plus the ordering that string comparison gets wrong.
 
 ## Test environment
 

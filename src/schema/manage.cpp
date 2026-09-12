@@ -74,6 +74,62 @@ void guard_destructive(const SchemaDiff& diff, const DiffOptions& options) {
     throw schema_error(detail);
 }
 
+/// Refuse what this particular server cannot store, as opposed to what the
+/// dialect cannot express.
+///
+/// Separate from `Model::validate`, which takes a dialect and has no
+/// connection to ask. Only one rule so far, so it is written out rather than
+/// put in a table: a table of `(dialect, version) -> feature` is the right
+/// shape once there is a second, and this is where it goes.
+///
+/// The rule: a string column with no declared length renders as `TEXT`, and
+/// a `TEXT` column could not carry a default before MySQL 8.0.13 or MariaDB
+/// 10.2.1. On an older server the CREATE fails with a message about the
+/// column; saying it here names the model instead.
+void guard_server(driver::Connection& c, const Model& model) {
+    if (!is_mysql_family(c.dialect())) {
+        return;
+    }
+
+    const auto version = parse_server_version(c.server_version());
+    if (!version.known()) {
+        return;  // it would not say; do not guess
+    }
+
+    const ServerVersion first_supported = c.dialect() == Dialect::mariadb
+                                              ? ServerVersion{10, 2, 1}
+                                              : ServerVersion{8, 0, 13};
+    if (version >= first_supported) {
+        return;
+    }
+
+    std::vector<std::string> problems;
+    for (const auto& table : model.tables()) {
+        for (const auto& column : table.columns) {
+            if (column.type == ColumnType::text && column.default_sql &&
+                !column.max_length) {
+                problems.push_back(std::format(
+                    "{}.{} declares a default and has no max_length, so it renders as "
+                    "TEXT; this server ({}) cannot give a TEXT column a default. Give "
+                    "the column a max_length, or drop the default",
+                    table.name, column.name, c.server_version()));
+            }
+        }
+    }
+
+    if (problems.empty()) {
+        return;
+    }
+
+    std::string detail = std::format("schemata: the model asks for {} thing(s) this "
+                                     "server cannot store:\n",
+                                     problems.size());
+    for (const auto& p : problems) {
+        detail += std::format("  - {}\n", p);
+    }
+    throw schema_error(detail);
+}
+
 void guard_model(const Model& model, Dialect dialect) {
     const auto problems = model.validate(dialect);
     if (problems.empty()) {
@@ -206,6 +262,7 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
                            const DiffOptions& options) {
     const auto dialect = connection.dialect();
     guard_model(model, dialect);
+    guard_server(connection, model);
 
     EnsureResult result;
 
