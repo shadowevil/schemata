@@ -62,7 +62,7 @@ every one of these needs a regression test and the tier-1 items are all small.
 | **11** | `ensure_schema()` takes no cross-process lock | startup crash | mysql, mariadb | B-D6 | **done** |
 | **12** | SQLite pool cold start races on `PRAGMA journal_mode=WAL` | startup failure | sqlite | B-D5 | **done** |
 | **13** | Case-sensitivity gaps in `validate()` | failed migration | all | A-1, C-11 | **done** |
-| **14** | Scaffolder emits non-compiling / colliding C++ | build failure, lost table | all | C-5 | |
+| **14** | Scaffolder emits non-compiling / colliding C++ | build failure, lost table | all | C-5 | **done** |
 | **15** | `verify_schema` does not validate; `ensure_schema` does | inconsistency | all | C-9 | **done** |
 | **16** | `identifier_problem` counts bytes, servers count characters | false refusal | mysql, mariadb | C-10 | **done** |
 | **17** | ENUM `\\` not un-escaped by `read_schema` | wrong API result | mysql, mariadb | C-8 | **done** |

@@ -1,8 +1,10 @@
 #include <schemata/scaffold/emit.h>
+#include <schemata/core/error.h>
 #include <schemata/sql/ddl.h>
 
 #include <algorithm>
 #include <format>
+#include <map>
 #include <set>
 #include <string_view>
 
@@ -305,6 +307,68 @@ void append_members(std::string& out, const SnapshotTable& table) {
     return covered == 2;
 }
 
+/// Refuse a snapshot that cannot be generated into distinct C++.
+///
+/// Three ways two things become one. Column names differing only in
+/// characters an identifier cannot hold collapse to the same member, so
+/// `a.b`, `a b` and `a-b` all become `a_b` and the struct does not compile.
+/// Tables that singularise alike produce two files with the same path, so
+/// writing them loses one and the context header includes, declares and
+/// registers the survivor twice -- and since a repeated `add<T>()` is a
+/// documented no-op, one table ends up silently unmapped even after the
+/// build is fixed by hand. The context's own name can collide with an entity
+/// the same way.
+///
+/// Refusing beats disambiguating. A generated `a_b_2` would compile and map
+/// the wrong column just as quietly as the collision did; a caller who is
+/// told which two names collided can rename one, and only they know which.
+void guard_generatable(const SchemaSnapshot& snapshot, const Options& options) {
+    std::vector<std::string> problems;
+
+    std::map<std::string, std::string> entities;  // entity name -> first table
+    for (const auto& table : snapshot.tables) {
+        const auto name = entity_name(table.name);
+
+        const auto [seen, fresh] = entities.emplace(name, table.name);
+        if (!fresh) {
+            problems.push_back(std::format(
+                "tables '{}' and '{}' both generate the entity '{}', so both would be "
+                "written to '{}.h' and only one would survive",
+                seen->second, table.name, name, name));
+        }
+        if (name == options.context) {
+            problems.push_back(std::format(
+                "table '{}' generates the entity '{}', which is also the context name; "
+                "pass --context to name the context something else",
+                table.name, name));
+        }
+
+        std::map<std::string, std::string> members;  // member -> first column
+        for (const auto& column : table.columns) {
+            const auto member = identifier(column.name);
+
+            const auto [first, unique] = members.emplace(member, column.name);
+            if (!unique) {
+                problems.push_back(std::format(
+                    "columns '{}' and '{}' of table '{}' both generate the member '{}'",
+                    first->second, column.name, table.name, member));
+            }
+        }
+    }
+
+    if (problems.empty()) {
+        return;
+    }
+
+    std::string detail = std::format(
+        "schemata: this schema cannot be scaffolded into distinct C++; {} collision(s):\n",
+        problems.size());
+    for (const auto& problem : problems) {
+        detail += std::format("  - {}\n", problem);
+    }
+    throw schema_error(detail);
+}
+
 } // namespace
 
 std::string identifier(std::string_view name) {
@@ -368,6 +432,10 @@ std::string cpp_type(const SnapshotColumn& column) {
 }
 
 std::vector<GeneratedFile> emit(const SchemaSnapshot& snapshot, const Options& options) {
+    // Before anything is generated, so a caller is told what collides rather
+    // than handed source that does not compile -- or worse, source that does.
+    guard_generatable(snapshot, options);
+
     std::vector<GeneratedFile> files;
 
     const std::string ns    = options.name_space;

@@ -504,3 +504,56 @@ TEST(core, a_unique_index_keeps_the_name_the_database_gave_it) {
     CHECK(all.find("UX_challenges_slug") == std::string::npos);
     CHECK(all.find(".unique()") != std::string::npos);
 }
+
+TEST(core, a_schema_that_cannot_be_generated_is_refused) {
+    // Three ways two things became one, all of them silent. Columns differing
+    // only in characters an identifier cannot hold collapsed to the same
+    // member and the struct did not compile. Tables that singularise alike
+    // produced two files with the same path, so writing them lost one and the
+    // context header included, declared and registered the survivor twice --
+    // and since a repeated add<T>() is a documented no-op, one table stayed
+    // unmapped even after the build was fixed by hand.
+    //
+    // The docs claimed collision protection, but that is the CLI's overwrite
+    // guard and it does not cover duplicates produced inside one emit().
+    {
+        SchemaSnapshot snapshot;
+        SnapshotTable  t;
+        t.name = "t";
+        auto id = column("id", ColumnType::int64);
+        id.primary_key = true;
+        t.columns.push_back(id);
+        t.columns.push_back(column("a.b", ColumnType::text));
+        t.columns.push_back(column("a b", ColumnType::text));
+        snapshot.tables.push_back(t);
+        CHECK_THROWS_AS(emit(snapshot, {}), schemata::schema_error);
+    }
+    {
+        // page and pages both singularise to Page.
+        SchemaSnapshot snapshot;
+        for (const char* name : {"page", "pages"}) {
+            SnapshotTable t;
+            t.name = name;
+            auto id = column("id", ColumnType::int64);
+            id.primary_key = true;
+            t.columns.push_back(id);
+            snapshot.tables.push_back(t);
+        }
+        CHECK_THROWS_AS(emit(snapshot, {}), schemata::schema_error);
+    }
+    {
+        SchemaSnapshot snapshot;
+        SnapshotTable  t;
+        t.name = "schemas";  // -> Schema, which is the default context name
+        auto id = column("id", ColumnType::int64);
+        id.primary_key = true;
+        t.columns.push_back(id);
+        snapshot.tables.push_back(t);
+        CHECK_THROWS_AS(emit(snapshot, {}), schemata::schema_error);
+
+        // And renaming the context is the way out, as the message says.
+        Options options;
+        options.context = "Db";
+        CHECK_NOTHROW(emit(snapshot, options));
+    }
+}
