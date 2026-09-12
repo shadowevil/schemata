@@ -72,4 +72,26 @@ std::optional<std::string> identifier_problem(std::string_view name, Dialect d) 
     return std::nullopt;
 }
 
+std::optional<std::string> collation_problem(std::string_view name) {
+    if (name.empty()) {
+        return "collation name is empty";
+    }
+
+    // Not a length rule and not a spelling rule: this is the whole of the
+    // defence. A collation goes into DDL unquoted because there is no
+    // quoting that both families accept, so anything that is not a bare word
+    // is refused rather than escaped.
+    for (const char c : name) {
+        const bool word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') || c == '_';
+        if (!word) {
+            return std::format("collation name '{}' is not a bare word; "
+                               "letters, digits and underscores only",
+                               name);
+        }
+    }
+
+    return std::nullopt;
+}
+
 } // namespace schemata

@@ -162,6 +162,75 @@ TEST(core, an_unsigned_identity_key_takes_sqlites_inline_spelling) {
     CHECK(!contains(sql, "PRIMARY KEY (\"id\")"));
 }
 
+TEST(core, a_collation_follows_the_type) {
+    auto column = make_column("name", ColumnType::text);
+    column.max_length = 40;
+
+    // One clause, spelled the same way by all three engines -- which is the
+    // only thing about collations that is portable.
+    CHECK_EQ(column_definition_sql(column, Dialect::mysql, false, "utf8mb4_bin"),
+             std::string("`name` VARCHAR(40) COLLATE utf8mb4_bin NOT NULL"));
+    CHECK_EQ(column_definition_sql(column, Dialect::sqlite, false, "NOCASE"),
+             std::string("\"name\" VARCHAR(40) COLLATE NOCASE NOT NULL"));
+
+    // And nothing at all when the column does not ask for one, so the engine
+    // keeps its own default rather than being told what it already is.
+    CHECK(!contains(column_definition_sql(column, Dialect::sqlite, false), "COLLATE"));
+}
+
+TEST(core, a_collation_that_is_not_a_bare_word_is_refused) {
+    // The second injection surface after identifiers, and the harder one:
+    // there is no quoting both families accept, so it is closed structurally
+    // rather than by escaping. Refused here as well as where it is declared,
+    // because this is also reachable with a name that came off a live server.
+    auto column = make_column("name", ColumnType::text);
+
+    CHECK_THROWS_AS(column_definition_sql(column, Dialect::mysql, false,
+                                          "utf8mb4_bin; DROP TABLE users"),
+                    schemata::schema_error);
+    CHECK_THROWS_AS(column_definition_sql(column, Dialect::sqlite, false, "NO CASE"),
+                    schemata::schema_error);
+}
+
+TEST(core, each_column_gets_its_own_collation) {
+    Table table;
+    table.name = "t";
+
+    Column id = make_column("id", ColumnType::int64);
+    id.primary_key = true;
+    table.columns.push_back(id);
+
+    auto name = make_column("name", ColumnType::text);
+    name.max_length = 40;
+    table.columns.push_back(name);
+
+    auto token = make_column("token", ColumnType::text);
+    token.max_length = 64;
+    table.columns.push_back(token);
+
+    ColumnCollations collations;
+    collations.set("name", "utf8mb4_0900_ai_ci");
+    collations.set("token", "utf8mb4_bin");
+
+    const auto sql = create_table_sql(table, Dialect::mysql, collations);
+    CHECK(contains(sql, "`name` VARCHAR(40) COLLATE utf8mb4_0900_ai_ci"));
+    CHECK(contains(sql, "`token` VARCHAR(64) COLLATE utf8mb4_bin"));
+    CHECK(!contains(sql, "`id` BIGINT COLLATE"));
+}
+
+TEST(core, a_modify_always_names_the_collation) {
+    // Verified against MySQL 8.4.8: a MODIFY COLUMN that does not name a
+    // collation resets the column to the table default. So a hand-set
+    // utf8mb4_bin becomes case-insensitive because a neighbouring column was
+    // lengthened -- silently, and on a column whose whole purpose may be that
+    // two values differing in case are two different values.
+    auto column = make_column("token", ColumnType::text);
+    column.max_length = 64;
+
+    CHECK(contains(modify_column_sql("t", column, Dialect::mysql, "utf8mb4_bin"),
+                   "COLLATE utf8mb4_bin"));
+}
+
 TEST(core, an_enum_renders_as_a_type_on_mysql_and_a_check_on_sqlite) {
     auto column = make_column("status", ColumnType::text);
     column.allowed = {"draft", "live"};

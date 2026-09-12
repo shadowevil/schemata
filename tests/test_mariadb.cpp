@@ -194,6 +194,7 @@ MARIADB_INCLUDE_TEST(any_does_not_pay_for_an_include)
 
 #include "migration_roundtrip.h"
 #include "types_roundtrip.h"
+#include "collation_roundtrip.h"
 
 #define MARIADB_MIGRATION_TEST(name) TEST(mariadb, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MARIADB_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::migration_roundtrip::name([&scratch] { return scratch.connect(); }); }
 
@@ -242,3 +243,12 @@ MARIADB_TYPES_TEST(a_value_outside_the_enumeration_is_refused)
 MARIADB_TYPES_TEST(an_enumerated_value_survives_the_round_trip)
 MARIADB_TYPES_TEST(an_updated_row_gets_a_new_timestamp)
 MARIADB_TYPES_TEST(an_explicitly_set_timestamp_is_left_alone)
+
+#define MARIADB_COLLATION_TEST(name) TEST(mariadb, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MARIADB_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::collation_roundtrip::name([&scratch] { return scratch.connect(); }); }
+
+MARIADB_COLLATION_TEST(a_declared_collation_reaches_the_database)
+MARIADB_COLLATION_TEST(a_column_that_declares_nothing_gets_the_default)
+MARIADB_COLLATION_TEST(the_collated_schema_does_not_drift)
+MARIADB_COLLATION_TEST(a_collation_this_model_does_not_map_is_refused)
+MARIADB_COLLATION_TEST(an_unrelated_change_keeps_a_collation_the_model_never_knew)
+MARIADB_COLLATION_TEST(changing_a_declared_collation_is_destructive)

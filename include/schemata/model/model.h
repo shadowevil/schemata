@@ -103,6 +103,17 @@ struct Column {
     /// trigger on SQLite.
     bool on_update_now = false;
 
+    /// The collation this column asks for, as an alias the model declares.
+    ///
+    /// Not an engine's own name: those do not correspond across engines and
+    /// cannot be guessed between them, so the model names the *intent* and
+    /// says separately what each engine calls it -- see `Collations`.
+    ///
+    /// Empty means the column does not speak for its collation, which is not
+    /// the same as asking for the default. Nothing is compared, and a rewrite
+    /// carries over whatever the database already had.
+    std::string collation;
+
     /// Raw SQL for the column default, emitted verbatim into DDL. Not a
     /// bound parameter, because a default is part of the schema rather than
     /// a value -- so it must come from the model and never from input.
@@ -212,6 +223,58 @@ struct Table {
     [[nodiscard]] std::vector<const Column*> key_columns() const;
 };
 
+/// What each engine calls the collations a model refers to by name.
+///
+/// Collations are the one column property with no portable vocabulary. The
+/// three engines share no names, MariaDB has no `utf8mb4_0900_ai_ci` at all,
+/// and the obvious correspondence is false in general: SQLite's `NOCASE`
+/// folds the 26 ASCII letters and nothing else, so it behaves like a
+/// `..._ai_ci` for ASCII-only text and not for anything else.
+///
+/// Which means the equivalence is a claim about the *data* rather than about
+/// the engines, and only whoever owns the data can make it. So Schemata ships
+/// no mappings, invents none, and carries what it is given -- the model names
+/// an intent and declares here what each engine calls it:
+///
+///     m.collation("ci", Dialect::mysql,   "utf8mb4_0900_ai_ci")
+///      .collation("ci", Dialect::mariadb, "utf8mb4_uca1400_ai_ci")
+///      .collation("ci", Dialect::sqlite,  "NOCASE");
+///
+/// A missing mapping is refused by `validate()` rather than falling back to
+/// the engine's default, because a silent fallback is how a case-sensitive
+/// column becomes case-insensitive without anyone deciding to.
+class Collations {
+public:
+    struct Entry {
+        std::string alias;
+        Dialect     dialect = Dialect::sqlite;
+
+        /// The engine's own name, emitted verbatim.
+        std::string name;
+    };
+
+    /// Map an alias onto this engine's own name for it.
+    ///
+    /// Declaring the same pair twice replaces the earlier mapping rather than
+    /// adding a second, so a model that overrides one inherited from a
+    /// generated header has one answer rather than two.
+    ///
+    /// \throws schema_error if the name is not a bare word. A collation
+    ///         reaches DDL as syntax and cannot be portably quoted, so it is
+    ///         closed the same way identifiers are (D8) -- structurally, at
+    ///         the boundary, rather than by escaping later.
+    void add(std::string_view alias, Dialect dialect, std::string_view name);
+
+    /// This engine's name for an alias, or null when it has no mapping here.
+    [[nodiscard]] const std::string* find(std::string_view alias, Dialect dialect) const;
+
+    [[nodiscard]] const std::vector<Entry>& entries() const noexcept { return entries_; }
+    [[nodiscard]] bool                      empty() const noexcept { return entries_.empty(); }
+
+private:
+    std::vector<Entry> entries_;
+};
+
 /// Every mapped entity, and the source of truth for schema management.
 class Model {
 public:
@@ -231,6 +294,14 @@ public:
     }
 
     [[nodiscard]] const Table* find_table(std::string_view wanted) const;
+
+    /// Declare what one engine calls a collation this model refers to by name.
+    ///
+    /// Chainable, and declared on the model rather than on a column because
+    /// one claim covers every column that makes it.
+    Model& collation(std::string_view alias, Dialect dialect, std::string_view name);
+
+    [[nodiscard]] const Collations& collations() const noexcept { return collations_; }
 
     [[nodiscard]] const std::vector<Table>& tables() const noexcept { return tables_; }
     [[nodiscard]] bool                      empty() const noexcept { return tables_.empty(); }
@@ -256,6 +327,7 @@ private:
     void resolve_references();
 
     std::vector<Table> tables_;
+    Collations         collations_;
 };
 
 } // namespace schemata

@@ -91,12 +91,6 @@ namespace {
 // SQLite
 // ---------------------------------------------------------------------------
 
-/// Apply SQLite's five type-affinity rules, in order.
-///
-/// SQLite derives a column's affinity from whatever string appeared in the
-/// DDL, so `VARCHAR(255)`, `NVARCHAR` and `TEXT` all end up identical. These
-/// are the rules from the SQLite documentation, and reproducing them exactly
-/// is what stops the differ reporting drift on a correct database.
 /// The two numbers out of `DECIMAL(p,s)`.
 ///
 /// Absent when the type declares neither, which is a bare `DECIMAL` and means
@@ -204,6 +198,289 @@ namespace {
     return parse_quoted_list(ddl.substr(from, close - from));
 }
 
+/// A copy of `text` with the *contents* of every quoted run and comment
+/// blanked, and their delimiters left in place.
+///
+/// Positions are preserved, so a token found in the mask indexes straight back
+/// into the original. Delimiters survive because the scanners need to see that
+/// a quoted identifier begins here and ends there; only what is inside is
+/// hidden, which is what stops a keyword in a string default or a comma in a
+/// column name being read as syntax.
+///
+/// Comments matter as much as quotes here, and are easier to overlook: SQLite
+/// stores the `CREATE TABLE` text exactly as it was given, comments included.
+/// Left in, an apostrophe inside one opens a string that runs to the next
+/// quote anywhere in the table, a comma inside one splits a clause that is not
+/// there, and the word COLLATE inside one is read as syntax. All three
+/// mis-attribute one column's clause to another -- which is phantom drift with
+/// a table rebuild behind it. A comment is blanked whole, delimiters included,
+/// because unlike a quoted run it is not part of the statement at all.
+[[nodiscard]] std::string blank_quoted(std::string_view text) {
+    std::string out(text.size(), ' ');
+
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const char c = text[i];
+
+        // -- a quoted run: string literal or delimited identifier -----------
+        if (c == '\'' || c == '"' || c == '`' || c == '[') {
+            const char end = c == '[' ? ']' : c;
+            out[i] = c;  // the delimiter stays; its contents do not
+            ++i;
+            while (i < text.size()) {
+                if (text[i] == end) {
+                    // A doubled delimiter is one character of content, not the
+                    // end of the run. `[` has no doubled form.
+                    if (end != ']' && i + 1 < text.size() && text[i + 1] == end) {
+                        i += 2;
+                        continue;
+                    }
+                    out[i] = end;
+                    ++i;
+                    break;
+                }
+                ++i;
+            }
+            continue;
+        }
+
+        // -- a line comment, to the end of the line -------------------------
+        if (c == '-' && i + 1 < text.size() && text[i + 1] == '-') {
+            while (i < text.size() && text[i] != '\n') {
+                ++i;
+            }
+            continue;
+        }
+
+        // -- a block comment. SQLite accepts an unterminated one at the end
+        //    of a statement, so running out of input simply ends it.
+        if (c == '/' && i + 1 < text.size() && text[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < text.size() && !(text[i] == '*' && text[i + 1] == '/')) {
+                ++i;
+            }
+            i = i + 1 < text.size() ? i + 2 : text.size();
+            continue;
+        }
+
+        out[i] = c;
+        ++i;
+    }
+
+    return out;
+}
+
+/// One column's definition, cut out of the table's own DDL.
+///
+/// Everything between two depth-zero commas of the CREATE TABLE body, which
+/// is the only place SQLite keeps the clauses `pragma_table_info` does not
+/// report. Nesting, quoting and comments are all tracked, because a CHECK
+/// carries its own parentheses and commas, a default can be a literal
+/// containing either, and a comment can contain anything at all.
+///
+/// \returns the clause, or an empty view when the column is not found.
+[[nodiscard]] std::string_view sqlite_column_clause(std::string_view ddl,
+                                                    std::string_view column) {
+    const std::string mask = blank_quoted(ddl);
+
+    const auto open = mask.find('(');
+    if (open == std::string::npos) {
+        return {};
+    }
+
+    const auto wanted = upper(column);
+
+    std::size_t depth = 0;
+    std::size_t begin = open + 1;
+
+    for (std::size_t i = open; i < mask.size(); ++i) {
+        const char c = mask[i];
+
+        if (c == '(') {
+            ++depth;
+            continue;
+        }
+
+        const bool closing = (c == ')' && depth == 1);
+        if (c == ')' && depth > 0) {
+            --depth;
+        }
+
+        if (!closing && !(c == ',' && depth == 1)) {
+            continue;
+        }
+
+        const auto clause = ddl.substr(begin, i - begin);
+        const auto shape  = std::string_view{mask}.substr(begin, i - begin);
+        begin             = i + 1;
+
+        // The first token of the clause. Found on the mask, where a comment is
+        // whitespace and a quoted name is a pair of delimiters around blanks,
+        // then read back out of the original at the same offsets.
+        std::size_t at = 0;
+        while (at < shape.size() && is_space(shape[at])) {
+            ++at;
+        }
+        if (at == shape.size()) {
+            if (closing) {
+                break;
+            }
+            continue;
+        }
+
+        const bool  quoted = shape[at] == '"' || shape[at] == '`' || shape[at] == '[';
+        std::string name;
+
+        if (quoted) {
+            const char end = shape[at] == '[' ? ']' : shape[at];
+            ++at;
+            while (at < clause.size()) {
+                if (clause[at] == end) {
+                    // `"we""ird"` is one column named `we"ird`. Stopping at the
+                    // first delimiter would yield `we`, which matches nothing
+                    // pragma_table_info reports, and the clause would be lost.
+                    if (end != ']' && at + 1 < clause.size() && clause[at + 1] == end) {
+                        name += end;
+                        at += 2;
+                        continue;
+                    }
+                    break;
+                }
+                name += clause[at];
+                ++at;
+            }
+        } else {
+            std::size_t stop = at;
+            while (stop < shape.size() && !is_space(shape[stop]) && shape[stop] != '(') {
+                ++stop;
+            }
+            name.assign(clause.substr(at, stop - at));
+        }
+
+        const auto folded = upper(name);
+
+        // A table constraint is not a column, and skipping it by name keeps a
+        // column that happens to be called `primary` from matching one.
+        const bool constraint =
+            !quoted && (folded == "PRIMARY" || folded == "UNIQUE" || folded == "CHECK" ||
+                        folded == "FOREIGN" || folded == "CONSTRAINT");
+
+        if (!constraint && folded == wanted) {
+            return clause;
+        }
+        if (closing) {
+            break;
+        }
+    }
+
+    return {};
+}
+
+/// The collation one column was declared with, or empty for none.
+///
+/// SQLite has no pragma for this at all -- `table_info` does not report it
+/// and there is no `table_xinfo` column for it either -- so the stored DDL is
+/// the only source, exactly as it is for a CHECK constraint.
+///
+/// Only a COLLATE at the clause's own nesting level is a column collation.
+/// The keyword is also an operator, so `CHECK (a COLLATE NOCASE <> '')` and
+/// `GENERATED ALWAYS AS (a COLLATE NOCASE)` both contain one that says nothing
+/// about how the column itself compares -- and reading one would invent a
+/// collation the column never had, which a rebuild would then write into the
+/// table for real.
+[[nodiscard]] std::string sqlite_collation(std::string_view clause) {
+    const std::string mask = blank_quoted(clause);
+    const std::string text = upper(mask);
+
+    static constexpr std::string_view keyword = "COLLATE";
+
+    const auto is_word = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_';
+    };
+
+    std::size_t depth = 0;
+
+    for (std::size_t i = 0; i + keyword.size() <= text.size(); ++i) {
+        if (text[i] == '(') {
+            ++depth;
+            continue;
+        }
+        if (text[i] == ')') {
+            if (depth > 0) {
+                --depth;
+            }
+            continue;
+        }
+        if (depth != 0 || text.compare(i, keyword.size(), keyword) != 0) {
+            continue;
+        }
+
+        // A whole token rather than part of a longer word. Before: anything
+        // that is not a word character will do, so `VARCHAR(40)COLLATE NOCASE`
+        // -- legal, if nobody writes it -- is not missed. Missing one would be
+        // the very defect this exists to fix, since a rebuild would then drop a
+        // collation nobody knew was there.
+        if (i > 0 && is_word(text[i - 1])) {
+            continue;
+        }
+
+        std::size_t from = i + keyword.size();
+        if (from >= clause.size() || !is_space(clause[from])) {
+            continue;  // COLLATED, COLLATE_MODE: a longer word, not this one
+        }
+        while (from < clause.size() && is_space(clause[from])) {
+            ++from;
+        }
+        if (from >= clause.size()) {
+            continue;
+        }
+
+        // The name itself, read off the *original* clause: the mask has
+        // blanked the inside of a quoted one. Every GUI that quotes
+        // identifiers by habit writes `COLLATE "NOCASE"`, and dropping it
+        // would lose the collation on the next rebuild.
+        const char first = clause[from];
+        if (first == '"' || first == '`' || first == '[') {
+            const char  end = first == '[' ? ']' : first;
+            std::string name;
+            std::size_t at = from + 1;
+            while (at < clause.size()) {
+                if (clause[at] == end) {
+                    if (end != ']' && at + 1 < clause.size() && clause[at + 1] == end) {
+                        name += end;
+                        at += 2;
+                        continue;
+                    }
+                    break;
+                }
+                name += clause[at];
+                ++at;
+            }
+            if (!name.empty()) {
+                return name;
+            }
+            continue;
+        }
+
+        std::size_t stop = from;
+        while (stop < clause.size() && is_word(clause[stop])) {
+            ++stop;
+        }
+        if (stop > from) {
+            return std::string{clause.substr(from, stop - from)};
+        }
+    }
+
+    return {};
+}
+
+/// Apply SQLite's five type-affinity rules, in order.
+///
+/// SQLite derives a column's affinity from whatever string appeared in the
+/// DDL, so `VARCHAR(255)`, `NVARCHAR` and `TEXT` all end up identical. These
+/// are the rules from the SQLite documentation, and reproducing them exactly
+/// is what stops the differ reporting drift on a correct database.
 [[nodiscard]] ColumnType sqlite_affinity(std::string_view declared) {
     const auto t = upper(declared);
     if (contains(t, "INT")) {
@@ -307,6 +584,12 @@ void read_sqlite_columns(driver::Connection& c, SnapshotTable& table) {
         if (column.type == ColumnType::text) {
             column.allowed = sqlite_allowed_values(ddl, column.name);
         }
+
+        // Read for any type rather than only text. The model can only ask for
+        // a collation on a text column, but this is also what a rewrite
+        // carries forward, and it carries forward whatever the database
+        // actually has.
+        column.collation = sqlite_collation(sqlite_column_clause(ddl, column.name));
 
         if (column.type == ColumnType::text || column.type == ColumnType::blob) {
             column.max_length = parse_length(column.declared_type);
@@ -610,7 +893,8 @@ void read_mysql_columns(driver::Connection& c, SnapshotTable& table) {
     auto stmt = c.prepare(
         "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, "
         "       EXTRA, CHARACTER_MAXIMUM_LENGTH, COLUMN_KEY, "
-        "       NUMERIC_PRECISION, NUMERIC_SCALE, DATETIME_PRECISION "
+        "       NUMERIC_PRECISION, NUMERIC_SCALE, DATETIME_PRECISION, "
+        "       COLLATION_NAME "
         "FROM information_schema.COLUMNS "
         "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? "
         "ORDER BY ORDINAL_POSITION");
@@ -680,6 +964,14 @@ void read_mysql_columns(driver::Connection& c, SnapshotTable& table) {
             if (!stmt->is_null(10)) {
                 column.precision = static_cast<int>(stmt->get_int64(10));
             }
+        }
+
+        // Null for anything that is not a string, which is most columns.
+        // Kept exactly as the server spells it: there is no portable
+        // vocabulary to normalise a collation into, and inventing one would
+        // mean claiming that two engines' collations agree.
+        if (!stmt->is_null(11)) {
+            column.collation = stmt->get_string(11);
         }
 
         table.columns.push_back(std::move(column));
@@ -787,24 +1079,30 @@ void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
     SchemaSnapshot snapshot;
     snapshot.dialect = c.dialect();
 
-    std::vector<std::string> names;
+    // The table's own default collation travels with its name, because the
+    // scaffolder needs to know which columns deviate from it and which merely
+    // inherit it.
+    std::vector<std::pair<std::string, std::string>> defaults;
     {
         // DATABASE() rather than a configured name: Schemata manages the
         // tables in the schema it is connected to, not the server.
-        auto stmt = c.prepare("SELECT TABLE_NAME FROM information_schema.TABLES "
+        auto stmt = c.prepare("SELECT TABLE_NAME, TABLE_COLLATION "
+                              "FROM information_schema.TABLES "
                               "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' "
                               "ORDER BY TABLE_NAME");
         while (stmt->step()) {
             auto name = stmt->get_string(0);
             if (!is_internal(name)) {
-                names.push_back(std::move(name));
+                defaults.push_back({std::move(name),
+                                    stmt->is_null(1) ? std::string{} : stmt->get_string(1)});
             }
         }
     }
 
-    for (const auto& name : names) {
+    for (auto& [name, table_collation] : defaults) {
         SnapshotTable table;
-        table.name = name;
+        table.name      = name;
+        table.collation = std::move(table_collation);
         read_mysql_columns(c, table);
         read_mysql_indexes(c, table);
         read_mysql_foreign_keys(c, table);
@@ -860,6 +1158,25 @@ ReferentialAction comparable_action(ReferentialAction action, Dialect dialect) {
         return ReferentialAction::no_action;
     }
     return action;
+}
+
+std::string comparable_collation(std::string_view name, Dialect dialect) {
+    auto folded = upper(name);
+
+    // SQLite's default. A column declared without a COLLATE clause is BINARY,
+    // so a model that says so and a database that does not mention it are the
+    // same schema, and a differ that disagreed would propose a table rebuild
+    // on every run.
+    //
+    // The MySQL family has a default too, but it belongs to the table rather
+    // than to the engine, and a column that has one always reports it -- so
+    // an empty name there means the column genuinely has none, which is true
+    // of every column that is not a string.
+    if (!is_mysql_family(dialect) && folded == "BINARY") {
+        return {};
+    }
+
+    return folded;
 }
 
 ColumnType comparable_type(ColumnType type, Dialect dialect) {

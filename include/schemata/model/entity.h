@@ -133,6 +133,22 @@ public:
         return *this;
     }
 
+    /// Compare and sort this column under the named collation.
+    ///
+    /// `alias` is a name the model chose, not an engine's -- the three
+    /// engines share no collation names and the correspondence between them
+    /// cannot be guessed, so `Model::collation` declares separately what each
+    /// one calls it. A model that names a collation it has not mapped for the
+    /// dialect being used is refused by `validate()`.
+    ///
+    /// Leaving this off is not the same as asking for the default: a column
+    /// that says nothing is not compared, and keeps whatever collation the
+    /// database already gave it.
+    ColumnBuilder& collation(std::string alias) {
+        col().collation = std::move(alias);
+        return *this;
+    }
+
     ColumnBuilder& unique() {
         col().unique = true;
         return *this;

@@ -2,8 +2,12 @@
 
 #include <algorithm>
 #include <format>
+#include <map>
 #include <set>
+#include <tuple>
+#include <utility>
 
+#include <schemata/core/error.h>
 #include <schemata/core/hash.h>
 #include <schemata/core/identifier.h>
 #include <schemata/sql/ddl.h>
@@ -176,6 +180,10 @@ std::string Model::fingerprint() const {
             h.add(c.unique ? "uq" : "");
             h.add(c.max_length ? std::to_string(*c.max_length) : "");
             h.add(c.default_sql.value_or(""));
+
+            // The collation alias, so that remapping one -- which changes how
+            // every column wearing it compares -- invalidates the fast path.
+            h.add(c.collation);
         }
 
         // Indexes and foreign keys are hashed in name order: unlike columns,
@@ -216,7 +224,63 @@ std::string Model::fingerprint() const {
         }
     }
 
+    // The alias table, in a fixed order rather than declaration order.
+    // Remapping "ci" from one engine name to another changes the schema as
+    // surely as changing a column's type does, and the fast path has to
+    // notice.
+    std::vector<const Collations::Entry*> collations;
+    collations.reserve(collations_.entries().size());
+    for (const auto& entry : collations_.entries()) {
+        collations.push_back(&entry);
+    }
+    std::sort(collations.begin(), collations.end(),
+              [](const Collations::Entry* a, const Collations::Entry* b) {
+                  return std::tie(a->alias, a->dialect) < std::tie(b->alias, b->dialect);
+              });
+    for (const Collations::Entry* entry : collations) {
+        h.add("L");
+        h.add(entry->alias);
+        h.add(to_string(entry->dialect));
+        h.add(entry->name);
+    }
+
     return h.hex();
+}
+
+void Collations::add(std::string_view alias, Dialect dialect, std::string_view name) {
+    if (alias.empty()) {
+        throw schema_error("schemata: a collation alias cannot be empty");
+    }
+    if (const auto bad = collation_problem(name)) {
+        // Thrown rather than collected, because this one is the injection
+        // surface: a collation reaches the server as syntax and there is no
+        // quoting that both families accept. Refusing at the boundary means
+        // nothing downstream has to wonder whether it was checked.
+        throw schema_error(std::format("schemata: collation alias '{}' for {}: {}", alias,
+                                       to_string(dialect), *bad));
+    }
+
+    for (auto& entry : entries_) {
+        if (entry.alias == alias && entry.dialect == dialect) {
+            entry.name = std::string{name};
+            return;
+        }
+    }
+    entries_.push_back(Entry{std::string{alias}, dialect, std::string{name}});
+}
+
+const std::string* Collations::find(std::string_view alias, Dialect dialect) const {
+    for (const auto& entry : entries_) {
+        if (entry.alias == alias && entry.dialect == dialect) {
+            return &entry.name;
+        }
+    }
+    return nullptr;
+}
+
+Model& Model::collation(std::string_view alias, Dialect dialect, std::string_view name) {
+    collations_.add(alias, dialect, name);
+    return *this;
 }
 
 std::vector<std::string> Model::validate(Dialect dialect) const {
@@ -231,6 +295,10 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
     // produced by declaring properties before e.table(), which leaves the
     // table name empty in the generated name.
     std::set<std::string> seen_indexes;
+
+    /// Collation aliases with no mapping for this dialect: the first column
+    /// that asked for each, and how many did.
+    std::map<std::string, std::pair<std::string, std::size_t>> missing_collations;
 
     for (const auto& table : tables_) {
         if (const auto bad = identifier_problem(table.name, dialect)) {
@@ -373,6 +441,27 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                     "{}.{}: on_update_now() sets the column to the current time, but "
                     "the type is {}",
                     table.name, c.name, to_string(c.type)));
+            }
+
+            if (!c.collation.empty()) {
+                if (c.type != ColumnType::text) {
+                    // A collation decides how two values compare as text.
+                    // Nothing else here is text: the MySQL family reports no
+                    // collation at all for a number or a blob, so a model
+                    // that asked for one could never match what it read back.
+                    problems.push_back(std::format(
+                        "{}.{}: collation() applies to text columns, but the type is {}",
+                        table.name, c.name, to_string(c.type)));
+                } else if (collations_.find(c.collation, dialect) == nullptr) {
+                    // Gathered rather than reported here. One alias can be
+                    // worn by hundreds of columns and the fix is a single
+                    // line, so a message per column would bury it.
+                    auto& gap = missing_collations[c.collation];
+                    if (gap.second == 0) {
+                        gap.first = std::format("{}.{}", table.name, c.name);
+                    }
+                    ++gap.second;
+                }
             }
 
             if (c.type == ColumnType::decimal) {
@@ -654,6 +743,21 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                 }
             }
         }
+    }
+
+    // The loud gap. Falling back to the engine's default here would be
+    // Schemata deciding that NOCASE is close enough to utf8mb4_0900_ai_ci --
+    // true for ASCII text, false for anything else, and not a claim a library
+    // can make about someone else's data. One message per alias, naming a
+    // column that wants it and the line that would answer it.
+    for (const auto& [alias, gap] : missing_collations) {
+        problems.push_back(std::format(
+            "collation '{}' is asked for by {} column(s), first {}, and this model does "
+            "not map it for {}. Declare it with "
+            "model.collation(\"{}\", Dialect::{}, \"<the engine's own name>\") -- "
+            "Schemata will not guess one, because whether two engines' collations agree "
+            "depends on what is in the column rather than on the engines",
+            alias, gap.second, gap.first, to_string(dialect), alias, to_string(dialect)));
     }
 
     return problems;

@@ -52,6 +52,25 @@ is UTC and correct rather than merely unchanged where it is not. See D7 in
 The columns' defaults survive either way: `DEFAULT CURRENT_TIMESTAMP` and
 `ON UPDATE CURRENT_TIMESTAMP` work on `DATETIME` too.
 
+## Collations
+
+Seven of the 1147 columns ask for a collation other than their table's
+default: six JSON documents and an audit line pinned to `utf8mb4_bin` so that
+case and accents are not folded away underneath them, and one primary key
+pinned to `utf8mb4_0900_ai_ci` so that it matches the table it is looked up
+against.
+
+The scaffolded headers declare each of those for MariaDB, where they were
+read, and leave the other two dialects commented out. That gap is deliberate:
+whether SQLite's `NOCASE` means the same thing as `utf8mb4_0900_ai_ci`
+depends on whether the column holds anything outside ASCII, which is a fact
+about the data rather than about the engines. `main.cpp` is where the claim
+gets made, with the reasoning written down beside it -- including the bit that
+is only true while account names stay ASCII.
+
+Take the claim away and `hbw_check` does not silently fall back to a default;
+it refuses, naming the alias and the line that would answer it.
+
 ## Regenerating
 
 ```
@@ -64,4 +83,11 @@ SCHEMATA_PASSWORD=... schemata scaffold \
 
 Nothing here is hand-edited, so a regeneration should produce the same files.
 That is the other thing this directory checks: if a change to the emitter makes
-these files different, the diff says exactly how.
+these files different, the diff says exactly how. When collation support
+landed, a regeneration changed four of the 121 generated files and left the
+rest byte-identical.
+
+The one thing that is *not* generated is the collation claim in `main.cpp`,
+and that is the point: re-scaffolding overwrites everything it produced, and a
+claim about what this data means on another engine is not something a tool
+read out of a database.

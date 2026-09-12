@@ -2,6 +2,7 @@
 
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <schemata/model/model.h>
@@ -22,14 +23,49 @@ namespace schemata {
 /// only place that knows what each engine calls it.
 [[nodiscard]] std::string column_type_sql(const Column& column, Dialect dialect);
 
+/// The engine's own collation for each column of one table, by column name.
+///
+/// Collation aliases are a model concept and resolving one needs the model,
+/// so nothing below ever sees an alias: by the time DDL is generated a
+/// collation is whatever this engine calls it, or nothing at all. That keeps
+/// these functions pure string production, which is what makes every
+/// statement Schemata can emit testable without a database.
+///
+/// Two things put an entry in here, and they are indistinguishable by the
+/// time they arrive: a collation the model asked for, and one the database
+/// already had that a rewrite must not destroy.
+class ColumnCollations {
+public:
+    void set(std::string_view column, std::string_view collation);
+
+    /// The collation for a column, or empty when it has none.
+    [[nodiscard]] std::string_view get(std::string_view column) const noexcept;
+
+    [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
+
+private:
+    std::vector<std::pair<std::string, std::string>> entries_;
+};
+
 /// Render one column's definition as it appears inside CREATE TABLE.
 ///
 /// `inline_primary_key` asks for SQLite's special form, where a single
 /// integer identity key must be spelled `INTEGER PRIMARY KEY AUTOINCREMENT`
 /// on the column itself rather than in a separate clause.
-[[nodiscard]] std::string column_definition_sql(const Column& column,
-                                                Dialect       dialect,
-                                                bool          inline_primary_key);
+///
+/// `collation` is the engine's own name, emitted verbatim as `COLLATE <name>`
+/// and refused outright if it is not a bare word -- see `collation_problem`.
+///
+/// It defaults to nothing so that a caller rendering a column for its own sake
+/// -- a test, a tool printing DDL -- need not carry one. **Any caller emitting
+/// a statement that will run against a live table must pass it**, including
+/// when the model says nothing: a `MODIFY` that omits the collation resets the
+/// column to the table default, and a rebuild regenerates the table without
+/// it. `collation_for()` in the differ is what works out which value that is.
+[[nodiscard]] std::string column_definition_sql(const Column&    column,
+                                                Dialect          dialect,
+                                                bool             inline_primary_key,
+                                                std::string_view collation = {});
 
 /// `CREATE TABLE`, including primary key and foreign key clauses.
 ///
@@ -38,7 +74,8 @@ namespace schemata {
 /// report them when read back: MySQL lists them in `STATISTICS` and SQLite
 /// in `pragma_index_list`. Emitting them the way they are read keeps the
 /// differ from seeing drift that is not there.
-[[nodiscard]] std::string create_table_sql(const Table& table, Dialect dialect);
+[[nodiscard]] std::string create_table_sql(const Table& table, Dialect dialect,
+                                           const ColumnCollations& collations = {});
 
 /// The triggers a table needs that its column definitions could not express.
 ///
@@ -82,7 +119,7 @@ namespace schemata {
 /// primary key or unique, and cannot be NOT NULL without a default. Callers
 /// that need those must rebuild the table instead.
 [[nodiscard]] std::string add_column_sql(std::string_view table, const Column& column,
-                                         Dialect dialect);
+                                         Dialect dialect, std::string_view collation = {});
 
 [[nodiscard]] std::string drop_column_sql(std::string_view table, std::string_view column,
                                           Dialect dialect);
@@ -92,7 +129,8 @@ namespace schemata {
 /// SQLite has no equivalent at all, which is why the differ has to be able
 /// to express a table rebuild rather than only a list of ALTERs.
 [[nodiscard]] std::string modify_column_sql(std::string_view table, const Column& column,
-                                            Dialect dialect);
+                                            Dialect dialect,
+                                            std::string_view collation = {});
 
 [[nodiscard]] std::string add_foreign_key_sql(std::string_view table, const ForeignKey& fk,
                                               Dialect dialect);

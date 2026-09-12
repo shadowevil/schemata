@@ -326,8 +326,27 @@ bool uses_inline_identity_key(const Table& table, Dialect dialect) {
     return key->identity && is_integer(key->type);
 }
 
+void ColumnCollations::set(std::string_view column, std::string_view collation) {
+    for (auto& entry : entries_) {
+        if (entry.first == column) {
+            entry.second = std::string{collation};
+            return;
+        }
+    }
+    entries_.emplace_back(std::string{column}, std::string{collation});
+}
+
+std::string_view ColumnCollations::get(std::string_view column) const noexcept {
+    for (const auto& entry : entries_) {
+        if (entry.first == column) {
+            return entry.second;
+        }
+    }
+    return {};
+}
+
 std::string column_definition_sql(const Column& column, Dialect dialect,
-                                  bool inline_primary_key) {
+                                  bool inline_primary_key, std::string_view collation) {
     std::string sql = quote(column.name, dialect);
 
     if (inline_primary_key) {
@@ -342,6 +361,18 @@ std::string column_definition_sql(const Column& column, Dialect dialect,
 
     sql += " ";
     sql += column_type_sql(column, dialect);
+
+    if (!collation.empty()) {
+        // Checked here as well as where it was declared, because this one is
+        // reachable with a name that came off a live server rather than out
+        // of a model -- a rewrite carries the database's own collation
+        // forward, and nothing downstream of here can quote it.
+        if (const auto bad = collation_problem(collation)) {
+            throw schema_error(std::format("schemata: column '{}': {}", column.name, *bad));
+        }
+        // The one clause all three engines spell the same way.
+        sql += std::format(" COLLATE {}", collation);
+    }
 
     if (!column.nullable) {
         sql += " NOT NULL";
@@ -425,7 +456,8 @@ std::vector<std::string> table_trigger_statements(const Table& table, Dialect di
     return statements;
 }
 
-std::string create_table_sql(const Table& table, Dialect dialect) {
+std::string create_table_sql(const Table& table, Dialect dialect,
+                             const ColumnCollations& collations) {
     const bool inline_key = uses_inline_identity_key(table, dialect);
 
     std::string sql = std::format("CREATE TABLE {} (\n", quote(table.name, dialect));
@@ -437,7 +469,8 @@ std::string create_table_sql(const Table& table, Dialect dialect) {
         }
         first = false;
         const bool is_the_inline_key = inline_key && column.primary_key;
-        sql += "  " + column_definition_sql(column, dialect, is_the_inline_key);
+        sql += "  " + column_definition_sql(column, dialect, is_the_inline_key,
+                                            collations.get(column.name));
     }
 
     if (!inline_key) {
@@ -543,9 +576,10 @@ std::vector<std::string> table_index_statements(const Table& table, Dialect dial
 // Columns
 // ---------------------------------------------------------------------------
 
-std::string add_column_sql(std::string_view table, const Column& column, Dialect dialect) {
+std::string add_column_sql(std::string_view table, const Column& column, Dialect dialect,
+                           std::string_view collation) {
     return std::format("ALTER TABLE {} ADD COLUMN {}", quote(table, dialect),
-                       column_definition_sql(column, dialect, false));
+                       column_definition_sql(column, dialect, false, collation));
 }
 
 std::string drop_column_sql(std::string_view table, std::string_view column,
@@ -555,15 +589,19 @@ std::string drop_column_sql(std::string_view table, std::string_view column,
 }
 
 std::string modify_column_sql(std::string_view table, const Column& column,
-                              Dialect dialect) {
+                              Dialect dialect, std::string_view collation) {
     if (!is_mysql_family(dialect)) {
         throw schema_error(std::format(
             "schemata: SQLite cannot alter column '{}' on '{}' in place; "
             "the change requires a table rebuild",
             column.name, table));
     }
+    // The collation is load-bearing even when nothing about it changed: a
+    // MODIFY that does not name one resets the column to the table default,
+    // which is how a hand-set utf8mb4_bin quietly becomes case-insensitive
+    // because a neighbouring column was lengthened.
     return std::format("ALTER TABLE {} MODIFY COLUMN {}", quote(table, dialect),
-                       column_definition_sql(column, dialect, false));
+                       column_definition_sql(column, dialect, false, collation));
 }
 
 // ---------------------------------------------------------------------------

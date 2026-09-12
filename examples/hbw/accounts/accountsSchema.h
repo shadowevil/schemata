@@ -39,7 +39,7 @@ struct schemata::Entity<hbw::accounts::Account> {
         SCH_PROP(e, coins).default_sql("0");
         SCH_PROP(e, ban_reason).max_length(255).default_sql("''");
         SCH_PROP(e, ban_expires_unix).default_sql("0");
-        SCH_PROP(e, account_json).max_length(2147483647);
+        SCH_PROP(e, account_json).max_length(2147483647).collation("utf8mb4_bin");
         SCH_PROP(e, created_at).precision(0).default_sql("current_timestamp()");
         SCH_PROP(e, updated_at).precision(0).on_update_now().default_sql("current_timestamp()");
         e.index({"password_algo"}, false, "idx_accounts_password_algo");
@@ -72,7 +72,7 @@ struct schemata::Entity<hbw::accounts::AccountMail> {
         SCH_PROP(e, title).max_length(128).default_sql("''");
         SCH_PROP(e, body);
         SCH_PROP(e, is_read).default_sql("0");
-        SCH_PROP(e, mail_json).max_length(2147483647);
+        SCH_PROP(e, mail_json).max_length(2147483647).collation("utf8mb4_bin");
         SCH_PROP(e, created_at).precision(0).default_sql("current_timestamp()");
         SCH_PROP(e, day).default_sql("0");
         SCH_PROP(e, month).default_sql("0");
@@ -266,5 +266,20 @@ inline schemata::Model make_accountsschema_model() {
     m.add<hbw::accounts::PasswordReset>();
     m.add<hbw::accounts::Ticket>();
     m.add<hbw::accounts::TicketMessage>();
+
+    // Collations, read from mariadb. Each of these columns asked for
+    // something other than its table's default, which means somebody
+    // chose it on purpose.
+    //
+    // The other dialects are deliberately left commented out. Whether
+    // one engine's collation matches another's depends on what is in
+    // the column -- SQLite's NOCASE folds the 26 ASCII letters and
+    // nothing else, so it behaves like an accent-insensitive collation
+    // for ASCII names and does not for anything else. Schemata will not
+    // guess; validate() names every mapping still missing when you go
+    // to use another engine.
+    m.collation("utf8mb4_bin", schemata::Dialect::mariadb, "utf8mb4_bin");
+    // m.collation("utf8mb4_bin", schemata::Dialect::sqlite, "?");
+    // m.collation("utf8mb4_bin", schemata::Dialect::mysql, "?");
     return m;
 }

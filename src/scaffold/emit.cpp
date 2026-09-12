@@ -116,6 +116,32 @@ void append_members(std::string& out, const SnapshotTable& table) {
     return false;
 }
 
+/// The collation worth writing down for a column, or empty.
+///
+/// A column that merely inherits its table's default is not making a claim,
+/// and reproducing it explicitly would turn a handful of deliberate columns
+/// into hundreds of lines -- each one then demanding a per-dialect mapping
+/// nobody asked for. A column that deviates from its table's default is the
+/// opposite: someone chose that, on purpose, and it is exactly the value a
+/// later ALTER would destroy without saying so.
+///
+/// On SQLite there is no table default, so any collation at all is a
+/// deviation.
+[[nodiscard]] std::string deliberate_collation(const SnapshotTable&  table,
+                                               const SnapshotColumn& column) {
+    if (column.collation.empty() || column.collation == table.collation) {
+        return {};
+    }
+    // SQLite accepts `n INT COLLATE NOCASE` and stores it, so a foreign schema
+    // can hand back a collation on a column that is not text. Scaffolding it
+    // would emit a model that Schemata's own `validate()` immediately refuses,
+    // which is a worse outcome than losing a clause that does nothing.
+    if (column.type != ColumnType::text) {
+        return {};
+    }
+    return column.collation;
+}
+
 /// The chained calls that describe one column.
 [[nodiscard]] std::string column_options(const SnapshotTable&  table,
                                          const SnapshotColumn& column) {
@@ -155,6 +181,13 @@ void append_members(std::string& out, const SnapshotTable& table) {
 
     if (column.on_update_now) {
         out += ".on_update_now()";
+    }
+
+    // Aliased by the engine's own name for it, because that is the only name
+    // the database can offer. Rename it to something that means what it is
+    // for -- "binary", "ci" -- and the mappings below follow.
+    if (const auto collation = deliberate_collation(table, column); !collation.empty()) {
+        out += std::format(".collation(\"{}\")", collation);
     }
 
     if (column_is_unique(table, column.name)) {
@@ -424,6 +457,58 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& snapshot, const Options& o
     for (const auto& table : snapshot.tables) {
         ctx += std::format("    m.add<{}>();\n", qualified(entity_name(table.name)));
     }
+
+    // -- the collations this schema actually uses ---------------------------
+    //
+    // One line per collation, for the engine it was read from, and a
+    // commented one for each of the other two. That gap is the point: what a
+    // collation means on another engine depends on what is in the column, so
+    // it is a claim only the person who owns the data can make. `validate()`
+    // names each missing mapping rather than falling back to a default.
+    std::vector<std::string> collations;
+    for (const auto& table : snapshot.tables) {
+        for (const auto& column : table.columns) {
+            const auto collation = deliberate_collation(table, column);
+            if (collation.empty() ||
+                std::find(collations.begin(), collations.end(), collation) !=
+                    collations.end()) {
+                continue;
+            }
+            collations.push_back(collation);
+        }
+    }
+
+    if (!collations.empty()) {
+        ctx += std::format(
+            "\n    // Collations, read from {0}. Each of these columns asked for\n"
+            "    // something other than its table's default, which means somebody\n"
+            "    // chose it on purpose.\n"
+            "    //\n"
+            "    // The other dialects are deliberately left commented out. Whether\n"
+            "    // one engine's collation matches another's depends on what is in\n"
+            "    // the column -- SQLite's NOCASE folds the 26 ASCII letters and\n"
+            "    // nothing else, so it behaves like an accent-insensitive collation\n"
+            "    // for ASCII names and does not for anything else. Schemata will not\n"
+            "    // guess; validate() names every mapping still missing when you go\n"
+            "    // to use another engine.\n",
+            to_string(snapshot.dialect));
+
+        for (const auto& collation : collations) {
+            ctx += std::format("    m.collation(\"{0}\", schemata::Dialect::{1}, \"{0}\");\n",
+                               collation, to_string(snapshot.dialect));
+        }
+        for (const Dialect other : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+            if (other == snapshot.dialect) {
+                continue;
+            }
+            for (const auto& collation : collations) {
+                ctx += std::format(
+                    "    // m.collation(\"{0}\", schemata::Dialect::{1}, \"?\");\n",
+                    collation, to_string(other));
+            }
+        }
+    }
+
     ctx += "    return m;\n}\n";
 
     files.push_back({std::format("{}.h", options.context), std::move(ctx)});

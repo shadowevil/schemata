@@ -8,12 +8,14 @@
 
 #include "harness.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include <schemata/core/error.h>
 #include <schemata/model/entity.h>
 #include <schemata/model/model.h>
 
@@ -496,4 +498,112 @@ TEST(core, duplicate_index_names_are_a_sqlite_rule_only) {
     CHECK(m.validate(Dialect::mysql).empty());
     CHECK(m.validate(Dialect::mariadb).empty());
     CHECK(!m.validate(Dialect::sqlite).empty());
+}
+
+// ---------------------------------------------------------------------------
+// Collations
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct Collated {
+    std::int64_t id = 0;
+    std::string  name;
+};
+
+/// A collation asked for on a column that is not text, where no engine here
+/// would have anywhere to put it.
+struct CollatedNumber {
+    std::int64_t id = 0;
+    std::int64_t count = 0;
+};
+
+} // namespace
+
+template <>
+struct schemata::Entity<Collated> {
+    static void describe(schemata::EntityBuilder<Collated>& e) {
+        e.table("collated");
+        e.key("id", &Collated::id);
+        e.prop("name", &Collated::name).max_length(40).collation("ci");
+    }
+};
+
+template <>
+struct schemata::Entity<CollatedNumber> {
+    static void describe(schemata::EntityBuilder<CollatedNumber>& e) {
+        e.table("collated_number");
+        e.key("id", &CollatedNumber::id);
+        e.prop("count", &CollatedNumber::count).collation("ci");
+    }
+};
+
+TEST(core, a_collation_mapped_for_every_dialect_is_accepted) {
+    Model m;
+    m.add<Collated>();
+    m.collation("ci", Dialect::mysql, "utf8mb4_0900_ai_ci")
+        .collation("ci", Dialect::mariadb, "utf8mb4_general_ci")
+        .collation("ci", Dialect::sqlite, "NOCASE");
+
+    CHECK(m.validate(Dialect::mysql).empty());
+    CHECK(m.validate(Dialect::mariadb).empty());
+    CHECK(m.validate(Dialect::sqlite).empty());
+}
+
+TEST(core, a_collation_the_model_does_not_map_is_refused) {
+    // The loud gap, and the whole reason the alias exists. Falling back to
+    // the engine's default here would be Schemata deciding that NOCASE is
+    // close enough to utf8mb4_0900_ai_ci -- which is true for ASCII text and
+    // false for anything else, and not a claim a library can make about
+    // someone else's data.
+    Model m;
+    m.add<Collated>();
+    m.collation("ci", Dialect::mysql, "utf8mb4_0900_ai_ci");
+
+    CHECK(m.validate(Dialect::mysql).empty());
+
+    // One message per alias, not per column. A scaffolded model can have one
+    // collation on hundreds of columns, and the fix is a single line -- a
+    // message each would bury it in its own repetition.
+    const auto problems = m.validate(Dialect::sqlite);
+    CHECK_EQ(problems.size(), std::size_t{1});
+    if (!problems.empty()) {
+        CHECK(problems.front().find("'ci'") != std::string::npos);
+        CHECK(problems.front().find("collated.name") != std::string::npos);
+        CHECK(problems.front().find("model.collation") != std::string::npos);
+    }
+}
+
+TEST(core, a_collation_on_a_column_that_is_not_text_is_refused) {
+    Model m;
+    m.add<CollatedNumber>();
+    m.collation("ci", Dialect::mysql, "utf8mb4_0900_ai_ci");
+
+    CHECK(!m.validate(Dialect::mysql).empty());
+}
+
+TEST(core, a_collation_name_that_is_not_a_bare_word_is_refused_on_the_spot) {
+    // Thrown rather than collected. A collation reaches the server as syntax
+    // and there is no quoting both families accept, so the surface is closed
+    // at the boundary -- the same treatment identifiers get, for the same
+    // reason (D8).
+    Model m;
+    CHECK_THROWS_AS(m.collation("ci", Dialect::mysql, "utf8mb4_bin; DROP TABLE users"),
+                    schemata::schema_error);
+    CHECK_THROWS_AS(m.collation("ci", Dialect::sqlite, "NO CASE"),
+                    schemata::schema_error);
+    CHECK_NOTHROW(m.collation("ci", Dialect::sqlite, "NOCASE"));
+}
+
+TEST(core, remapping_a_collation_replaces_it_rather_than_adding_a_second) {
+    Model m;
+    m.collation("ci", Dialect::mysql, "utf8mb4_general_ci");
+    m.collation("ci", Dialect::mysql, "utf8mb4_0900_ai_ci");
+
+    CHECK_EQ(m.collations().entries().size(), std::size_t{1});
+    const auto* name = m.collations().find("ci", Dialect::mysql);
+    CHECK(name != nullptr);
+    if (name != nullptr) {
+        CHECK_EQ(*name, std::string("utf8mb4_0900_ai_ci"));
+    }
 }

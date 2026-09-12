@@ -4,8 +4,10 @@
 #include <schemata/model/entity.h>
 #include <schemata/model/model.h>
 
+#include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <schemata/sql/ddl.h>

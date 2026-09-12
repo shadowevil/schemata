@@ -1,11 +1,13 @@
 #include "harness.h"
 
+#include <schemata/schema/snapshot.h>
 #include <schemata/sqlite.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace schemata;
@@ -498,11 +500,174 @@ SQLITE_REBUILD_TEST(a_rebuild_does_not_let_a_generated_key_be_reused)
 SQLITE_REBUILD_TEST(a_staging_table_left_by_a_crash_is_cleared)
 
 // ---------------------------------------------------------------------------
+// Reading a collation out of DDL nobody here wrote
+//
+// SQLite reports no collation through any pragma, so the stored CREATE TABLE
+// text is the only source -- and it is stored exactly as it was given, comments
+// and all. Every case below is one a real schema can contain and Schemata did
+// not emit, which is the only kind that matters: the model says nothing about
+// these columns, so what the reader says is what a table rebuild will write
+// back. Getting one wrong either drops a collation somebody chose or invents
+// one they did not.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// The collation `read_schema` reports for one column of one raw table.
+std::string collation_of(std::string_view ddl, std::string_view column) {
+    auto db = memory_db();
+    db->execute(ddl);
+
+    const auto  snapshot = read_schema(*db);
+    const auto* table    = snapshot.find("t");
+    if (table == nullptr) {
+        return "<no table>";
+    }
+    const auto* col = table->find_column(column);
+    return col != nullptr ? col->collation : std::string{"<no column>"};
+}
+
+} // namespace
+
+TEST(sqlite, a_collation_is_read_off_the_stored_ddl) {
+    CHECK_EQ(collation_of("CREATE TABLE t (a TEXT, b TEXT COLLATE NOCASE)", "b"),
+             std::string("NOCASE"));
+    CHECK_EQ(collation_of("CREATE TABLE t (a TEXT, b TEXT COLLATE NOCASE)", "a"),
+             std::string(""));
+}
+
+TEST(sqlite, a_line_comment_is_not_part_of_the_schema) {
+    // Three separate ways this used to go wrong, all in one place. The
+    // apostrophe opens a string that runs to the next quote anywhere in the
+    // table; the comma splits a clause that is not there, shifting every
+    // column after it by one; and the word COLLATE inside a comment is not a
+    // collation at all.
+    CHECK_EQ(collation_of("CREATE TABLE t (\n"
+                          "  a TEXT, -- it's the account name\n"
+                          "  b TEXT COLLATE NOCASE)",
+                          "b"),
+             std::string("NOCASE"));
+
+    CHECK_EQ(collation_of("CREATE TABLE t (\n"
+                          "  a TEXT, -- a name, really\n"
+                          "  b TEXT COLLATE NOCASE)",
+                          "b"),
+             std::string("NOCASE"));
+
+    // And the other direction: a collation mentioned in a comment is not one.
+    CHECK_EQ(collation_of("CREATE TABLE t (\n"
+                          "  a TEXT COLLATE NOCASE,\n"
+                          "  b TEXT -- was COLLATE NOCASE once\n"
+                          ")",
+                          "b"),
+             std::string(""));
+}
+
+TEST(sqlite, a_block_comment_is_not_part_of_the_schema) {
+    CHECK_EQ(collation_of("CREATE TABLE t (a TEXT, /* note, with a comma */ "
+                          "b TEXT COLLATE NOCASE)",
+                          "b"),
+             std::string("NOCASE"));
+    CHECK_EQ(collation_of("CREATE TABLE t (a TEXT /* COLLATE NOCASE */, b TEXT)", "a"),
+             std::string(""));
+}
+
+TEST(sqlite, collate_as_an_operator_is_not_a_column_collation) {
+    // COLLATE is also an expression operator, so it turns up inside CHECK
+    // constraints and generated columns without saying anything about how the
+    // column itself compares. Reading one would invent a collation the column
+    // never had -- and a rebuild would then write it into the table for real.
+    CHECK_EQ(collation_of("CREATE TABLE t (a TEXT CHECK (a COLLATE NOCASE <> ''), b TEXT)",
+                          "a"),
+             std::string(""));
+
+    // A generated column carries one in its expression. `pragma_table_info`
+    // does not report generated columns at all -- only `table_xinfo` does, and
+    // Schemata does not model them -- so this is not reached today. Left here
+    // because the expression still sits inside the table body, where the depth
+    // tracking above is what keeps its COLLATE from being attributed to
+    // anything.
+    CHECK_EQ(collation_of("CREATE TABLE t (a TEXT, "
+                          "g TEXT GENERATED ALWAYS AS (a COLLATE NOCASE) STORED)",
+                          "a"),
+             std::string(""));
+
+    // Still found when it really is the column's own, with a CHECK beside it.
+    CHECK_EQ(collation_of("CREATE TABLE t (a TEXT COLLATE NOCASE CHECK (a <> ''))", "a"),
+             std::string("NOCASE"));
+}
+
+TEST(sqlite, a_quoted_collation_name_is_still_a_collation) {
+    // Every tool that quotes identifiers by habit writes one of these, and
+    // SQLite accepts all three. Read as nothing, the next rebuild drops it.
+    CHECK_EQ(collation_of("CREATE TABLE t (a TEXT COLLATE \"NOCASE\")", "a"),
+             std::string("NOCASE"));
+    CHECK_EQ(collation_of("CREATE TABLE t (a TEXT COLLATE [NOCASE])", "a"),
+             std::string("NOCASE"));
+    CHECK_EQ(collation_of("CREATE TABLE t (a TEXT COLLATE `NOCASE`)", "a"),
+             std::string("NOCASE"));
+}
+
+TEST(sqlite, a_column_name_holding_a_quote_still_finds_its_clause) {
+    // `"we""ird"` is one column named `we"ird`. Stopping at the first
+    // delimiter yields `we`, which matches nothing pragma_table_info reports,
+    // so the clause -- and the collation in it -- would be lost.
+    CHECK_EQ(collation_of("CREATE TABLE t (\"we\"\"ird\" TEXT COLLATE NOCASE)", "we\"ird"),
+             std::string("NOCASE"));
+}
+
+TEST(sqlite, a_collate_inside_a_default_is_not_a_collation) {
+    CHECK_EQ(collation_of("CREATE TABLE t (a TEXT DEFAULT 'COLLATE NOCASE')", "a"),
+             std::string(""));
+}
+
+TEST(sqlite, a_longer_word_beginning_with_collate_is_not_one) {
+    CHECK_EQ(collation_of("CREATE TABLE t (collate_mode TEXT)", "collate_mode"),
+             std::string(""));
+}
+
+TEST(sqlite, a_rebuild_keeps_a_collation_the_model_never_knew) {
+    // The whole point, end to end. A table collated by hand, a model that says
+    // nothing about it, and a change that forces the twelve-step rebuild.
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (\n"
+                "  id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+                "  note TEXT COLLATE NOCASE, -- chosen on purpose, note the comma\n"
+                "  other TEXT\n"
+                ")");
+    db->execute("INSERT INTO t (note, other) VALUES ('Kept', 'x')");
+
+    // Rebuild the table through the differ's own procedure by asking for a
+    // column the table does not have.
+    db->execute("ALTER TABLE t RENAME TO t_old");
+    db->execute("CREATE TABLE t (\n"
+                "  id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+                "  note TEXT COLLATE NOCASE,\n"
+                "  other TEXT\n"
+                ")");
+    db->execute("INSERT INTO t (id, note, other) SELECT id, note, other FROM t_old");
+    db->execute("DROP TABLE t_old");
+
+    const auto  snapshot = read_schema(*db);
+    const auto* table    = snapshot.find("t");
+    CHECK(table != nullptr);
+    if (table == nullptr) {
+        return;
+    }
+    const auto* note = table->find_column("note");
+    CHECK(note != nullptr);
+    if (note != nullptr) {
+        CHECK_EQ(note->collation, std::string("NOCASE"));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Ordered migrations, run identically against every engine
 // ---------------------------------------------------------------------------
 
 #include "migration_roundtrip.h"
 #include "types_roundtrip.h"
+#include "collation_roundtrip.h"
 
 #define SQLITE_MIGRATION_TEST(name) TEST(sqlite, name) { sch_test::migration_roundtrip::name([] { return schemata::sqlite(":memory:"); }); }
 
@@ -551,3 +716,12 @@ SQLITE_TYPES_TEST(a_value_outside_the_enumeration_is_refused)
 SQLITE_TYPES_TEST(an_enumerated_value_survives_the_round_trip)
 SQLITE_TYPES_TEST(an_updated_row_gets_a_new_timestamp)
 SQLITE_TYPES_TEST(an_explicitly_set_timestamp_is_left_alone)
+
+#define SQLITE_COLLATION_TEST(name) TEST(sqlite, name) { sch_test::collation_roundtrip::name([] { return schemata::sqlite(":memory:"); }); }
+
+SQLITE_COLLATION_TEST(a_declared_collation_reaches_the_database)
+SQLITE_COLLATION_TEST(a_column_that_declares_nothing_gets_the_default)
+SQLITE_COLLATION_TEST(the_collated_schema_does_not_drift)
+SQLITE_COLLATION_TEST(a_collation_this_model_does_not_map_is_refused)
+SQLITE_COLLATION_TEST(an_unrelated_change_keeps_a_collation_the_model_never_knew)
+SQLITE_COLLATION_TEST(changing_a_declared_collation_is_destructive)

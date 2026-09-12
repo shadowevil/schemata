@@ -44,7 +44,7 @@ struct schemata::Entity<hbw::logistics::AdminAudit> {
         SCH_PROP(e, action).max_length(64);
         SCH_PROP(e, target_type).max_length(32);
         SCH_PROP(e, target_id).max_length(64);
-        SCH_PROP(e, detail).max_length(2147483647);
+        SCH_PROP(e, detail).max_length(2147483647).collation("utf8mb4_bin");
         SCH_PROP(e, ip).max_length(16);
         e.index({"actor", "ts"}, false, "idx_actor");
         e.index({"target_type", "target_id", "ts"}, false, "idx_target");
@@ -471,5 +471,20 @@ inline schemata::Model make_logisticsschema_model() {
     m.add<hbw::logistics::SupportFaq>();
     m.add<hbw::logistics::SupportSetting>();
     m.add<hbw::logistics::WorldEvent>();
+
+    // Collations, read from mariadb. Each of these columns asked for
+    // something other than its table's default, which means somebody
+    // chose it on purpose.
+    //
+    // The other dialects are deliberately left commented out. Whether
+    // one engine's collation matches another's depends on what is in
+    // the column -- SQLite's NOCASE folds the 26 ASCII letters and
+    // nothing else, so it behaves like an accent-insensitive collation
+    // for ASCII names and does not for anything else. Schemata will not
+    // guess; validate() names every mapping still missing when you go
+    // to use another engine.
+    m.collation("utf8mb4_bin", schemata::Dialect::mariadb, "utf8mb4_bin");
+    // m.collation("utf8mb4_bin", schemata::Dialect::sqlite, "?");
+    // m.collation("utf8mb4_bin", schemata::Dialect::mysql, "?");
     return m;
 }

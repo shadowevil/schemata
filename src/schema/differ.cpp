@@ -6,6 +6,7 @@
 #include <map>
 #include <set>
 
+#include <schemata/core/error.h>
 #include <schemata/core/identifier.h>
 #include <schemata/sql/ddl.h>
 
@@ -64,12 +65,84 @@ namespace {
                (column.type == ColumnType::blob ? max_text_length : max_varchar_length);
 }
 
+/// The collation any statement rewriting this column must carry.
+///
+/// Either what the model asked for, resolved to this engine's own name, or
+/// -- when the model says nothing about it -- whatever the database already
+/// had. The second half is not a nicety. `MODIFY COLUMN` resets a column to
+/// the table default whenever the statement omits the collation, and the
+/// SQLite rebuild regenerates `CREATE TABLE` from the model, so a value the
+/// model does not carry is a value the next unrelated change destroys.
+///
+/// The same reasoning the rebuild already applies to triggers: Schemata does
+/// not model them, so it puts them back exactly as it found them.
+[[nodiscard]] std::string collation_for(const Column& column, const SnapshotColumn* live,
+                                        const Collations& aliases, Dialect dialect) {
+    if (column.collation.empty()) {
+        // Carried forward only where it still means something. A column the
+        // model has retyped away from text has no collation on any engine
+        // here, and carrying the old one emits `BIGINT COLLATE utf8mb4_bin`
+        // or -- worse, because MySQL rejects it outright -- a BLOB collated
+        // as anything but `binary`. `validate()` already refuses a *declared*
+        // collation on such a column; this is the same rule on the path that
+        // does not go through the model.
+        if (live != nullptr && column.type == ColumnType::text) {
+            return live->collation;
+        }
+        return {};
+    }
+
+    const std::string* name = aliases.find(column.collation, dialect);
+    if (name == nullptr) {
+        // `validate()` reports this properly, naming the column and what to
+        // declare. Reaching here means a diff was asked for without it, and
+        // falling back to the engine's default is the one thing this must not
+        // do quietly.
+        throw schema_error(std::format(
+            "schemata: column '{}' asks for collation '{}', which this model does not "
+            "map for {}; declare it with model.collation(\"{}\", Dialect::{}, ...)",
+            column.name, column.collation, to_string(dialect), column.collation,
+            to_string(dialect)));
+    }
+    return *name;
+}
+
+/// The same, for every column of a table at once.
+[[nodiscard]] ColumnCollations table_collations(const Table&         table,
+                                                const SnapshotTable* live,
+                                                const Collations&    aliases,
+                                                Dialect              dialect) {
+    ColumnCollations out;
+    for (const auto& column : table.columns) {
+        const SnapshotColumn* existing =
+            live != nullptr ? live->find_column(column.name) : nullptr;
+        auto name = collation_for(column, existing, aliases, dialect);
+        if (!name.empty()) {
+            out.set(column.name, name);
+        }
+    }
+    return out;
+}
+
+/// True when the model speaks for this column's collation and disagrees with
+/// what the database has.
+///
+/// A column that says nothing is never compared, which is what keeps every
+/// model written before collations existed -- which is all of them -- from
+/// drifting the moment they arrive.
+[[nodiscard]] bool collation_differs(const Column& wanted, std::string_view resolved,
+                                     const SnapshotColumn& actual, Dialect dialect) {
+    return !wanted.collation.empty() &&
+           comparable_collation(resolved, dialect) !=
+               comparable_collation(actual.collation, dialect);
+}
+
 /// True when the live column already matches what the model asks for.
 ///
 /// Both sides are collapsed through `comparable_type` first, so a difference
 /// the engine cannot actually represent is not reported as drift.
 [[nodiscard]] bool column_matches(const Column& wanted, const SnapshotColumn& actual,
-                                  Dialect dialect) {
+                                  Dialect dialect, std::string_view resolved_collation) {
     if (comparable_type(wanted.type, dialect) != comparable_type(actual.type, dialect)) {
         return false;
     }
@@ -134,13 +207,26 @@ namespace {
         return false;
     }
 
+    if (collation_differs(wanted, resolved_collation, actual, dialect)) {
+        return false;
+    }
+
     return true;
 }
 
 /// Classify a column change by what it can cost.
 [[nodiscard]] Severity column_change_severity(const Column&         wanted,
                                               const SnapshotColumn& actual,
-                                              Dialect               dialect) {
+                                              Dialect               dialect,
+                                              std::string_view      resolved_collation) {
+    if (collation_differs(wanted, resolved_collation, actual, dialect)) {
+        // Re-collating changes what equality and ordering mean: every index
+        // over the column is rebuilt, and a unique one can start rejecting
+        // rows it accepted yesterday. Not something to do on a run that was
+        // not asked to be destructive.
+        return Severity::destructive;
+    }
+
     // Dropping NOT NULL is safe; adding it can fail on existing rows.
     if (wanted.nullable != actual.nullable) {
         return wanted.nullable ? Severity::widening : Severity::destructive;
@@ -244,7 +330,11 @@ struct RebuildReason {
 }
 
 void add_create_table(SchemaDiff& diff, const Table& table, Dialect dialect,
-                      bool include_foreign_keys) {
+                      const Collations& aliases, bool include_foreign_keys) {
+    // No live table to carry anything over from: a new table's collations are
+    // whatever the model asked for, and nothing where it asked for nothing.
+    const auto collations = table_collations(table, nullptr, aliases, dialect);
+
     SchemaOperation op;
     op.kind        = OperationKind::create_table;
     op.severity    = Severity::additive;
@@ -252,13 +342,13 @@ void add_create_table(SchemaDiff& diff, const Table& table, Dialect dialect,
     op.description = std::format("create table '{}'", table.name);
 
     if (include_foreign_keys) {
-        op.statements.push_back(create_table_sql(table, dialect));
+        op.statements.push_back(create_table_sql(table, dialect, collations));
     } else {
         // Part of a dependency cycle: create the table bare and attach its
         // foreign keys once every table exists.
         Table bare        = table;
         bare.foreign_keys.clear();
-        op.statements.push_back(create_table_sql(bare, dialect));
+        op.statements.push_back(create_table_sql(bare, dialect, collations));
     }
 
     // Indexes travel with the table so the two can never be applied apart.
@@ -275,9 +365,12 @@ void add_create_table(SchemaDiff& diff, const Table& table, Dialect dialect,
 }
 
 void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
-                  Dialect dialect, std::vector<RebuildReason>* rebuild) {
+                  Dialect dialect, const Collations& aliases,
+                  std::vector<RebuildReason>* rebuild) {
     for (const auto& column : wanted.columns) {
         const SnapshotColumn* live = actual.find_column(column.name);
+
+        const auto collation = collation_for(column, live, aliases, dialect);
 
         if (live == nullptr) {
             SchemaOperation op;
@@ -288,23 +381,33 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
             // that already has rows.
             op.severity = (!column.nullable && !column.default_sql) ? Severity::destructive
                                                                    : Severity::additive;
-            op.statements.push_back(add_column_sql(wanted.name, column, dialect));
+            op.statements.push_back(add_column_sql(wanted.name, column, dialect, collation));
             op.description = std::format("add column '{}.{}'", wanted.name, column.name);
             diff.operations.push_back(std::move(op));
             continue;
         }
 
-        if (column_matches(column, *live, dialect)) {
+        if (column_matches(column, *live, dialect, collation)) {
             continue;
         }
 
         SchemaOperation op;
         op.table    = wanted.name;
         op.object   = column.name;
-        op.severity = column_change_severity(column, *live, dialect);
+        op.severity = column_change_severity(column, *live, dialect, collation);
         op.description =
             std::format("alter column '{}.{}': {} -> {}", wanted.name, column.name,
                         to_string(live->type), to_string(column.type));
+
+        // Said separately, because a collation change on its own reads as
+        // "text -> text" otherwise -- and a drift report nobody can act on is
+        // barely better than no report.
+        if (collation_differs(column, collation, *live, dialect)) {
+            op.description += std::format(
+                " (collation {} -> {})",
+                live->collation.empty() ? "(none)" : live->collation.c_str(),
+                collation.empty() ? "(none)" : collation.c_str());
+        }
 
         if (rebuild != nullptr) {
             // SQLite has no ALTER COLUMN at all, so any change to an existing
@@ -314,7 +417,7 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
         }
 
         op.kind = OperationKind::alter_column;
-        op.statements.push_back(modify_column_sql(wanted.name, column, dialect));
+        op.statements.push_back(modify_column_sql(wanted.name, column, dialect, collation));
         diff.operations.push_back(std::move(op));
     }
 
@@ -520,6 +623,7 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
 [[nodiscard]] SchemaOperation rebuild_operation(const Table&                      wanted,
                                                 const SnapshotTable&              actual,
                                                 Dialect                           dialect,
+                                                const Collations&                 aliases,
                                                 const std::vector<RebuildReason>& reasons,
                                                 const SchemaDiff& superseded) {
     SchemaOperation op;
@@ -556,7 +660,12 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
 
     Table staged = wanted;
     staged.name  = staging;
-    op.statements.push_back(create_table_sql(staged, dialect));
+    // Collations come from the live table where the model does not speak for
+    // them. Without this the rebuild silently re-collates every such column
+    // to the database default, because it regenerates CREATE TABLE from a
+    // model that never knew.
+    op.statements.push_back(
+        create_table_sql(staged, dialect, table_collations(wanted, &actual, aliases, dialect)));
 
     // Only the columns both sides have can be carried over. A column the
     // model adds arrives at its default, and one the model dropped is left
@@ -786,7 +895,7 @@ SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Diale
         const bool defer_keys =
             is_mysql_family(dialect) &&
             std::find(cyclic.begin(), cyclic.end(), table->name) != cyclic.end();
-        add_create_table(diff, *table, dialect, !defer_keys);
+        add_create_table(diff, *table, dialect, desired.collations(), !defer_keys);
     }
 
     // Tables in a cycle were created bare; attach their keys now. Only the
@@ -829,7 +938,7 @@ SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Diale
         std::vector<RebuildReason> reasons;
         auto* rebuild = is_mysql_family(dialect) ? nullptr : &reasons;
 
-        diff_columns(table_diff, table, *live, dialect, rebuild);
+        diff_columns(table_diff, table, *live, dialect, desired.collations(), rebuild);
         diff_indexes(table_diff, table, *live, dialect);
         diff_foreign_keys(table_diff, table, *live, dialect, rebuild);
 
@@ -843,7 +952,8 @@ SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Diale
         // The rebuild creates the table exactly as the model describes it,
         // indexes included, so everything else proposed for it is redundant.
         diff.operations.push_back(
-            rebuild_operation(table, *live, dialect, reasons, table_diff));
+            rebuild_operation(table, *live, dialect, desired.collations(), reasons,
+                              table_diff));
     }
 
     // Tables the database has and the model does not.

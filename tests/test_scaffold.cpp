@@ -75,6 +75,34 @@ bool has(const GeneratedFile& f, std::string_view fragment) {
     return f.content.find(fragment) != std::string::npos;
 }
 
+/// A table whose columns mostly inherit its collation, and one that does not.
+///
+/// The shape of every real schema looked at so far: 114 tables, 279 text
+/// columns, and seven columns that deviate -- JSON blobs pinned to a binary
+/// collation so that case and accents are not folded away underneath them.
+SchemaSnapshot collated_snapshot() {
+    SchemaSnapshot snapshot;
+    snapshot.dialect = Dialect::mysql;
+
+    SnapshotTable accounts;
+    accounts.name      = "accounts";
+    accounts.collation = "utf8mb4_0900_ai_ci";
+
+    accounts.columns.push_back(column("id", ColumnType::int64));
+    accounts.columns.front().primary_key = true;
+
+    accounts.columns.push_back(column("name", ColumnType::text));
+    accounts.columns.back().max_length = 64;
+    accounts.columns.back().collation  = "utf8mb4_0900_ai_ci";  // the table's own
+
+    accounts.columns.push_back(column("account_json", ColumnType::text));
+    accounts.columns.back().max_length = 4000;
+    accounts.columns.back().collation  = "utf8mb4_bin";  // chosen on purpose
+
+    snapshot.tables.push_back(std::move(accounts));
+    return snapshot;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -294,4 +322,55 @@ TEST(core, the_custom_hook_is_off_by_default) {
     options.custom_hooks = true;
     const auto hooked = emit(blog_snapshot(), options);
     CHECK(has(file(hooked, "User.h"), "#include \"User.custom.inl\""));
+}
+
+// ---------------------------------------------------------------------------
+// Collations
+// ---------------------------------------------------------------------------
+
+TEST(core, a_column_that_inherits_its_table_collation_scaffolds_silently) {
+    // Writing it out would be faithful and useless: every text column in the
+    // schema would carry a collation, and each one would then demand a
+    // per-dialect mapping nobody chose to make.
+    const auto  files = emit(collated_snapshot());
+    const auto& ctx   = file(files, "Schema.h");
+
+    CHECK(has(ctx, "SCH_PROP(e, name).max_length(64);"));
+}
+
+TEST(core, a_column_that_deviates_from_its_table_keeps_its_collation) {
+    // The opposite case: somebody pinned a JSON column to a binary collation
+    // deliberately, and it is exactly the value an unrelated ALTER would
+    // reset without saying so.
+    const auto  files = emit(collated_snapshot());
+    const auto& ctx   = file(files, "Schema.h");
+
+    CHECK(has(ctx, ".collation(\"utf8mb4_bin\")"));
+}
+
+TEST(core, the_scaffolded_model_declares_what_it_read_and_nothing_else) {
+    const auto  files = emit(collated_snapshot());
+    const auto& ctx   = file(files, "Schema.h");
+
+    // The engine it came from, as code.
+    CHECK(has(ctx, "m.collation(\"utf8mb4_bin\", schemata::Dialect::mysql, "
+                   "\"utf8mb4_bin\");"));
+
+    // The other two, as commented lines with a question mark where the answer
+    // goes. Schemata has no business filling those in: whether a collation
+    // means the same thing on another engine depends on what is in the
+    // column, and only its owner can say.
+    CHECK(has(ctx, "// m.collation(\"utf8mb4_bin\", schemata::Dialect::sqlite, \"?\");"));
+    CHECK(has(ctx, "// m.collation(\"utf8mb4_bin\", schemata::Dialect::mariadb, \"?\");"));
+
+    // One line each, not one per column that wears it -- and nothing at all
+    // for the collation every column simply inherited.
+    CHECK(!has(ctx, "utf8mb4_0900_ai_ci"));
+}
+
+TEST(core, a_schema_with_no_deliberate_collation_scaffolds_none) {
+    const auto  files = emit(blog_snapshot());
+    const auto& ctx   = file(files, "Schema.h");
+
+    CHECK(!has(ctx, "collation("));
 }

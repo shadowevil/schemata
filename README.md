@@ -132,6 +132,40 @@ constraint -- becomes a table rebuild: the table is built again beside the
 old one, the rows copied across and the two swapped over, with the triggers
 put back and a `foreign_key_check` before it commits.
 
+### Collations
+
+A collation is the one column property with no portable vocabulary. The three
+engines share no names, MariaDB has no `utf8mb4_0900_ai_ci` at all, and the
+obvious correspondence is false in general: SQLite's `NOCASE` folds the 26
+ASCII letters and nothing else, so it behaves like an accent-insensitive
+collation for ASCII names and does not for `Ärger`.
+
+So Schemata ships no mappings and invents none. The model names an intent and
+says what each engine calls it:
+
+```cpp
+model.collation("ci",  schemata::Dialect::mysql,   "utf8mb4_0900_ai_ci")
+     .collation("ci",  schemata::Dialect::mariadb, "utf8mb4_uca1400_ai_ci")
+     .collation("ci",  schemata::Dialect::sqlite,  "NOCASE");
+
+// in describe()
+SCH_PROP(e, account_name).max_length(64).collation("ci");
+SCH_PROP(e, token_hash).max_length(64).fixed_length().collation("bin");
+```
+
+A collation the model does not map for the dialect in use is refused by
+`validate()`, naming the line that would answer it -- not quietly replaced by
+the engine's default.
+
+A column that declares nothing is never compared, and keeps whatever the
+database gave it. That half matters more than it sounds: `MODIFY COLUMN`
+resets a column's collation to the table default whenever the statement does
+not name one, so without this a `token_hash` pinned to `utf8mb4_bin` would
+become case-insensitive because somebody lengthened a neighbouring column.
+Schemata carries the database's own value into any statement that rewrites a
+column it has nothing to say about -- the same treatment it already gives
+triggers on a rebuild.
+
 ### Migrations
 
 `ensure_schema` handles everything a differ can work out from two schemas.

@@ -45,6 +45,19 @@ struct SnapshotColumn {
     std::optional<int>       scale;
     std::vector<std::string> allowed;
     bool                     on_update_now = false;
+
+    /// The collation the engine reports, as the engine spells it.
+    ///
+    /// Unlike everything else here this is not normalised into a Schemata
+    /// vocabulary, because there is no portable one to normalise into: the
+    /// three engines share no collation names and the correspondence between
+    /// them depends on the data rather than on the engines.
+    ///
+    /// Read for two reasons. A model that declares a collation is compared
+    /// against it; a model that does not has this carried back into any
+    /// statement that rewrites the column, so the rewrite does not silently
+    /// reset it.
+    std::string collation;
 };
 
 struct SnapshotIndex {
@@ -93,6 +106,19 @@ struct SnapshotTable {
     /// thing AUTOINCREMENT exists to prevent, and the reason Schemata emits
     /// it rather than settling for a plain rowid alias.
     std::optional<std::int64_t> identity_sequence;
+
+    /// The table's default collation, as the engine spells it.
+    ///
+    /// Read for the scaffolder alone, and never diffed: Schemata models a
+    /// column's collation, not a table's. What it buys is judgement about
+    /// which columns are worth scaffolding a collation for -- a column that
+    /// merely inherits its table's default is not making a claim, and
+    /// reproducing it explicitly would turn three deliberate columns into
+    /// three hundred lines of noise.
+    ///
+    /// Empty on SQLite, which has no table default; a column there either
+    /// names a collation or is BINARY.
+    std::string collation;
 
     /// `CREATE TRIGGER` statements attached to this table, verbatim.
     ///
@@ -150,6 +176,21 @@ struct SchemaSnapshot {
 /// the value read back would trade one permanent drift for another, since a
 /// model that asks for RESTRICT explicitly would then never match.
 [[nodiscard]] ReferentialAction comparable_action(ReferentialAction action, Dialect dialect);
+
+/// The granularity at which two collation names can be told apart.
+///
+/// The third of these, and the same argument again. Collation names are
+/// case-insensitive on all three engines, so the comparison folds case while
+/// emission stays verbatim. And on SQLite a column with no `COLLATE` clause
+/// is `BINARY`, so absent and `BINARY` have to compare equal or a model that
+/// says `BINARY` drifts against the database that agrees with it.
+///
+/// What it deliberately does *not* do is relate one engine's names to
+/// another's. `NOCASE` folds the 26 ASCII letters and nothing else, so
+/// whether it agrees with `utf8mb4_0900_ai_ci` depends on what is in the
+/// column -- a claim about the data that only its owner can make, and the
+/// reason a model declares the correspondence rather than inheriting one.
+[[nodiscard]] std::string comparable_collation(std::string_view name, Dialect dialect);
 
 /// The prefix reserved for Schemata's bookkeeping tables.
 inline constexpr std::string_view internal_table_prefix = "__schemata_";

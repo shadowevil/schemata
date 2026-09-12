@@ -83,7 +83,7 @@ template <>
 struct schemata::Entity<hbw::commerce::PlayerCoin> {
     static void describe(schemata::EntityBuilder<hbw::commerce::PlayerCoin>& e) {
         e.table("player_coins");
-        SCH_KEY(e, account_name).max_length(64);
+        SCH_KEY(e, account_name).max_length(64).collation("utf8mb4_0900_ai_ci");
         SCH_PROP(e, balance).default_sql("0");
         SCH_PROP(e, updated_at).default_sql("0");
     }
@@ -96,5 +96,20 @@ inline schemata::Model make_commerceschema_model() {
     m.add<hbw::commerce::Donation>();
     m.add<hbw::commerce::DonationTier>();
     m.add<hbw::commerce::PlayerCoin>();
+
+    // Collations, read from mariadb. Each of these columns asked for
+    // something other than its table's default, which means somebody
+    // chose it on purpose.
+    //
+    // The other dialects are deliberately left commented out. Whether
+    // one engine's collation matches another's depends on what is in
+    // the column -- SQLite's NOCASE folds the 26 ASCII letters and
+    // nothing else, so it behaves like an accent-insensitive collation
+    // for ASCII names and does not for anything else. Schemata will not
+    // guess; validate() names every mapping still missing when you go
+    // to use another engine.
+    m.collation("utf8mb4_0900_ai_ci", schemata::Dialect::mariadb, "utf8mb4_0900_ai_ci");
+    // m.collation("utf8mb4_0900_ai_ci", schemata::Dialect::sqlite, "?");
+    // m.collation("utf8mb4_0900_ai_ci", schemata::Dialect::mysql, "?");
     return m;
 }

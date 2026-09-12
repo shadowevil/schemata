@@ -40,6 +40,37 @@ struct Named {
     schemata::Model model;
 };
 
+/// Say what this schema's collations mean on the other two engines.
+///
+/// The scaffolder declared each one for MariaDB, where it read them, and left
+/// the rest commented out -- deliberately, because whether one engine's
+/// collation matches another's depends on what is in the column, and that is
+/// a claim about this data rather than about the engines. This function is
+/// where it gets made, by hand, with the reasoning written down. It is not in
+/// the generated headers because re-scaffolding would overwrite it.
+///
+/// Seven columns across 114 tables ask for anything at all. Every other text
+/// column simply takes its table's default and is left alone.
+void declare_collations(schemata::Model& model) {
+    // Six JSON documents and one audit detail, pinned to a binary collation
+    // so that nothing about them is folded: two keys differing only in case
+    // are two different keys, and an audit line is evidence rather than
+    // prose. SQLite's BINARY compares byte for byte, which is the same
+    // promise.
+    model.collation("utf8mb4_bin", schemata::Dialect::mysql, "utf8mb4_bin")
+        .collation("utf8mb4_bin", schemata::Dialect::sqlite, "BINARY");
+
+    // `player_coins.account_name` is the primary key, and it was pinned to
+    // this collation rather than its table's so that it matches the accounts
+    // table it is looked up against. What is being claimed on SQLite's behalf
+    // is narrower than it looks: NOCASE folds the 26 ASCII letters and
+    // nothing else, so this is only true while account names stay ASCII. They
+    // do here -- registration refuses anything else -- and if that ever
+    // changed, this line is the one that would have to change with it.
+    model.collation("utf8mb4_0900_ai_ci", schemata::Dialect::mysql, "utf8mb4_0900_ai_ci")
+        .collation("utf8mb4_0900_ai_ci", schemata::Dialect::sqlite, "NOCASE");
+}
+
 std::vector<Named> every_model() {
     std::vector<Named> models;
     models.push_back({"accounts", make_accountsschema_model()});
@@ -48,6 +79,10 @@ std::vector<Named> every_model() {
     models.push_back({"commerce", make_commerceschema_model()});
     models.push_back({"logistics", make_logisticsschema_model()});
     models.push_back({"world", make_worldschema_model()});
+
+    for (auto& named : models) {
+        declare_collations(named.model);
+    }
     return models;
 }
 

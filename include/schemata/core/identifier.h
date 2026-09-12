@@ -45,6 +45,22 @@ namespace schemata {
 [[nodiscard]] std::optional<std::string> identifier_problem(std::string_view name,
                                                             Dialect          d);
 
+/// Check a collation name against what can safely be emitted.
+///
+/// A collation is the second thing that reaches the server as syntax rather
+/// than as data, and unlike an identifier it cannot be portably quoted: MySQL
+/// accepts a bare word or a string literal, SQLite accepts only a bare word.
+/// So the surface is closed the same way, structurally rather than by
+/// escaping -- a collation name is a bare word of letters, digits and
+/// underscores, and anything else is refused before it can be written.
+///
+/// Every real collation on all three engines is already such a word:
+/// `utf8mb4_0900_ai_ci`, `utf8mb4_uca1400_ai_ci`, `NOCASE`, `BINARY`, `RTRIM`.
+///
+/// \returns nothing if the name is acceptable, otherwise a short description
+///          of the problem.
+[[nodiscard]] std::optional<std::string> collation_problem(std::string_view name);
+
 /// Longest identifier the dialect accepts, in bytes.
 ///
 /// MySQL and MariaDB cap identifiers at 64 characters. SQLite imposes no

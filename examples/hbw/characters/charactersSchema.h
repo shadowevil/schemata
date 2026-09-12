@@ -79,7 +79,7 @@ struct schemata::Entity<hbw::characters::Character> {
         SCH_PROP(e, account_id);
         SCH_PROP(e, character_name).max_length(64).unique();
         SCH_PROP(e, slot_index).default_sql("0");
-        SCH_PROP(e, state_json).max_length(2147483647);
+        SCH_PROP(e, state_json).max_length(2147483647).collation("utf8mb4_bin");
         SCH_PROP(e, created_at).precision(0).default_sql("current_timestamp()");
         SCH_PROP(e, updated_at).precision(0).on_update_now().default_sql("current_timestamp()");
         SCH_PROP(e, achievement_bitmask).default_sql("0");
@@ -182,7 +182,7 @@ struct schemata::Entity<hbw::characters::CharacterItem> {
         SCH_PROP(e, character_id);
         SCH_PROP(e, storage).max_length(32);
         SCH_PROP(e, slot_index);
-        SCH_PROP(e, item_json).max_length(2147483647);
+        SCH_PROP(e, item_json).max_length(2147483647).collation("utf8mb4_bin");
         e.index({"character_id", "storage", "slot_index"}, true, "uq_character_item_slot");
         e.belongs_to<hbw::characters::Character>(&hbw::characters::CharacterItem::character_id)
             .on_delete(schemata::ReferentialAction::cascade)
@@ -197,7 +197,7 @@ struct schemata::Entity<hbw::characters::CharacterPet> {
         e.table("character_pets");
         SCH_KEY(e, character_id);
         SCH_KEY(e, slot_index);
-        SCH_PROP(e, pet_json).max_length(2147483647);
+        SCH_PROP(e, pet_json).max_length(2147483647).collation("utf8mb4_bin");
         e.belongs_to<hbw::characters::Character>(&hbw::characters::CharacterPet::character_id)
             .on_delete(schemata::ReferentialAction::cascade)
             .on_update(schemata::ReferentialAction::restrict_)
@@ -415,5 +415,20 @@ inline schemata::Model make_charactersschema_model() {
     m.add<hbw::characters::GuildHistory>();
     m.add<hbw::characters::GuildJoinRequest>();
     m.add<hbw::characters::GuildMember>();
+
+    // Collations, read from mariadb. Each of these columns asked for
+    // something other than its table's default, which means somebody
+    // chose it on purpose.
+    //
+    // The other dialects are deliberately left commented out. Whether
+    // one engine's collation matches another's depends on what is in
+    // the column -- SQLite's NOCASE folds the 26 ASCII letters and
+    // nothing else, so it behaves like an accent-insensitive collation
+    // for ASCII names and does not for anything else. Schemata will not
+    // guess; validate() names every mapping still missing when you go
+    // to use another engine.
+    m.collation("utf8mb4_bin", schemata::Dialect::mariadb, "utf8mb4_bin");
+    // m.collation("utf8mb4_bin", schemata::Dialect::sqlite, "?");
+    // m.collation("utf8mb4_bin", schemata::Dialect::mysql, "?");
     return m;
 }

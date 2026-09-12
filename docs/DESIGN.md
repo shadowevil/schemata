@@ -231,6 +231,62 @@ faster than any mapping can track.
 Programmer errors -- a malformed identifier, a parameter index out of range
 -- throw `std::invalid_argument` and the like, distinct from database faults.
 
+### D12 -- Carry it faithfully, never invent it, make a gap loud
+
+Some column properties are meaningful, engine-specific, and destroyed by
+regeneration. Collation is the first; character set, storage engine and row
+format have the same shape.
+
+Two things are true of all of them at once, and they pull in opposite
+directions.
+
+**A portable vocabulary would be a lie.** A `case_sensitive` /
+`case_insensitive` enum collapses `utf8mb4_0900_ai_ci`,
+`utf8mb4_unicode_ci` and `utf8mb4_uca1400_ai_ci` into one value -- three
+collations that are all case-insensitive and sort differently from each
+other. The next `ensure_schema` would then propose rewriting every column
+that used the "wrong" one, which is phantom drift arriving by a new route.
+Nor can the correspondence be inferred: MariaDB has no
+`utf8mb4_0900_ai_ci` at all, and SQLite's `NOCASE` folds the 26 ASCII
+letters and nothing else, so it behaves like an accent-insensitive
+collation for ASCII names and does not for `Ärger`.
+
+**But a value the library does not carry is a value it destroys.** Verified
+on MySQL 8.4.8: `ALTER TABLE ... MODIFY COLUMN` resets a column's collation
+to the table default whenever the statement does not name one. So a
+`token_hash` pinned to `utf8mb4_bin` becomes case-insensitive because
+somebody lengthened a neighbouring column. The SQLite rebuild is worse,
+since it regenerates `CREATE TABLE` from the model and anything the model
+does not know about is simply gone.
+
+The resolution is that **the equivalence between two engines' collations is
+a claim about the data, not about the engines**, and only its owner can
+make it. So:
+
+1. **Never guess.** Schemata ships no mappings. The model declares aliases
+   and says what each engine calls them.
+2. **Never destroy.** A column the model says nothing about keeps whatever
+   the database gave it, through a `MODIFY` and through a rebuild -- the
+   same treatment triggers already get.
+3. **Never go quiet.** A model that names a collation for one engine and
+   not another is refused by `validate()`, one message per alias, naming a
+   column that wants it and the line that would answer it.
+
+```cpp
+m.collation("ci", Dialect::mysql,   "utf8mb4_0900_ai_ci")
+ .collation("ci", Dialect::mariadb, "utf8mb4_uca1400_ai_ci")
+ .collation("ci", Dialect::sqlite,  "NOCASE");
+
+e.prop("account_name", &A::account_name).max_length(64).collation("ci");
+```
+
+A collation is the second thing that reaches the server as syntax rather
+than as data, and unlike an identifier it cannot be portably quoted -- MySQL
+takes a bare word or a string literal, SQLite only a bare word. It is
+therefore closed the same way D8 closes identifiers: structurally. A
+collation name is a bare word of letters, digits and underscores, refused at
+the point it is declared and again before it is written.
+
 ## Known divergences between engines
 
 Differences Schemata does **not** paper over, listed so they are a decision
@@ -246,8 +302,9 @@ matches on one engine and misses on the other.
 Closing this would mean emitting an explicit `COLLATE` on every string
 comparison, which overrides what the schema author chose and defeats any
 index on the column. The honest fix belongs in the schema: declare the
-collation you want on the column. Schemata does not yet model collation,
-which is the real gap.
+collation you want on the column, with `.collation()` and the per-dialect
+mappings of D12. The library will carry what you declare and will not
+invent what you do not.
 
 ### A text key `include()` follows is compared twice, by two rules
 
@@ -333,6 +390,38 @@ and the record of it are two round trips. A process killed in between will run
 that statement again. This is why MySQL-family migration statements have to be
 written so that running one twice is harmless; there is no way to close the
 window from the client side.
+
+### An index's own collation is not carried, and a rebuild drops it
+
+D12 covers a *column's* collation. An index can carry one of its own --
+`CREATE INDEX ix ON t(name COLLATE NOCASE)` -- and SQLite reports nothing
+about it: `pragma_index_list` gives a name, uniqueness and origin, and
+`pragma_index_info` gives column positions. Neither mentions a collation, and
+neither mentions a partial index's `WHERE` clause.
+
+So an index like that survives every diff untouched, and is then quietly
+reduced to `CREATE INDEX ix ON t("name")` by any table rebuild, which
+regenerates indexes from the model. It is the same failure D12 closes one
+level down, and it is open. Closing it means reading `sqlite_master` for
+index DDL and carrying it forward the way triggers already are.
+
+Until then: an index that needs its own collation is better written as a
+migration and left out of the model, where nothing will regenerate it.
+
+### A table's default collation is not modelled
+
+Schemata models a *column's* collation and not a table's. Every table it
+creates declares `DEFAULT CHARSET=utf8mb4` and says nothing about the
+collation, so the server picks its own: `utf8mb4_0900_ai_ci` on MySQL 8,
+`utf8mb4_uca1400_ai_ci` on recent MariaDB, `utf8mb4_general_ci` on older
+ones. The same model therefore sorts text differently depending on which
+server built the table -- unless the columns that matter say what they want,
+which is what `.collation()` is for.
+
+The scaffolder follows the same line. A column that merely inherits its
+table's default is not making a claim and is scaffolded silently; a column
+that deviates from it was chosen on purpose and keeps its collation. On a
+real 114-table schema that is seven columns out of 279 text ones.
 
 ### `take()` and `skip()` do not apply to `remove()`
 
