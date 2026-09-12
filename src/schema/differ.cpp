@@ -35,10 +35,19 @@ namespace {
 ///
 /// Several different lengths render as the same type: on the MySQL family
 /// anything between `max_varchar_length` and `max_text_length` is plain
-/// `TEXT`, which the reader can only report as unbounded. Folding the model
-/// the same way the reader folds the server is what keeps a column that was
-/// rendered exactly right from being reported as drift.
+/// `TEXT`, which the reader can only report as unbounded, and a column with
+/// `one_of()` renders as `ENUM` whatever length it asked for. Folding the
+/// model the same way the reader folds the server is what keeps a column that
+/// was rendered exactly right from being reported as drift.
 [[nodiscard]] std::optional<int> comparable_length(const Column& column) {
+    if (!column.allowed.empty()) {
+        // An enumeration is its values: on the engines where a length is
+        // compared at all this renders as ENUM, which declares none, so the
+        // reader has none to report. A model that also asked for a length
+        // would be comparing 16 against nothing on every run, and the
+        // statement healing it rewrites the table without ever settling.
+        return std::nullopt;
+    }
     if (!column.max_length) {
         return std::nullopt;
     }

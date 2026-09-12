@@ -110,7 +110,11 @@ struct schemata::Entity<sch_test::types_roundtrip::Post> {
         using P = sch_test::types_roundtrip::Post;
         e.table("posts");
         e.key("id", &P::id);
-        e.prop("status", &P::status).one_of({"draft", "live", "retracted"});
+        // max_length alongside one_of on purpose. It is a reasonable thing
+        // to write and the documentation writes it, and on the MySQL family
+        // the length is discarded by the rendering -- so every test in this
+        // file that ensures twice is now also a test that it converges.
+        e.prop("status", &P::status).max_length(16).one_of({"draft", "live", "retracted"});
         e.prop("severity", &P::severity).one_of({"debug", "log", "warn", "error"});
         e.prop("title", &P::title).max_length(120);
         e.prop("created_at", &P::created_at);
@@ -648,6 +652,33 @@ inline void an_enumerated_value_survives_the_round_trip(const OpenFn& open) {
     if (!back.empty()) {
         CHECK_EQ(back.front().status, std::string("retracted"));
         CHECK_EQ(back.front().severity, std::string("warn"));
+    }
+}
+
+
+inline void an_enum_with_a_length_converges(const OpenFn& open) {
+    // one_of() with max_length() used to drift forever on MySQL and MariaDB:
+    // ENUM was created, the length was discarded, the reader reported none,
+    // and the differ compared the model's 16 against nothing. The statement
+    // that healed it rewrote the table and changed nothing, so ensure_schema
+    // rebuilt on every startup and verify_schema could never go clean.
+    auto db = open();
+
+    Model m;
+    m.add<Post>();
+
+    CHECK_NOTHROW(schemata::ensure_schema(*db, m));
+
+    // Twice more, with the fingerprint fast path defeated so each one is a
+    // real read of the live schema rather than a decision not to look.
+    schemata::DiffOptions options;
+    options.ignore_fingerprint = true;
+
+    for (int pass = 0; pass < 2; ++pass) {
+        const auto result = schemata::ensure_schema(*db, m, options);
+        CHECK(result.diff.empty());
+        CHECK_EQ(result.applied, std::size_t{0});
+        CHECK(schemata::verify_schema(*db, m).empty());
     }
 }
 
