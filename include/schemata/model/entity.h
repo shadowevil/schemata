@@ -51,9 +51,28 @@ public:
         return *this;
     }
 
-    /// Declared length for a text column. Absent renders as `TEXT`.
+    /// The longest value this column holds.
+    ///
+    /// For text and blob columns. The engine picks the narrowest type that
+    /// holds it: `VARCHAR(n)` up to `max_varchar_length`, then `TEXT`,
+    /// `MEDIUMTEXT` or `LONGTEXT`. Absent renders as `TEXT` or `BLOB`.
     ColumnBuilder& max_length(int length) {
         col().max_length = length;
+        return *this;
+    }
+
+    /// Store exactly `max_length`, padding rather than trimming.
+    ///
+    /// `CHAR(n)` rather than `VARCHAR(n)`, `BINARY(n)` rather than
+    /// `VARBINARY(n)`. Worth it for a column that genuinely is fixed -- a
+    /// hex digest, a currency code -- where the length saves the per-value
+    /// length prefix and says what the column means.
+    ///
+    /// Only the MySQL family pads. SQLite keeps what it was given whatever
+    /// the declared type says, which is a divergence rather than a bug: see
+    /// DESIGN.md.
+    ColumnBuilder& fixed_length() {
+        col().fixed_length = true;
         return *this;
     }
 

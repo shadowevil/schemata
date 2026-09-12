@@ -294,10 +294,29 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                 problems.push_back(std::format("{}.{}: max_length must be positive",
                                                table.name, c.name));
             }
-            if (c.max_length && c.type != ColumnType::text) {
+            if (c.max_length && c.type != ColumnType::text && c.type != ColumnType::blob) {
                 problems.push_back(std::format(
-                    "{}.{}: max_length applies to text columns, but the type is {}",
+                    "{}.{}: max_length applies to text and blob columns, but the type "
+                    "is {}",
                     table.name, c.name, to_string(c.type)));
+            }
+            if (c.fixed_length && !c.max_length) {
+                problems.push_back(std::format(
+                    "{}.{} asks for a fixed length and declares no max_length; there "
+                    "is no length to pad to. Add max_length, or drop fixed_length",
+                    table.name, c.name));
+            }
+            if (c.fixed_length && c.max_length &&
+                *c.max_length > (c.type == ColumnType::blob ? max_text_length
+                                                            : max_varchar_length)) {
+                // Above the cut-over the column renders as a TEXT or BLOB
+                // variant, which has no fixed form at all. Silently dropping
+                // the padding would be a column that is not what it says.
+                problems.push_back(std::format(
+                    "{}.{} asks for a fixed length of {}, which is longer than a "
+                    "CHAR or BINARY column can be; at that length the column renders "
+                    "as a TEXT or BLOB variant, which is never padded",
+                    table.name, c.name, *c.max_length));
             }
         }
 

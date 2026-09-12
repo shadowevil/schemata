@@ -266,6 +266,20 @@ returns nothing, which is the same relationship reading as empty.
 The fix in a schema is either a key that is not text, or a binary or
 case-sensitive collation on the key column -- which is the real gap below.
 
+### `CHAR(n)` pads on the MySQL family and does not on SQLite
+
+`fixed_length()` asks for `CHAR(n)` or `BINARY(n)`, and only one engine
+implements the padding. MySQL and MariaDB pad a `CHAR` to `n` on the way in
+and strip trailing spaces on the way out, so `'GB '` and `'GB'` come back
+identical; `BINARY(n)` pads with zero bytes and does not strip them. SQLite
+stores exactly what it was handed whatever the declared type says.
+
+Not something to paper over, because the papering would have to happen on
+every read and would then be wrong for anyone reading the same database with
+another tool. A column whose values are genuinely all the same length behaves
+the same on all three; one whose values are not is relying on padding, which
+is a thing only two of the three do.
+
 ### MySQL cannot give a TEXT or BLOB column a default, at any version
 
 Not a version gate, though it looks like one. MySQL's manual allows a default

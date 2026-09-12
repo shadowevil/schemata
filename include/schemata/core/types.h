@@ -61,6 +61,33 @@ enum class ColumnType {
     date,
 };
 
+/// The most characters a `VARCHAR` can declare on the MySQL family.
+///
+/// A row is capped at 65535 bytes and utf8mb4 spends four per character, so
+/// this is where a declared length stops meaning `VARCHAR(n)` and starts
+/// selecting a size variant instead. Not a Schemata limit: the server refuses
+/// `VARCHAR(20000)` outright.
+inline constexpr int max_varchar_length = 16383;
+
+/// Storage ceilings for the TEXT and BLOB families, in bytes.
+///
+/// A declared length above `max_varchar_length` picks the narrowest of these
+/// that holds it, which is what makes a scaffolded `LONGTEXT` render back as
+/// `LONGTEXT` rather than silently truncating to 64KB.
+inline constexpr int max_tinytext_length   = 255;
+inline constexpr int max_text_length       = 65535;
+inline constexpr int max_mediumtext_length = 16777215;
+
+/// The longest value the model can declare.
+///
+/// `LONGTEXT` really holds four gigabytes, which does not fit an `int`. Rather
+/// than widen every length in the model for one ceiling nobody declares
+/// deliberately, this is the point at which Schemata stops counting and simply
+/// asks for the largest type there is. A column read back as `LONGTEXT`
+/// reports this length, and a column declared this long renders as `LONGTEXT`,
+/// so the round trip closes.
+inline constexpr int max_declarable_length = 2147483647;
+
 /// True for the integer types, signed or not. Not `boolean`, which is stored
 /// as one but is not one.
 [[nodiscard]] constexpr bool is_integer(ColumnType t) noexcept {

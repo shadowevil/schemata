@@ -79,7 +79,7 @@ a test that applies the schema twice and asserts the second run is empty.
 | Phase | Item | State |
 |---|---|---|
 | T1 | Sized and unsigned integers, `float` | done |
-| T2 | `CHAR(n)`, `VARBINARY(n)`, TEXT/BLOB size variants | todo |
+| T2 | `CHAR(n)`, `VARBINARY(n)`, TEXT/BLOB size variants | done |
 | T3 | `DECIMAL(p,s)` and `DATETIME(p)` | todo |
 | T4 | `ENUM`, native and as a CHECK | todo |
 | T5 | `ON UPDATE CURRENT_TIMESTAMP` | todo |

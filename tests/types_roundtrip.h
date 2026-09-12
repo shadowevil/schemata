@@ -55,7 +55,39 @@ struct Widths {
     double f64 = 0.0;
 };
 
+/// Every shape a text or binary column can take.
+struct Shapes {
+    std::int32_t id = 0;
+
+    std::string  code;     // CHAR(3)     -- fixed, short
+    std::string  digest;   // CHAR(64)    -- fixed, a hex hash
+    std::string  name;     // VARCHAR(80)
+    std::string  notes;    // TEXT        -- no declared length
+    std::string  document; // LONGTEXT    -- longer than MEDIUMTEXT holds
+
+    schemata::Blob ip;     // VARBINARY(16)
+    schemata::Blob salt;   // BINARY(32)
+    schemata::Blob payload;// BLOB        -- no declared length
+};
+
 } // namespace sch_test::types_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::types_roundtrip::Shapes> {
+    static void describe(schemata::EntityBuilder<sch_test::types_roundtrip::Shapes>& e) {
+        using S = sch_test::types_roundtrip::Shapes;
+        e.table("shapes");
+        e.key("id", &S::id);
+        e.prop("code", &S::code).max_length(3).fixed_length();
+        e.prop("digest", &S::digest).max_length(64).fixed_length();
+        e.prop("name", &S::name).max_length(80);
+        e.prop("notes", &S::notes);
+        e.prop("document", &S::document).max_length(schemata::max_declarable_length);
+        e.prop("ip", &S::ip).max_length(16);
+        e.prop("salt", &S::salt).max_length(32).fixed_length();
+        e.prop("payload", &S::payload);
+    }
+};
 
 template <>
 struct schemata::Entity<sch_test::types_roundtrip::Widths> {
@@ -229,6 +261,130 @@ inline void a_float_column_is_not_a_double(const OpenFn& open) {
 
     CHECK_EQ(f32->type, schemata::ColumnType::real32);
     CHECK_EQ(f64->type, schemata::ColumnType::real);
+}
+
+/// Uppercase ASCII, so a declared type can be compared whatever the engine
+/// chose to shout.
+inline std::string upper_ascii(std::string_view text) {
+    std::string out(text);
+    for (char& c : out) {
+        if (c >= 'a' && c <= 'z') {
+            c = static_cast<char>(c - 'a' + 'A');
+        }
+    }
+    return out;
+}
+
+inline Model shapes_model() {
+    Model m;
+    m.add<Shapes>();
+    return m;
+}
+
+inline void the_shapes_schema_does_not_drift(const OpenFn& open) {
+    // The one that matters. CHAR, VARCHAR, TEXT, LONGTEXT, BINARY, VARBINARY
+    // and BLOB are seven spellings whose lengths come back through
+    // CHARACTER_MAXIMUM_LENGTH, which is populated for all of them -- so the
+    // type name has to decide which of those numbers is a declared length and
+    // which is a storage ceiling. Getting it wrong reports drift on a
+    // database that is exactly right.
+    auto db = open();
+    schemata::ensure_schema(*db, shapes_model());
+
+    CHECK(schemata::verify_schema(*db, shapes_model()).empty());
+}
+
+inline void a_fixed_length_column_renders_as_char(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, shapes_model());
+
+    const auto snapshot = schemata::read_schema(*db);
+    const auto* table   = snapshot.find("shapes");
+    CHECK(table != nullptr);
+    if (table == nullptr) {
+        return;
+    }
+
+    const auto* code = table->find_column("code");
+    const auto* name = table->find_column("name");
+    CHECK(code != nullptr && name != nullptr);
+    if (code == nullptr || name == nullptr) {
+        return;
+    }
+
+    CHECK(code->fixed_length);
+    CHECK(!name->fixed_length);
+    CHECK_EQ(code->max_length, std::optional<int>{3});
+    CHECK_EQ(name->max_length, std::optional<int>{80});
+}
+
+inline void a_long_text_column_gets_a_type_that_holds_it(const OpenFn& open) {
+    // Rendering a LONGTEXT column as plain TEXT truncates at 64KB, which is
+    // the kind of loss that only shows up in production.
+    auto db = open();
+    schemata::ensure_schema(*db, shapes_model());
+
+    const auto snapshot = schemata::read_schema(*db);
+    const auto* table   = snapshot.find("shapes");
+    CHECK(table != nullptr);
+    if (table == nullptr) {
+        return;
+    }
+    const auto* document = table->find_column("document");
+    const auto* notes    = table->find_column("notes");
+    CHECK(document != nullptr && notes != nullptr);
+    if (document == nullptr || notes == nullptr) {
+        return;
+    }
+
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        // One text type, so there is nothing to choose between; both are
+        // unbounded and the model's length is documentation.
+        CHECK_EQ(upper_ascii(document->declared_type), std::string("TEXT"));
+        return;
+    }
+
+    CHECK_EQ(upper_ascii(document->declared_type), std::string("LONGTEXT"));
+    CHECK_EQ(upper_ascii(notes->declared_type), std::string("TEXT"));
+}
+
+inline void text_and_binary_values_survive_the_round_trip(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, shapes_model());
+
+    Shapes row;
+    row.id       = 1;
+    row.code     = "GBP";
+    row.digest   = std::string(64, 'a');
+    row.name     = "a name";
+    row.notes    = "free text";
+    row.document = std::string(100000, 'x');  // past what plain TEXT holds
+    row.ip       = schemata::Blob(16, std::byte{0x7f});
+    row.salt     = schemata::Blob(32, std::byte{0x01});
+    row.payload  = schemata::Blob{std::byte{0}, std::byte{255}};
+
+    const auto model = shapes_model();
+    schemata::Context context(*db, model);
+    context.add(row);
+    context.save_changes();
+
+    const auto back = schemata::from<Shapes>(*db, model).to_vector();
+    CHECK_EQ(back.size(), std::size_t{1});
+    if (back.empty()) {
+        return;
+    }
+    const Shapes& got = back.front();
+
+    CHECK_EQ(got.code, row.code);
+    CHECK_EQ(got.digest, row.digest);
+    CHECK_EQ(got.name, row.name);
+    CHECK_EQ(got.notes, row.notes);
+    // The point of asking for LONGTEXT: 100000 characters is past what a
+    // plain TEXT column would have kept.
+    CHECK_EQ(got.document.size(), row.document.size());
+    CHECK(got.ip == row.ip);
+    CHECK(got.salt == row.salt);
+    CHECK(got.payload == row.payload);
 }
 
 } // namespace sch_test::types_roundtrip

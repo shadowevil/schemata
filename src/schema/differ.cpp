@@ -30,6 +30,40 @@ namespace {
     return indexes;
 }
 
+/// The declared length as the snapshot would record it.
+///
+/// Several different lengths render as the same type: on the MySQL family
+/// anything between `max_varchar_length` and `max_text_length` is plain
+/// `TEXT`, which the reader can only report as unbounded. Folding the model
+/// the same way the reader folds the server is what keeps a column that was
+/// rendered exactly right from being reported as drift.
+[[nodiscard]] std::optional<int> comparable_length(const Column& column) {
+    if (!column.max_length) {
+        return std::nullopt;
+    }
+    if (column.type == ColumnType::text && *column.max_length > max_varchar_length &&
+        *column.max_length <= max_text_length) {
+        return std::nullopt;  // renders as TEXT, which declares no length
+    }
+    if (column.type == ColumnType::blob && *column.max_length > max_text_length &&
+        *column.max_length <= max_mediumtext_length) {
+        return max_mediumtext_length;  // renders as MEDIUMBLOB
+    }
+    return column.max_length;
+}
+
+/// Whether a rendered column pads its values, as the snapshot would say.
+///
+/// Only meaningful where a length is actually declared: a `TEXT` column is
+/// not a padded anything, so a `fixed_length` left set on a column too long
+/// for `CHAR(n)` must not be compared against a server that has no way to
+/// report it.
+[[nodiscard]] bool comparable_fixed(const Column& column) {
+    return column.fixed_length && comparable_length(column).has_value() &&
+           *comparable_length(column) <=
+               (column.type == ColumnType::blob ? max_text_length : max_varchar_length);
+}
+
 /// True when the live column already matches what the model asks for.
 ///
 /// Both sides are collapsed through `comparable_type` first, so a difference
@@ -50,20 +84,12 @@ namespace {
     // textual column TEXT affinity regardless of any declared length, so
     // comparing it there would propose a destructive table rebuild to change
     // something that has no effect.
-    if (is_mysql_family(dialect) && wanted.type == ColumnType::text) {
-        if (wanted.max_length != actual.max_length) {
+    if (is_mysql_family(dialect) &&
+        (wanted.type == ColumnType::text || wanted.type == ColumnType::blob)) {
+        if (comparable_length(wanted) != actual.max_length) {
             return false;
         }
-        if (wanted.fixed_length != actual.fixed_length) {
-            return false;
-        }
-    }
-
-    // Blob length is only declared on the MySQL family; SQLite gives every
-    // blob the same storage whatever was written.
-    if (is_mysql_family(dialect) && wanted.type == ColumnType::blob) {
-        if (wanted.max_length != actual.max_length ||
-            wanted.fixed_length != actual.fixed_length) {
+        if (comparable_fixed(wanted) != actual.fixed_length) {
             return false;
         }
     }

@@ -189,6 +189,11 @@ void read_sqlite_columns(driver::Connection& c, SnapshotTable& table) {
         // Schemata emits, so it is recorded as non-nullable.
         column.nullable      = stmt->get_int64(2) == 0 && !column.primary_key;
         column.max_length    = parse_length(column.declared_type);
+        // SQLite stores what it is given whatever the type says, so a
+        // declared CHAR(n) is a statement of intent that survives into a
+        // scaffold rather than something the engine enforces. Read back so
+        // the model and the snapshot agree about what was written.
+        column.fixed_length  = upper(column.declared_type).starts_with("CHAR");
         if (!stmt->is_null(3)) {
             column.default_sql = stmt->get_string(3);
         }
@@ -434,6 +439,47 @@ void read_sqlite_triggers(driver::Connection& c, SnapshotTable& table) {
     return ColumnType::text;
 }
 
+/// The declared length of a MySQL textual or binary column, as the model
+/// would have had to declare it to produce this type.
+///
+/// `CHARACTER_MAXIMUM_LENGTH` is populated for every one of these, so it
+/// cannot be used on its own: plain `TEXT` reports 65535, and recording that
+/// would make every column the model left unbounded read back as bounded and
+/// drift forever. The type name is what says which of the two a length means.
+struct TextShape {
+    std::optional<int> max_length;
+    bool               fixed = false;
+};
+
+[[nodiscard]] TextShape mysql_text_shape(std::string_view data_type,
+                                         std::optional<int> declared) {
+    const auto d = upper(data_type);
+
+    // Genuinely declared lengths, where the number is the model's own.
+    if (d == "CHAR" || d == "BINARY") {
+        return {declared, true};
+    }
+    if (d == "VARCHAR" || d == "VARBINARY") {
+        return {declared, false};
+    }
+
+    // Size variants, where the length is the type's ceiling rather than
+    // anything anyone asked for. Reported as that ceiling so the writer picks
+    // the same type back.
+    if (d == "TINYTEXT" || d == "TINYBLOB") {
+        return {max_tinytext_length, false};
+    }
+    if (d == "MEDIUMTEXT" || d == "MEDIUMBLOB") {
+        return {max_mediumtext_length, false};
+    }
+    if (d == "LONGTEXT" || d == "LONGBLOB") {
+        return {max_declarable_length, false};
+    }
+
+    // Plain TEXT and BLOB are the unbounded spelling: no declared length.
+    return {std::nullopt, false};
+}
+
 void read_mysql_columns(driver::Connection& c, SnapshotTable& table) {
     auto stmt = c.prepare(
         "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, "
@@ -454,13 +500,18 @@ void read_mysql_columns(driver::Connection& c, SnapshotTable& table) {
         if (!stmt->is_null(4)) {
             column.default_sql = stmt->get_string(4);
         }
-        // CHARACTER_MAXIMUM_LENGTH is populated for every textual column,
-        // including TEXT, where 65535 is the storage ceiling rather than a
-        // declared length. Recording it would make every unbounded text
-        // column differ from a model that declared no length at all.
         const auto data_type = upper(stmt->get_string(1));
-        if (!stmt->is_null(6) && (data_type == "VARCHAR" || data_type == "CHAR")) {
-            column.max_length = static_cast<int>(stmt->get_int64(6));
+        if (column.type == ColumnType::text || column.type == ColumnType::blob) {
+            std::optional<int> declared;
+            if (!stmt->is_null(6)) {
+                const auto raw = stmt->get_int64(6);
+                declared = raw > max_declarable_length
+                               ? max_declarable_length
+                               : static_cast<int>(raw);
+            }
+            const auto shape   = mysql_text_shape(data_type, declared);
+            column.max_length  = shape.max_length;
+            column.fixed_length = shape.fixed;
         }
 
         table.columns.push_back(std::move(column));

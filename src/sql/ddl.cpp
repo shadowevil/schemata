@@ -30,6 +30,55 @@ namespace {
 // Types
 // ---------------------------------------------------------------------------
 
+/// The narrowest MySQL text type that holds `max_length` characters.
+///
+/// A declared length is a promise about content, not a choice of type: the
+/// caller says how long a value can be and the engine picks somewhere to put
+/// it. Above `max_varchar_length` a VARCHAR is simply not available, so the
+/// TEXT family takes over -- which is also what makes a scaffolded LONGTEXT
+/// render back as LONGTEXT instead of truncating to 64KB.
+[[nodiscard]] std::string mysql_text_sql(const Column& column) {
+    if (!column.max_length) {
+        return "TEXT";
+    }
+
+    const int length = *column.max_length;
+    if (length <= max_varchar_length) {
+        return std::format("{}({})", column.fixed_length ? "CHAR" : "VARCHAR", length);
+    }
+    if (length <= max_text_length) {
+        return "TEXT";
+    }
+    if (length <= max_mediumtext_length) {
+        return "MEDIUMTEXT";
+    }
+    return "LONGTEXT";
+    // TINYTEXT is deliberately never emitted. Anything short enough for it is
+    // short enough for a VARCHAR, which is cheaper to index and can carry a
+    // default; the reader still recognises one, because a scaffolded schema
+    // may well contain some.
+}
+
+/// The same, for binary data.
+///
+/// The cut-over is at the same place and for the same reason -- a row is
+/// 65535 bytes whatever is in it -- but a byte is a byte, so the limit is the
+/// length itself rather than a quarter of it.
+[[nodiscard]] std::string mysql_blob_sql(const Column& column) {
+    if (!column.max_length) {
+        return "BLOB";
+    }
+
+    const int length = *column.max_length;
+    if (length <= max_text_length) {
+        return std::format("{}({})", column.fixed_length ? "BINARY" : "VARBINARY", length);
+    }
+    if (length <= max_mediumtext_length) {
+        return "MEDIUMBLOB";
+    }
+    return "LONGBLOB";
+}
+
 std::string column_type_sql(const Column& column, Dialect dialect) {
     if (is_mysql_family(dialect)) {
         switch (column.type) {
@@ -54,7 +103,6 @@ std::string column_type_sql(const Column& column, Dialect dialect) {
                 // for. `Model::validate` is what guarantees they are set.
                 return std::format("DECIMAL({},{})", column.precision.value_or(10),
                                    column.scale.value_or(0));
-            case ColumnType::blob:  return "BLOB";
             case ColumnType::date:  return "DATE";
             case ColumnType::timestamp:
                 // The (6) is load-bearing. Without it MySQL truncates to whole
@@ -63,10 +111,9 @@ std::string column_type_sql(const Column& column, Dialect dialect) {
                 // session time zone and so is not reproducible.
                 return "DATETIME(6)";
             case ColumnType::text:
-                // A declared length becomes VARCHAR; unbounded text becomes
-                // TEXT, which cannot carry a default on older MySQL.
-                return column.max_length ? std::format("VARCHAR({})", *column.max_length)
-                                         : "TEXT";
+                return mysql_text_sql(column);
+            case ColumnType::blob:
+                return mysql_blob_sql(column);
         }
         return "TEXT";
     }
@@ -97,7 +144,12 @@ std::string column_type_sql(const Column& column, Dialect dialect) {
             // so a schema read back by another tool says what it means.
             return std::format("DECIMAL({},{})", column.precision.value_or(10),
                                column.scale.value_or(0));
-        case ColumnType::blob:    return "BLOB";
+        case ColumnType::blob:
+            // One blob type, and no declared length to give it: SQLite stores
+            // what it is handed. A length on the model still means something
+            // on the MySQL family, so it is kept there rather than dropped
+            // from the model -- it simply has nowhere to go here.
+            return "BLOB";
         case ColumnType::date:    return "TEXT";
         case ColumnType::timestamp: return "TEXT";
         case ColumnType::text:
@@ -105,8 +157,14 @@ std::string column_type_sql(const Column& column, Dialect dialect) {
             // length is documentation rather than a constraint. It is emitted
             // anyway because it is what the model says and it survives into a
             // later scaffold.
-            return column.max_length ? std::format("VARCHAR({})", *column.max_length)
-                                     : "TEXT";
+            if (!column.max_length) {
+                return "TEXT";
+            }
+            if (*column.max_length > max_varchar_length) {
+                return "TEXT";  // the variant names mean nothing here
+            }
+            return std::format("{}({})", column.fixed_length ? "CHAR" : "VARCHAR",
+                               *column.max_length);
     }
     return "TEXT";
 }
