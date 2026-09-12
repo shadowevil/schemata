@@ -47,31 +47,37 @@ the trial files rather than here.
 Severity first, then cost. Within a tier, the cheapest fix first, because
 every one of these needs a regression test and the tier-1 items are all small.
 
-| # | Finding | Severity | Engines | Sources |
-|---|---|---|---|---|
-| **1** | Pool destroyed under a waiter -- access violation | crash | all | B-D1 |
-| **2** | `save_changes()` in a transaction baselines before commit | data loss | all | B-D2 |
-| **3** | Nested transactions implicitly commit the outer | data loss | mysql, mariadb | B-D3 |
-| **4** | Float comparands skip the range guard | UB, wrong deletes | all | C-4 |
-| **5** | Scaffolder writes metadata into C++ unescaped | injection, mismap | all | C-1 |
-| **6** | Shipped package is not self-contained | blocker | all | A-9, B-D7, C-13 |
-| **7** | Scaffold binary is never installed | blocker | all | (found in review) |
-| **8** | `one_of()` + `max_length()` never converges | phantom drift | mysql, mariadb | C-2 |
-| **9** | Named UNIQUE indexes lost in round trip | phantom drift | all | C-6 |
-| **10** | SQLite `on_update_now()` unmodelled end to end | silent drift | sqlite | A-11, B-D4, C-7 |
-| **11** | `ensure_schema()` takes no cross-process lock | startup crash | mysql, mariadb | B-D6 |
-| **12** | SQLite pool cold start races on `PRAGMA journal_mode=WAL` | startup failure | sqlite | B-D5 |
-| **13** | Case-sensitivity gaps in `validate()` | failed migration | all | A-1, C-11 |
-| **14** | Scaffolder emits non-compiling / colliding C++ | build failure, lost table | all | C-5 |
-| **15** | `verify_schema` does not validate; `ensure_schema` does | inconsistency | all | C-9 |
-| **16** | `identifier_problem` counts bytes, servers count characters | false refusal | mysql, mariadb | C-10 |
-| **17** | ENUM `\\` not un-escaped by `read_schema` | wrong API result | mysql, mariadb | C-8 |
-| **18** | 4-byte UTF-8 in metadata drifts permanently | red gate | mysql, mariadb | C-12 |
-| **19** | `int8_t`/`uint8_t` columns cannot be compared | usability | all | C-13 |
-| **20** | Documentation corrections | docs | -- | A, B-D8, C-14 |
+| # | Finding | Severity | Engines | Sources | Status |
+|---|---|---|---|---|---|
+| **1** | Pool destroyed under a waiter -- access violation | crash | all | B-D1 | **done** `2be4224` |
+| **2** | `save_changes()` in a transaction baselines before commit | data loss | all | B-D2 | **done** `0be2eb7` |
+| **3** | Nested transactions implicitly commit the outer | data loss | mysql, mariadb | B-D3 | **done** `0be2eb7` |
+| **4** | Float comparands skip the range guard | UB, wrong deletes | all | C-4 | |
+| **5** | Scaffolder writes metadata into C++ unescaped | injection, mismap | all | C-1 | |
+| **6** | Shipped package is not self-contained | blocker | all | A-9, B-D7, C-13 | |
+| **7** | Scaffold binary is never installed | blocker | all | (found in review) | |
+| **8** | `one_of()` + `max_length()` never converges | phantom drift | mysql, mariadb | C-2 | |
+| **9** | Named UNIQUE indexes lost in round trip | phantom drift | all | C-6 | |
+| **10** | SQLite `on_update_now()` unmodelled end to end | silent drift | sqlite | A-11, B-D4, C-7 | |
+| **11** | `ensure_schema()` takes no cross-process lock | startup crash | mysql, mariadb | B-D6 | |
+| **12** | SQLite pool cold start races on `PRAGMA journal_mode=WAL` | startup failure | sqlite | B-D5 | |
+| **13** | Case-sensitivity gaps in `validate()` | failed migration | all | A-1, C-11 | |
+| **14** | Scaffolder emits non-compiling / colliding C++ | build failure, lost table | all | C-5 | |
+| **15** | `verify_schema` does not validate; `ensure_schema` does | inconsistency | all | C-9 | |
+| **16** | `identifier_problem` counts bytes, servers count characters | false refusal | mysql, mariadb | C-10 | |
+| **17** | ENUM `\\` not un-escaped by `read_schema` | wrong API result | mysql, mariadb | C-8 | |
+| **18** | 4-byte UTF-8 in metadata drifts permanently | red gate | mysql, mariadb | C-12 | |
+| **19** | `int8_t`/`uint8_t` columns cannot be compared | usability | all | C-13 | |
+| **20** | Documentation corrections | docs | -- | A, B-D8, C-14 | |
 
 Items 1, 2, 3, 4, 5, 6, 8 and 11 were **confirmed statically against the
 source** during the merge; the rest stand on the trials' reproductions.
+
+Tier 1 items 1, 2 and 3 are fixed. Each regression test was checked against
+the unfixed source first: item 1's takes the runner down with an access
+violation, and items 2 and 3 fail on all three engines. Full suite after the
+fixes, against SQLite, MySQL 8.4.8 and MariaDB 12.3.3: **734 passed, 0 failed,
+0 skipped**.
 
 ---
 
