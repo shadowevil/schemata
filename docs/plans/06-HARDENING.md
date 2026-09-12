@@ -52,7 +52,7 @@ every one of these needs a regression test and the tier-1 items are all small.
 | **1** | Pool destroyed under a waiter -- access violation | crash | all | B-D1 | **done** `2be4224` |
 | **2** | `save_changes()` in a transaction baselines before commit | data loss | all | B-D2 | **done** `0be2eb7` |
 | **3** | Nested transactions implicitly commit the outer | data loss | mysql, mariadb | B-D3 | **done** `0be2eb7` |
-| **4** | Float comparands skip the range guard | UB, wrong deletes | all | C-4 | |
+| **4** | Float comparands skip the range guard | UB, wrong deletes | all | C-4 | **done** `164b466` |
 | **5** | Scaffolder writes metadata into C++ unescaped | injection, mismap | all | C-1 | |
 | **6** | Shipped package is not self-contained | blocker | all | A-9, B-D7, C-13 | |
 | **7** | Scaffold binary is never installed | blocker | all | (found in review) | |
@@ -73,11 +73,18 @@ every one of these needs a regression test and the tier-1 items are all small.
 Items 1, 2, 3, 4, 5, 6, 8 and 11 were **confirmed statically against the
 source** during the merge; the rest stand on the trials' reproductions.
 
-Tier 1 items 1, 2 and 3 are fixed. Each regression test was checked against
+Tier 1 is fixed. Each regression test was checked against
 the unfixed source first: item 1's takes the runner down with an access
-violation, and items 2 and 3 fail on all three engines. Full suite after the
-fixes, against SQLite, MySQL 8.4.8 and MariaDB 12.3.3: **734 passed, 0 failed,
-0 skipped**.
+violation, items 2 and 3 fail on all three engines, and item 4's fails on its
+first assertion. Full suite after the fixes, against SQLite, MySQL 8.4.8 and
+MariaDB 12.3.3: **735 passed, 0 failed, 0 skipped**.
+
+One thing the fix deliberately leaves alone: a **fractional** comparand
+against an integral column still truncates toward zero, so
+`view_count < 2147483647.9` becomes `< 2147483647` and quietly excludes a row
+the written predicate includes. That is a change of meaning rather than an
+out-of-range conversion, it is what the cast itself does, and refusing it
+would reject code that works today -- so it is noted here and not changed.
 
 ---
 

@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -299,6 +300,62 @@ TEST(expr, a_value_too_large_for_the_column_is_refused) {
     // two apart, which is why this is checked by value.
     CHECK_NOTHROW(col(&Post::view_count) == 5LL);
     CHECK_NOTHROW(col(&User::id) == 9000000000LL);
+}
+
+TEST(expr, a_floating_value_the_column_cannot_hold_is_refused) {
+    // The guard fired only when both sides were integral, so a floating
+    // comparand took the unguarded static_cast: 3e9 against an int32 column
+    // became -2147483648, and that reached remove() and deleted every row.
+    // Out of range here is undefined behaviour as well as wrong, and NaN
+    // fits nothing at all.
+    CHECK_THROWS_AS(col(&Post::view_count) > 3.0e9, schemata::query_build_error);
+    CHECK_THROWS_AS(col(&Post::view_count) == 1.0e300, schemata::query_build_error);
+    CHECK_THROWS_AS(col(&Post::view_count) > 3.0e9f, schemata::query_build_error);
+    CHECK_THROWS_AS(in(col(&Post::view_count), {3.0e9}), schemata::query_build_error);
+
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    CHECK_THROWS_AS(col(&Post::view_count) == nan, schemata::query_build_error);
+    CHECK_THROWS_AS(col(&Post::view_count) < inf, schemata::query_build_error);
+    CHECK_THROWS_AS(col(&User::id) > -inf, schemata::query_build_error);
+    CHECK_THROWS_AS(col(&User::id) == nan, schemata::query_build_error);
+
+    // The ends of the range are in range. These are the cases a bound built
+    // from the column's own maximum gets wrong: as a double, int32's maximum
+    // is exact but int64's rounds up, so the bound is maximum-plus-one --
+    // a power of two, which survives the conversion intact.
+    CHECK_NOTHROW(col(&Post::view_count) == 5.0);
+    CHECK_NOTHROW(col(&Post::view_count) <= 2147483647.0);
+    CHECK_NOTHROW(col(&Post::view_count) >= -2147483648.0);
+    CHECK_NOTHROW(col(&User::id) < 9.0e18);
+
+    // One past either end.
+    CHECK_THROWS_AS(col(&Post::view_count) == 2147483648.0, schemata::query_build_error);
+    CHECK_THROWS_AS(col(&Post::view_count) == -2147483649.0, schemata::query_build_error);
+    CHECK_THROWS_AS(col(&User::id) < 9.3e18, schemata::query_build_error);
+
+    // An unsigned column has no negatives to give, and -1 is the case that
+    // used to arrive as 4294967295. Nothing in the sample model is unsigned,
+    // so this one goes at the guard directly rather than through a column
+    // that does not exist.
+    CHECK_THROWS_AS(detail::require_representable<std::uint32_t>(-1.0),
+                    schemata::query_build_error);
+    CHECK_THROWS_AS(detail::require_representable<std::uint64_t>(-1.0),
+                    schemata::query_build_error);
+
+    // -0.5 is not out of range: the conversion truncates toward zero first,
+    // and zero is something an unsigned column can hold. The check follows
+    // the conversion rather than second-guessing it.
+    CHECK_NOTHROW(detail::require_representable<std::uint64_t>(-0.5));
+    CHECK_NOTHROW(detail::require_representable<std::uint32_t>(4294967295.0));
+    CHECK_THROWS_AS(detail::require_representable<std::uint32_t>(4294967296.0),
+                    schemata::query_build_error);
+
+    // An integer comparand still takes the path it always did, and a
+    // floating column narrows nothing so it takes neither.
+    CHECK_THROWS_AS(col(&Post::view_count) == 3000000000LL, schemata::query_build_error);
+    CHECK_NOTHROW(detail::require_representable<double>(1.0e300));
+    CHECK_NOTHROW(detail::require_representable<double>(nan));
 }
 
 TEST(expr, a_timestamp_column_compares_against_any_clock_precision) {

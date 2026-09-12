@@ -1,9 +1,11 @@
 #pragma once
 
 #include <chrono>
+#include <cmath>
 #include <concepts>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -185,7 +187,8 @@ concept PlainNumber = (std::integral<T> || std::floating_point<T>) &&
 ///
 /// Conversion between plain numbers is allowed, since an integer literal
 /// against a `BIGINT` or a `DOUBLE` column is ordinary. What that admits --
-/// a value too large for the column's own type -- is caught by
+/// a value the column's own type cannot hold, whether an integer too large
+/// for it or a floating value out of its range -- is caught by
 /// `operand_value` when the predicate is built, because the types alone
 /// cannot tell `view_count == 5LL` from `view_count == 3000000000LL`.
 ///
@@ -207,21 +210,59 @@ namespace detail {
     return std::make_shared<const ExprNode>(std::move(node));
 }
 
-/// Refuse an integer the column's type cannot hold.
+/// Two raised to `power`, as a floating type.
+///
+/// Exact for every power a column type can ask for: a power of two survives
+/// into float and double alike until the exponent runs out, which 64 does not
+/// come close to doing. `std::ldexp` would say it better but is not constexpr
+/// before C++23.
+template <typename F>
+[[nodiscard]] constexpr F two_to_the(int power) noexcept {
+    F result = F{1};
+    for (int i = 0; i < power; ++i) {
+        result *= F{2};
+    }
+    return result;
+}
+
+/// Refuse a value the column's type cannot hold.
 ///
 /// `static_cast` would wrap it silently, and the result is not merely wrong
 /// but inverted: on an int32 column, `view_count > 3000000000` becomes
 /// `view_count > -1294967296`, so a filter written to match nothing matches
 /// every row -- and that reaches `remove()` as readily as `to_vector()`.
+///
+/// A floating value against an integral column is the same hazard with worse
+/// footing: out of range there is undefined behaviour rather than wrapping,
+/// and NaN fits nothing at all. Both arrive here because `Comparand` admits
+/// any plain number against any other, which is what makes `id == 5` ordinary.
 template <typename Wanted, typename Given>
 void require_representable(const Given& value) {
-    if constexpr (std::integral<Wanted> && std::integral<Given> &&
-                  !std::same_as<Wanted, bool> && !std::same_as<Given, bool>) {
+    constexpr bool integral_column = std::integral<Wanted> && !std::same_as<Wanted, bool>;
+
+    if constexpr (integral_column && std::integral<Given> && !std::same_as<Given, bool>) {
         if (!std::in_range<Wanted>(value)) {
             throw query_build_error(
                 "schemata: the value compared against this column does not fit its type, "
                 "and narrowing it would change the query's meaning. Widen the column or "
                 "range-check the value first.");
+        }
+    } else if constexpr (integral_column && std::floating_point<Given>) {
+        // The cast truncates toward zero, so it is the truncated value that
+        // has to fit. The bound is the column's maximum plus one rather than
+        // the maximum itself: that is a power of two and survives the trip
+        // into Given exactly, where the maximum may round up and quietly
+        // admit the one value past the end.
+        constexpr Given limit  = two_to_the<Given>(std::numeric_limits<Wanted>::digits);
+        constexpr Given bottom = std::is_signed_v<Wanted> ? -limit : Given{0};
+
+        const Given truncated = std::trunc(value);
+        if (!std::isfinite(value) || truncated < bottom || truncated >= limit) {
+            throw query_build_error(
+                "schemata: the value compared against this column does not fit its type. A "
+                "value that is not finite, or that falls outside the column's range, has no "
+                "defined conversion to it, so the comparison cannot be built. Widen the "
+                "column or range-check the value first.");
         }
     }
 }
