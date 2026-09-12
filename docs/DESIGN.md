@@ -266,6 +266,25 @@ returns nothing, which is the same relationship reading as empty.
 The fix in a schema is either a key that is not text, or a binary or
 case-sensitive collation on the key column -- which is the real gap below.
 
+### A narrowed timestamp is narrow only on the MySQL family
+
+`precision(n)` asks for `DATETIME(n)`, and the MySQL family rounds on the way
+in: a value written to a `DATETIME(3)` column comes back with three digits.
+SQLite stores a timestamp as `TEXT` in a fixed format and the library writes
+all six digits whatever the column declares, so the same model keeps more
+there than it asked for.
+
+Emulating it would mean rounding in the value layer, which does not know what
+column a value is going to -- and rounding on read would then disagree with
+anything else reading the same file. So the precision is compared only where
+an engine enforces it; on SQLite it is a statement of intent that survives
+into a scaffold.
+
+The same argument in reverse is why `DECIMAL(p,s)` *is* compared on both:
+SQLite does not enforce it either, but it does keep the declared text, so a
+mismatch there is a real difference between what the schema says and what the
+model asks for.
+
 ### `CHAR(n)` pads on the MySQL family and does not on SQLite
 
 `fixed_length()` asks for `CHAR(n)` or `BINARY(n)`, and only one engine

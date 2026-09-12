@@ -300,6 +300,57 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                     "is {}",
                     table.name, c.name, to_string(c.type)));
             }
+            if (c.type == ColumnType::decimal) {
+                const int p = c.precision.value_or(default_decimal_precision);
+                const int q = c.scale.value_or(0);
+
+                if (p < 1) {
+                    problems.push_back(std::format(
+                        "{}.{}: a decimal needs at least one digit of precision",
+                        table.name, c.name));
+                } else if (p > max_exact_decimal_digits) {
+                    // The value travels through a double, which stops being
+                    // reversible past 15 significant decimal digits. Storing
+                    // a wider column would mean writing a number the library
+                    // cannot read back, which is worse than refusing it.
+                    problems.push_back(std::format(
+                        "{}.{} asks for a decimal of {} digits; a double carries {} "
+                        "exactly and the value travels through one, so the digits "
+                        "beyond that would not come back. Narrow the column, or hold "
+                        "the value as text and do the arithmetic yourself",
+                        table.name, c.name, p, max_exact_decimal_digits));
+                }
+                if (q < 0) {
+                    problems.push_back(std::format("{}.{}: a decimal scale cannot be "
+                                                   "negative",
+                                                   table.name, c.name));
+                } else if (q > p) {
+                    problems.push_back(std::format(
+                        "{}.{} asks for a decimal with {} digits after the point out "
+                        "of {} in total; the scale cannot exceed the precision",
+                        table.name, c.name, q, p));
+                }
+            } else if (c.scale) {
+                problems.push_back(std::format(
+                    "{}.{}: a scale applies to a decimal column, but the type is {}",
+                    table.name, c.name, to_string(c.type)));
+            }
+
+            if (c.type == ColumnType::timestamp && c.precision) {
+                if (*c.precision < 0 || *c.precision > default_timestamp_precision) {
+                    problems.push_back(std::format(
+                        "{}.{} asks for {} fractional-second digits; the MySQL family "
+                        "stores 0 to {} and schemata::timestamp holds {}",
+                        table.name, c.name, *c.precision, default_timestamp_precision,
+                        default_timestamp_precision));
+                }
+            } else if (c.precision && c.type != ColumnType::decimal) {
+                problems.push_back(std::format(
+                    "{}.{}: a precision applies to a decimal or timestamp column, but "
+                    "the type is {}",
+                    table.name, c.name, to_string(c.type)));
+            }
+
             if (c.fixed_length && !c.max_length) {
                 problems.push_back(std::format(
                     "{}.{} asks for a fixed length and declares no max_length; there "

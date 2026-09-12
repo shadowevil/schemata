@@ -98,7 +98,24 @@ namespace {
         // Compared on both engines. SQLite does not enforce it, but it does
         // keep the declared text, so a mismatch here is a real difference
         // between what the schema says and what the model asks for.
-        if (wanted.precision != actual.precision || wanted.scale != actual.scale) {
+        //
+        // Through the defaults on both sides, because a model that left the
+        // precision unsaid and a server reporting the value it chose for that
+        // same column are saying the same thing.
+        if (wanted.precision.value_or(default_decimal_precision) !=
+                actual.precision.value_or(default_decimal_precision) ||
+            wanted.scale.value_or(0) != actual.scale.value_or(0)) {
+            return false;
+        }
+    }
+
+    // Fractional-second digits, on the engines that have any. SQLite stores a
+    // timestamp as text and writes all six whatever the column says, so there
+    // is nothing there to compare and comparing anyway would report drift
+    // that no DDL could ever fix.
+    if (is_mysql_family(dialect) && wanted.type == ColumnType::timestamp) {
+        if (wanted.precision.value_or(default_timestamp_precision) !=
+            actual.precision.value_or(default_timestamp_precision)) {
             return false;
         }
     }

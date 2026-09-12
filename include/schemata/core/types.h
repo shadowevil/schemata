@@ -78,6 +78,27 @@ inline constexpr int max_tinytext_length   = 255;
 inline constexpr int max_text_length       = 65535;
 inline constexpr int max_mediumtext_length = 16777215;
 
+/// Fractional-second digits a `DATETIME` carries when nothing says otherwise.
+///
+/// Six, because that is the finest the MySQL family offers and what
+/// `schemata::timestamp` holds. Declaring less is a deliberate narrowing; a
+/// column that declares nothing keeps everything it is given.
+inline constexpr int default_timestamp_precision = 6;
+
+/// Total digits a `DECIMAL` carries when nothing says otherwise.
+///
+/// The MySQL family's own default for a bare `DECIMAL`, repeated here so that
+/// a model and a server that both left it unsaid agree about what they meant.
+inline constexpr int default_decimal_precision = 10;
+
+/// The most decimal digits a `double` round-trips exactly.
+///
+/// IEEE-754 binary64 carries any 15-significant-digit decimal through to the
+/// same 15 digits and back. Beyond that the conversion stops being reversible,
+/// which is why `validate()` refuses a wider DECIMAL rather than storing one
+/// that does not come back.
+inline constexpr int max_exact_decimal_digits = 15;
+
 /// The longest value the model can declare.
 ///
 /// `LONGTEXT` really holds four gigabytes, which does not fit an `int`. Rather

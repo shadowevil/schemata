@@ -98,18 +98,23 @@ std::string column_type_sql(const Column& column, Dialect dialect) {
             case ColumnType::real32: return "FLOAT";
             case ColumnType::real:   return "DOUBLE";
             case ColumnType::decimal:
-                // Both parts always present: DECIMAL alone means (10,0),
-                // which is a different column from the one that was asked
-                // for. `Model::validate` is what guarantees they are set.
-                return std::format("DECIMAL({},{})", column.precision.value_or(10),
-                                   column.scale.value_or(0));
+                // Both parts always spelled out: a bare DECIMAL means (10,0),
+                // which is a different column from one whose scale was simply
+                // left unsaid, and the difference is every digit after the
+                // point.
+                return std::format(
+                    "DECIMAL({},{})",
+                    column.precision.value_or(default_decimal_precision),
+                    column.scale.value_or(0));
             case ColumnType::date:  return "DATE";
             case ColumnType::timestamp:
-                // The (6) is load-bearing. Without it MySQL truncates to whole
-                // seconds silently, and a round-trip test passes by accident.
-                // DATETIME rather than TIMESTAMP, which converts to the
-                // session time zone and so is not reproducible.
-                return "DATETIME(6)";
+                // The precision is load-bearing. Without it MySQL truncates
+                // to whole seconds silently, and a round-trip test passes by
+                // accident. DATETIME rather than TIMESTAMP, which converts to
+                // the session time zone and so is not reproducible.
+                return std::format(
+                    "DATETIME({})",
+                    column.precision.value_or(default_timestamp_precision));
             case ColumnType::text:
                 return mysql_text_sql(column);
             case ColumnType::blob:
@@ -142,7 +147,10 @@ std::string column_type_sql(const Column& column, Dialect dialect) {
         case ColumnType::decimal:
             // NUMERIC affinity, and the same spelling the MySQL family uses,
             // so a schema read back by another tool says what it means.
-            return std::format("DECIMAL({},{})", column.precision.value_or(10),
+            // SQLite does not enforce it -- it stores an integer where the
+            // value is one and a real otherwise -- but it does keep the text.
+            return std::format("DECIMAL({},{})",
+                               column.precision.value_or(default_decimal_precision),
                                column.scale.value_or(0));
         case ColumnType::blob:
             // One blob type, and no declared length to give it: SQLite stores

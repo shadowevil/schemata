@@ -2,9 +2,41 @@
 
 #include <format>
 
+#include <charconv>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
 #include <schemata/core/error.h>
 
 namespace schemata {
+namespace {
+
+/// Read the digits a DECIMAL column hands back.
+///
+/// `from_chars` rather than `strtod` or a stream: neither of those can be
+/// stopped from following the host program's global C locale, where a comma
+/// is the decimal separator -- and `12.34` parsed under one of those locales
+/// stops at the point and silently becomes 12. A library has no business
+/// depending on what its caller set that to.
+[[nodiscard]] double parse_decimal(std::string_view text) {
+    double value = 0.0;
+    const auto* first = text.data();
+    const auto* last  = first + text.size();
+
+    const auto result = std::from_chars(first, last, value);
+    if (result.ec != std::errc{}) {
+        // The same kind of failure parse_timestamp reports, and the same
+        // type: nothing went wrong at the server, the text simply is not what
+        // a decimal column is supposed to hand back.
+        throw std::invalid_argument(std::format(
+            "schemata: '{}' came back from a decimal column and is not a number",
+            text));
+    }
+    return value;
+}
+
+} // namespace
 
 Value read_column(const driver::Statement& row, int index, ColumnType type) {
     if (row.is_null(index)) {
@@ -37,10 +69,14 @@ Value read_column(const driver::Statement& row, int index, ColumnType type) {
             return Value{row.get_double(index)};
 
         case ColumnType::decimal:
-            // Both engines hand a DECIMAL back as text, which is the whole
-            // point of the type. The converter parses it, so nothing here
-            // rounds it through a double first.
-            return Value{row.get_string(index)};
+            // Read as text and converted here rather than fetched as a
+            // double. MySQL hands a DECIMAL back as digits precisely so that
+            // the client library does not round it on the way, and taking it
+            // as a double would throw that away before anything could look at
+            // it. `validate()` has already refused any precision a double
+            // cannot carry, so this conversion is exact for every DECIMAL a
+            // model is allowed to declare.
+            return Value{parse_decimal(row.get_string(index))};
 
         case ColumnType::timestamp:
         case ColumnType::date:

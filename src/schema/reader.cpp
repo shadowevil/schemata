@@ -97,6 +97,48 @@ namespace {
 /// DDL, so `VARCHAR(255)`, `NVARCHAR` and `TEXT` all end up identical. These
 /// are the rules from the SQLite documentation, and reproducing them exactly
 /// is what stops the differ reporting drift on a correct database.
+/// The two numbers out of `DECIMAL(p,s)`.
+///
+/// Absent when the type declares neither, which is a bare `DECIMAL` and means
+/// the engine's own defaults rather than nothing at all.
+[[nodiscard]] std::pair<std::optional<int>, std::optional<int>> parse_precision_scale(
+    std::string_view declared) {
+    const auto open = declared.find('(');
+    if (open == std::string_view::npos) {
+        return {std::nullopt, std::nullopt};
+    }
+    const auto close = declared.find(')', open);
+    if (close == std::string_view::npos) {
+        return {std::nullopt, std::nullopt};
+    }
+
+    const auto inside = declared.substr(open + 1, close - open - 1);
+    const auto comma  = inside.find(',');
+
+    const auto number = [](std::string_view text) -> std::optional<int> {
+        int value = 0;
+        bool any  = false;
+        for (const char c : text) {
+            if (c == ' ') {
+                continue;
+            }
+            if (c < '0' || c > '9') {
+                return std::nullopt;
+            }
+            value = value * 10 + (c - '0');
+            any   = true;
+        }
+        return any ? std::optional<int>{value} : std::nullopt;
+    };
+
+    if (comma == std::string_view::npos) {
+        // DECIMAL(p) means a scale of zero, which is a real answer rather
+        // than a missing one.
+        return {number(inside), std::optional<int>{0}};
+    }
+    return {number(inside.substr(0, comma)), number(inside.substr(comma + 1))};
+}
+
 [[nodiscard]] ColumnType sqlite_affinity(std::string_view declared) {
     const auto t = upper(declared);
     if (contains(t, "INT")) {
@@ -111,9 +153,14 @@ namespace {
     if (contains(t, "REAL") || contains(t, "FLOA") || contains(t, "DOUB")) {
         return ColumnType::real;
     }
-    // NUMERIC affinity. Nothing in Schemata's vocabulary matches exactly;
-    // real is the closest and is what a DECIMAL would round-trip through.
-    return ColumnType::real;
+    // NUMERIC affinity, which is what DECIMAL and NUMERIC both land on and
+    // what SQLite gives anything it does not otherwise recognise. Reported as
+    // `decimal` rather than `real` because that is the only thing a column
+    // reaching here can have been declared as: `real` has its own rule above,
+    // and every other type Schemata emits matches an earlier one. Calling it
+    // `real` would make a DECIMAL column read back as a DOUBLE and drift
+    // against the model that asked for it.
+    return ColumnType::decimal;
 }
 
 [[nodiscard]] std::vector<std::string> sqlite_table_names(driver::Connection& c) {
@@ -188,12 +235,22 @@ void read_sqlite_columns(driver::Connection& c, SnapshotTable& table) {
         // it otherwise. A primary key cannot hold a null in any schema
         // Schemata emits, so it is recorded as non-nullable.
         column.nullable      = stmt->get_int64(2) == 0 && !column.primary_key;
-        column.max_length    = parse_length(column.declared_type);
-        // SQLite stores what it is given whatever the type says, so a
-        // declared CHAR(n) is a statement of intent that survives into a
-        // scaffold rather than something the engine enforces. Read back so
-        // the model and the snapshot agree about what was written.
-        column.fixed_length  = upper(column.declared_type).starts_with("CHAR");
+        // Only where a parenthesised number actually is a length. The same
+        // syntax carries precision and scale on DECIMAL(5,2), and reading the
+        // 5 as a maximum length would have every decimal column drift against
+        // a model that never declared one.
+        if (column.type == ColumnType::text || column.type == ColumnType::blob) {
+            column.max_length = parse_length(column.declared_type);
+            // SQLite stores what it is given whatever the type says, so a
+            // declared CHAR(n) is a statement of intent that survives into a
+            // scaffold rather than something the engine enforces. Read back so
+            // the model and the snapshot agree about what was written.
+            column.fixed_length = upper(column.declared_type).starts_with("CHAR");
+        } else if (column.type == ColumnType::decimal) {
+            const auto parts  = parse_precision_scale(column.declared_type);
+            column.precision  = parts.first;
+            column.scale      = parts.second;
+        }
         if (!stmt->is_null(3)) {
             column.default_sql = stmt->get_string(3);
         }
@@ -483,7 +540,8 @@ struct TextShape {
 void read_mysql_columns(driver::Connection& c, SnapshotTable& table) {
     auto stmt = c.prepare(
         "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, "
-        "       EXTRA, CHARACTER_MAXIMUM_LENGTH, COLUMN_KEY "
+        "       EXTRA, CHARACTER_MAXIMUM_LENGTH, COLUMN_KEY, "
+        "       NUMERIC_PRECISION, NUMERIC_SCALE, DATETIME_PRECISION "
         "FROM information_schema.COLUMNS "
         "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? "
         "ORDER BY ORDINAL_POSITION");
@@ -512,6 +570,23 @@ void read_mysql_columns(driver::Connection& c, SnapshotTable& table) {
             const auto shape   = mysql_text_shape(data_type, declared);
             column.max_length  = shape.max_length;
             column.fixed_length = shape.fixed;
+        }
+
+        if (column.type == ColumnType::decimal) {
+            if (!stmt->is_null(8)) {
+                column.precision = static_cast<int>(stmt->get_int64(8));
+            }
+            if (!stmt->is_null(9)) {
+                column.scale = static_cast<int>(stmt->get_int64(9));
+            }
+        }
+
+        if (column.type == ColumnType::timestamp) {
+            // Populated for DATETIME and TIMESTAMP and null for everything
+            // else, so it needs no guarding beyond the type.
+            if (!stmt->is_null(10)) {
+                column.precision = static_cast<int>(stmt->get_int64(10));
+            }
         }
 
         table.columns.push_back(std::move(column));

@@ -76,6 +76,36 @@ public:
         return *this;
     }
 
+    /// Store this column as an exact `DECIMAL(precision, scale)`.
+    ///
+    /// For a `double` member whose values are decimal quantities rather than
+    /// measurements -- money, percentages, rates -- where binary rounding is
+    /// visible to whoever reads the total. The engine then holds the digits
+    /// rather than the nearest binary fraction to them.
+    ///
+    /// `precision` is total digits and `scale` is how many of those fall
+    /// after the point, so `.decimal(5, 2)` holds up to 999.99. The value
+    /// still travels through a `double`, which round-trips up to
+    /// `max_exact_decimal_digits` exactly; `validate()` refuses more rather
+    /// than storing a number that cannot come back.
+    ColumnBuilder& decimal(int precision, int scale) {
+        col().type      = ColumnType::decimal;
+        col().precision = precision;
+        col().scale     = scale;
+        return *this;
+    }
+
+    /// Fractional-second digits for a timestamp column, 0 to 6.
+    ///
+    /// Defaults to 6, which keeps everything `schemata::timestamp` holds.
+    /// Declaring fewer asks the MySQL family to round on the way in -- SQLite
+    /// stores a timestamp as text and writes all six regardless, which is a
+    /// divergence rather than something to emulate: see DESIGN.md.
+    ColumnBuilder& precision(int digits) {
+        col().precision = digits;
+        return *this;
+    }
+
     ColumnBuilder& unique() {
         col().unique = true;
         return *this;

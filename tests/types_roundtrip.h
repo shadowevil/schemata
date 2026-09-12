@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <schemata/core/error.h>
 #include <schemata/driver/driver.h>
@@ -70,7 +71,52 @@ struct Shapes {
     schemata::Blob payload;// BLOB        -- no declared length
 };
 
+/// Exact quantities and sub-second times.
+struct Precise {
+    std::int32_t id = 0;
+
+    double cpu_pct = 0.0;  // DECIMAL(5,2)
+    double load1   = 0.0;  // DECIMAL(6,2)
+    double plain   = 0.0;  // DOUBLE -- the same C++ type, a different column
+
+    schemata::timestamp at;       // DATETIME(6), by default
+    schemata::timestamp logged;   // DATETIME(3)
+    schemata::timestamp whole;    // DATETIME(0)
+};
+
+/// Wider than a double carries reversibly, so declaring it must fail.
+struct TooWide {
+    std::int32_t id     = 0;
+    double       amount = 0.0;
+};
+
 } // namespace sch_test::types_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::types_roundtrip::Precise> {
+    static void describe(schemata::EntityBuilder<sch_test::types_roundtrip::Precise>& e) {
+        using P = sch_test::types_roundtrip::Precise;
+        e.table("precise");
+        e.key("id", &P::id);
+        e.prop("cpu_pct", &P::cpu_pct).decimal(5, 2);
+        e.prop("load1", &P::load1).decimal(6, 2);
+        e.prop("plain", &P::plain);
+        e.prop("at", &P::at);
+        e.prop("logged", &P::logged).precision(3);
+        e.prop("whole", &P::whole).precision(0);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::types_roundtrip::TooWide> {
+    static void describe(schemata::EntityBuilder<sch_test::types_roundtrip::TooWide>& e) {
+        using T = sch_test::types_roundtrip::TooWide;
+        e.table("too_wide");
+        e.key("id", &T::id);
+        e.prop("amount", &T::amount)
+            .decimal(schemata::max_exact_decimal_digits + 1, 2);
+    }
+};
 
 template <>
 struct schemata::Entity<sch_test::types_roundtrip::Shapes> {
@@ -385,6 +431,118 @@ inline void text_and_binary_values_survive_the_round_trip(const OpenFn& open) {
     CHECK(got.ip == row.ip);
     CHECK(got.salt == row.salt);
     CHECK(got.payload == row.payload);
+}
+
+inline Model precise_model() {
+    Model m;
+    m.add<Precise>();
+    return m;
+}
+
+inline void the_precise_schema_does_not_drift(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, precise_model());
+    CHECK(schemata::verify_schema(*db, precise_model()).empty());
+}
+
+inline void a_decimal_column_is_not_a_double(const OpenFn& open) {
+    // Both are a `double` in C++ and they are not the same column. A differ
+    // that folded them together would never propose the change from one to
+    // the other, and a schema asking for exactness would quietly not get it.
+    auto db = open();
+    schemata::ensure_schema(*db, precise_model());
+
+    const auto snapshot = schemata::read_schema(*db);
+    const auto* table   = snapshot.find("precise");
+    CHECK(table != nullptr);
+    if (table == nullptr) {
+        return;
+    }
+
+    const auto* cpu   = table->find_column("cpu_pct");
+    const auto* plain = table->find_column("plain");
+    CHECK(cpu != nullptr && plain != nullptr);
+    if (cpu == nullptr || plain == nullptr) {
+        return;
+    }
+
+    CHECK_EQ(cpu->type, schemata::ColumnType::decimal);
+    CHECK_EQ(plain->type, schemata::ColumnType::real);
+    CHECK_EQ(cpu->precision, std::optional<int>{5});
+    CHECK_EQ(cpu->scale, std::optional<int>{2});
+}
+
+inline void decimal_values_keep_their_digits(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, precise_model());
+
+    Precise row;
+    row.id      = 1;
+    row.cpu_pct = 12.34;
+    row.load1   = 1234.56;
+    row.plain   = 0.25;
+
+    const auto model = precise_model();
+    schemata::Context context(*db, model);
+    context.add(row);
+    context.save_changes();
+
+    const auto back = schemata::from<Precise>(*db, model).to_vector();
+    CHECK_EQ(back.size(), std::size_t{1});
+    if (back.empty()) {
+        return;
+    }
+
+    // Exactly equal, not nearly. 12.34 has four significant digits and a
+    // double round-trips fifteen, so anything other than equality here means
+    // the value went through something that rounded it.
+    CHECK_EQ(back.front().cpu_pct, 12.34);
+    CHECK_EQ(back.front().load1, 1234.56);
+    CHECK_EQ(back.front().plain, 0.25);
+}
+
+inline void a_decimal_wider_than_a_double_is_refused(const OpenFn& open) {
+    // Sixteen digits is past what a double carries reversibly, and the value
+    // travels through one. Storing the column would mean writing numbers that
+    // cannot be read back.
+    auto db = open();
+
+    Model m;
+    m.add<TooWide>();
+
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, m), schemata::schema_error);
+    CHECK(!m.validate(db->dialect()).empty());
+}
+
+inline void a_narrowed_timestamp_column_says_so(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, precise_model());
+
+    const auto snapshot = schemata::read_schema(*db);
+    const auto* table   = snapshot.find("precise");
+    CHECK(table != nullptr);
+    if (table == nullptr) {
+        return;
+    }
+    const auto* logged = table->find_column("logged");
+    CHECK(logged != nullptr);
+    if (logged == nullptr) {
+        return;
+    }
+
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        // A timestamp is declared TEXT here and reads back as text, because
+        // there is nothing else it could be: SQLite has no date type and its
+        // affinity rules see only the word. All six digits are written
+        // whatever the column says, so comparing a precision would report
+        // drift that no DDL could ever fix -- see DESIGN.md.
+        CHECK_EQ(logged->type, schemata::ColumnType::text);
+        CHECK(!logged->precision.has_value());
+        return;
+    }
+
+    CHECK_EQ(logged->precision, std::optional<int>{3});
+    CHECK_EQ(upper_ascii(logged->declared_type), std::string("DATETIME(3)"));
 }
 
 } // namespace sch_test::types_roundtrip
