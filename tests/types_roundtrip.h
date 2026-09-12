@@ -90,7 +90,33 @@ struct TooWide {
     double       amount = 0.0;
 };
 
+/// An enumeration, and a column that maintains itself.
+struct Post {
+    std::int32_t id = 0;
+
+    std::string status;   // ENUM('draft','live','retracted')
+    std::string severity; // ENUM('debug','log','warn','error')
+    std::string title;    // an ordinary VARCHAR, for contrast
+
+    schemata::timestamp created_at;
+    schemata::timestamp updated_at;  // ON UPDATE CURRENT_TIMESTAMP
+};
+
 } // namespace sch_test::types_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::types_roundtrip::Post> {
+    static void describe(schemata::EntityBuilder<sch_test::types_roundtrip::Post>& e) {
+        using P = sch_test::types_roundtrip::Post;
+        e.table("posts");
+        e.key("id", &P::id);
+        e.prop("status", &P::status).one_of({"draft", "live", "retracted"});
+        e.prop("severity", &P::severity).one_of({"debug", "log", "warn", "error"});
+        e.prop("title", &P::title).max_length(120);
+        e.prop("created_at", &P::created_at);
+        e.prop("updated_at", &P::updated_at).on_update_now();
+    }
+};
 
 template <>
 struct schemata::Entity<sch_test::types_roundtrip::Precise> {
@@ -543,6 +569,130 @@ inline void a_narrowed_timestamp_column_says_so(const OpenFn& open) {
 
     CHECK_EQ(logged->precision, std::optional<int>{3});
     CHECK_EQ(upper_ascii(logged->declared_type), std::string("DATETIME(3)"));
+}
+
+inline Model post_model() {
+    Model m;
+    m.add<Post>();
+    return m;
+}
+
+inline void the_post_schema_does_not_drift(const OpenFn& open) {
+    // An ENUM is a type on one engine and a CHECK on the other, and each has
+    // to be read back the way it was written or every run proposes the same
+    // change again.
+    auto db = open();
+    schemata::ensure_schema(*db, post_model());
+    CHECK(schemata::verify_schema(*db, post_model()).empty());
+}
+
+inline void an_enumeration_reads_back_with_its_values(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, post_model());
+
+    const auto snapshot = schemata::read_schema(*db);
+    const auto* table   = snapshot.find("posts");
+    CHECK(table != nullptr);
+    if (table == nullptr) {
+        return;
+    }
+
+    const auto* status = table->find_column("status");
+    const auto* title  = table->find_column("title");
+    CHECK(status != nullptr && title != nullptr);
+    if (status == nullptr || title == nullptr) {
+        return;
+    }
+
+    const std::vector<std::string> expected{"draft", "live", "retracted"};
+    CHECK(status->allowed == expected);
+
+    // Order matters on the MySQL family, which stores the position rather
+    // than the text -- so two models listing the same values differently are
+    // two different columns.
+    CHECK(!status->allowed.empty());
+    CHECK(title->allowed.empty());
+}
+
+inline void a_value_outside_the_enumeration_is_refused(const OpenFn& open) {
+    // Native on one engine, a CHECK on the other, and the answer is the same.
+    auto db = open();
+    schemata::ensure_schema(*db, post_model());
+
+    CHECK_THROWS_AS(
+        exec(*db, "INSERT INTO posts (id, status, severity, title, created_at, "
+                  "updated_at) VALUES (1, 'nonsense', 'log', 't', "
+                  "'2020-01-01 00:00:00', '2020-01-01 00:00:00')"),
+        schemata::database_error);
+
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM posts"), std::int64_t{0});
+}
+
+inline void an_enumerated_value_survives_the_round_trip(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, post_model());
+
+    Post row;
+    row.id       = 1;
+    row.status   = "retracted";
+    row.severity = "warn";
+    row.title    = "a title";
+
+    const auto model = post_model();
+    schemata::Context context(*db, model);
+    context.add(row);
+    context.save_changes();
+
+    const auto back = schemata::from<Post>(*db, model).to_vector();
+    CHECK_EQ(back.size(), std::size_t{1});
+    if (!back.empty()) {
+        CHECK_EQ(back.front().status, std::string("retracted"));
+        CHECK_EQ(back.front().severity, std::string("warn"));
+    }
+}
+
+inline void an_updated_row_gets_a_new_timestamp(const OpenFn& open) {
+    // ON UPDATE CURRENT_TIMESTAMP on the MySQL family, an AFTER UPDATE
+    // trigger on SQLite. Same behaviour, two mechanisms.
+    auto db = open();
+    schemata::ensure_schema(*db, post_model());
+
+    exec(*db, "INSERT INTO posts (id, status, severity, title, created_at, updated_at) "
+              "VALUES (1, 'draft', 'log', 'before', '2020-01-01 00:00:00.000000', "
+              "'2020-01-01 00:00:00.000000')");
+
+    const auto before = scalar(*db,
+        "SELECT COUNT(*) FROM posts WHERE updated_at = '2020-01-01 00:00:00.000000'");
+    CHECK_EQ(before, std::int64_t{1});
+
+    exec(*db, "UPDATE posts SET title = 'after' WHERE id = 1");
+
+    // The column moved on its own: nothing in that statement mentioned it.
+    const auto still_old = scalar(*db,
+        "SELECT COUNT(*) FROM posts WHERE updated_at = '2020-01-01 00:00:00.000000'");
+    CHECK_EQ(still_old, std::int64_t{0});
+
+    // And the row is still there, with the change that was actually asked for.
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM posts WHERE title = 'after'"),
+             std::int64_t{1});
+}
+
+inline void an_explicitly_set_timestamp_is_left_alone(const OpenFn& open) {
+    // What the MySQL clause does, and what the SQLite trigger's WHEN clause
+    // is there to reproduce: a statement that sets the column itself wins.
+    auto db = open();
+    schemata::ensure_schema(*db, post_model());
+
+    exec(*db, "INSERT INTO posts (id, status, severity, title, created_at, updated_at) "
+              "VALUES (1, 'draft', 'log', 'before', '2020-01-01 00:00:00.000000', "
+              "'2020-01-01 00:00:00.000000')");
+
+    exec(*db, "UPDATE posts SET title = 'after', "
+              "updated_at = '2021-06-01 12:00:00.000000' WHERE id = 1");
+
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM posts "
+                         "WHERE updated_at = '2021-06-01 12:00:00.000000'"),
+             std::int64_t{1});
 }
 
 } // namespace sch_test::types_roundtrip

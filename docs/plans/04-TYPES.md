@@ -81,8 +81,8 @@ a test that applies the schema twice and asserts the second run is empty.
 | T1 | Sized and unsigned integers, `float` | done |
 | T2 | `CHAR(n)`, `VARBINARY(n)`, TEXT/BLOB size variants | done |
 | T3 | `DECIMAL(p,s)` and `DATETIME(p)` | done |
-| T4 | `ENUM`, native and as a CHECK | todo |
-| T5 | `ON UPDATE CURRENT_TIMESTAMP` | todo |
+| T4 | `ENUM`, native and as a CHECK | done |
+| T5 | `ON UPDATE CURRENT_TIMESTAMP` | done |
 | T6 | Unsigned binding through the driver interface | done |
 | T7 | Scaffold the real schema as a committed example | todo |
 

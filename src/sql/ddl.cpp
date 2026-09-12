@@ -30,6 +30,39 @@ namespace {
 // Types
 // ---------------------------------------------------------------------------
 
+/// One value of an enumeration, as a SQL string literal.
+///
+/// `Model::validate` has already refused a value carrying a quote or a
+/// backslash, which is what keeps this from needing to know how each engine
+/// escapes -- and they do not agree: MySQL treats a backslash as an escape
+/// character by default and SQLite does not, so the same literal would mean
+/// two different things.
+[[nodiscard]] std::string enum_literal(std::string_view value) {
+    return std::format("'{}'", value);
+}
+
+/// The comma-separated literals inside an `ENUM(...)` or an `IN (...)`.
+[[nodiscard]] std::string enum_values_sql(const std::vector<std::string>& values) {
+    std::string out;
+    for (const auto& value : values) {
+        if (!out.empty()) {
+            out += ',';
+        }
+        out += enum_literal(value);
+    }
+    return out;
+}
+
+/// The longest of a set of values, which is what a SQLite enumeration needs
+/// to declare as its length.
+[[nodiscard]] int longest_value(const std::vector<std::string>& values) {
+    std::size_t longest = 1;
+    for (const auto& value : values) {
+        longest = std::max(longest, value.size());
+    }
+    return static_cast<int>(longest);
+}
+
 /// The narrowest MySQL text type that holds `max_length` characters.
 ///
 /// A declared length is a promise about content, not a choice of type: the
@@ -116,6 +149,9 @@ std::string column_type_sql(const Column& column, Dialect dialect) {
                     "DATETIME({})",
                     column.precision.value_or(default_timestamp_precision));
             case ColumnType::text:
+                if (!column.allowed.empty()) {
+                    return std::format("ENUM({})", enum_values_sql(column.allowed));
+                }
                 return mysql_text_sql(column);
             case ColumnType::blob:
                 return mysql_blob_sql(column);
@@ -165,6 +201,12 @@ std::string column_type_sql(const Column& column, Dialect dialect) {
             // length is documentation rather than a constraint. It is emitted
             // anyway because it is what the model says and it survives into a
             // later scaffold.
+            if (!column.allowed.empty()) {
+                // Long enough for the longest value it will ever hold. The
+                // CHECK beside it is what does the actual restricting; this
+                // is so the declared type says something true.
+                return std::format("VARCHAR({})", longest_value(column.allowed));
+            }
             if (!column.max_length) {
                 return "TEXT";
             }
@@ -212,8 +254,23 @@ std::string column_definition_sql(const Column& column, Dialect dialect,
         sql += std::format(" DEFAULT {}", *column.default_sql);
     }
 
+    if (column.on_update_now && is_mysql_family(dialect)) {
+        // The precision has to match the column's own, or the server reports
+        // the clause back differently from the way it was written and the
+        // differ sees a change that is not one.
+        sql += std::format(" ON UPDATE CURRENT_TIMESTAMP({})",
+                           column.precision.value_or(default_timestamp_precision));
+    }
+
     if (column.identity && is_mysql_family(dialect)) {
         sql += " AUTO_INCREMENT";
+    }
+
+    // SQLite has no enumeration, so the restriction that makes the type mean
+    // something is written out beside it. The same values, a different name.
+    if (!is_mysql_family(dialect) && !column.allowed.empty()) {
+        sql += std::format(" CHECK ({} IN ({}))", quote_identifier(column.name, dialect),
+                           enum_values_sql(column.allowed));
     }
 
     // SQLite has no unsigned integer, so the constraint that makes the type
@@ -231,6 +288,45 @@ std::string column_definition_sql(const Column& column, Dialect dialect,
 // ---------------------------------------------------------------------------
 // Tables
 // ---------------------------------------------------------------------------
+
+std::string on_update_trigger_name(std::string_view table, std::string_view column) {
+    return std::format("trg_{}_{}_on_update", table, column);
+}
+
+std::vector<std::string> table_trigger_statements(const Table& table, Dialect dialect) {
+    std::vector<std::string> statements;
+    if (is_mysql_family(dialect)) {
+        return statements;  // said in the column definition instead
+    }
+
+    for (const auto& column : table.columns) {
+        if (!column.on_update_now) {
+            continue;
+        }
+
+        const auto name  = quote_identifier(on_update_trigger_name(table.name, column.name),
+                                            dialect);
+        const auto tbl   = quote_identifier(table.name, dialect);
+        const auto col   = quote_identifier(column.name, dialect);
+
+        // The WHEN clause does two jobs. It leaves the column alone when the
+        // statement set it explicitly, which is what the MySQL clause does;
+        // and it terminates the trigger, because the UPDATE inside fires it
+        // again under PRAGMA recursive_triggers and the second time round the
+        // old and new values differ, so the condition is false.
+        //
+        // Keyed on rowid, which every table Schemata emits has -- WITHOUT
+        // ROWID is never written.
+        statements.push_back(std::format(
+            "CREATE TRIGGER {} AFTER UPDATE ON {} FOR EACH ROW "
+            "WHEN NEW.{} = OLD.{} "
+            "BEGIN UPDATE {} SET {} = strftime('%Y-%m-%d %H:%M:%f', 'now') "
+            "WHERE rowid = NEW.rowid; END",
+            name, tbl, col, col, tbl, col));
+    }
+
+    return statements;
+}
 
 std::string create_table_sql(const Table& table, Dialect dialect) {
     const bool inline_key = uses_inline_identity_key(table, dialect);

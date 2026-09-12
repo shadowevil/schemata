@@ -106,6 +106,33 @@ public:
         return *this;
     }
 
+    /// Accept only these values, and nothing else.
+    ///
+    /// `ENUM('a','b')` on the MySQL family, which stores the position rather
+    /// than the text and so costs one or two bytes whatever the values are.
+    /// SQLite has no enumeration, so it gets a `VARCHAR` long enough for the
+    /// longest value with a `CHECK ... IN` beside it -- a different type name
+    /// accepting exactly the same set.
+    ///
+    /// For a `std::string` member. The C++ side stays a string rather than
+    /// becoming a generated enum: an enumeration in the database is a set of
+    /// values, and a row written before a value was removed still holds it.
+    ColumnBuilder& one_of(std::vector<std::string> values) {
+        col().allowed = std::move(values);
+        return *this;
+    }
+
+    /// Set this column to the current time whenever the row is updated.
+    ///
+    /// `ON UPDATE CURRENT_TIMESTAMP` on the MySQL family. SQLite has no such
+    /// clause, so it gets an `AFTER UPDATE` trigger that does the same thing
+    /// -- including leaving the column alone when the statement set it
+    /// explicitly, which is what the MySQL clause does too.
+    ColumnBuilder& on_update_now() {
+        col().on_update_now = true;
+        return *this;
+    }
+
     ColumnBuilder& unique() {
         col().unique = true;
         return *this;

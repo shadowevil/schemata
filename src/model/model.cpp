@@ -300,6 +300,45 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                     "is {}",
                     table.name, c.name, to_string(c.type)));
             }
+            if (!c.allowed.empty()) {
+                if (c.type != ColumnType::text) {
+                    problems.push_back(std::format(
+                        "{}.{}: one_of() lists the values a text column accepts, but "
+                        "the type is {}",
+                        table.name, c.name, to_string(c.type)));
+                }
+
+                std::set<std::string> seen;
+                for (const auto& value : c.allowed) {
+                    if (!seen.insert(value).second) {
+                        problems.push_back(std::format(
+                            "{}.{}: one_of() lists '{}' twice; MySQL numbers an "
+                            "enumeration by position, so a repeated value is two "
+                            "different stored values that read back the same",
+                            table.name, c.name, value));
+                    }
+                    if (value.find('\'') != std::string::npos ||
+                        value.find('\\') != std::string::npos) {
+                        // The engines do not agree about escaping: MySQL treats
+                        // a backslash as an escape character by default and
+                        // SQLite does not, so the same literal would mean two
+                        // different things in the two schemas.
+                        problems.push_back(std::format(
+                            "{}.{}: one_of() value '{}' contains a quote or a "
+                            "backslash. The engines escape those differently, so the "
+                            "column would accept different values on each",
+                            table.name, c.name, value));
+                    }
+                }
+            }
+
+            if (c.on_update_now && c.type != ColumnType::timestamp) {
+                problems.push_back(std::format(
+                    "{}.{}: on_update_now() sets the column to the current time, but "
+                    "the type is {}",
+                    table.name, c.name, to_string(c.type)));
+            }
+
             if (c.type == ColumnType::decimal) {
                 const int p = c.precision.value_or(default_decimal_precision);
                 const int q = c.scale.value_or(0);

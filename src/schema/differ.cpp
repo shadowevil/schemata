@@ -120,6 +120,12 @@ namespace {
         }
     }
 
+    // Only where the engine reports it. MySQL and MariaDB keep an
+    // enumeration in the type itself, so COLUMN_TYPE says exactly which
+    // values a column takes. SQLite carries it in a CHECK, which the reader
+    // recovers from the stored DDL -- so both sides can be compared there
+    // too, but a hand-written CHECK in some other shape reads as no
+    // enumeration at all rather than as a wrong one.
     if (wanted.allowed != actual.allowed) {
         return false;
     }
@@ -257,6 +263,11 @@ void add_create_table(SchemaDiff& diff, const Table& table, Dialect dialect,
 
     // Indexes travel with the table so the two can never be applied apart.
     for (auto& statement : table_index_statements(table, dialect)) {
+        op.statements.push_back(std::move(statement));
+    }
+
+    // So do the triggers standing in for a clause the engine does not have.
+    for (auto& statement : table_trigger_statements(table, dialect)) {
         op.statements.push_back(std::move(statement));
     }
 

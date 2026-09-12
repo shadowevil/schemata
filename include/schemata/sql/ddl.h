@@ -40,6 +40,19 @@ namespace schemata {
 /// differ from seeing drift that is not there.
 [[nodiscard]] std::string create_table_sql(const Table& table, Dialect dialect);
 
+/// The triggers a table needs that its column definitions could not express.
+///
+/// Empty on the MySQL family, which says `ON UPDATE CURRENT_TIMESTAMP` in the
+/// column itself. SQLite has no such clause, so a column that asks for it
+/// gets an `AFTER UPDATE` trigger instead -- one per column, named after it,
+/// so that adding or dropping one touches nothing else.
+[[nodiscard]] std::vector<std::string> table_trigger_statements(const Table& table,
+                                                                Dialect     dialect);
+
+/// The name of the trigger backing `on_update_now` for one column.
+[[nodiscard]] std::string on_update_trigger_name(std::string_view table,
+                                                 std::string_view column);
+
 /// Every index statement for a table, including those implied by a column
 /// marked unique.
 [[nodiscard]] std::vector<std::string> table_index_statements(const Table& table,

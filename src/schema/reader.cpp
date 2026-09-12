@@ -139,6 +139,71 @@ namespace {
     return {number(inside.substr(0, comma)), number(inside.substr(comma + 1))};
 }
 
+/// The quoted values inside a `(...)` list, in order.
+///
+/// Shared by both engines because both spell it the same way once the
+/// surrounding syntax is stripped: `enum('ok','denied')` on the MySQL family
+/// and `IN ('ok','denied')` in a SQLite CHECK. A doubled quote inside a
+/// literal is one quote, which is how both engines write one -- Schemata
+/// itself refuses to declare such a value, but it may well be reading a
+/// schema it did not write.
+[[nodiscard]] std::vector<std::string> parse_quoted_list(std::string_view text) {
+    std::vector<std::string> values;
+
+    std::size_t at = 0;
+    while (at < text.size()) {
+        if (text[at] != '\'') {
+            ++at;
+            continue;
+        }
+
+        ++at;  // past the opening quote
+        std::string value;
+        while (at < text.size()) {
+            if (text[at] == '\'') {
+                if (at + 1 < text.size() && text[at + 1] == '\'') {
+                    value += '\'';
+                    at += 2;
+                    continue;
+                }
+                ++at;  // closing quote
+                break;
+            }
+            value += text[at];
+            ++at;
+        }
+        values.push_back(std::move(value));
+    }
+
+    return values;
+}
+
+/// The values of a SQLite enumeration, recovered from the table's own DDL.
+///
+/// SQLite has no enumeration, so `one_of` renders as a `CHECK (c IN (...))`
+/// that `pragma_table_info` does not report -- only the stored CREATE TABLE
+/// text has it. Matched on the exact shape Schemata emits: a CHECK written
+/// some other way reads as no enumeration rather than as a wrong one, which
+/// is the safe direction. The cost is that a hand-written schema does not get
+/// its CHECK recognised; the alternative is parsing arbitrary SQL to decide
+/// whether an expression happens to mean the same thing.
+[[nodiscard]] std::vector<std::string> sqlite_allowed_values(std::string_view ddl,
+                                                             std::string_view column) {
+    const auto needle = std::format("CHECK (\"{}\" IN (", column);
+    const auto at     = ddl.find(needle);
+    if (at == std::string_view::npos) {
+        return {};
+    }
+
+    const auto from  = at + needle.size();
+    const auto close = ddl.find(')', from);
+    if (close == std::string_view::npos) {
+        return {};
+    }
+
+    return parse_quoted_list(ddl.substr(from, close - from));
+}
+
 [[nodiscard]] ColumnType sqlite_affinity(std::string_view declared) {
     const auto t = upper(declared);
     if (contains(t, "INT")) {
@@ -239,6 +304,10 @@ void read_sqlite_columns(driver::Connection& c, SnapshotTable& table) {
         // syntax carries precision and scale on DECIMAL(5,2), and reading the
         // 5 as a maximum length would have every decimal column drift against
         // a model that never declared one.
+        if (column.type == ColumnType::text) {
+            column.allowed = sqlite_allowed_values(ddl, column.name);
+        }
+
         if (column.type == ColumnType::text || column.type == ColumnType::blob) {
             column.max_length = parse_length(column.declared_type);
             // SQLite stores what it is given whatever the type says, so a
@@ -580,6 +649,17 @@ void read_mysql_columns(driver::Connection& c, SnapshotTable& table) {
                 column.scale = static_cast<int>(stmt->get_int64(9));
             }
         }
+
+        if (data_type == "ENUM") {
+            // `enum('ok','denied')` -- the values are the type. Reported as
+            // text with a set of allowed values rather than as a kind of its
+            // own, so that everything already true of a text column stays
+            // true of this one.
+            column.allowed    = parse_quoted_list(column.declared_type);
+            column.max_length = std::nullopt;
+        }
+
+        column.on_update_now = contains(upper(stmt->get_string(5)), "ON UPDATE CURRENT_TIMESTAMP");
 
         if (column.type == ColumnType::timestamp) {
             // Populated for DATETIME and TIMESTAMP and null for everything
