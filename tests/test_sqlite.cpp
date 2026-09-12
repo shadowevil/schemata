@@ -664,6 +664,114 @@ TEST(sqlite, a_rebuild_keeps_a_collation_the_model_never_knew) {
     }
 }
 
+namespace on_update {
+
+struct Row {
+    std::int64_t        id = 0;
+    std::string         body;
+    schemata::timestamp touched;
+};
+
+/// The same table, described without the clause.
+///
+/// A second type rather than a mutated model, because that is how a caller
+/// actually drops it: they edit describe() and rebuild.
+struct Untouched {
+    std::int64_t        id = 0;
+    std::string         body;
+    schemata::timestamp touched;
+};
+
+} // namespace on_update
+
+template <>
+struct schemata::Entity<on_update::Row> {
+    static void describe(schemata::EntityBuilder<on_update::Row>& e) {
+        e.table("rows");
+        e.key("id", &on_update::Row::id).identity();
+        e.prop("body", &on_update::Row::body).max_length(64);
+        e.prop("touched", &on_update::Row::touched).on_update_now();
+    }
+};
+
+template <>
+struct schemata::Entity<on_update::Untouched> {
+    static void describe(schemata::EntityBuilder<on_update::Untouched>& e) {
+        e.table("rows");
+        e.key("id", &on_update::Untouched::id).identity();
+        e.prop("body", &on_update::Untouched::body).max_length(64);
+        e.prop("touched", &on_update::Untouched::touched);
+    }
+};
+
+TEST(sqlite, an_on_update_column_creates_its_trigger_and_says_so) {
+    // SQLite has no ON UPDATE CURRENT_TIMESTAMP, so the clause is written as
+    // a trigger. The reader did not recognise it and the differ did not
+    // compare it, which made the clause invisible in both directions: a model
+    // declaring it got no trigger and no drift, and a model that had dropped
+    // it kept a trigger still rewriting the column on every update. Both read
+    // clean through verify_schema, which is the documented deploy gate.
+    auto db = memory_db();
+
+    Model m;
+    m.add<on_update::Row>();
+
+    // Direction A: declared, and absent. It has to be created.
+    CHECK_NOTHROW(schemata::ensure_schema(*db, m));
+
+    const auto  snapshot = read_schema(*db);
+    const auto* table    = snapshot.find("rows");
+    CHECK(table != nullptr);
+    if (table == nullptr) {
+        return;
+    }
+    const auto* touched = table->find_column("touched");
+    CHECK(touched != nullptr);
+    if (touched != nullptr) {
+        // Read back as the clause it is, not as an unexplained trigger.
+        CHECK(touched->on_update_now);
+    }
+    // And not also left in the unmodelled list, or a rebuild would put it
+    // back a second time alongside the one generated from the model.
+    CHECK_EQ(table->triggers.size(), std::size_t{0});
+
+    CHECK(schemata::verify_schema(*db, m).empty());
+
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK(schemata::ensure_schema(*db, m, again).diff.empty());
+
+    // It is a real trigger and it really fires.
+    db->execute("INSERT INTO rows (body, touched) VALUES ('a', '2020-01-01 00:00:00.000000')");
+    db->execute("UPDATE rows SET body = 'b' WHERE id = 1");
+
+    auto stmt = db->prepare("SELECT touched FROM rows WHERE id = 1");
+    CHECK(stmt->step());
+    CHECK(stmt->get_string(0) != std::string("2020-01-01 00:00:00.000000"));
+}
+
+TEST(sqlite, a_trigger_the_model_no_longer_asks_for_is_reported) {
+    // Direction B, the worse one: the trigger outlives the declaration and
+    // goes on overwriting whatever is written to that column, with the model
+    // no longer saying anything about it.
+    auto db = memory_db();
+
+    Model with;
+    with.add<on_update::Row>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, with));
+
+    Model without;
+    without.add<on_update::Untouched>();
+
+    const auto diff = schemata::verify_schema(*db, without);
+    CHECK(!diff.empty());
+    CHECK_EQ(diff.operations.size(), std::size_t{1});
+
+    // Destructive on purpose: the trigger has been rewriting that column, so
+    // a model that merely forgot to declare it is asking to stop.
+    CHECK(diff.has_destructive());
+}
+
 // ---------------------------------------------------------------------------
 // Ordered migrations, run identically against every engine
 // ---------------------------------------------------------------------------

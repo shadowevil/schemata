@@ -421,6 +421,10 @@ std::string on_update_trigger_name(std::string_view table, std::string_view colu
     return std::format("trg_{}_{}_on_update", table, column);
 }
 
+std::string drop_trigger_sql(std::string_view name, Dialect dialect) {
+    return std::format("DROP TRIGGER {}", quote(name, dialect));
+}
+
 std::vector<std::string> table_trigger_statements(const Table& table, Dialect dialect) {
     std::vector<std::string> statements;
     if (is_mysql_family(dialect)) {

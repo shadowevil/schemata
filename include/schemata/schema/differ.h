@@ -19,6 +19,8 @@ enum class OperationKind {
     drop_index,
     add_foreign_key,
     drop_foreign_key,
+    create_trigger,
+    drop_trigger,
     rebuild_table,
 };
 

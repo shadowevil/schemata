@@ -90,6 +90,10 @@ private:
 [[nodiscard]] std::string on_update_trigger_name(std::string_view table,
                                                  std::string_view column);
 
+/// Drop a trigger. SQLite scopes trigger names per database, not per table,
+/// so no table is named here.
+[[nodiscard]] std::string drop_trigger_sql(std::string_view name, Dialect dialect);
+
 /// Every index statement for a table, including those implied by a column
 /// marked unique.
 [[nodiscard]] std::vector<std::string> table_index_statements(const Table& table,

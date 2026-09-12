@@ -1,4 +1,5 @@
 #include <schemata/schema/snapshot.h>
+#include <schemata/sql/ddl.h>
 
 #include <algorithm>
 #include <cctype>
@@ -777,16 +778,35 @@ void read_sqlite_sequence(driver::Connection& c, SnapshotTable& table) {
     }
 }
 
-/// The CREATE TRIGGER text of every trigger on a table.
+/// The CREATE TRIGGER text of every trigger on a table Schemata does not
+/// model, and `on_update_now` for the one it does.
 ///
-/// Read so the rebuild can put them back: DROP TABLE takes its triggers with
-/// it, and Schemata does not model them, so nothing else would.
+/// SQLite has no ON UPDATE CURRENT_TIMESTAMP, so `on_update_now` is written
+/// as a trigger with a name this library chooses. Recognising that name on
+/// the way back is what makes the clause visible to the differ: without it a
+/// model declaring it got no trigger and no drift, and a model that had
+/// dropped it kept a trigger still rewriting the column on every update --
+/// both silent, and both clean according to verify_schema.
+///
+/// Anything else stays in `triggers`, read so the rebuild can put it back:
+/// DROP TABLE takes its triggers with it and nothing else would.
 void read_sqlite_triggers(driver::Connection& c, SnapshotTable& table) {
-    auto stmt = c.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' "
+    auto stmt = c.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
                           "AND tbl_name = ? AND sql IS NOT NULL");
     stmt->bind(0, std::string_view{table.name});
     while (stmt->step()) {
-        table.triggers.push_back(stmt->get_string(0));
+        const auto name = stmt->get_string(0);
+
+        const auto owned = std::find_if(
+            table.columns.begin(), table.columns.end(), [&](const SnapshotColumn& column) {
+                return name == on_update_trigger_name(table.name, column.name);
+            });
+
+        if (owned != table.columns.end()) {
+            owned->on_update_now = true;
+            continue;  // modelled now, so not one of the ones to replay
+        }
+        table.triggers.push_back(stmt->get_string(1));
     }
 }
 

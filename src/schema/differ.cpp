@@ -502,6 +502,60 @@ void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
     }
 }
 
+/// Create or drop the trigger standing in for `on_update_now` on SQLite.
+///
+/// A separate object there, so it is compared as one rather than folded into
+/// the column: a table rebuild to add or remove a trigger would be a great
+/// deal of machinery for something DROP TRIGGER already does, and on the
+/// MySQL family the clause is part of the column definition and is compared
+/// with it.
+void diff_triggers(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
+                   Dialect dialect) {
+    if (is_mysql_family(dialect)) {
+        return;  // said in the column definition, and compared there
+    }
+
+    for (const auto& column : wanted.columns) {
+        const SnapshotColumn* live = actual.find_column(column.name);
+        if (live == nullptr || live->on_update_now == column.on_update_now) {
+            continue;
+        }
+
+        const auto name = on_update_trigger_name(wanted.name, column.name);
+
+        SchemaOperation op;
+        op.table  = wanted.name;
+        op.object = name;
+
+        if (column.on_update_now) {
+            op.kind     = OperationKind::create_trigger;
+            op.severity = Severity::additive;
+            op.description =
+                std::format("create trigger '{}' so '{}.{}' updates itself", name,
+                            wanted.name, column.name);
+
+            Table one;
+            one.name = wanted.name;
+            one.columns.push_back(column);
+            for (auto& statement : table_trigger_statements(one, dialect)) {
+                op.statements.push_back(std::move(statement));
+            }
+        } else {
+            // Destructive because it is not the absence of a thing but the
+            // presence of one: the trigger has been rewriting that column on
+            // every update, and a model that simply forgot to declare it
+            // would be asking to stop.
+            op.kind     = OperationKind::drop_trigger;
+            op.severity = Severity::destructive;
+            op.description =
+                std::format("drop trigger '{}' on '{}' (not in the model)", name, wanted.name);
+            op.statements.push_back(drop_trigger_sql(name, dialect));
+        }
+
+        diff.operations.push_back(std::move(op));
+    }
+}
+
 /// Find the live counterpart of a declared foreign key.
 ///
 /// By name on the MySQL family, where constraints are named objects the
@@ -728,8 +782,12 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         op.statements.push_back(std::move(statement));
     }
 
-    // DROP TABLE took the triggers with it. Schemata does not model them, so
-    // they go back exactly as they were found.
+    // DROP TABLE took the triggers with it. The one standing in for
+    // on_update_now is modelled, so it is regenerated from the model like an
+    // index; the rest are not, and go back exactly as they were found.
+    for (auto& statement : table_trigger_statements(wanted, dialect)) {
+        op.statements.push_back(std::move(statement));
+    }
     for (const auto& trigger : actual.triggers) {
         op.statements.push_back(trigger);
     }
@@ -752,6 +810,8 @@ std::string_view to_string(OperationKind kind) noexcept {
         case OperationKind::drop_index:       return "drop_index";
         case OperationKind::add_foreign_key:  return "add_foreign_key";
         case OperationKind::drop_foreign_key: return "drop_foreign_key";
+        case OperationKind::create_trigger:   return "create_trigger";
+        case OperationKind::drop_trigger:     return "drop_trigger";
         case OperationKind::rebuild_table:    return "rebuild_table";
     }
     return "unknown";
@@ -949,6 +1009,7 @@ SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Diale
 
         diff_columns(table_diff, table, *live, dialect, desired.collations(), rebuild);
         diff_indexes(table_diff, table, *live, dialect);
+        diff_triggers(table_diff, table, *live, dialect);
         diff_foreign_keys(table_diff, table, *live, dialect, rebuild);
 
         if (reasons.empty()) {
