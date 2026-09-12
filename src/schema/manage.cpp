@@ -117,9 +117,18 @@ void guard_server(driver::Connection& c, const Model& model,
             continue;
         }
         for (const auto& column : table.columns) {
-            if (column.default_sql &&
-                (column.type == ColumnType::blob ||
-                 (column.type == ColumnType::text && !column.max_length))) {
+            const bool lob =
+                column.allowed.empty() &&
+                ((column.type == ColumnType::text &&
+                  (!column.max_length || *column.max_length > max_varchar_length)) ||
+                 (column.type == ColumnType::blob &&
+                  (!column.max_length || *column.max_length > max_text_length)));
+
+            const bool null_default =
+                column.default_sql &&
+                (*column.default_sql == "NULL" || *column.default_sql == "null");
+
+            if (column.default_sql && !null_default && lob) {
                 problems.push_back(std::format(
                     "{}.{} declares a default and renders as {}; MariaDB could not "
                     "give one a default before 10.2.1 and this server reports {}. "

@@ -98,6 +98,82 @@ TEST(core, a_signed_column_carries_no_check) {
     CHECK(!contains(sqlite, "CHECK"));
 }
 
+TEST(core, the_current_time_default_is_spelled_the_way_each_engine_wants) {
+    // Every one of these arrives from some engine's information_schema and
+    // means the same thing. SQLite accepts only the bare keyword and fails on
+    // the parentheses, so a model scaffolded from MariaDB -- which reports
+    // `current_timestamp()` -- would not apply to SQLite over punctuation.
+    auto column = make_column("at", ColumnType::timestamp);
+
+    for (const char* spelling : {"CURRENT_TIMESTAMP", "current_timestamp()",
+                                 "current_timestamp(3)", "now()"}) {
+        column.default_sql = spelling;
+        const auto sqlite = column_definition_sql(column, Dialect::sqlite, false);
+        CHECK(contains(sqlite, "DEFAULT CURRENT_TIMESTAMP"));
+        CHECK(!contains(sqlite, "("));
+    }
+}
+
+TEST(core, a_current_time_default_keeps_its_digits_on_mysql) {
+    auto column = make_column("at", ColumnType::timestamp);
+
+    column.default_sql = "current_timestamp(3)";
+    CHECK(contains(column_definition_sql(column, Dialect::mysql, false),
+                   "DEFAULT CURRENT_TIMESTAMP(3)"));
+
+    // Taken from the column when the spelling carried none, so the default
+    // and the column agree and the server reports back what was written.
+    column.default_sql = "current_timestamp";
+    column.precision   = 6;
+    CHECK(contains(column_definition_sql(column, Dialect::mysql, false),
+                   "DEFAULT CURRENT_TIMESTAMP(6)"));
+}
+
+TEST(core, an_ordinary_default_is_still_emitted_verbatim) {
+    // The current-time recognition must not turn into general SQL rewriting.
+    auto column = make_column("name", ColumnType::text);
+    column.max_length = 20;
+
+    column.default_sql = "'current_timestamp is a fine name'";
+    CHECK(contains(column_definition_sql(column, Dialect::sqlite, false),
+                   "DEFAULT 'current_timestamp is a fine name'"));
+
+    column.default_sql = "nowhere()";
+    CHECK(contains(column_definition_sql(column, Dialect::sqlite, false),
+                   "DEFAULT nowhere()"));
+}
+
+TEST(core, an_unsigned_identity_key_takes_sqlites_inline_spelling) {
+    // Without this it comes out as an ordinary PRIMARY KEY clause with no
+    // AUTOINCREMENT, reads back as not generated, and the differ proposes a
+    // table rebuild on every run for a table that is exactly right. A real
+    // schema found this: `bigint unsigned` is the commonest surrogate key
+    // there is.
+    Table table;
+    table.name = "t";
+
+    Column key = make_column("id", ColumnType::uint64);
+    key.primary_key = true;
+    key.identity    = true;
+    table.columns.push_back(key);
+
+    const auto sql = create_table_sql(table, Dialect::sqlite);
+    CHECK(contains(sql, "INTEGER PRIMARY KEY AUTOINCREMENT"));
+    CHECK(!contains(sql, "PRIMARY KEY (\"id\")"));
+}
+
+TEST(core, an_enum_renders_as_a_type_on_mysql_and_a_check_on_sqlite) {
+    auto column = make_column("status", ColumnType::text);
+    column.allowed = {"draft", "live"};
+
+    CHECK_EQ(column_type_sql(column, Dialect::mysql), std::string("ENUM('draft','live')"));
+
+    // Long enough for the longest value, with the restriction beside it.
+    const auto sqlite = column_definition_sql(column, Dialect::sqlite, false);
+    CHECK(contains(sqlite, "VARCHAR(5)"));
+    CHECK(contains(sqlite, "CHECK (\"status\" IN ('draft','live'))"));
+}
+
 TEST(core, renders_mysql_types) {
     CHECK_EQ(column_type_sql(make_column("c", ColumnType::boolean), Dialect::mysql),
              std::string("TINYINT(1)"));

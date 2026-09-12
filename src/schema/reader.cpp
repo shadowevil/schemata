@@ -625,7 +625,20 @@ void read_mysql_columns(driver::Connection& c, SnapshotTable& table) {
         column.identity      = contains(upper(stmt->get_string(5)), "AUTO_INCREMENT");
 
         if (!stmt->is_null(4)) {
-            column.default_sql = stmt->get_string(4);
+            auto value = stmt->get_string(4);
+
+            // MariaDB reports a nullable column with no default as the
+            // four-character string "NULL"; MySQL reports SQL NULL for the
+            // same column. Left alone, the same schema read from the two
+            // servers produces two different models -- and the MariaDB one
+            // then emits `DEFAULT NULL` where the MySQL one emits nothing,
+            // which is a difference in text rather than in meaning.
+            //
+            // Only for a nullable column. On a NOT NULL column the word is a
+            // real, if futile, default and saying so is the reader's job.
+            if (!(column.nullable && upper(value) == "NULL")) {
+                column.default_sql = std::move(value);
+            }
         }
         const auto data_type = upper(stmt->get_string(1));
         if (column.type == ColumnType::text || column.type == ColumnType::blob) {

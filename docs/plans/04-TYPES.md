@@ -6,30 +6,36 @@ expressed exactly rather than approximately.
 ## Why
 
 Schemata's eight storage classes cover what a new schema needs and not what an
-existing one has. Surveyed against a live 114-table, 1485-column MariaDB
-schema, 1150 columns (77%) were expressible exactly and 335 were not:
+existing one has. Surveyed against a live MariaDB schema of 114 tables and
+1147 columns, 899 columns (78%) were expressible exactly and 248 were not:
 
 | what is lost | columns | example |
 |---|---|---|
-| `unsigned` -> signed | 177 | `bigint(20) unsigned` |
-| `smallint`/`mediumint` -> `int` | 36 | `smallint(6)` |
-| `tinyint` -> `int` | 34 | `tinyint(4)` |
-| `datetime(3)` -> `datetime(6)` | 28 | `datetime(3)` |
-| `timestamp` -> `datetime(6)` | 21 | `timestamp` |
-| TEXT size variant -> `text` | 16 | `longtext` |
+| `unsigned` -> signed | 125 | `bigint(20) unsigned` |
+| `smallint` -> `int` | 36 | `smallint(6)` |
+| `datetime(n)` -> `datetime(6)` | 28 | `datetime(3)` |
+| `tinyint` -> `int` | 27 | `tinyint(4)` |
+| `timestamp` -> `datetime` | 11 | `timestamp` |
+| TEXT size variant -> `text` | 11 | `longtext` |
 | `enum` -> `varchar`/`text` | 10 | `enum('ok','denied','error')` |
 | `decimal` -> `double` | 6 | `decimal(5,2)` |
-| `char(n)` -> `varchar(n)` | 5 | `char(64)` |
+| `char(n)` -> `varchar(n)` | 4 | `char(64)` |
 | `varbinary(n)` -> `blob` | 1 | `varbinary(16)` |
 | `float` -> `double` | 1 | `float` |
 
-None of it is exotic: that schema has no JSON, no SET, no spatial types and no
-generated columns. It is ordinary SQL that Schemata cannot yet say.
+None of it is exotic: that schema has no JSON, no SET, no spatial types, no
+generated columns and no MEDIUMINT. It is ordinary SQL that Schemata could not
+yet say.
 
-Three of these are not cosmetic. `bigint unsigned` is 142 of the 177 and a
+Three of these are not cosmetic. `bigint unsigned` is most of the 125, and a
 signed `int64` misrepresents anything above 2^63 rather than merely storing it
 differently. `decimal` -> `double` is lossy by construction. A `longtext`
 rendered as `TEXT` truncates at 64KB.
+
+(An earlier draft of this table counted 1485 columns and 335 losses. That
+included the schema's 28 views, which have columns in `information_schema` and
+no DDL of their own. The figures above are base tables only, which is what a
+model describes.)
 
 ## What "exactly" can mean on each engine
 
@@ -84,7 +90,7 @@ a test that applies the schema twice and asserts the second run is empty.
 | T4 | `ENUM`, native and as a CHECK | done |
 | T5 | `ON UPDATE CURRENT_TIMESTAMP` | done |
 | T6 | Unsigned binding through the driver interface | done |
-| T7 | Scaffold the real schema as a committed example | todo |
+| T7 | Scaffold the real schema as a committed example | done |
 
 ## Phase T1 -- sized and unsigned integers, and float
 
@@ -186,6 +192,54 @@ fetched into a buffer declared signed makes the client clamp anything above
 
 ## Phase T7 -- the real schema as a committed example
 
-Scaffold all 114 tables into `examples/hbw/` and build them, so that the
-claim "a real schema is expressible" is checked by the compiler on every
-build rather than asserted in a document.
+All 114 tables scaffolded into `examples/hbw/` and compiled by `hbw_check`, so
+that the claim "a real schema is expressible" is checked by the compiler on
+every build rather than asserted in a document.
+
+1136 of the 1147 columns are expressed exactly. The 11 that are not are all
+`TIMESTAMP`, which becomes `DATETIME` -- a decision rather than a gap, argued
+in `examples/hbw/README.md`.
+
+Verified end to end on both engines:
+
+- **SQLite** -- five of the six databases apply and then report no drift.
+  `logistics` is refused before any DDL runs, because the source schema names
+  an index `idx_ts` on four different tables: ordinary where index names are
+  per-table, impossible where they are per-database.
+- **MySQL 8.4.8** -- five of the six apply and report no drift. `characters`
+  is refused for one column, `character_prefs.ui_layout`, which is
+  `TEXT NOT NULL DEFAULT ''` on MariaDB and cannot be expressed on MySQL at
+  any version.
+
+Both refusals are real properties of the schema rather than defects in it, and
+both are reported with a message naming the column and what to do about it.
+
+### What the exercise found
+
+Seven faults, none of which the hand-written test schemas had reached:
+
+- `validate()` refused `AUTO_INCREMENT` on an unsigned key -- the commonest
+  surrogate key there is.
+- `uses_inline_identity_key` did not recognise one either, so such a key came
+  out as an ordinary `PRIMARY KEY` clause with no `AUTOINCREMENT`, read back
+  as not generated, and drifted on every run.
+- The TEXT-default rule caught `ENUM` columns, which render as their own type
+  and can carry a default perfectly well.
+- It also caught `VARBINARY(n)`, which is not a large object whatever its
+  `ColumnType` says.
+- And it caught `DEFAULT NULL`, which MySQL takes without complaint because it
+  is not storing a value so much as saying there is none. That was 20 columns.
+- `index_key_bytes` called an `ENUM` unindexable. It is stored as a position:
+  one byte.
+- The duplicate-index-name rule fired on every dialect with a message
+  explaining a SQLite restriction.
+
+Two more were divergences rather than bugs. MariaDB reports a nullable
+column's absent default as the four-character string `NULL` where MySQL
+reports SQL NULL, so the same schema read from the two servers produced two
+different models; the reader now folds them together. And the current-time
+default is spelled three ways -- `current_timestamp()`, `CURRENT_TIMESTAMP`,
+and SQLite's bare keyword, which is a syntax error with the parentheses -- so
+a model scaffolded from one engine would not apply to another over
+punctuation. That one spelling is now recognised and re-emitted per dialect;
+every other default is still passed through verbatim.

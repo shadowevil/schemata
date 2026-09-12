@@ -30,6 +30,95 @@ namespace {
 // Types
 // ---------------------------------------------------------------------------
 
+/// The current-time default, recognised whichever way it was written.
+///
+/// Defaults are otherwise emitted verbatim, because a default is schema and
+/// the library has no business rewriting SQL it was handed. This one is the
+/// exception, and it earns it: "now" is the default that nearly every real
+/// schema uses, and the three engines spell it three ways. MariaDB reports
+/// `current_timestamp()`, MySQL reports `CURRENT_TIMESTAMP`, SQLite accepts
+/// only the bare keyword and fails on the parentheses -- so a model
+/// scaffolded from one engine would not apply to another over punctuation.
+///
+/// Returns the fractional-second digits when the spelling carried any, so
+/// `current_timestamp(3)` keeps its 3 where an engine can use it.
+struct CurrentTimeDefault {
+    bool               recognised = false;
+    std::optional<int> digits;
+};
+
+[[nodiscard]] CurrentTimeDefault current_time_default(std::string_view sql) {
+    // Trim, then upper-case the ASCII letters. Not std::toupper, for the
+    // locale reason given in the reader: a library cannot control the global
+    // C locale its caller set.
+    while (!sql.empty() && (sql.front() == ' ' || sql.front() == '\t')) {
+        sql.remove_prefix(1);
+    }
+    while (!sql.empty() && (sql.back() == ' ' || sql.back() == '\t')) {
+        sql.remove_suffix(1);
+    }
+
+    std::string upper;
+    upper.reserve(sql.size());
+    for (const char c : sql) {
+        upper += (c >= 'a' && c <= 'z') ? static_cast<char>(c - 'a' + 'A') : c;
+    }
+
+    for (const std::string_view name : {"CURRENT_TIMESTAMP", "NOW", "LOCALTIME",
+                                        "LOCALTIMESTAMP"}) {
+        if (!upper.starts_with(name)) {
+            continue;
+        }
+
+        auto rest = std::string_view{upper}.substr(name.size());
+        if (rest.empty()) {
+            return {true, std::nullopt};
+        }
+        if (rest.front() != '(' || rest.back() != ')') {
+            continue;  // something else that merely starts the same way
+        }
+
+        rest.remove_prefix(1);
+        rest.remove_suffix(1);
+        if (rest.empty()) {
+            return {true, std::nullopt};
+        }
+
+        int digits = 0;
+        for (const char c : rest) {
+            if (c < '0' || c > '9') {
+                return {false, std::nullopt};
+            }
+            digits = digits * 10 + (c - '0');
+        }
+        return {true, digits};
+    }
+
+    return {false, std::nullopt};
+}
+
+/// A column default, in the spelling this dialect accepts.
+[[nodiscard]] std::string default_value_sql(const Column& column, Dialect dialect) {
+    const auto now = current_time_default(*column.default_sql);
+    if (!now.recognised) {
+        return *column.default_sql;
+    }
+
+    if (!is_mysql_family(dialect)) {
+        // SQLite's CURRENT_TIMESTAMP is UTC to the second, in exactly the
+        // format the value layer reads back. No parentheses: it is a keyword
+        // there, not a function, and the parenthesised form is a syntax
+        // error.
+        return "CURRENT_TIMESTAMP";
+    }
+
+    // The digits have to match the column's own, or the server reports the
+    // default back differently from the way it was written.
+    const auto digits = now.digits ? now.digits : column.precision;
+    return digits ? std::format("CURRENT_TIMESTAMP({})", *digits)
+                  : "CURRENT_TIMESTAMP";
+}
+
 /// One value of an enumeration, as a SQL string literal.
 ///
 /// `Model::validate` has already refused a value carrying a quote or a
@@ -228,8 +317,13 @@ bool uses_inline_identity_key(const Table& table, Dialect dialect) {
         return false;
     }
     const Column* key = keys.front();
-    return key->identity &&
-           (key->type == ColumnType::int32 || key->type == ColumnType::int64);
+    // Any integer width, signed or not. SQLite has one integer type, so an
+    // unsigned key is the same rowid as a signed one -- and without this it
+    // would miss the inline spelling, come out as an ordinary PRIMARY KEY
+    // clause with no AUTOINCREMENT, and then read back as not generated. The
+    // differ would propose a rebuild on every run for a table that is exactly
+    // right.
+    return key->identity && is_integer(key->type);
 }
 
 std::string column_definition_sql(const Column& column, Dialect dialect,
@@ -238,7 +332,10 @@ std::string column_definition_sql(const Column& column, Dialect dialect,
 
     if (inline_primary_key) {
         // SQLite accepts AUTOINCREMENT only on a column spelled exactly
-        // INTEGER PRIMARY KEY -- not BIGINT, not INT.
+        // INTEGER PRIMARY KEY -- not BIGINT, not INT, and nothing may follow
+        // it. An unsigned key therefore goes without the CHECK an unsigned
+        // column would otherwise carry, which costs nothing: the value is a
+        // rowid the engine allocates, and it allocates positive ones.
         sql += " INTEGER PRIMARY KEY AUTOINCREMENT";
         return sql;
     }
@@ -251,7 +348,7 @@ std::string column_definition_sql(const Column& column, Dialect dialect,
     }
 
     if (column.default_sql) {
-        sql += std::format(" DEFAULT {}", *column.default_sql);
+        sql += std::format(" DEFAULT {}", default_value_sql(column, dialect));
     }
 
     if (column.on_update_now && is_mysql_family(dialect)) {

@@ -123,9 +123,40 @@ void append_members(std::string& out, const SnapshotTable& table) {
     if (column.identity) {
         out += ".identity()";
     }
-    if (column.max_length) {
+
+    // Before max_length, because one_of() decides the type and the length
+    // follows from the values rather than from anything declared.
+    if (!column.allowed.empty()) {
+        std::string values;
+        for (const auto& value : column.allowed) {
+            if (!values.empty()) {
+                values += ", ";
+            }
+            values += std::format("\"{}\"", value);
+        }
+        out += std::format(".one_of({{{}}})", values);
+    } else if (column.max_length) {
         out += std::format(".max_length({})", *column.max_length);
+        if (column.fixed_length) {
+            out += ".fixed_length()";
+        }
     }
+
+    if (column.type == ColumnType::decimal) {
+        // Both parts, always. A bare DECIMAL means (10,0), so emitting only
+        // one of them would scaffold a different column from the one read.
+        out += std::format(".decimal({}, {})",
+                           column.precision.value_or(default_decimal_precision),
+                           column.scale.value_or(0));
+    } else if (column.type == ColumnType::timestamp && column.precision &&
+               *column.precision != default_timestamp_precision) {
+        out += std::format(".precision({})", *column.precision);
+    }
+
+    if (column.on_update_now) {
+        out += ".on_update_now()";
+    }
+
     if (column_is_unique(table, column.name)) {
         out += ".unique()";
     }

@@ -343,3 +343,157 @@ TEST(core, an_unindexed_unbounded_string_is_perfectly_fine) {
     CHECK(m.validate(Dialect::mysql).empty());
     CHECK(m.validate(Dialect::mariadb).empty());
 }
+
+// ---------------------------------------------------------------------------
+// Rules a real 114-table schema turned up
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// bigint unsigned with AUTO_INCREMENT -- the commonest surrogate key there
+/// is, and one validate() used to refuse.
+struct UnsignedKey {
+    std::uint64_t id = 0;
+    std::string   label;
+};
+
+/// A nullable TEXT column whose default is NULL. MySQL refuses a *value* as
+/// the default of a TEXT column and takes this without complaint, because it
+/// is not storing a value so much as saying there is none.
+struct NullDefault {
+    std::int64_t               id = 0;
+    std::optional<std::string> body;
+};
+
+/// The same column with a real default, which MySQL genuinely cannot store.
+struct RealDefault {
+    std::int64_t id = 0;
+    std::string  body;
+};
+
+/// An ENUM with a default and an index over it. An enumeration renders as its
+/// own type rather than as TEXT, so neither the default rule nor the
+/// unindexable-text rule should reach it.
+struct EnumColumn {
+    std::int64_t id = 0;
+    std::string  status;
+};
+
+/// Two tables that name an index the same way. Per-table on the MySQL family,
+/// per-database on SQLite.
+struct SharedIndexA {
+    std::int64_t        id = 0;
+    schemata::timestamp ts;
+};
+
+struct SharedIndexB {
+    std::int64_t        id = 0;
+    schemata::timestamp ts;
+};
+
+} // namespace
+
+template <>
+struct schemata::Entity<UnsignedKey> {
+    static void describe(schemata::EntityBuilder<UnsignedKey>& e) {
+        e.table("unsigned_key");
+        e.key("id", &UnsignedKey::id).identity();
+        e.prop("label", &UnsignedKey::label).max_length(32);
+    }
+};
+
+template <>
+struct schemata::Entity<NullDefault> {
+    static void describe(schemata::EntityBuilder<NullDefault>& e) {
+        e.table("null_default");
+        e.key("id", &NullDefault::id);
+        e.prop("body", &NullDefault::body).default_sql("NULL");
+    }
+};
+
+template <>
+struct schemata::Entity<RealDefault> {
+    static void describe(schemata::EntityBuilder<RealDefault>& e) {
+        e.table("real_default");
+        e.key("id", &RealDefault::id);
+        e.prop("body", &RealDefault::body).default_sql("''");
+    }
+};
+
+template <>
+struct schemata::Entity<EnumColumn> {
+    static void describe(schemata::EntityBuilder<EnumColumn>& e) {
+        e.table("enum_column");
+        e.key("id", &EnumColumn::id);
+        e.prop("status", &EnumColumn::status)
+            .one_of({"draft", "live"})
+            .default_sql("'draft'")
+            .indexed("idx_status");
+    }
+};
+
+template <>
+struct schemata::Entity<SharedIndexA> {
+    static void describe(schemata::EntityBuilder<SharedIndexA>& e) {
+        e.table("shared_a");
+        e.key("id", &SharedIndexA::id);
+        e.prop("ts", &SharedIndexA::ts).indexed("idx_ts");
+    }
+};
+
+template <>
+struct schemata::Entity<SharedIndexB> {
+    static void describe(schemata::EntityBuilder<SharedIndexB>& e) {
+        e.table("shared_b");
+        e.key("id", &SharedIndexB::id);
+        e.prop("ts", &SharedIndexB::ts).indexed("idx_ts");
+    }
+};
+
+TEST(core, an_unsigned_identity_column_is_allowed) {
+    Model m;
+    m.add<UnsignedKey>();
+
+    CHECK(m.validate(Dialect::mysql).empty());
+    CHECK(m.validate(Dialect::sqlite).empty());
+}
+
+TEST(core, a_default_null_on_a_text_column_is_allowed_on_mysql) {
+    // A rule that could not tell DEFAULT NULL from a real default refused
+    // twenty perfectly ordinary columns in a real schema.
+    Model m;
+    m.add<NullDefault>();
+    CHECK(m.validate(Dialect::mysql).empty());
+}
+
+TEST(core, a_real_default_on_a_text_column_is_refused_on_mysql) {
+    Model m;
+    m.add<RealDefault>();
+    CHECK(!m.validate(Dialect::mysql).empty());
+
+    // MariaDB takes it from 10.2.1, which ensure_schema checks against the
+    // live server rather than refusing here.
+    CHECK(m.validate(Dialect::mariadb).empty());
+}
+
+TEST(core, an_enum_may_have_a_default_and_an_index) {
+    // It renders as ENUM(...) rather than TEXT and is stored as a position,
+    // so neither the TEXT-default rule nor the unindexable-text rule applies.
+    Model m;
+    m.add<EnumColumn>();
+
+    CHECK(m.validate(Dialect::mysql).empty());
+    CHECK(m.validate(Dialect::mariadb).empty());
+    CHECK(m.validate(Dialect::sqlite).empty());
+}
+
+TEST(core, duplicate_index_names_are_a_sqlite_rule_only) {
+    // Refusing this everywhere would mean a model scaffolded from a real
+    // MySQL database could not be applied back to the database it came from.
+    Model m;
+    m.add<SharedIndexA>().add<SharedIndexB>();
+
+    CHECK(m.validate(Dialect::mysql).empty());
+    CHECK(m.validate(Dialect::mariadb).empty());
+    CHECK(!m.validate(Dialect::sqlite).empty());
+}

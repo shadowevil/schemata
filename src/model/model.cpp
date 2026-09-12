@@ -18,9 +18,35 @@ namespace {
 /// such limit, and neither does any other part of Schemata.
 constexpr int innodb_max_key_bytes = 3072;
 
+/// True when a column renders as one of the large-object types.
+///
+/// `TEXT`, `BLOB` and their size variants -- the ones MySQL will not give a
+/// default and will not index without a prefix length. `VARCHAR(n)` and
+/// `VARBINARY(n)` are neither, however long they are, which is why this asks
+/// what the column renders as rather than what its ColumnType says.
+[[nodiscard]] bool renders_as_lob(const Column& column) {
+    if (!column.allowed.empty()) {
+        return false;  // an ENUM, whatever its ColumnType
+    }
+    if (column.type == ColumnType::text) {
+        return !column.max_length || *column.max_length > max_varchar_length;
+    }
+    if (column.type == ColumnType::blob) {
+        return !column.max_length || *column.max_length > max_text_length;
+    }
+    return false;
+}
+
 /// What one column costs inside an index entry, at utf8mb4's four bytes a
 /// character. Absent when the column cannot be indexed whole at all.
 [[nodiscard]] std::optional<int> index_key_bytes(const Column& column) {
+    if (!column.allowed.empty()) {
+        // An enumeration is stored as its position, not its text: one byte up
+        // to 255 values and two beyond. Treating it as the text it renders
+        // from would call a perfectly indexable column unindexable.
+        return column.allowed.size() <= 255 ? 1 : 2;
+    }
+
     if (is_integer(column.type)) {
         return integer_width(column.type);
     }
@@ -237,7 +263,7 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                         "{}.{} is an identity column but not part of the primary key",
                         table.name, c.name));
                 }
-                if (c.type != ColumnType::int32 && c.type != ColumnType::int64) {
+                if (!is_integer(c.type)) {
                     problems.push_back(std::format(
                         "{}.{} is an identity column but its type is {}; "
                         "only integers can be generated",
@@ -279,15 +305,25 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
             // MariaDB stores and returns a plain literal from 10.2.1, which
             // `ensure_schema` checks against the live server -- this rule only
             // covers what is impossible regardless of version.
-            if (dialect == Dialect::mysql && c.default_sql &&
-                (c.type == ColumnType::blob ||
-                 (c.type == ColumnType::text && !c.max_length))) {
+            // An enumeration renders as ENUM(...) rather than TEXT and can
+            // carry a default perfectly well, so `allowed` excuses it from
+            // the rule below.
+            // `DEFAULT NULL` is the exception: MySQL takes it on a TEXT or
+            // BLOB column perfectly happily, because it is not storing a
+            // value so much as saying there is none. Only a real default is
+            // refused.
+            const bool null_default =
+                c.default_sql && (*c.default_sql == "NULL" || *c.default_sql == "null");
+
+            if (dialect == Dialect::mysql && c.default_sql && !null_default &&
+                renders_as_lob(c)) {
                 problems.push_back(std::format(
                     "{}.{} declares a default and renders as {}, which MySQL cannot "
                     "give a default at any version. Give the column a max_length so "
-                    "it renders as VARCHAR, or drop the default and set the value on "
+                    "it renders as {}, or drop the default and set the value on "
                     "insert",
-                    table.name, c.name, c.type == ColumnType::blob ? "BLOB" : "TEXT"));
+                    table.name, c.name, c.type == ColumnType::blob ? "BLOB" : "TEXT",
+                    c.type == ColumnType::blob ? "VARBINARY(n)" : "VARCHAR(n)"));
             }
 
             if (c.max_length && *c.max_length <= 0) {
@@ -508,11 +544,19 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
             if (const auto bad = identifier_problem(index.name, dialect)) {
                 problems.push_back(std::format("index '{}': {}", index.name, *bad));
             }
-            if (!seen_indexes.insert(index.name).second) {
+            // SQLite only. Index names are per-database there and per-table
+            // on the MySQL family, so `idx_ts` on four tables is ordinary in
+            // a MySQL schema and impossible in a SQLite one. Refusing it
+            // everywhere would mean a model scaffolded from a real MySQL
+            // database could not be applied back to the database it came
+            // from, which is too high a price for a portability warning.
+            if (dialect == Dialect::sqlite && !seen_indexes.insert(index.name).second) {
                 problems.push_back(std::format(
-                    "index '{}' on '{}' shares its name with another index; "
-                    "SQLite keeps index names unique across the database",
-                    index.name, table.name));
+                    "index '{}' on '{}' shares its name with another index; SQLite "
+                    "keeps index names unique across the whole database, where the "
+                    "MySQL family keeps them unique only within a table. Rename it to "
+                    "something like '{}_{}' if this model has to run on SQLite too",
+                    index.name, table.name, table.name, index.name));
             }
             if (index.columns.empty()) {
                 problems.push_back(std::format("index '{}' names no columns", index.name));

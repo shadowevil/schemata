@@ -86,7 +86,11 @@ if(SCHEMATA_BUILD_TESTS)
 endif()
 
 if(SCHEMATA_BUILD_EXAMPLES)
-    add_subdirectory(examples/basic)
+    # A real 114-table schema, scaffolded and committed. Needs the SQLite
+    # backend, which is the one that runs with no server and no credentials.
+    if(SCHEMATA_BUILD_SQLITE)
+        add_subdirectory(examples/hbw)
+    endif()
 endif()
 
 # --------------------------------------------------------------------------
