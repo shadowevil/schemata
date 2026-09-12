@@ -11,8 +11,21 @@ its own executable. Everything ran against SQLite, MySQL 8.4.8 and MariaDB
 **real MariaDB production schemas**, read-only: 116 tables across 7 databases.
 
 **Verification status.** As reported by the trial, with its reproductions and
-captured output. Not yet independently reproduced here; doing so is the first
-step of the fixing work.
+captured output. Findings 1, 2 and 3 have since been **confirmed statically
+against the source**, independently of the trial's runs:
+
+- **1** -- `src/scaffold/emit.cpp` writes a database-sourced value into a C++
+  string literal at lines 161, 190, 387, 402, 422 and 441. Exactly one of the
+  six escapes (line 207, `default_sql`).
+- **2** -- `comparable_length` (`src/schema/differ.cpp:41`) folds a length away
+  for a column that renders as `TEXT`, but has no case for one that renders as
+  `ENUM`. The model keeps its length; the reader reports none.
+- **3** -- `require_representable` (`include/schemata/sql/expr.h:217`) guards
+  only `std::integral<Given>`, so a floating comparand falls through to the
+  bare `static_cast<Wanted>` at line 244. The function's own doc comment
+  describes precisely the hazard it then fails to prevent.
+
+The rest are still on the trial's word.
 
 ---
 
