@@ -161,6 +161,9 @@ MARIADB_CONTEXT_TEST(the_transaction_helper_rolls_back_on_a_throw)
 MARIADB_CONTEXT_TEST(the_transaction_helper_returns_a_value)
 MARIADB_CONTEXT_TEST(a_context_over_a_pool_lease_shares_the_database)
 MARIADB_CONTEXT_TEST(a_failed_save_inside_a_transaction_leaves_it_retryable)
+MARIADB_CONTEXT_TEST(a_save_inside_a_rolled_back_transaction_stays_pending)
+MARIADB_CONTEXT_TEST(a_committed_transaction_still_baselines_the_save)
+MARIADB_CONTEXT_TEST(a_second_transaction_on_one_context_is_refused)
 
 // ---------------------------------------------------------------------------
 // Loading navigations with include(), run identically against every engine

@@ -180,7 +180,9 @@ public:
     ///
     /// Opens a transaction of its own unless one is already open on this
     /// Context, in which case the changes join it and the caller decides
-    /// when to commit.
+    /// when to commit -- and until they do, what was applied stays pending
+    /// in the tracker, so a rollback leaves it retryable rather than
+    /// silently dropping it.
     std::size_t save_changes() {
         return in_transaction_ ? tracker_.save_within(*connection_)
                                : tracker_.save_changes(*connection_);
@@ -189,11 +191,13 @@ public:
     /// A transaction that also tells its Context it is open.
     ///
     /// While one is alive, `save_changes()` joins it instead of opening a
-    /// transaction of its own -- which neither engine would nest anyway.
+    /// transaction of its own, and this is what tells the tracker afterwards
+    /// whether that save counted -- a save inside a transaction is not
+    /// settled until the transaction is.
     class Scope {
     public:
         Scope(Context& context, driver::Connection& connection)
-            : context_(&context), transaction_(connection) {
+            : context_(&refuse_if_nested(context)), transaction_(connection) {
             context_->in_transaction_ = true;
         }
 
@@ -203,16 +207,58 @@ public:
         ~Scope() {
             // Cleared before the rollback, so a Context reused after a failed
             // transaction does not believe it is still inside one.
-            if (context_ != nullptr) {
-                context_->in_transaction_ = false;
+            if (context_ == nullptr) {
+                return;
+            }
+            context_->in_transaction_ = false;
+
+            // Unfinished means the Transaction below is about to roll back,
+            // taking with it whatever a save_changes() inside this scope
+            // applied. Those entries have to go back to being pending, or the
+            // work is lost with nothing raised to say so.
+            if (!transaction_.finished()) {
+                context_->tracker_.rollback_within();
             }
         }
 
-        void commit() { transaction_.commit(); }
-        void rollback() noexcept { transaction_.rollback(); }
+        void commit() {
+            try {
+                transaction_.commit();
+            } catch (...) {
+                // The server refused it, so nothing inside it happened.
+                context_->tracker_.rollback_within();
+                throw;
+            }
+            context_->tracker_.commit_within();
+        }
+
+        void rollback() noexcept {
+            transaction_.rollback();
+            context_->tracker_.rollback_within();
+        }
+
         [[nodiscard]] bool finished() const noexcept { return transaction_.finished(); }
 
     private:
+        /// Refuse a second transaction on a Context that already has one.
+        ///
+        /// Runs before `transaction_` is constructed -- `context_` is
+        /// declared first, so it is initialised first -- which is the whole
+        /// point: on the MySQL family the nested BEGIN is what commits the
+        /// outer transaction's work, so checking afterwards would be too
+        /// late to prevent anything.
+        static Context& refuse_if_nested(Context& context) {
+            if (context.in_transaction_) {
+                throw query_build_error(
+                    "schemata: this Context already has a transaction open, and neither "
+                    "engine nests them -- SQLite refuses a second BEGIN, and MySQL's START "
+                    "TRANSACTION silently commits whatever was in flight. Finish the outer "
+                    "transaction first, or use savepoint() on the connection for partial "
+                    "rollback.");
+            }
+            return context;
+        }
+
         Context*    context_;
         Transaction transaction_;  // destroyed first: rolls back if uncommitted
     };

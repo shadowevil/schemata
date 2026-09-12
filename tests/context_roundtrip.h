@@ -250,4 +250,95 @@ inline void a_failed_save_inside_a_transaction_leaves_it_retryable(const OpenFn&
     CHECK_EQ(ctx.tracker().tracked(), std::size_t{2});
 }
 
+inline void a_save_inside_a_rolled_back_transaction_stays_pending(const OpenFn& open) {
+    // The half that failing saves already covered and succeeding ones did
+    // not. save_within() applied the insert and baselined it immediately, so
+    // when the caller's transaction rolled back the row went away while the
+    // tracker went on believing the entity was an ordinary saved row. The
+    // obvious retry then emitted an UPDATE that matched nothing and reported
+    // success, and the insert could never be issued again.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    User u = make_user("retry@example.com");
+
+    {
+        auto tx = ctx.begin();
+        ctx.add(u);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        CHECK_EQ(ctx.query<User>().count(), std::int64_t{1});
+        // No commit: the scope rolls back on the way out.
+    }
+
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{0});
+
+    // Still an insert waiting to happen, not a row believed to exist.
+    CHECK_EQ(ctx.tracker().tracked(), std::size_t{1});
+
+    // The generated key went back with it. An entity still holding the id of
+    // a row that never survived would hand it to a child on the retry.
+    CHECK_EQ(u.id, std::int64_t{0});
+
+    const auto applied = ctx.save_changes();
+    CHECK_EQ(applied, std::size_t{1});
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{1});
+    CHECK(u.id != 0);
+}
+
+inline void a_committed_transaction_still_baselines_the_save(const OpenFn& open) {
+    // The other direction, so that deferring the baseline does not simply
+    // move the bug: once the transaction commits, saving again must be a
+    // no-op rather than inserting the row a second time.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    User u = make_user("once@example.com");
+
+    ctx.transaction([&] {
+        ctx.add(u);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        // Twice inside one transaction is a no-op too: the first save is
+        // staged, not forgotten.
+        CHECK_EQ(ctx.save_changes(), std::size_t{0});
+    });
+
+    CHECK_EQ(ctx.save_changes(), std::size_t{0});
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{1});
+}
+
+inline void a_second_transaction_on_one_context_is_refused(const OpenFn& open) {
+    // Transaction's own documentation has always said neither engine nests:
+    // SQLite refuses a second BEGIN, and MySQL's START TRANSACTION silently
+    // commits whatever was in flight. Nothing enforced it, so on the MySQL
+    // family the inner BEGIN committed the outer's work and the outer's
+    // rollback then had nothing left to undo.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    User u = make_user("outer@example.com");
+
+    {
+        auto outer = ctx.begin();
+        ctx.add(u);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+        CHECK_THROWS_AS((void)ctx.begin(), schemata::query_build_error);
+        CHECK_THROWS_AS(ctx.transaction([] {}), schemata::query_build_error);
+
+        outer.rollback();
+    }
+
+    // The outer transaction's own work did not survive its own rollback.
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{0});
+
+    // And the Context is usable again once the scope is gone.
+    CHECK_NOTHROW(ctx.transaction([] {}));
+}
+
 } // namespace sch_test::context_roundtrip

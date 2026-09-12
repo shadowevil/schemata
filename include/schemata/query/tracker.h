@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <typeindex>
 #include <vector>
 
@@ -127,7 +128,32 @@ public:
     /// On failure the entries are left untouched rather than re-baselined,
     /// so the caller's rollback and a later retry still see the same pending
     /// changes.
+    ///
+    /// Success is not the end of it either. The caller's transaction may
+    /// still roll back after this returns, and then the rows are gone --
+    /// so what was applied is staged rather than baselined, and the caller
+    /// has to say which way it went with `commit_within()` or
+    /// `rollback_within()`. `Context::Scope` does that for you; a caller
+    /// driving a `Transaction` by hand has to do it itself.
     std::size_t save_within(driver::Connection& connection);
+
+    /// The transaction a `save_within()` joined has committed.
+    ///
+    /// What was applied is now permanent, so the staged undo is dropped and
+    /// the entries stay baselined.
+    void commit_within() noexcept;
+
+    /// The transaction a `save_within()` joined has rolled back.
+    ///
+    /// Puts the tracker back as it was before the save: inserts and deletes
+    /// become pending again, updated entities go back to their old snapshots,
+    /// and generated keys written into entities are undone -- those rows no
+    /// longer exist, and an entity still holding one would hand it to a child
+    /// on the retry.
+    ///
+    /// Entities the caller has tracked since the save are left alone, and so
+    /// is one it has since forgotten.
+    void rollback_within() noexcept;
 
 private:
     struct Entry {
@@ -137,12 +163,41 @@ private:
         std::vector<Value> snapshot;
     };
 
+    /// A generated key written into an entity, and what it held before.
+    ///
+    /// Kept so it can be put back if the rows it came from never survive:
+    /// an entity still holding the id of a row that was rolled back would
+    /// hand it to a child on the retry and produce a foreign key violation
+    /// against a row that was never there.
+    struct WrittenKey {
+        void*         entity = nullptr;
+        const Column* column = nullptr;
+        Value         previous;
+    };
+
+    /// A save that has been applied but whose transaction has not resolved.
+    ///
+    /// `entries` holds each touched entity as it stood the first time a save
+    /// in this transaction touched it, which is what the rollback restores.
+    struct Staged {
+        std::vector<Entry>      entries;
+        std::vector<WrittenKey> keys;
+    };
+
     /// True when anything is actually pending: an insert, a delete, or a
     /// tracked entity whose columns differ from its snapshot.
     [[nodiscard]] bool has_work() const;
 
     /// Run every pending statement, in order. No transaction of its own.
-    std::size_t apply_all(driver::Connection& connection);
+    ///
+    /// Generated keys written into entities are appended to `written_keys`,
+    /// including when this throws: whether they are put back depends on
+    /// whether the caller's transaction survives, which only the caller
+    /// knows.
+    std::size_t apply_all(driver::Connection& connection, std::vector<WrittenKey>& written_keys);
+
+    /// Put generated keys back the way they were before they were written.
+    static void undo_written_keys(const std::vector<WrittenKey>& keys) noexcept;
 
     /// The updates and deletes, once the inserts have landed.
     std::size_t apply_rest(driver::Connection&             connection,
@@ -160,6 +215,10 @@ private:
 
     const Model*       model_;
     std::vector<Entry> entries_;
+
+    /// Set between a `save_within()` and the commit or rollback that decides
+    /// whether it counted.
+    std::optional<Staged> staged_;
 };
 
 } // namespace schemata
