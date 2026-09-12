@@ -26,3 +26,14 @@ endforeach()
 
 schemata_configure_target(schemata_scaffold)
 set_target_properties(schemata_scaffold PROPERTIES FOLDER "Schemata/tools")
+
+# Installed with the rest of the package. Scaffolding from a live database is
+# one of the reasons this library exists, and an implementer who installs
+# rather than builds in-tree can only do it if the binary ships.
+#
+# Built only for a standalone build, which is the only kind anyone installs:
+# a project consuming Schemata through add_subdirectory wants the archives,
+# not a CLI that links every engine at once.
+if(SCHEMATA_STANDALONE)
+    install(TARGETS schemata_scaffold RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endif()

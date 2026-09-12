@@ -1,5 +1,30 @@
 @PACKAGE_INIT@
 
+# The engine archives name their client library in their link interface, so
+# a consumer has to be able to find it before the targets file is read --
+# otherwise CMake fails on an imported target that was never defined, which
+# is what "MariaDB::client but the target was not found" means.
+#
+# The find-modules shipped alongside this file locate what the implementer
+# supplied. No client library is vendored, here or anywhere in this package.
+include(CMakeFindDependencyMacro)
+
+set(_schemata_modules "${CMAKE_CURRENT_LIST_DIR}/modules")
+list(APPEND CMAKE_MODULE_PATH "${_schemata_modules}")
+
+if(@SCHEMATA_NEEDS_MYSQLCLIENT@)
+    find_dependency(MySQLClient)
+endif()
+if(@SCHEMATA_NEEDS_MARIADBCLIENT@)
+    find_dependency(MariaDBClient)
+endif()
+if(@SCHEMATA_NEEDS_SQLITE3@)
+    find_dependency(SQLite3)
+endif()
+
+list(REMOVE_ITEM CMAKE_MODULE_PATH "${_schemata_modules}")
+unset(_schemata_modules)
+
 include("${CMAKE_CURRENT_LIST_DIR}/SchemataTargets.cmake")
 
 check_required_components(Schemata)

@@ -67,6 +67,7 @@ if(MSVC)
 endif()
 
 include(CompilerSupport)
+include(GNUInstallDirs)
 include(SchemataTarget)
 
 schemata_require_toolchain()
@@ -97,8 +98,39 @@ endif()
 # Install / package config
 # --------------------------------------------------------------------------
 if(SCHEMATA_STANDALONE)
-    include(GNUInstallDirs)
     include(CMakePackageConfigHelpers)
+
+    # What the installed package has to find before it can read its own
+    # export. A static library's PRIVATE dependencies stay in its link
+    # interface -- they are still needed at the final link -- so the client
+    # libraries are named there whether or not a consumer mentions them.
+    #
+    # The find-modules go with it. That is not vendoring: they locate what
+    # the implementer supplied, exactly as they do for a source build, and
+    # without them a consumer would have to write both by hand.
+    set(SCHEMATA_NEEDS_MYSQLCLIENT   0)
+    set(SCHEMATA_NEEDS_MARIADBCLIENT 0)
+    set(SCHEMATA_NEEDS_SQLITE3       0)
+    set(_schemata_modules "")
+
+    if(TARGET sch_mysql)
+        set(SCHEMATA_NEEDS_MYSQLCLIENT 1)
+        list(APPEND _schemata_modules cmake/FindMySQLClient.cmake)
+    endif()
+    if(TARGET sch_mariadb)
+        set(SCHEMATA_NEEDS_MARIADBCLIENT 1)
+        list(APPEND _schemata_modules cmake/FindMariaDBClient.cmake)
+    endif()
+    # Only when SQLite came from the system: the amalgamation is built here
+    # and exported with everything else, so it needs no finding.
+    if(TARGET sch_sqlite AND NOT TARGET sqlite3_amalgamation)
+        set(SCHEMATA_NEEDS_SQLITE3 1)
+    endif()
+
+    if(_schemata_modules)
+        install(FILES ${_schemata_modules}
+                DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Schemata/modules")
+    endif()
 
     install(EXPORT SchemataTargets
             FILE        SchemataTargets.cmake

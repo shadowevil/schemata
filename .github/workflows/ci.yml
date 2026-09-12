@@ -50,6 +50,22 @@ jobs:
       - name: Test
         run: ctest --test-dir build -C Debug --output-on-failure
 
+      # Everything above reaches Schemata through targets this build defines
+      # itself, so none of it reads the installed export, resolves its
+      # dependencies, or looks for the scaffold binary. Three separate
+      # defects lived in that blind spot at once. This step is the only one
+      # that consumes the package the way an implementer does.
+      - name: Install the package
+        shell: bash
+        run: cmake --install build --config Debug --prefix "${PWD}/stage"
+
+      - name: Build a consumer against it
+        shell: bash
+        run: |
+          cmake -B build-consumer -S tests/consumer             -DCMAKE_BUILD_TYPE=Debug             -DCMAKE_PREFIX_PATH="${PWD}/stage"
+          cmake --build build-consumer --config Debug --parallel
+          ctest --test-dir build-consumer -C Debug --output-on-failure
+
   # The engine suites need live servers. Service containers give both.
   #
   # Split by engine because the two client libraries cannot coexist:
