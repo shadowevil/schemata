@@ -266,6 +266,41 @@ returns nothing, which is the same relationship reading as empty.
 The fix in a schema is either a key that is not text, or a binary or
 case-sensitive collation on the key column -- which is the real gap below.
 
+### MySQL cannot give a TEXT or BLOB column a default, at any version
+
+Not a version gate, though it looks like one. MySQL's manual allows a default
+on these types only when it is "written as an expression", and the
+parenthesised form is not usable here: MySQL records the *client connection's*
+character set into it. A column declared `DEFAULT ('x')` reads back from
+`information_schema` as `_cp850'x'` over one connection and `_utf8mb4'x'` over
+another. The differ would compare that against the model's `'x'`, see a
+difference, and propose the same change on every run forever -- phantom drift
+that also changes shape depending on how the connection was made.
+
+So the model refuses it outright on MySQL: give the column a `max_length` so
+it renders as `VARCHAR(n)`, or set the value on insert.
+
+MariaDB accepts a plain literal from 10.2.1 and returns it unchanged, so it is
+allowed there -- checked against the live server, since it is genuinely a
+version question on that engine and only that engine.
+
+### Migrations are atomic on SQLite and resumable on the MySQL family
+
+The same call means two different things, because DDL inside a transaction is
+something only SQLite has.
+
+On SQLite the whole run is one transaction. A failure anywhere undoes every
+trace of it, the history row included, and the next run starts from nothing.
+
+On MySQL and MariaDB every DDL statement causes an implicit commit, so a
+transaction around them would be a lie. Progress is recorded after each
+statement and a failed migration resumes from the statement after the last one
+*recorded* -- which trails the last one *executed* by one, because a statement
+and the record of it are two round trips. A process killed in between will run
+that statement again. This is why MySQL-family migration statements have to be
+written so that running one twice is harmless; there is no way to close the
+window from the client side.
+
 ### `take()` and `skip()` do not apply to `remove()`
 
 MySQL accepts `DELETE ... ORDER BY ... LIMIT n`; a stock SQLite build does

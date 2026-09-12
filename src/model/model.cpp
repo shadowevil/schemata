@@ -257,6 +257,29 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                 }
             }
 
+            // MySQL cannot give a TEXT or BLOB column a default. Not at any
+            // version -- the manual allows one only "written as an
+            // expression", and the parenthesised form is not usable here:
+            // MySQL records the client connection's character set into it, so
+            // information_schema reports the default back as `_cp850'x'` or
+            // `_utf8mb4'x'` depending on how the connection was made. The
+            // differ would then see a column that never matches its model and
+            // propose the same change on every single run.
+            //
+            // MariaDB stores and returns a plain literal from 10.2.1, which
+            // `ensure_schema` checks against the live server -- this rule only
+            // covers what is impossible regardless of version.
+            if (dialect == Dialect::mysql && c.default_sql &&
+                (c.type == ColumnType::blob ||
+                 (c.type == ColumnType::text && !c.max_length))) {
+                problems.push_back(std::format(
+                    "{}.{} declares a default and renders as {}, which MySQL cannot "
+                    "give a default at any version. Give the column a max_length so "
+                    "it renders as VARCHAR, or drop the default and set the value on "
+                    "insert",
+                    table.name, c.name, c.type == ColumnType::blob ? "BLOB" : "TEXT"));
+            }
+
             if (c.max_length && *c.max_length <= 0) {
                 problems.push_back(std::format("{}.{}: max_length must be positive",
                                                table.name, c.name));

@@ -28,6 +28,23 @@ static_assert(to_string(Dialect::mariadb) == "mariadb");
 ServerVersion parse_server_version(std::string_view reported) {
     ServerVersion version;
 
+    // MariaDB 10.x prefixes its real version with "5.5.5-" in the handshake
+    // packet, so that old clients checking a version number do not refuse to
+    // connect. Oracle's client hands the string through untouched, and
+    // `driver.h` documents pointing sch_mysql at a MariaDB server as
+    // supported -- so "5.5.5-10.11.6-MariaDB" is a string that genuinely
+    // arrives here, and taking its leading numbers would read a 10.11 server
+    // as a 5.5 one. MariaDB Connector/C strips the prefix itself, which is
+    // why sch_mariadb never sees this.
+    //
+    // Removed in MariaDB 11.0.1, but 10.6 and 10.11 are both LTS releases
+    // still in support, so this is not a historical curiosity.
+    constexpr std::string_view replication_hack = "5.5.5-";
+    if (reported.starts_with(replication_hack) &&
+        reported.find("MariaDB") != std::string_view::npos) {
+        reported.remove_prefix(replication_hack.size());
+    }
+
     std::size_t at = 0;
     for (int* part : {&version.major, &version.minor, &version.patch}) {
         std::int64_t value = 0;

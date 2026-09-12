@@ -1,6 +1,7 @@
 #include <schemata/schema/manage.h>
 
 #include <format>
+#include <set>
 #include <vector>
 
 #include <schemata/core/error.h>
@@ -86,8 +87,11 @@ void guard_destructive(const SchemaDiff& diff, const DiffOptions& options) {
 /// a `TEXT` column could not carry a default before MySQL 8.0.13 or MariaDB
 /// 10.2.1. On an older server the CREATE fails with a message about the
 /// column; saying it here names the model instead.
-void guard_server(driver::Connection& c, const Model& model) {
-    if (!is_mysql_family(c.dialect())) {
+void guard_server(driver::Connection& c, const Model& model,
+                  const std::vector<SchemaOperation>& operations) {
+    // MariaDB only. The same restriction on MySQL is absolute rather than
+    // versioned, so `Model::validate` carries it and this never sees it.
+    if (c.dialect() != Dialect::mariadb) {
         return;
     }
 
@@ -95,24 +99,35 @@ void guard_server(driver::Connection& c, const Model& model) {
     if (!version.known()) {
         return;  // it would not say; do not guess
     }
-
-    const ServerVersion first_supported = c.dialect() == Dialect::mariadb
-                                              ? ServerVersion{10, 2, 1}
-                                              : ServerVersion{8, 0, 13};
-    if (version >= first_supported) {
+    if (version >= ServerVersion{10, 2, 1}) {
         return;
+    }
+
+    // Only the tables this run would actually touch. Gating the whole model
+    // would have an old server refuse every call, including ones that emit no
+    // DDL at all and ones about entirely unrelated tables.
+    std::set<std::string> touched;
+    for (const auto& operation : operations) {
+        touched.insert(operation.table);
     }
 
     std::vector<std::string> problems;
     for (const auto& table : model.tables()) {
+        if (!touched.contains(table.name)) {
+            continue;
+        }
         for (const auto& column : table.columns) {
-            if (column.type == ColumnType::text && column.default_sql &&
-                !column.max_length) {
+            if (column.default_sql &&
+                (column.type == ColumnType::blob ||
+                 (column.type == ColumnType::text && !column.max_length))) {
                 problems.push_back(std::format(
-                    "{}.{} declares a default and has no max_length, so it renders as "
-                    "TEXT; this server ({}) cannot give a TEXT column a default. Give "
-                    "the column a max_length, or drop the default",
-                    table.name, column.name, c.server_version()));
+                    "{}.{} declares a default and renders as {}; MariaDB could not "
+                    "give one a default before 10.2.1 and this server reports {}. "
+                    "Give the column a max_length so it renders as VARCHAR, or drop "
+                    "the default",
+                    table.name, column.name,
+                    column.type == ColumnType::blob ? "BLOB" : "TEXT",
+                    c.server_version()));
             }
         }
     }
@@ -262,7 +277,6 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
                            const DiffOptions& options) {
     const auto dialect = connection.dialect();
     guard_model(model, dialect);
-    guard_server(connection, model);
 
     EnsureResult result;
 
@@ -277,6 +291,12 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
 
     const auto snapshot = read_schema(connection);
     result.diff         = diff_schema(model, snapshot, dialect, options);
+
+    // After the diff, so it judges what this run would actually change. An
+    // old server is a reason to refuse the column it cannot store, not a
+    // reason to refuse every schema change anywhere in the model -- including
+    // the ones that emit nothing at all.
+    guard_server(connection, model, result.diff.operations);
 
     guard_destructive(result.diff, options);
 

@@ -46,11 +46,13 @@ struct AppliedMigration {
     /// The hash of the statements as they were when it ran.
     std::string checksum;
 
-    /// How many statements have completed.
+    /// How many statements have been recorded as run.
     ///
-    /// Only ever 0 or all of them on SQLite, where a migration runs in a
+    /// Only ever 0 or all of them on SQLite, where the whole run is one
     /// transaction. On the MySQL family DDL commits as it goes, so this is
-    /// what lets a migration that died partway pick up where it stopped.
+    /// what lets a migration that died partway pick up where it stopped. It
+    /// counts statements *recorded*, which trails statements *executed* by at
+    /// most one -- see the note on `migrate()`.
     std::size_t steps = 0;
 
     bool complete = false;
@@ -66,7 +68,32 @@ struct MigrateOptions {
     /// Off by default. A changed checksum means the database and the source
     /// have quietly diverged: the database holds what the migration used to
     /// say, and nothing will ever apply the difference.
+    ///
+    /// A migration that had stopped partway starts again from its first
+    /// statement, because the recorded step count counted statements of a
+    /// version that no longer exists.
     bool allow_changed = false;
+
+    /// Accept a migration whose id sorts before one that has already run.
+    ///
+    /// Off by default. Two people branching at the same time is the ordinary
+    /// way this happens: one writes `0005_add_index`, the other
+    /// `0006_drop_column`, and whichever merges second would otherwise run
+    /// out of order on a database the first has already changed -- leaving a
+    /// state a fresh build would never produce.
+    bool allow_out_of_order = false;
+
+    /// How long to wait for another process that is already migrating.
+    ///
+    /// Migrations take a lock for the whole run, so two application replicas
+    /// starting at once cannot both apply the same backfill. This is how long
+    /// the second one waits before giving up. Zero fails immediately, which
+    /// is what a deploy that would rather retry wants.
+    ///
+    /// The MySQL family only. SQLite's lock is the database's own write lock,
+    /// so how long a second process waits for it is the connection's
+    /// `busy_timeout` rather than anything settable here.
+    int lock_timeout_seconds = 30;
 };
 
 struct MigrateResult {
@@ -76,6 +103,14 @@ struct MigrateResult {
     /// Statements actually executed. Zero for a dry run.
     std::size_t statements = 0;
 };
+
+/// The longest id the history table can hold.
+///
+/// The key column is `VARCHAR(190)`: 190 characters of utf8mb4 is 760 bytes,
+/// well inside InnoDB's 3072-byte index key limit. A longer id is accepted by
+/// SQLite and rejected outright by the MySQL family, which is a divergence
+/// worth catching before anything has run.
+inline constexpr std::size_t max_migration_id_length = 190;
 
 /// The table recording which migrations have run.
 ///
@@ -105,16 +140,44 @@ inline constexpr std::string_view migrations_table = "__schemata_migrations";
 
 /// Apply every pending migration, in id order.
 ///
-/// **Atomicity.** On SQLite each migration runs inside a transaction, so one
-/// that fails leaves nothing of itself behind. On MySQL and MariaDB it
-/// cannot: DDL there causes an implicit commit, so progress is recorded
-/// after every statement and a migration that fails resumes from the
-/// statement after the last one that succeeded. Either way a migration is
-/// only marked complete once all of its statements have run.
+/// **Only one process at a time.** The run takes a lock for its whole
+/// duration -- `GET_LOCK()` on the MySQL family, the write lock an immediate
+/// transaction already holds on SQLite. Without it two replicas starting
+/// together both read an unfinished migration, both decide it has no
+/// progress, and both apply it: a backfill runs twice and the history looks
+/// perfectly clean afterwards. A second caller waits
+/// `MigrateOptions::lock_timeout_seconds` and then throws.
+///
+/// **Atomicity.** On SQLite the *entire run* is one transaction, so a failure
+/// anywhere leaves the database exactly as it started, history row included.
+///
+/// On MySQL and MariaDB it cannot be: DDL there causes an implicit commit.
+/// Progress is recorded after every statement, and a migration that failed
+/// resumes from the statement after the last one *recorded* -- which is not
+/// quite the same as the last one that succeeded. A process killed between
+/// executing a statement and recording it will run that statement a second
+/// time on the next attempt. **Write MySQL-family migration statements so
+/// that running one twice is harmless** (`CREATE TABLE IF NOT EXISTS`,
+/// `INSERT ... ON DUPLICATE KEY UPDATE`, an `UPDATE` with a guard in its
+/// `WHERE`). There is no way to close that window from the client side: a
+/// statement and the record of it are two round trips, and DDL will not sit
+/// inside a transaction with them.
+///
+/// Either way a migration is only marked complete once all of its statements
+/// have run.
+///
+/// **One statement per string.** SQLite would run `"A; B"` as two and the
+/// MySQL family would reject it, so it is refused here instead -- that
+/// divergence is exactly the kind this library exists to remove. It also
+/// keeps the recorded step count meaning what it says.
 ///
 /// \throws schema_error when two migrations share an id, when a migration
-///         has already run with different statements, or when a statement
-///         fails -- the last of which carries the engine's own message.
+///         has already run with different statements, when a new migration
+///         sorts before one already applied, when an id is too long to
+///         record or differs from another only in case, when a statement
+///         string holds more than one statement, when another process holds
+///         the lock, or when a statement fails -- the last of which carries
+///         the engine's own message.
 MigrateResult migrate(driver::Connection& connection, const std::vector<Migration>& migrations,
                       const MigrateOptions& options = {});
 

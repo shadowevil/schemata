@@ -220,12 +220,15 @@ inline void a_migration_without_an_id_is_refused(const OpenFn& open) {
 }
 
 inline void a_migration_that_fails_partway_can_be_finished(const OpenFn& open) {
-    // The engines diverge on what a failure leaves behind -- SQLite rolls the
-    // migration back, the MySQL family cannot because DDL commits as it goes
-    // -- so what is asserted is the part that has to be true on both: the
-    // migration is still pending, and running it again finishes the job
-    // without doing anything twice.
+    // The engines diverge on what a failure leaves behind, and the divergence
+    // is the point rather than an accident: SQLite runs the whole call in one
+    // transaction so a failure undoes every trace of it, while the MySQL
+    // family cannot, because DDL there commits as it goes. What is asserted
+    // on both is the part that has to hold either way -- the migration is
+    // still pending, and running it again finishes the job without doing
+    // anything twice.
     auto db = open();
+    const bool atomic = db->dialect() == schemata::Dialect::sqlite;
 
     const std::vector<Migration> risky{
         Migration{"0001_risky", "",
@@ -236,8 +239,16 @@ inline void a_migration_that_fails_partway_can_be_finished(const OpenFn& open) {
     CHECK_THROWS_AS(schemata::migrate(*db, risky), schemata::database_error);
 
     const auto history = schemata::applied_migrations(*db);
-    CHECK_EQ(history.size(), std::size_t{1});
-    CHECK(!history.front().complete);
+    if (atomic) {
+        // Rolled all the way back: no history row, and the table the first
+        // statement created is gone with it.
+        CHECK_EQ(history.size(), std::size_t{0});
+        CHECK(!has_table(*db, "first_step"));
+    } else {
+        CHECK_EQ(history.size(), std::size_t{1});
+        CHECK(!history.front().complete);
+        CHECK(has_table(*db, "first_step"));
+    }
     CHECK(!has_table(*db, "last_step"));
 
     // Give the failing statement something to work with and run the very same
@@ -258,6 +269,11 @@ inline void a_migration_that_fails_partway_can_be_finished(const OpenFn& open) {
 inline void a_migration_edited_after_it_failed_is_refused(const OpenFn& open) {
     // Statement 2 of the version the database got through is not necessarily
     // statement 2 of this one, so resuming would be a guess.
+    //
+    // Only reachable where a failure can leave progress behind. On SQLite the
+    // failed call rolled itself back entirely, so there is no partial state
+    // for an edit to contradict and the edited list is simply a migration
+    // that has never run.
     auto db = open();
 
     const std::vector<Migration> risky{
@@ -270,7 +286,196 @@ inline void a_migration_edited_after_it_failed_is_refused(const OpenFn& open) {
         Migration{"0001_risky", "",
                   {"CREATE TABLE first_step (id INTEGER NOT NULL PRIMARY KEY)",
                    "CREATE TABLE second_step (id INTEGER NOT NULL PRIMARY KEY)"}}};
+
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        CHECK_NOTHROW(schemata::migrate(*db, edited));
+        CHECK(has_table(*db, "second_step"));
+        return;
+    }
+
     CHECK_THROWS_AS(schemata::migrate(*db, edited), schemata::schema_error);
+}
+
+inline void a_restarted_migration_forgets_its_old_progress(const OpenFn& open) {
+    // The bug this pins lost a backfill silently and left the history looking
+    // perfectly clean.
+    //
+    // A migration stops partway, so its record holds a step count measured
+    // against that version. The author rewrites it and runs with
+    // allow_changed, which used to update the checksum and leave the count
+    // alone. On the *next* run the checksum matches, so the count is honoured
+    // as resume progress -- against a statement list where it means nothing
+    // -- and that many statements are skipped, never having run. The
+    // migration is then marked complete and nothing will ever apply them.
+    auto db = open();
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        // Nothing to restart from: a failed run on SQLite leaves no record at
+        // all, which is the stronger guarantee rather than a gap in coverage.
+        return;
+    }
+
+    exec(*db, "CREATE TABLE ledger (n INTEGER NOT NULL)");
+
+    // Run 1: stops on the second statement, recording steps = 1.
+    const std::vector<Migration> first{
+        Migration{"0001_work", "",
+                  {"CREATE TABLE scratch_a (id INTEGER NOT NULL PRIMARY KEY)",
+                   "INSERT INTO absent_table (id) VALUES (1)"}}};
+    CHECK_THROWS_AS(schemata::migrate(*db, first), schemata::database_error);
+    CHECK_EQ(schemata::applied_migrations(*db).front().steps, std::size_t{1});
+
+    // Run 2: rewritten so its first statement is the backfill that must not
+    // be skipped. It still fails, on its own second statement.
+    const std::vector<Migration> rewritten{
+        Migration{"0001_work", "",
+                  {"INSERT INTO ledger (n) VALUES (7)",
+                   "INSERT INTO absent_table (id) VALUES (1)"}}};
+
+    schemata::MigrateOptions changed;
+    changed.allow_changed = true;
+    CHECK_THROWS_AS(schemata::migrate(*db, rewritten, changed),
+                    schemata::database_error);
+
+    // The backfill ran once, and the recorded progress counts *this* version.
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM ledger"), std::int64_t{1});
+    CHECK_EQ(schemata::applied_migrations(*db).front().steps, std::size_t{1});
+
+    // Run 3: fix what statement 2 needed and run the same list again, with no
+    // edit. It must resume at statement 2 and not re-run the backfill.
+    exec(*db, "CREATE TABLE absent_table (id INTEGER NOT NULL PRIMARY KEY)");
+    CHECK_NOTHROW(schemata::migrate(*db, rewritten));
+
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM ledger"), std::int64_t{1});
+    const auto finished = schemata::applied_migrations(*db);
+    CHECK_EQ(finished.front().steps, std::size_t{2});
+    CHECK(finished.front().complete);
+}
+
+inline void a_migration_shortened_below_its_progress_completes(const OpenFn& open) {
+    // The other half of the same bug. When the recorded count is at or past
+    // the end of the new statement list, the loop runs zero times -- and used
+    // to record nothing, so `complete` stayed false forever while every run
+    // reported the migration as applied and did no work.
+    auto db = open();
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        return;  // no partial progress to be past the end of
+    }
+
+    const std::vector<Migration> longer{
+        Migration{"0001_work", "",
+                  {"CREATE TABLE step_one (id INTEGER NOT NULL PRIMARY KEY)",
+                   "CREATE TABLE step_two (id INTEGER NOT NULL PRIMARY KEY)",
+                   "INSERT INTO absent_table (id) VALUES (1)"}}};
+    CHECK_THROWS_AS(schemata::migrate(*db, longer), schemata::database_error);
+    CHECK_EQ(schemata::applied_migrations(*db).front().steps, std::size_t{2});
+
+    // Rewritten shorter than the progress already recorded against it.
+    const std::vector<Migration> shorter{
+        Migration{"0001_work", "",
+                  {"CREATE TABLE step_one (id INTEGER NOT NULL PRIMARY KEY)"}}};
+
+    schemata::MigrateOptions changed;
+    changed.allow_changed = true;
+
+    // The restart puts progress back to nothing, so the one remaining
+    // statement runs -- and it is an IF NOT EXISTS away from being harmless,
+    // which is exactly what the header asks MySQL-family statements to be.
+    // Here it simply fails, and what matters is that it is not reported as
+    // applied while doing nothing.
+    CHECK_THROWS_AS(schemata::migrate(*db, shorter, changed), schemata::database_error);
+
+    exec(*db, "DROP TABLE step_one");
+    CHECK_NOTHROW(schemata::migrate(*db, shorter));
+
+    const auto finished = schemata::applied_migrations(*db);
+    CHECK_EQ(finished.front().steps, std::size_t{1});
+    CHECK(finished.front().complete);
+    CHECK(schemata::pending_migrations(*db, shorter).empty());
+}
+
+inline void ids_that_differ_only_in_case_are_refused(const OpenFn& open) {
+    // The history table's primary key is compared under the server's
+    // collation, and MySQL 8's default ignores case. Two ids here, one row
+    // there -- which without this check surfaces as a duplicate-key error
+    // partway through the run, after the first migration's DDL has committed.
+    auto db = open();
+
+    const std::vector<Migration> clashing{
+        Migration{"0001_Users", "", {"CREATE TABLE u (id INTEGER NOT NULL PRIMARY KEY)"}},
+        Migration{"0001_users", "", {"CREATE TABLE o (id INTEGER NOT NULL PRIMARY KEY)"}}};
+
+    CHECK_THROWS_AS(schemata::migrate(*db, clashing), schemata::schema_error);
+    CHECK(!has_table(*db, "u"));
+    CHECK(!has_table(*db, "o"));
+}
+
+inline void an_id_too_long_to_record_is_refused(const OpenFn& open) {
+    // SQLite would take it; the MySQL family would refuse it with "Data too
+    // long" once the run was already underway.
+    auto db = open();
+
+    const std::vector<Migration> huge{
+        Migration{std::string(schemata::max_migration_id_length + 1, 'x'), "",
+                  {"CREATE TABLE a (id INTEGER NOT NULL PRIMARY KEY)"}}};
+
+    CHECK_THROWS_AS(schemata::migrate(*db, huge), schemata::schema_error);
+    CHECK(!has_table(*db, "a"));
+}
+
+inline void a_string_holding_two_statements_is_refused(const OpenFn& open) {
+    // SQLite would run both and the MySQL family would reject the string, so
+    // it is refused here and the engines agree.
+    auto db = open();
+
+    const std::vector<Migration> crammed{
+        Migration{"0001_two", "",
+                  {"CREATE TABLE a (id INTEGER NOT NULL PRIMARY KEY); "
+                   "CREATE TABLE b (id INTEGER NOT NULL PRIMARY KEY)"}}};
+
+    CHECK_THROWS_AS(schemata::migrate(*db, crammed), schemata::schema_error);
+    CHECK(!has_table(*db, "a"));
+    CHECK(!has_table(*db, "b"));
+}
+
+inline void a_semicolon_inside_a_literal_is_not_a_separator(const OpenFn& open) {
+    // The refusal above must not cost a statement that merely contains a
+    // semicolon in a string, which is ordinary in seed data.
+    auto db = open();
+
+    const std::vector<Migration> quoted{
+        Migration{"0001_seed", "",
+                  {"CREATE TABLE note (id INTEGER NOT NULL PRIMARY KEY, "
+                   "body VARCHAR(64) NOT NULL)",
+                   "INSERT INTO note (id, body) VALUES (1, 'a; b -- not a comment')",
+                   "INSERT INTO note (id, body) VALUES (2, 'trailing');"}}};
+
+    CHECK_NOTHROW(schemata::migrate(*db, quoted));
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM note"), std::int64_t{2});
+}
+
+inline void a_migration_sorting_before_an_applied_one_is_refused(const OpenFn& open) {
+    // Two branches adding migrations at once. Whichever merges second would
+    // otherwise run against a database the first has already changed, leaving
+    // a state a fresh build never produces.
+    auto db = open();
+
+    const std::vector<Migration> later{
+        Migration{"0006_later", "", {"CREATE TABLE later (id INTEGER NOT NULL PRIMARY KEY)"}}};
+    CHECK_NOTHROW(schemata::migrate(*db, later));
+
+    const std::vector<Migration> both{
+        Migration{"0005_earlier", "",
+                  {"CREATE TABLE earlier (id INTEGER NOT NULL PRIMARY KEY)"}},
+        Migration{"0006_later", "", {"CREATE TABLE later (id INTEGER NOT NULL PRIMARY KEY)"}}};
+
+    CHECK_THROWS_AS(schemata::migrate(*db, both), schemata::schema_error);
+    CHECK(!has_table(*db, "earlier"));
+
+    // Deliberately allowed, for when the order genuinely does not matter.
+    schemata::MigrateOptions out_of_order;
+    out_of_order.allow_out_of_order = true;
+    CHECK_NOTHROW(schemata::migrate(*db, both, out_of_order));
+    CHECK(has_table(*db, "earlier"));
 }
 
 inline void the_history_table_is_invisible_to_the_differ(const OpenFn& open) {
