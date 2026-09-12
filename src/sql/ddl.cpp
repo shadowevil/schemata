@@ -38,9 +38,22 @@ std::string column_type_sql(const Column& column, Dialect dialect) {
                 // how information_schema distinguishes a boolean from a
                 // genuine small integer, so the differ depends on it.
                 return "TINYINT(1)";
-            case ColumnType::int32: return "INT";
-            case ColumnType::int64: return "BIGINT";
-            case ColumnType::real:  return "DOUBLE";
+            case ColumnType::int8:   return "TINYINT";
+            case ColumnType::int16:  return "SMALLINT";
+            case ColumnType::int32:  return "INT";
+            case ColumnType::int64:  return "BIGINT";
+            case ColumnType::uint8:  return "TINYINT UNSIGNED";
+            case ColumnType::uint16: return "SMALLINT UNSIGNED";
+            case ColumnType::uint32: return "INT UNSIGNED";
+            case ColumnType::uint64: return "BIGINT UNSIGNED";
+            case ColumnType::real32: return "FLOAT";
+            case ColumnType::real:   return "DOUBLE";
+            case ColumnType::decimal:
+                // Both parts always present: DECIMAL alone means (10,0),
+                // which is a different column from the one that was asked
+                // for. `Model::validate` is what guarantees they are set.
+                return std::format("DECIMAL({},{})", column.precision.value_or(10),
+                                   column.scale.value_or(0));
             case ColumnType::blob:  return "BLOB";
             case ColumnType::date:  return "DATE";
             case ColumnType::timestamp:
@@ -63,9 +76,27 @@ std::string column_type_sql(const Column& column, Dialect dialect) {
     // that the declared text survives into scaffolding legibly.
     switch (column.type) {
         case ColumnType::boolean: return "INTEGER";
-        case ColumnType::int32:   return "INTEGER";
-        case ColumnType::int64:   return "INTEGER";
+        case ColumnType::int8:
+        case ColumnType::int16:
+        case ColumnType::int32:
+        case ColumnType::int64:
+        case ColumnType::uint8:
+        case ColumnType::uint16:
+        case ColumnType::uint32:
+        case ColumnType::uint64:
+            // One spelling for all of them. SQLite has a single 64-bit signed
+            // INTEGER and derives affinity from the declared text, so writing
+            // SMALLINT or "INT UNSIGNED" here would change nothing about what
+            // is stored while inviting the reader to believe otherwise. What
+            // an unsigned column does get is a CHECK, added by the emitter.
+            return "INTEGER";
+        case ColumnType::real32:  return "REAL";
         case ColumnType::real:    return "REAL";
+        case ColumnType::decimal:
+            // NUMERIC affinity, and the same spelling the MySQL family uses,
+            // so a schema read back by another tool says what it means.
+            return std::format("DECIMAL({},{})", column.precision.value_or(10),
+                               column.scale.value_or(0));
         case ColumnType::blob:    return "BLOB";
         case ColumnType::date:    return "TEXT";
         case ColumnType::timestamp: return "TEXT";
@@ -117,6 +148,15 @@ std::string column_definition_sql(const Column& column, Dialect dialect,
 
     if (column.identity && is_mysql_family(dialect)) {
         sql += " AUTO_INCREMENT";
+    }
+
+    // SQLite has no unsigned integer, so the constraint that makes the type
+    // mean something has to be written out. Without it an unsigned column is
+    // just an INTEGER and a negative value stores happily -- including the
+    // one a uint64 above 2^63 would wrap to, which is exactly the value the
+    // driver refuses to send.
+    if (!is_mysql_family(dialect) && is_unsigned(column.type)) {
+        sql += std::format(" CHECK ({} >= 0)", quote_identifier(column.name, dialect));
     }
 
     return sql;

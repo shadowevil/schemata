@@ -40,9 +40,14 @@ void bind_params(driver::Statement& stmt, const std::vector<Value>& params) {
             case ColumnType::text:
                 stmt.bind(index, std::string_view{value.as_text()});
                 break;
+            case ColumnType::uint64:
+                // Its own binding, so the driver can tell the server the top
+                // bit is magnitude rather than sign.
+                stmt.bind(index, value.as_uint64());
+                break;
             default:
-                // int32, int64, timestamp and date all reach the driver as
-                // one of the five alternatives above; only int64 lands here.
+                // Every other kind reaches the driver as one of the
+                // alternatives above; only int64 lands here.
                 stmt.bind(index, value.as_int64());
                 break;
         }
@@ -70,28 +75,40 @@ constexpr std::size_t in_list_chunk = 500;
 /// linear scan would make loading a navigation quadratic in the number of
 /// parents. The prefix keeps the integer 1 from colliding with the text "1".
 std::string group_key(const Value& value) {
-    switch (value.storage().index()) {
-        case 1:
-            return value.as_bool() ? "i1" : "i0";
-        case 2:
-            return "i" + std::to_string(value.as_int64());
-        case 3:
-            // The bits, not the digits. std::to_string gives six decimal
-            // places, so two keys a millionth apart would land in the same
-            // group and swap their children.
-            return "d" + std::format("{:016x}", std::bit_cast<std::uint64_t>(value.as_real()));
-        case 4:
-            return "t" + value.as_text();
-        case 5: {
-            const Blob& bytes = value.as_blob();
-            if (bytes.empty()) {
-                return "b";  // data() may be null, which reinterpret_cast is not
+    // By alternative rather than by variant index: an index is a position in
+    // a declaration that anyone may reorder, and getting it wrong here files
+    // a child row under the wrong parent.
+    return std::visit(
+        [](const auto& v) -> std::string {
+            using T = std::decay_t<decltype(v)>;
+            if constexpr (std::is_same_v<T, bool>) {
+                return v ? "i1" : "i0";
+            } else if constexpr (std::is_same_v<T, std::int64_t>) {
+                return "i" + std::to_string(v);
+            } else if constexpr (std::is_same_v<T, std::uint64_t>) {
+                // The same spelling a non-negative int64 gets, so a key
+                // written as one and read back as the other still groups
+                // together. Above 2^63 there is no int64 to collide with.
+                return v <= static_cast<std::uint64_t>(INT64_MAX)
+                           ? "i" + std::to_string(static_cast<std::int64_t>(v))
+                           : "u" + std::to_string(v);
+            } else if constexpr (std::is_same_v<T, double>) {
+                // The bits, not the digits. std::to_string gives six decimal
+                // places, so two keys a millionth apart would land in the
+                // same group and swap their children.
+                return "d" + std::format("{:016x}", std::bit_cast<std::uint64_t>(v));
+            } else if constexpr (std::is_same_v<T, std::string>) {
+                return "t" + v;
+            } else if constexpr (std::is_same_v<T, Blob>) {
+                if (v.empty()) {
+                    return "b";  // data() may be null, which reinterpret_cast is not
+                }
+                return "b" + std::string(reinterpret_cast<const char*>(v.data()), v.size());
+            } else {
+                return "n";
             }
-            return "b" + std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        }
-        default:
-            return "n";
-    }
+        },
+        value.storage());
 }
 
 /// The column on the principal side that a foreign key points at.

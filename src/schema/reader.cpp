@@ -386,19 +386,40 @@ void read_sqlite_triggers(driver::Connection& c, SnapshotTable& table) {
     const auto d = upper(data_type);
     const auto c = upper(column_type);
 
+    // UNSIGNED lives in COLUMN_TYPE, never in DATA_TYPE: information_schema
+    // reports `bigint(20) unsigned` as data type `bigint`, so reading the
+    // bare name alone loses half the type.
+    const bool no_sign = contains(c, "UNSIGNED");
+
     if (d == "TINYINT") {
         // TINYINT(1) is how both engines spell a boolean. Losing this
         // distinction would make the differ rewrite every boolean column.
-        return c.starts_with("TINYINT(1)") ? ColumnType::boolean : ColumnType::int32;
+        if (c.starts_with("TINYINT(1)") && !no_sign) {
+            return ColumnType::boolean;
+        }
+        return no_sign ? ColumnType::uint8 : ColumnType::int8;
     }
-    if (d == "SMALLINT" || d == "MEDIUMINT" || d == "INT" || d == "INTEGER") {
-        return ColumnType::int32;
+    if (d == "SMALLINT") {
+        return no_sign ? ColumnType::uint16 : ColumnType::int16;
+    }
+    if (d == "MEDIUMINT" || d == "INT" || d == "INTEGER") {
+        // MEDIUMINT is three bytes and C++ has no such type, so it reads as
+        // the four-byte one. Widening rather than narrowing: every MEDIUMINT
+        // value fits, and the only cost is that re-emitting the model would
+        // declare INT. Recorded in `declared_type` for scaffolding.
+        return no_sign ? ColumnType::uint32 : ColumnType::int32;
     }
     if (d == "BIGINT") {
-        return ColumnType::int64;
+        return no_sign ? ColumnType::uint64 : ColumnType::int64;
     }
-    if (d == "FLOAT" || d == "DOUBLE" || d == "DECIMAL" || d == "NUMERIC") {
+    if (d == "FLOAT") {
+        return ColumnType::real32;
+    }
+    if (d == "DOUBLE") {
         return ColumnType::real;
+    }
+    if (d == "DECIMAL" || d == "NUMERIC") {
+        return ColumnType::decimal;
     }
     if (d == "DATE") {
         return ColumnType::date;
@@ -627,22 +648,34 @@ ColumnType comparable_type(ColumnType type, Dialect dialect) {
         return type;  // MySQL distinguishes everything Schemata can express
     }
 
-    // SQLite keeps affinities, not types.
+    // SQLite keeps affinities, not types. Every integer width and both
+    // signednesses share one storage class, so folding them together is not
+    // a loss of precision here -- it is the precision SQLite has. Comparing
+    // any finer would report drift on a database that is exactly right.
+    if (is_integer(type)) {
+        return ColumnType::int64;
+    }
+
     switch (type) {
         case ColumnType::boolean:
-        case ColumnType::int32:
-        case ColumnType::int64:
             return ColumnType::int64;
         case ColumnType::text:
         case ColumnType::timestamp:
         case ColumnType::date:
             return ColumnType::text;
+        case ColumnType::real32:
         case ColumnType::real:
             return ColumnType::real;
+        case ColumnType::decimal:
+            // NUMERIC affinity, which is its own thing: SQLite stores an
+            // integer where it can and a real otherwise. Kept distinct so a
+            // DECIMAL column is not confused with a REAL one.
+            return ColumnType::decimal;
         case ColumnType::blob:
             return ColumnType::blob;
+        default:
+            return type;
     }
-    return type;
 }
 
 SchemaSnapshot read_schema(driver::Connection& connection) {

@@ -71,6 +71,83 @@ struct ValueConverter<std::int64_t> {
 };
 
 template <>
+struct ValueConverter<std::int8_t> {
+    static constexpr ColumnType column_type() noexcept { return ColumnType::int8; }
+    static constexpr bool       nullable() noexcept { return false; }
+    static Value to_value(std::int8_t v) { return Value{static_cast<std::int64_t>(v)}; }
+    static void  from_value(const Value& v, std::int8_t& out) {
+        out = v.is_null() ? 0 : static_cast<std::int8_t>(v.as_int64());
+    }
+};
+
+template <>
+struct ValueConverter<std::int16_t> {
+    static constexpr ColumnType column_type() noexcept { return ColumnType::int16; }
+    static constexpr bool       nullable() noexcept { return false; }
+    static Value to_value(std::int16_t v) { return Value{static_cast<std::int64_t>(v)}; }
+    static void  from_value(const Value& v, std::int16_t& out) {
+        out = v.is_null() ? 0 : static_cast<std::int16_t>(v.as_int64());
+    }
+};
+
+template <>
+struct ValueConverter<std::uint8_t> {
+    static constexpr ColumnType column_type() noexcept { return ColumnType::uint8; }
+    static constexpr bool       nullable() noexcept { return false; }
+    static Value to_value(std::uint8_t v) { return Value{static_cast<std::int64_t>(v)}; }
+    static void  from_value(const Value& v, std::uint8_t& out) {
+        out = v.is_null() ? 0 : static_cast<std::uint8_t>(v.as_int64());
+    }
+};
+
+template <>
+struct ValueConverter<std::uint16_t> {
+    static constexpr ColumnType column_type() noexcept { return ColumnType::uint16; }
+    static constexpr bool       nullable() noexcept { return false; }
+    static Value to_value(std::uint16_t v) { return Value{static_cast<std::int64_t>(v)}; }
+    static void  from_value(const Value& v, std::uint16_t& out) {
+        out = v.is_null() ? 0 : static_cast<std::uint16_t>(v.as_int64());
+    }
+};
+
+template <>
+struct ValueConverter<std::uint32_t> {
+    static constexpr ColumnType column_type() noexcept { return ColumnType::uint32; }
+    static constexpr bool       nullable() noexcept { return false; }
+    static Value to_value(std::uint32_t v) { return Value{static_cast<std::int64_t>(v)}; }
+    static void  from_value(const Value& v, std::uint32_t& out) {
+        out = v.is_null() ? 0 : static_cast<std::uint32_t>(v.as_int64());
+    }
+};
+
+/// The one integer type C++ has and the storage does not.
+///
+/// Carried as a `std::uint64_t` all the way to the driver, which binds it as
+/// unsigned where the engine has somewhere to put it. Values above 2^63 are
+/// representable on the MySQL family and are not on SQLite, where INTEGER is
+/// signed 64-bit and there is no wider one -- so the SQLite driver refuses
+/// such a value rather than storing a wrapped bit pattern.
+template <>
+struct ValueConverter<std::uint64_t> {
+    static constexpr ColumnType column_type() noexcept { return ColumnType::uint64; }
+    static constexpr bool       nullable() noexcept { return false; }
+    static Value to_value(std::uint64_t v) { return Value{v}; }
+    static void  from_value(const Value& v, std::uint64_t& out) {
+        out = v.is_null() ? 0 : v.as_uint64();
+    }
+};
+
+template <>
+struct ValueConverter<float> {
+    static constexpr ColumnType column_type() noexcept { return ColumnType::real32; }
+    static constexpr bool       nullable() noexcept { return false; }
+    static Value to_value(float v) { return Value{static_cast<double>(v)}; }
+    static void  from_value(const Value& v, float& out) {
+        out = v.is_null() ? 0.0f : static_cast<float>(v.as_real());
+    }
+};
+
+template <>
 struct ValueConverter<double> {
     static constexpr ColumnType column_type() noexcept { return ColumnType::real; }
     static constexpr bool       nullable() noexcept { return false; }

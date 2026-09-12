@@ -21,11 +21,20 @@ constexpr int innodb_max_key_bytes = 3072;
 /// What one column costs inside an index entry, at utf8mb4's four bytes a
 /// character. Absent when the column cannot be indexed whole at all.
 [[nodiscard]] std::optional<int> index_key_bytes(const Column& column) {
+    if (is_integer(column.type)) {
+        return integer_width(column.type);
+    }
+
     switch (column.type) {
         case ColumnType::boolean:   return 1;
-        case ColumnType::int32:     return 4;
-        case ColumnType::int64:     return 8;
+        case ColumnType::real32:    return 4;
         case ColumnType::real:      return 8;
+        case ColumnType::decimal:
+            // Four decimal digits to nine bytes, plus a partial group.
+            // InnoDB's own packing, and the reason a DECIMAL is so much
+            // cheaper to index than its digit count suggests.
+            return (column.precision.value_or(10) / 9) * 4 +
+                   (column.precision.value_or(10) % 9 + 1) / 2 + 1;
         case ColumnType::date:      return 3;
         case ColumnType::timestamp: return 8;  // DATETIME(6)
         case ColumnType::text:
@@ -33,8 +42,9 @@ constexpr int innodb_max_key_bytes = 3072;
                                      : std::nullopt;
         case ColumnType::blob:
             return std::nullopt;
+        default:
+            return std::nullopt;
     }
-    return std::nullopt;
 }
 
 } // namespace

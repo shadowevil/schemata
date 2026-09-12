@@ -209,9 +209,11 @@ public:
 
             column_names_.reserve(count);
             storage_.reserve(count);
+            unsigned_.reserve(count);
             for (unsigned i = 0; i < count; ++i) {
                 column_names_.emplace_back(fields[i].name, fields[i].name_length);
                 storage_.push_back(storage_for(fields[i].type));
+                unsigned_.push_back((fields[i].flags & UNSIGNED_FLAG) != 0);
             }
             mysql_free_result(meta);
 
@@ -250,6 +252,17 @@ public:
         bind.buffer_type = MYSQL_TYPE_LONGLONG;
         bind.buffer      = &slot.integer;
         bind.is_unsigned = 0;
+    }
+
+    void bind(int index, std::uint64_t value) override {
+        auto [slot, bind] = value_param(index);   // ParamRef holds references
+        // The same eight bytes as the signed binding; is_unsigned is what
+        // tells the server the top bit is magnitude rather than sign, and it
+        // is the whole difference between storing 2^63 and storing -2^63.
+        slot.integer     = static_cast<std::int64_t>(value);
+        bind.buffer_type = MYSQL_TYPE_LONGLONG;
+        bind.buffer      = &slot.integer;
+        bind.is_unsigned = 1;
     }
 
     void bind(int index, double value) override {
@@ -482,6 +495,12 @@ private:
                 case Storage::integer:
                     bind.buffer        = &slot.integer;
                     bind.buffer_length = sizeof(slot.integer);
+                    // Taken from the column's own flag rather than assumed.
+                    // Fetching a BIGINT UNSIGNED into a buffer declared
+                    // signed makes the client clamp anything above 2^63 to
+                    // the signed maximum -- silently, and with the original
+                    // value gone.
+                    bind.is_unsigned = unsigned_[i] ? 1 : 0;
                     break;
                 case Storage::real:
                     bind.buffer        = &slot.real;
@@ -556,6 +575,8 @@ private:
     std::vector<Slot>        param_slots_;
     std::vector<MYSQL_BIND>  param_binds_;
 
+    /// Whether each result column is an unsigned type, from its field flags.
+    std::vector<bool>        unsigned_;
     std::vector<Slot>        result_slots_;
     std::vector<MYSQL_BIND>  result_binds_;
     std::vector<Storage>     storage_;

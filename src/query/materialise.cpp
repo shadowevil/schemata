@@ -18,12 +18,29 @@ Value read_column(const driver::Statement& row, int index, ColumnType type) {
             // narrowing belongs.
             return Value{row.get_int64(index)};
 
+        case ColumnType::int8:
+        case ColumnType::int16:
         case ColumnType::int32:
         case ColumnType::int64:
+        case ColumnType::uint8:
+        case ColumnType::uint16:
+        case ColumnType::uint32:
+        case ColumnType::uint64:
+            // All of them arrive as a 64-bit integer and the converter
+            // narrows. A uint64 above 2^63 is the one value this cannot
+            // carry, which is why the drivers refuse to store one rather
+            // than letting it come back wrong.
             return Value{row.get_int64(index)};
 
+        case ColumnType::real32:
         case ColumnType::real:
             return Value{row.get_double(index)};
+
+        case ColumnType::decimal:
+            // Both engines hand a DECIMAL back as text, which is the whole
+            // point of the type. The converter parses it, so nothing here
+            // rounds it through a double first.
+            return Value{row.get_string(index)};
 
         case ColumnType::timestamp:
         case ColumnType::date:

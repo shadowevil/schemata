@@ -36,6 +36,15 @@ struct SnapshotColumn {
 
     std::optional<int>         max_length;
     std::optional<std::string> default_sql;
+
+    // The same shape a model column carries, read back off the server. Every
+    // one of these has to survive the round trip or the differ sees drift on
+    // a database that already matches -- see `column_matches`.
+    bool                     fixed_length = false;
+    std::optional<int>       precision;
+    std::optional<int>       scale;
+    std::vector<std::string> allowed;
+    bool                     on_update_now = false;
 };
 
 struct SnapshotIndex {

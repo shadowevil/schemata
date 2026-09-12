@@ -20,9 +20,12 @@ namespace schemata {
 /// date handling.
 class Value {
 public:
+    /// Nothing reads these by index -- `kind()` and the binder both go
+    /// through `std::visit` -- so the order is free to say what it means.
     using Storage = std::variant<std::monostate,  // null
                                  bool,
                                  std::int64_t,
+                                 std::uint64_t,
                                  double,
                                  std::string,
                                  Blob>;
@@ -31,6 +34,12 @@ public:
     Value(std::nullptr_t) noexcept {}                 ///< null, explicitly
     Value(bool v) noexcept : storage_(v) {}
     Value(std::int64_t v) noexcept : storage_(v) {}
+
+    /// Its own alternative, because the top of its range is not a signed
+    /// 64-bit value at all. Folding it into `int64_t` would make a large
+    /// `uint64` indistinguishable from a negative number the moment it was
+    /// stored, and the drivers could no longer tell the server which it is.
+    Value(std::uint64_t v) noexcept : storage_(v) {}
     Value(double v) noexcept : storage_(v) {}
     Value(std::string v) : storage_(std::move(v)) {}
     Value(std::string_view v) : storage_(std::string(v)) {}
@@ -50,6 +59,19 @@ public:
     // a programmer error: the model says what a column holds.
     [[nodiscard]] bool               as_bool() const { return std::get<bool>(storage_); }
     [[nodiscard]] std::int64_t       as_int64() const { return std::get<std::int64_t>(storage_); }
+
+    /// Reads either integer alternative.
+    ///
+    /// A `uint64` column read back off the wire arrives as a signed 64-bit
+    /// value whose bit pattern is already right, so reinterpreting it is the
+    /// correct reading rather than a workaround -- there is nowhere else for
+    /// the top of the range to have gone.
+    [[nodiscard]] std::uint64_t as_uint64() const {
+        if (std::holds_alternative<std::int64_t>(storage_)) {
+            return static_cast<std::uint64_t>(std::get<std::int64_t>(storage_));
+        }
+        return std::get<std::uint64_t>(storage_);
+    }
     [[nodiscard]] double             as_real() const { return std::get<double>(storage_); }
     [[nodiscard]] const std::string& as_text() const { return std::get<std::string>(storage_); }
     [[nodiscard]] const Blob&        as_blob() const { return std::get<Blob>(storage_); }

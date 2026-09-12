@@ -1,6 +1,7 @@
 #include <schemata/sqlite.h>
 
 #include <format>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -102,6 +103,23 @@ public:
 
     void bind(int index, std::int64_t value) override {
         check(sqlite3_bind_int64(stmt_, index + 1, value), "bind int64");
+    }
+
+    void bind(int index, std::uint64_t value) override {
+        // SQLite has one integer type and it is signed 64-bit. Everything up
+        // to 2^63 - 1 stores exactly; above that there is no representation
+        // at all, and binding the raw bits would put a negative number in the
+        // column and hand it back as one. Refusing is the only reading that
+        // does not quietly corrupt the row.
+        if (value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            throw query_build_error(std::format(
+                "schemata: {} does not fit a SQLite INTEGER, which is signed 64-bit. "
+                "Values above {} have no representation in SQLite and would read back "
+                "as negative; store the column as text, or keep it under the limit.",
+                value, std::numeric_limits<std::int64_t>::max()));
+        }
+        check(sqlite3_bind_int64(stmt_, index + 1, static_cast<std::int64_t>(value)),
+              "bind uint64");
     }
 
     void bind(int index, double value) override {

@@ -221,9 +221,23 @@ std::string cpp_type(const SnapshotColumn& column) {
     std::string base;
     switch (column.type) {
         case ColumnType::boolean:   base = "bool"; break;
+        case ColumnType::int8:      base = "std::int8_t"; break;
+        case ColumnType::int16:     base = "std::int16_t"; break;
         case ColumnType::int32:     base = "std::int32_t"; break;
         case ColumnType::int64:     base = "std::int64_t"; break;
+        case ColumnType::uint8:     base = "std::uint8_t"; break;
+        case ColumnType::uint16:    base = "std::uint16_t"; break;
+        case ColumnType::uint32:    base = "std::uint32_t"; break;
+        case ColumnType::uint64:    base = "std::uint64_t"; break;
+        case ColumnType::real32:    base = "float"; break;
         case ColumnType::real:      base = "double"; break;
+        case ColumnType::decimal:
+            // A double, because C++ has no decimal type and the column
+            // builder carries the precision separately. `validate()` refuses
+            // a precision a double cannot round-trip, so this is exact for
+            // every DECIMAL it will accept.
+            base = "double";
+            break;
         case ColumnType::text:      base = "std::string"; break;
         case ColumnType::blob:      base = "schemata::Blob"; break;
         case ColumnType::timestamp: base = "schemata::timestamp"; break;

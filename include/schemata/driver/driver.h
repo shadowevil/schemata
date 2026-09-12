@@ -33,6 +33,15 @@ public:
     virtual void bind_null(int index)                          = 0;
     virtual void bind(int index, bool value)                   = 0;
     virtual void bind(int index, std::int64_t value)           = 0;
+
+    /// Bind an unsigned 64-bit value.
+    ///
+    /// Separate from the signed binding because above 2^63 the two disagree
+    /// about what the top bit means, and only the driver knows whether its
+    /// engine has anywhere to put the difference. The MySQL family does;
+    /// SQLite's INTEGER is signed 64-bit and its driver throws rather than
+    /// storing a value that would read back negative.
+    virtual void bind(int index, std::uint64_t value)          = 0;
     virtual void bind(int index, double value)                 = 0;
     virtual void bind(int index, std::string_view value)       = 0;
     virtual void bind(int index, std::span<const std::byte> value) = 0;

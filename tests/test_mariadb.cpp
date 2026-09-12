@@ -193,6 +193,7 @@ MARIADB_INCLUDE_TEST(any_does_not_pay_for_an_include)
 // ---------------------------------------------------------------------------
 
 #include "migration_roundtrip.h"
+#include "types_roundtrip.h"
 
 #define MARIADB_MIGRATION_TEST(name) TEST(mariadb, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MARIADB_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::migration_roundtrip::name([&scratch] { return scratch.connect(); }); }
 
@@ -218,3 +219,11 @@ MARIADB_MIGRATION_TEST(a_migration_sorting_before_an_applied_one_is_refused)
 MARIADB_MIGRATION_TEST(the_history_table_is_invisible_to_the_differ)
 MARIADB_MIGRATION_TEST(an_empty_list_is_a_no_op)
 MARIADB_MIGRATION_TEST(a_migration_with_no_statements_still_counts_as_run)
+
+#define MARIADB_TYPES_TEST(name) TEST(mariadb, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MARIADB_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::types_roundtrip::name([&scratch] { return scratch.connect(); }); }
+
+MARIADB_TYPES_TEST(every_integer_width_survives_the_round_trip)
+MARIADB_TYPES_TEST(the_widths_schema_does_not_drift)
+MARIADB_TYPES_TEST(an_unsigned_column_refuses_a_negative)
+MARIADB_TYPES_TEST(the_top_of_uint64_is_stored_or_refused_but_never_wrapped)
+MARIADB_TYPES_TEST(a_float_column_is_not_a_double)

@@ -75,6 +75,34 @@ struct Column {
     /// renders as `TEXT` rather than `VARCHAR(n)`.
     std::optional<int> max_length;
 
+    /// Pad to `max_length` rather than storing what was given.
+    ///
+    /// `CHAR(n)` instead of `VARCHAR(n)`, `BINARY(n)` instead of
+    /// `VARBINARY(n)`. Meaningless without `max_length`.
+    bool fixed_length = false;
+
+    /// Total digits for `decimal`, fractional-second digits for `timestamp`.
+    ///
+    /// Two meanings in one field because no type has both, and a column with
+    /// a separate field for each would carry an empty one everywhere.
+    std::optional<int> precision;
+
+    /// Digits after the point, for `decimal` only.
+    std::optional<int> scale;
+
+    /// The complete set of values this column accepts.
+    ///
+    /// `ENUM(...)` on the MySQL family; `VARCHAR(n)` with a `CHECK ... IN`
+    /// on SQLite, which accepts exactly the same values under a different
+    /// type name. Empty means the column is not an enumeration.
+    std::vector<std::string> allowed;
+
+    /// Set to the current time on every UPDATE that changes the row.
+    ///
+    /// `ON UPDATE CURRENT_TIMESTAMP` on the MySQL family, an `AFTER UPDATE`
+    /// trigger on SQLite.
+    bool on_update_now = false;
+
     /// Raw SQL for the column default, emitted verbatim into DDL. Not a
     /// bound parameter, because a default is part of the schema rather than
     /// a value -- so it must come from the model and never from input.

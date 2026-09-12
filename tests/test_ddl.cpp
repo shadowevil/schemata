@@ -35,6 +35,69 @@ bool contains(std::string_view haystack, std::string_view needle) {
 // Type rendering
 // ---------------------------------------------------------------------------
 
+TEST(core, renders_every_integer_width_on_the_mysql_family) {
+    const auto sql = [](ColumnType t) {
+        return column_type_sql(make_column("c", t), Dialect::mysql);
+    };
+
+    CHECK_EQ(sql(ColumnType::int8), std::string("TINYINT"));
+    CHECK_EQ(sql(ColumnType::int16), std::string("SMALLINT"));
+    CHECK_EQ(sql(ColumnType::int32), std::string("INT"));
+    CHECK_EQ(sql(ColumnType::int64), std::string("BIGINT"));
+
+    CHECK_EQ(sql(ColumnType::uint8), std::string("TINYINT UNSIGNED"));
+    CHECK_EQ(sql(ColumnType::uint16), std::string("SMALLINT UNSIGNED"));
+    CHECK_EQ(sql(ColumnType::uint32), std::string("INT UNSIGNED"));
+    CHECK_EQ(sql(ColumnType::uint64), std::string("BIGINT UNSIGNED"));
+
+    // TINYINT(1) stays reserved for the boolean, which is how both engines
+    // spell one -- an int8 must not collide with it.
+    CHECK_EQ(sql(ColumnType::boolean), std::string("TINYINT(1)"));
+    CHECK(sql(ColumnType::int8) != sql(ColumnType::boolean));
+}
+
+TEST(core, renders_float_apart_from_double) {
+    CHECK_EQ(column_type_sql(make_column("c", ColumnType::real32), Dialect::mysql),
+             std::string("FLOAT"));
+    CHECK_EQ(column_type_sql(make_column("c", ColumnType::real), Dialect::mysql),
+             std::string("DOUBLE"));
+
+    // SQLite has one floating type and calling it anything else would change
+    // nothing about what is stored.
+    CHECK_EQ(column_type_sql(make_column("c", ColumnType::real32), Dialect::sqlite),
+             std::string("REAL"));
+}
+
+TEST(core, sqlite_spells_every_integer_the_same_way) {
+    // SQLite derives affinity from the declared text and has exactly one
+    // integer type, so writing SMALLINT here would be decoration that the
+    // reader might mistake for a promise.
+    for (const auto t : {ColumnType::int8, ColumnType::int16, ColumnType::int32,
+                         ColumnType::int64, ColumnType::uint8, ColumnType::uint16,
+                         ColumnType::uint32, ColumnType::uint64}) {
+        CHECK_EQ(column_type_sql(make_column("c", t), Dialect::sqlite),
+                 std::string("INTEGER"));
+    }
+}
+
+TEST(core, an_unsigned_column_carries_a_check_on_sqlite_only) {
+    // The type system carries it on the MySQL family; on SQLite there is
+    // nowhere to put it but a constraint.
+    const auto column = make_column("qty", ColumnType::uint32);
+
+    const auto sqlite = column_definition_sql(column, Dialect::sqlite, false);
+    CHECK(contains(sqlite, "CHECK (\"qty\" >= 0)"));
+
+    const auto mysql = column_definition_sql(column, Dialect::mysql, false);
+    CHECK(!contains(mysql, "CHECK"));
+    CHECK(contains(mysql, "INT UNSIGNED"));
+}
+
+TEST(core, a_signed_column_carries_no_check) {
+    const auto sqlite = column_definition_sql(make_column("n", ColumnType::int32), Dialect::sqlite, false);
+    CHECK(!contains(sqlite, "CHECK"));
+}
+
 TEST(core, renders_mysql_types) {
     CHECK_EQ(column_type_sql(make_column("c", ColumnType::boolean), Dialect::mysql),
              std::string("TINYINT(1)"));

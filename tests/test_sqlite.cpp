@@ -502,6 +502,7 @@ SQLITE_REBUILD_TEST(a_staging_table_left_by_a_crash_is_cleared)
 // ---------------------------------------------------------------------------
 
 #include "migration_roundtrip.h"
+#include "types_roundtrip.h"
 
 #define SQLITE_MIGRATION_TEST(name) TEST(sqlite, name) { sch_test::migration_roundtrip::name([] { return schemata::sqlite(":memory:"); }); }
 
@@ -527,3 +528,11 @@ SQLITE_MIGRATION_TEST(a_migration_sorting_before_an_applied_one_is_refused)
 SQLITE_MIGRATION_TEST(the_history_table_is_invisible_to_the_differ)
 SQLITE_MIGRATION_TEST(an_empty_list_is_a_no_op)
 SQLITE_MIGRATION_TEST(a_migration_with_no_statements_still_counts_as_run)
+
+#define SQLITE_TYPES_TEST(name) TEST(sqlite, name) { sch_test::types_roundtrip::name([] { return schemata::sqlite(":memory:"); }); }
+
+SQLITE_TYPES_TEST(every_integer_width_survives_the_round_trip)
+SQLITE_TYPES_TEST(the_widths_schema_does_not_drift)
+SQLITE_TYPES_TEST(an_unsigned_column_refuses_a_negative)
+SQLITE_TYPES_TEST(the_top_of_uint64_is_stored_or_refused_but_never_wrapped)
+SQLITE_TYPES_TEST(a_float_column_is_not_a_double)

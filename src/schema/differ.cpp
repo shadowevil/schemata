@@ -54,7 +54,37 @@ namespace {
         if (wanted.max_length != actual.max_length) {
             return false;
         }
+        if (wanted.fixed_length != actual.fixed_length) {
+            return false;
+        }
     }
+
+    // Blob length is only declared on the MySQL family; SQLite gives every
+    // blob the same storage whatever was written.
+    if (is_mysql_family(dialect) && wanted.type == ColumnType::blob) {
+        if (wanted.max_length != actual.max_length ||
+            wanted.fixed_length != actual.fixed_length) {
+            return false;
+        }
+    }
+
+    if (wanted.type == ColumnType::decimal) {
+        // Compared on both engines. SQLite does not enforce it, but it does
+        // keep the declared text, so a mismatch here is a real difference
+        // between what the schema says and what the model asks for.
+        if (wanted.precision != actual.precision || wanted.scale != actual.scale) {
+            return false;
+        }
+    }
+
+    if (wanted.allowed != actual.allowed) {
+        return false;
+    }
+
+    if (is_mysql_family(dialect) && wanted.on_update_now != actual.on_update_now) {
+        return false;
+    }
+
     return true;
 }
 
@@ -71,9 +101,32 @@ namespace {
     const auto to   = comparable_type(wanted.type, dialect);
 
     if (from != to) {
-        // Only one widening is unambiguous; everything else can truncate.
-        const bool widening = from == ColumnType::int32 && to == ColumnType::int64;
-        return widening ? Severity::widening : Severity::destructive;
+        // A wider integer of the same signedness holds everything the
+        // narrower one did. Crossing signedness never does, in either
+        // direction: an unsigned column holds values the signed one cannot
+        // and refuses values it could.
+        const bool wider = is_integer(from) && is_integer(to) &&
+                           is_unsigned(from) == is_unsigned(to) &&
+                           integer_width(to) > integer_width(from);
+
+        // A float fits in a double exactly; the reverse rounds.
+        const bool promoted = from == ColumnType::real32 && to == ColumnType::real;
+
+        return wider || promoted ? Severity::widening : Severity::destructive;
+    }
+
+    if (from == ColumnType::decimal) {
+        // More digits either side is room; fewer of either truncates. Scale
+        // has to be compared as digits before the point too, because
+        // DECIMAL(5,2) holds three of those and DECIMAL(5,4) holds one.
+        const int wanted_p = wanted.precision.value_or(10);
+        const int wanted_s = wanted.scale.value_or(0);
+        const int actual_p = actual.precision.value_or(10);
+        const int actual_s = actual.scale.value_or(0);
+
+        return wanted_s >= actual_s && (wanted_p - wanted_s) >= (actual_p - actual_s)
+                   ? Severity::widening
+                   : Severity::destructive;
     }
 
     if (wanted.max_length && actual.max_length) {

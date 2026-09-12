@@ -61,6 +61,8 @@ ColumnType Value::kind() const {
                 return ColumnType::boolean;
             } else if constexpr (std::is_same_v<T, std::int64_t>) {
                 return ColumnType::int64;
+            } else if constexpr (std::is_same_v<T, std::uint64_t>) {
+                return ColumnType::uint64;
             } else if constexpr (std::is_same_v<T, double>) {
                 return ColumnType::real;
             } else if constexpr (std::is_same_v<T, std::string>) {
