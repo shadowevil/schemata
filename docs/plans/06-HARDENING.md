@@ -54,8 +54,8 @@ every one of these needs a regression test and the tier-1 items are all small.
 | **3** | Nested transactions implicitly commit the outer | data loss | mysql, mariadb | B-D3 | **done** `0be2eb7` |
 | **4** | Float comparands skip the range guard | UB, wrong deletes | all | C-4 | **done** `087685b` |
 | **5** | Scaffolder writes metadata into C++ unescaped | injection, mismap | all | C-1 | |
-| **6** | Shipped package is not self-contained | blocker | all | A-9, B-D7, C-13 | **done** `PEND6` |
-| **7** | Scaffold binary is never installed | blocker | all | (found in review) | **done** `PEND6` |
+| **6** | Shipped package is not self-contained | blocker | all | A-9, B-D7, C-13 | **done** `9116342` |
+| **7** | Scaffold binary is never installed | blocker | all | (found in review) | **done** `9116342` |
 | **8** | `one_of()` + `max_length()` never converges | phantom drift | mysql, mariadb | C-2 | |
 | **9** | Named UNIQUE indexes lost in round trip | phantom drift | all | C-6 | |
 | **10** | SQLite `on_update_now()` unmodelled end to end | silent drift | sqlite | A-11, B-D4, C-7 | |
