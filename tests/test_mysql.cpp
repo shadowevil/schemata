@@ -168,3 +168,27 @@ MYSQL_INCLUDE_TEST(a_row_with_a_null_foreign_key_joins_no_collection)
 MYSQL_INCLUDE_TEST(a_predicate_still_narrows_the_parents)
 MYSQL_INCLUDE_TEST(including_a_column_is_refused_at_the_call)
 MYSQL_INCLUDE_TEST(an_unregistered_related_entity_is_refused)
+
+// ---------------------------------------------------------------------------
+// Ordered migrations, run identically against every engine
+// ---------------------------------------------------------------------------
+
+#include "migration_roundtrip.h"
+
+#define MYSQL_MIGRATION_TEST(name) TEST(mysql, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MYSQL_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::migration_roundtrip::name([&scratch] { return scratch.connect(); }); }
+
+MYSQL_MIGRATION_TEST(migrations_run_in_id_order)
+MYSQL_MIGRATION_TEST(a_second_run_applies_nothing)
+MYSQL_MIGRATION_TEST(the_history_records_what_ran)
+MYSQL_MIGRATION_TEST(pending_lists_what_would_run)
+MYSQL_MIGRATION_TEST(a_dry_run_changes_nothing)
+MYSQL_MIGRATION_TEST(an_edited_migration_is_refused)
+MYSQL_MIGRATION_TEST(a_description_is_not_part_of_the_checksum)
+MYSQL_MIGRATION_TEST(an_edited_migration_can_be_accepted_deliberately)
+MYSQL_MIGRATION_TEST(two_migrations_with_one_id_are_refused)
+MYSQL_MIGRATION_TEST(a_migration_without_an_id_is_refused)
+MYSQL_MIGRATION_TEST(a_migration_that_fails_partway_can_be_finished)
+MYSQL_MIGRATION_TEST(a_migration_edited_after_it_failed_is_refused)
+MYSQL_MIGRATION_TEST(the_history_table_is_invisible_to_the_differ)
+MYSQL_MIGRATION_TEST(an_empty_list_is_a_no_op)
+MYSQL_MIGRATION_TEST(a_migration_with_no_statements_still_counts_as_run)

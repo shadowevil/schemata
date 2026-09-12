@@ -184,3 +184,27 @@ MARIADB_INCLUDE_TEST(a_row_with_a_null_foreign_key_joins_no_collection)
 MARIADB_INCLUDE_TEST(a_predicate_still_narrows_the_parents)
 MARIADB_INCLUDE_TEST(including_a_column_is_refused_at_the_call)
 MARIADB_INCLUDE_TEST(an_unregistered_related_entity_is_refused)
+
+// ---------------------------------------------------------------------------
+// Ordered migrations, run identically against every engine
+// ---------------------------------------------------------------------------
+
+#include "migration_roundtrip.h"
+
+#define MARIADB_MIGRATION_TEST(name) TEST(mariadb, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MARIADB_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::migration_roundtrip::name([&scratch] { return scratch.connect(); }); }
+
+MARIADB_MIGRATION_TEST(migrations_run_in_id_order)
+MARIADB_MIGRATION_TEST(a_second_run_applies_nothing)
+MARIADB_MIGRATION_TEST(the_history_records_what_ran)
+MARIADB_MIGRATION_TEST(pending_lists_what_would_run)
+MARIADB_MIGRATION_TEST(a_dry_run_changes_nothing)
+MARIADB_MIGRATION_TEST(an_edited_migration_is_refused)
+MARIADB_MIGRATION_TEST(a_description_is_not_part_of_the_checksum)
+MARIADB_MIGRATION_TEST(an_edited_migration_can_be_accepted_deliberately)
+MARIADB_MIGRATION_TEST(two_migrations_with_one_id_are_refused)
+MARIADB_MIGRATION_TEST(a_migration_without_an_id_is_refused)
+MARIADB_MIGRATION_TEST(a_migration_that_fails_partway_can_be_finished)
+MARIADB_MIGRATION_TEST(a_migration_edited_after_it_failed_is_refused)
+MARIADB_MIGRATION_TEST(the_history_table_is_invisible_to_the_differ)
+MARIADB_MIGRATION_TEST(an_empty_list_is_a_no_op)
+MARIADB_MIGRATION_TEST(a_migration_with_no_statements_still_counts_as_run)

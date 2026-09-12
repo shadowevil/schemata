@@ -20,6 +20,7 @@ add_library(sch_core STATIC
     scaffold/emit.cpp
     schema/differ.cpp
     schema/manage.cpp
+    schema/migrate.cpp
     schema/reader.cpp
     sql/ddl.cpp
     sql/dialect.cpp
@@ -41,20 +42,31 @@ target_sources(sch_core PUBLIC
         "${PROJECT_SOURCE_DIR}/include/schemata/sqlite.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/mysql.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/mariadb.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/context/context.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/context/pool.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/core/converter.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/core/error.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/core/hash.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/core/identifier.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/core/types.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/core/value.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/core/version.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/driver/driver.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/model/entity.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/model/model.h"
-        "${PROJECT_SOURCE_DIR}/include/schemata/core/identifier.h"
-        "${PROJECT_SOURCE_DIR}/include/schemata/driver/driver.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/query/materialise.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/query/plan.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/query/query.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/query/tracker.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/scaffold/emit.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/schema/differ.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/schema/manage.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/schema/migrate.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/schema/snapshot.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/sql/ddl.h"
-        "${PROJECT_SOURCE_DIR}/include/schemata/sql/dialect.h")
+        "${PROJECT_SOURCE_DIR}/include/schemata/sql/dialect.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/sql/dml.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/sql/expr.h")
 
 schemata_configure_target(sch_core)
 schemata_source_groups(sch_core)

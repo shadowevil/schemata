@@ -488,3 +488,27 @@ SQLITE_REBUILD_TEST(foreign_key_enforcement_survives_a_rebuild)
 SQLITE_REBUILD_TEST(foreign_key_enforcement_is_restored_after_a_failed_rebuild)
 SQLITE_REBUILD_TEST(a_rebuild_leaves_no_staging_table_behind)
 SQLITE_REBUILD_TEST(a_rebuild_keeps_the_identity_key_generating)
+
+// ---------------------------------------------------------------------------
+// Ordered migrations, run identically against every engine
+// ---------------------------------------------------------------------------
+
+#include "migration_roundtrip.h"
+
+#define SQLITE_MIGRATION_TEST(name) TEST(sqlite, name) { sch_test::migration_roundtrip::name([] { return schemata::sqlite(":memory:"); }); }
+
+SQLITE_MIGRATION_TEST(migrations_run_in_id_order)
+SQLITE_MIGRATION_TEST(a_second_run_applies_nothing)
+SQLITE_MIGRATION_TEST(the_history_records_what_ran)
+SQLITE_MIGRATION_TEST(pending_lists_what_would_run)
+SQLITE_MIGRATION_TEST(a_dry_run_changes_nothing)
+SQLITE_MIGRATION_TEST(an_edited_migration_is_refused)
+SQLITE_MIGRATION_TEST(a_description_is_not_part_of_the_checksum)
+SQLITE_MIGRATION_TEST(an_edited_migration_can_be_accepted_deliberately)
+SQLITE_MIGRATION_TEST(two_migrations_with_one_id_are_refused)
+SQLITE_MIGRATION_TEST(a_migration_without_an_id_is_refused)
+SQLITE_MIGRATION_TEST(a_migration_that_fails_partway_can_be_finished)
+SQLITE_MIGRATION_TEST(a_migration_edited_after_it_failed_is_refused)
+SQLITE_MIGRATION_TEST(the_history_table_is_invisible_to_the_differ)
+SQLITE_MIGRATION_TEST(an_empty_list_is_a_no_op)
+SQLITE_MIGRATION_TEST(a_migration_with_no_statements_still_counts_as_run)

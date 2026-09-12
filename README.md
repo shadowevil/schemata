@@ -11,8 +11,8 @@ entities back out of a database that already exists.
 > differ, `ensure_schema`/`verify_schema`, the query DSL with `include()`,
 > the materialiser, the change tracker, the connection pool and `Context`,
 > and the scaffolder all work and are tested against live SQLite, MySQL and
-> MariaDB, including the SQLite table rebuild. Still outstanding: the
-> migration history. See [docs/plans](docs/plans).
+> MariaDB, including the SQLite table rebuild and the migration history.
+> See [docs/plans](docs/plans).
 
 ## Why
 
@@ -119,13 +119,42 @@ Three front doors onto one differ:
 ```cpp
 schemata::ensure_schema(*db, model);              // build and heal
 auto drift = schemata::verify_schema(*db, model); // attest only, change nothing
-// migrate() -- ordered migrations, schema and data -- is not written yet
+schemata::migrate(*db, migrations);               // ordered, recorded, once each
 ```
 
 Destructive operations are refused by default: `ensure_schema` can only add
 and widen unless destruction is opted into for that call. `verify_schema`
 always reads the live schema and reports what differs, in a form fit for a
 log or a startup check.
+
+On SQLite a change that has no `ALTER` -- a type, a nullability, a
+constraint -- becomes a table rebuild: the table is built again beside the
+old one, the rows copied across and the two swapped over, with the triggers
+put back and a `foreign_key_check` before it commits.
+
+### Migrations
+
+`ensure_schema` handles everything a differ can work out from two schemas.
+Migrations are for what it cannot: a differ sees no history, so a rename is
+indistinguishable from a drop plus an add, and a backfill is invisible to it
+entirely.
+
+```cpp
+const std::vector<schemata::Migration> migrations{
+    {"0001_full_name", "widen the name column",
+     {"ALTER TABLE users ADD COLUMN full_name VARCHAR(160)",
+      "UPDATE users SET full_name = display_name"}},
+};
+
+schemata::migrate(*db, migrations);   // then ensure_schema for the rest
+```
+
+Each migration runs once, in id order, and is recorded in
+`__schemata_migrations` with a checksum -- so editing one that has already
+run is reported rather than ignored. On SQLite a migration runs in a
+transaction; on MySQL and MariaDB, where DDL commits as it goes, progress is
+recorded per statement and a migration that died partway resumes from where
+it stopped.
 
 ### Scaffolding
 

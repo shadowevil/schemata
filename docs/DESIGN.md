@@ -90,9 +90,15 @@ that round trip matters, write the join by hand.
     verify_schema()   attest only: report drift, change nothing
     migrate()         apply ordered migrations, schema and data
 
-All three consume the same `Differ(desired: Model, actual: SchemaSnapshot)`.
-Migrations carry arbitrary SQL steps as well as generated DDL, because a
-pure differ can never distinguish a rename from a drop-plus-add.
+`ensure_schema()` and `verify_schema()` consume the same
+`Differ(desired: Model, actual: SchemaSnapshot)`. `migrate()` does not: it
+carries hand-written SQL, run once each in a recorded order, because a pure
+differ can never distinguish a rename from a drop-plus-add and cannot see a
+backfill at all. Generating migration steps from the model would mean
+keeping a snapshot of the previous model to diff against -- a second source
+of truth, and a worse one than the database itself. The two are meant to run
+together: `migrate()` for the steps only a person could know about, then
+`ensure_schema()` for everything derivable.
 
 **Safety rail.** Destructive operations -- `DROP COLUMN`, `DROP TABLE`,
 narrowing a type -- are refused by default and reported. `ensure_schema()`

@@ -4,33 +4,11 @@
 #include <format>
 #include <set>
 
+#include <schemata/core/hash.h>
 #include <schemata/core/identifier.h>
 #include <schemata/sql/ddl.h>
 
 namespace schemata {
-namespace {
-
-/// FNV-1a, 64-bit.
-///
-/// Chosen for being short, dependency-free and stable across platforms and
-/// runs. This is a change detector, not a security primitive: it decides
-/// whether to skip reading the live schema, and a collision costs a
-/// needless skip rather than a wrong migration -- the differ still runs
-/// whenever the hash differs.
-constexpr std::uint64_t fnv_offset = 1469598103934665603ULL;
-constexpr std::uint64_t fnv_prime  = 1099511628211ULL;
-
-void hash_into(std::uint64_t& h, std::string_view text) {
-    for (const char c : text) {
-        h ^= static_cast<unsigned char>(c);
-        h *= fnv_prime;
-    }
-    // A separator, so that {"ab","c"} and {"a","bc"} do not collide.
-    h ^= 0xFFu;
-    h *= fnv_prime;
-}
-
-} // namespace
 
 // ---------------------------------------------------------------------------
 // Table
@@ -115,24 +93,24 @@ std::string Model::fingerprint() const {
     std::sort(ordered.begin(), ordered.end(),
               [](const Table* a, const Table* b) { return a->name < b->name; });
 
-    std::uint64_t h = fnv_offset;
+    detail::Fnv1a h;
 
     for (const Table* table : ordered) {
-        hash_into(h, "T");
-        hash_into(h, table->name);
+        h.add("T");
+        h.add(table->name);
 
         // Columns keep declaration order, because that is the order they are
         // created in and is visible in the database.
         for (const auto& c : table->columns) {
-            hash_into(h, "C");
-            hash_into(h, c.name);
-            hash_into(h, to_string(c.type));
-            hash_into(h, c.nullable ? "null" : "notnull");
-            hash_into(h, c.primary_key ? "pk" : "");
-            hash_into(h, c.identity ? "id" : "");
-            hash_into(h, c.unique ? "uq" : "");
-            hash_into(h, c.max_length ? std::to_string(*c.max_length) : "");
-            hash_into(h, c.default_sql.value_or(""));
+            h.add("C");
+            h.add(c.name);
+            h.add(to_string(c.type));
+            h.add(c.nullable ? "null" : "notnull");
+            h.add(c.primary_key ? "pk" : "");
+            h.add(c.identity ? "id" : "");
+            h.add(c.unique ? "uq" : "");
+            h.add(c.max_length ? std::to_string(*c.max_length) : "");
+            h.add(c.default_sql.value_or(""));
         }
 
         // Indexes and foreign keys are hashed in name order: unlike columns,
@@ -144,11 +122,11 @@ std::string Model::fingerprint() const {
         std::sort(indexes.begin(), indexes.end(),
                   [](const Index* a, const Index* b) { return a->name < b->name; });
         for (const Index* i : indexes) {
-            hash_into(h, "I");
-            hash_into(h, i->name);
-            hash_into(h, i->unique ? "uq" : "");
+            h.add("I");
+            h.add(i->name);
+            h.add(i->unique ? "uq" : "");
             for (const auto& c : i->columns) {
-                hash_into(h, c);
+                h.add(c);
             }
         }
 
@@ -159,21 +137,21 @@ std::string Model::fingerprint() const {
         std::sort(keys.begin(), keys.end(),
                   [](const ForeignKey* a, const ForeignKey* b) { return a->name < b->name; });
         for (const ForeignKey* f : keys) {
-            hash_into(h, "F");
-            hash_into(h, f->name);
+            h.add("F");
+            h.add(f->name);
             for (const auto& c : f->columns) {
-                hash_into(h, c);
+                h.add(c);
             }
-            hash_into(h, f->referenced_table);
+            h.add(f->referenced_table);
             for (const auto& c : f->referenced_columns) {
-                hash_into(h, c);
+                h.add(c);
             }
-            hash_into(h, to_sql(f->on_delete));
-            hash_into(h, to_sql(f->on_update));
+            h.add(to_sql(f->on_delete));
+            h.add(to_sql(f->on_update));
         }
     }
 
-    return std::format("{:016x}", h);
+    return h.hex();
 }
 
 std::vector<std::string> Model::validate(Dialect dialect) const {

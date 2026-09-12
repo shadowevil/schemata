@@ -34,11 +34,9 @@
 #include <schemata/scaffold/emit.h>
 #include <schemata/schema/differ.h>
 #include <schemata/schema/manage.h>
+#include <schemata/schema/migrate.h>
 #include <schemata/schema/snapshot.h>
 #include <schemata/sql/ddl.h>
 #include <schemata/sql/dialect.h>
 #include <schemata/sql/dml.h>
 #include <schemata/sql/expr.h>
-
-// Still to land: migrate() -- ordered migrations, schema and data -- and
-// include() for navigations. See docs/plans/00-CORE.md.
