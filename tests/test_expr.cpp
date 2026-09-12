@@ -180,10 +180,17 @@ TEST(expr, or_inside_and_is_parenthesised) {
 }
 
 TEST(expr, and_inside_or_needs_no_parentheses) {
-    // AND binds tighter than OR already, so adding parentheses here would
-    // only make the output harder to read.
+    // AND binds tighter than OR already, so adding parentheses to the SQL
+    // would only make the output harder to read.
+    //
+    // The parentheses below are in the C++ and not in the tree: `&&` already
+    // binds tighter there too, so they group exactly what the compiler would
+    // have grouped anyway, and the emitted SQL asserted underneath is what
+    // this test is actually about. They are written out because GCC's
+    // -Wparentheses asks for them, and it is right to -- an && inside an ||
+    // is worth spelling out even where the precedence is on your side.
     const auto predicate =
-        col(&User::id) == 1 && col(&User::active) == true || col(&User::id) == 2;
+        (col(&User::id) == 1 && col(&User::active) == true) || col(&User::id) == 2;
 
     CHECK_EQ(sql_of(predicate),
              std::string("\"users\".\"id\" = ? AND \"users\".\"active\" = ? "
