@@ -16,6 +16,9 @@
 #include <thread>
 #include <vector>
 
+#include <type_traits>
+
+#include <schemata/context/context.h>
 #include <schemata/context/pool.h>
 #include <schemata/core/error.h>
 
@@ -44,9 +47,9 @@ public:
     [[nodiscard]] std::int64_t affected_rows() const override { return 0; }
     [[nodiscard]] std::int64_t last_insert_id() const override { return 0; }
 
-    void begin() override {}
-    void commit() override {}
-    void rollback() override {}
+    void do_begin() override {}
+    void do_commit() override {}
+    void do_rollback() override {}
     void savepoint(std::string_view) override {}
     void release_savepoint(std::string_view) override {}
     void rollback_to(std::string_view) override {}
@@ -376,3 +379,27 @@ TEST(core, a_waiter_survives_the_pool_being_destroyed) {
     held.release();
     CHECK_EQ(ledger.closed.load(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// Lifetimes at the front door
+// ---------------------------------------------------------------------------
+
+// A Context outlives the expression that made it, so a temporary Model would
+// dangle from the first call onwards. ChangeTracker has refused this from the
+// start; Context had not, and the failure was quiet rather than loud --
+// ensure_schema() read a destroyed Model, found no tables, created nothing and
+// reported success.
+//
+// `Context ctx(db, make_app_model())` is exactly the shape the scaffolder's
+// generated factory invites, which is what makes it worth a compile error.
+static_assert(!std::is_constructible_v<schemata::Context, schemata::driver::Connection&,
+                                       schemata::Model&&>,
+              "Context must refuse a temporary Model");
+static_assert(!std::is_constructible_v<schemata::Context, schemata::ConnectionPool::Lease,
+                                       schemata::Model&&>,
+              "Context over a lease must refuse a temporary Model too");
+static_assert(std::is_constructible_v<schemata::Context, schemata::driver::Connection&,
+                                      const schemata::Model&>,
+              "an lvalue Model is the ordinary case and must still work");
+static_assert(!std::is_constructible_v<schemata::ChangeTracker, schemata::Model&&>,
+              "the guard this was copied from");

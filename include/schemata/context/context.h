@@ -2,6 +2,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
+#include <vector>
+#include <format>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -114,6 +117,15 @@ public:
           model_(&model),
           tracker_(model) {}
 
+    /// A Context outlives the expression that made it, so a temporary model
+    /// would dangle from the first call onwards -- `ensure_schema()` would
+    /// read a destroyed Model, find no tables, create nothing and report
+    /// success. `ChangeTracker` has refused this from the start; the front
+    /// door had not, and `Context ctx(db, make_app_model())` is exactly what
+    /// the scaffolder's generated factory invites.
+    Context(driver::Connection&, const Model&&)  = delete;
+    Context(ConnectionPool::Lease, const Model&&) = delete;
+
     Context(const Context&)            = delete;
     Context& operator=(const Context&) = delete;
 
@@ -184,8 +196,48 @@ public:
     /// in the tracker, so a rollback leaves it retryable rather than
     /// silently dropping it.
     std::size_t save_changes() {
-        return in_transaction_ ? tracker_.save_within(*connection_)
-                               : tracker_.save_changes(*connection_);
+        return connection_->in_transaction() ? tracker_.save_within(*connection_)
+                                             : tracker_.save_changes(*connection_);
+    }
+
+    /// Take a savepoint, marking the staged work alongside it.
+    ///
+    /// The reason to go through the Context rather than the connection: a
+    /// `ROLLBACK TO SAVEPOINT` takes the rows away, and the tracker has no
+    /// way to notice. Left to itself it goes on believing that work was
+    /// saved, the commit baselines it, and `save_changes()` afterwards
+    /// reports nothing to do -- the rows are gone and nothing was raised.
+    ///
+    /// These three keep the two in step. `connection().savepoint()` still
+    /// exists and still works; it simply does not know about the tracker.
+    void savepoint(std::string name) {
+        require_transaction("savepoint()");
+        connection_->savepoint(name);
+        // Re-taking a name moves it, exactly as the engines do.
+        erase_savepoint(name);
+        savepoints_.emplace_back(std::move(name), tracker_.stage_mark());
+    }
+
+    /// Return to a savepoint, putting the work staged since it back to
+    /// pending.
+    void rollback_to(const std::string& name) {
+        require_transaction("rollback_to()");
+        const auto mark = find_savepoint(name);
+        connection_->rollback_to(name);
+        tracker_.rollback_within_to(mark);
+
+        // Savepoints taken after this one are gone with it, as they are on
+        // the server. The name itself survives and can be rolled back to
+        // again, which is what both engines do.
+        forget_savepoints_after(name);
+    }
+
+    /// Release a savepoint. What it held stays part of the transaction.
+    void release_savepoint(const std::string& name) {
+        require_transaction("release_savepoint()");
+        connection_->release_savepoint(name);
+        forget_savepoints_after(name);
+        erase_savepoint(name);
     }
 
     /// A transaction that also tells its Context it is open.
@@ -197,20 +249,15 @@ public:
     class Scope {
     public:
         Scope(Context& context, driver::Connection& connection)
-            : context_(&refuse_if_nested(context)), transaction_(connection) {
-            context_->in_transaction_ = true;
-        }
+            : context_(&context), transaction_(connection) {}
 
         Scope(const Scope&)            = delete;
         Scope& operator=(const Scope&) = delete;
 
         ~Scope() {
-            // Cleared before the rollback, so a Context reused after a failed
-            // transaction does not believe it is still inside one.
             if (context_ == nullptr) {
                 return;
             }
-            context_->in_transaction_ = false;
 
             // Unfinished means the Transaction below is about to roll back,
             // taking with it whatever a save_changes() inside this scope
@@ -219,6 +266,7 @@ public:
             if (!transaction_.finished()) {
                 context_->tracker_.rollback_within();
             }
+            context_->savepoints_.clear();
         }
 
         void commit() {
@@ -230,35 +278,23 @@ public:
                 throw;
             }
             context_->tracker_.commit_within();
+            context_->savepoints_.clear();
         }
 
         void rollback() noexcept {
             transaction_.rollback();
             context_->tracker_.rollback_within();
+            context_->savepoints_.clear();
         }
 
         [[nodiscard]] bool finished() const noexcept { return transaction_.finished(); }
 
     private:
-        /// Refuse a second transaction on a Context that already has one.
-        ///
-        /// Runs before `transaction_` is constructed -- `context_` is
-        /// declared first, so it is initialised first -- which is the whole
-        /// point: on the MySQL family the nested BEGIN is what commits the
-        /// outer transaction's work, so checking afterwards would be too
-        /// late to prevent anything.
-        static Context& refuse_if_nested(Context& context) {
-            if (context.in_transaction_) {
-                throw query_build_error(
-                    "schemata: this Context already has a transaction open, and neither "
-                    "engine nests them -- SQLite refuses a second BEGIN, and MySQL's START "
-                    "TRANSACTION silently commits whatever was in flight. Finish the outer "
-                    "transaction first, or use savepoint() on the connection for partial "
-                    "rollback.");
-            }
-            return context;
-        }
-
+        // The nesting refusal lives on the connection rather than here, so
+        // it also catches a second Context over the same connection and a
+        // bare Transaction alongside this one -- both of which walked past a
+        // check that only knew about one Context, and on the MySQL family
+        // the nested BEGIN is what commits the outer transaction's work.
         Context*    context_;
         Transaction transaction_;  // destroyed first: rolls back if uncommitted
     };
@@ -332,11 +368,57 @@ private:
         }
     }
 
+    void require_transaction(std::string_view what) const {
+        if (connection_->in_transaction()) {
+            return;
+        }
+        throw query_build_error(std::format(
+            "schemata: {} needs an open transaction. SQLite's SAVEPOINT would quietly "
+            "start one and the MySQL family's would not, so the same code would roll "
+            "back on one engine and commit on the other. Open a transaction with "
+            "begin() or transaction() first.",
+            what));
+    }
+
+    [[nodiscard]] ChangeTracker::StageMark find_savepoint(const std::string& name) const {
+        for (const auto& [held, mark] : savepoints_) {
+            if (held == name) {
+                return mark;
+            }
+        }
+        throw query_build_error(std::format(
+            "schemata: no savepoint named '{}' was taken on this Context. A savepoint "
+            "taken directly on the connection is not one of these -- it does not mark "
+            "the staged work, which is the whole reason to take it here.",
+            name));
+    }
+
+    void erase_savepoint(const std::string& name) {
+        savepoints_.erase(std::remove_if(savepoints_.begin(), savepoints_.end(),
+                                         [&](const auto& held) {
+                                             return held.first == name;
+                                         }),
+                          savepoints_.end());
+    }
+
+    /// Drop everything taken after `name`, which the engines discard too.
+    void forget_savepoints_after(const std::string& name) {
+        for (std::size_t i = 0; i < savepoints_.size(); ++i) {
+            if (savepoints_[i].first == name) {
+                savepoints_.resize(i + 1);
+                return;
+            }
+        }
+    }
+
     std::optional<ConnectionPool::Lease> lease_;
     driver::Connection*                  connection_ = nullptr;
     const Model*                         model_      = nullptr;
     ChangeTracker                        tracker_;
-    bool                                 in_transaction_ = false;
+
+    /// Savepoints taken through this Context, innermost last, each with
+    /// where the staging stood when it was taken.
+    std::vector<std::pair<std::string, ChangeTracker::StageMark>> savepoints_;
 };
 
 } // namespace schemata

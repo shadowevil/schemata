@@ -554,6 +554,31 @@ void diff_triggers(SchemaDiff& diff, const Table& wanted, const SnapshotTable& a
 
         diff.operations.push_back(std::move(op));
     }
+
+    // A column the model has dropped takes its trigger with it -- and must.
+    // The trigger body names NEW.<column>, and SQLite refuses to drop a
+    // column any trigger still mentions, so without this the drop fails and
+    // keeps failing: there is no option and no retry that gets past it.
+    //
+    // The loop above cannot see this one. It walks the model's columns, and
+    // this column is no longer among them.
+    for (const auto& live : actual.columns) {
+        if (!live.on_update_now || wanted.find_column(live.name) != nullptr) {
+            continue;
+        }
+
+        const auto name = on_update_trigger_name(wanted.name, live.name);
+
+        SchemaOperation op;
+        op.kind        = OperationKind::drop_trigger;
+        op.severity    = Severity::destructive;
+        op.table       = wanted.name;
+        op.object      = name;
+        op.description = std::format("drop trigger '{}' along with column '{}.{}'", name,
+                                     wanted.name, live.name);
+        op.statements.push_back(drop_trigger_sql(name, dialect));
+        diff.operations.push_back(std::move(op));
+    }
 }
 
 /// Find the live counterpart of a declared foreign key.
@@ -944,6 +969,113 @@ std::vector<const Table*> creation_order(const Model&              model,
     return ordered;
 }
 
+/// Where an operation has to sit relative to the others on its table.
+///
+/// Dependencies all run one way. An index, a foreign key and a trigger each
+/// name columns, so everything that references a column has to be torn down
+/// before the column work and built back up after it.
+///
+/// Emitting them in the order they are discovered -- columns, then indexes,
+/// then triggers, then keys -- puts the drops in exactly the wrong order, and
+/// the engines say so: SQLite refuses to drop a column an index or a trigger
+/// still mentions, and InnoDB refuses to drop one a foreign key needs. On
+/// SQLite that is unrecoverable, because the same diff is proposed again on
+/// every run and fails the same way.
+[[nodiscard]] int operation_phase(OperationKind kind) noexcept {
+    switch (kind) {
+        // Teardown, outermost first: a foreign key can rest on an index, so
+        // the key comes off before the index backing it.
+        case OperationKind::drop_trigger:
+            return 0;
+        case OperationKind::drop_foreign_key:
+            return 1;
+        case OperationKind::drop_index:
+            return 2;
+
+        // The column work itself, and table-level work, which never shares a
+        // diff with column-level work anyway.
+        case OperationKind::add_column:
+        case OperationKind::alter_column:
+        case OperationKind::drop_column:
+        case OperationKind::create_table:
+        case OperationKind::drop_table:
+        case OperationKind::rebuild_table:
+            return 3;
+
+        // Buildup, mirroring the teardown: a new index may well cover a
+        // column added moments earlier.
+        case OperationKind::create_index:
+            return 4;
+        case OperationKind::add_foreign_key:
+            return 5;
+        case OperationKind::create_trigger:
+            return 6;
+    }
+    return 3;
+}
+
+/// The order extra tables can actually be dropped in.
+///
+/// A parent cannot go while a child still references it, so this is the
+/// reverse of the order they would be created in. `creation_order()` does the
+/// same sort over the model; this one has only the snapshot to go on, which
+/// is the whole point -- these tables are not in the model at all.
+///
+/// Only references between tables that are *both* going are considered. A
+/// table that is staying keeps existing and so constrains nothing; a table
+/// that is staying and references one that is going is a different matter,
+/// and the engine will refuse that with a message naming the constraint,
+/// which is the right outcome and one no ordering could avoid.
+[[nodiscard]] std::vector<const SnapshotTable*> drop_order(const SchemaSnapshot& actual,
+                                                           const Model&          desired) {
+    std::vector<const SnapshotTable*> remaining;
+    for (const auto& live : actual.tables) {
+        if (desired.find_table(live.name) == nullptr) {
+            remaining.push_back(&live);
+        }
+    }
+
+    std::vector<const SnapshotTable*> ordered;
+    ordered.reserve(remaining.size());
+
+    // A table is ready to go once nothing still going references it, so this
+    // emits children first and works outwards to the parents.
+    while (!remaining.empty()) {
+        std::vector<const SnapshotTable*> held;
+        for (const SnapshotTable* table : remaining) {
+            const bool referenced =
+                std::any_of(remaining.begin(), remaining.end(),
+                            [&](const SnapshotTable* other) {
+                                if (other == table) {
+                                    return false;  // a self-reference goes with the table
+                                }
+                                return std::any_of(
+                                    other->foreign_keys.begin(), other->foreign_keys.end(),
+                                    [&](const SnapshotForeignKey& fk) {
+                                        return fk.referenced_table == table->name;
+                                    });
+                            });
+            if (referenced) {
+                held.push_back(table);
+            } else {
+                ordered.push_back(table);
+            }
+        }
+
+        if (held.size() == remaining.size()) {
+            // A cycle: every one of them is held by another. No order helps,
+            // so emit what is left as it stands and let the server say what
+            // it cannot do -- a clear engine error beats a silent reordering
+            // that could not have worked either.
+            ordered.insert(ordered.end(), held.begin(), held.end());
+            break;
+        }
+        remaining = std::move(held);
+    }
+
+    return ordered;
+}
+
 SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Dialect dialect,
                        const DiffOptions& options) {
     SchemaDiff diff;
@@ -1012,6 +1144,14 @@ SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Diale
         diff_triggers(table_diff, table, *live, dialect);
         diff_foreign_keys(table_diff, table, *live, dialect, rebuild);
 
+        // Stable, so operations within a phase keep the order they were
+        // discovered in -- which is the model's own column order, and the
+        // order a drift report reads best in.
+        std::stable_sort(table_diff.operations.begin(), table_diff.operations.end(),
+                         [](const SchemaOperation& a, const SchemaOperation& b) {
+                             return operation_phase(a.kind) < operation_phase(b.kind);
+                         });
+
         if (reasons.empty()) {
             diff.operations.insert(diff.operations.end(),
                                    std::make_move_iterator(table_diff.operations.begin()),
@@ -1028,16 +1168,13 @@ SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Diale
 
     // Tables the database has and the model does not.
     if (options.drop_extra_tables) {
-        for (const auto& live : actual.tables) {
-            if (desired.find_table(live.name) != nullptr) {
-                continue;
-            }
+        for (const SnapshotTable* live : drop_order(actual, desired)) {
             SchemaOperation op;
             op.kind     = OperationKind::drop_table;
             op.severity = Severity::destructive;
-            op.table    = live.name;
-            op.statements.push_back(drop_table_sql(live.name, dialect));
-            op.description = std::format("drop table '{}' (not in the model)", live.name);
+            op.table    = live->name;
+            op.statements.push_back(drop_table_sql(live->name, dialect));
+            op.description = std::format("drop table '{}' (not in the model)", live->name);
             diff.operations.push_back(std::move(op));
         }
     }

@@ -246,6 +246,158 @@ inline void destructive_operations_are_refused_by_default(const OpenFn& open) {
     CHECK(schemata::read_schema(*db).find("leftovers") != nullptr);
 }
 
+/// Applied and converged, or the schema is stuck.
+///
+/// A diff that fails partway is not merely an error: the same diff is
+/// proposed on the next run and fails the same way, so the model can never
+/// reach the database again. `applied_and_settled` is what "the schema moved
+/// forward" actually means -- the statements ran, and a second look finds
+/// nothing left to do.
+inline void applied_and_settled(schemata::driver::Connection& db, const Model& model) {
+    schemata::DiffOptions options;
+    options.allow_destructive = true;
+    options.ignore_fingerprint = true;
+
+    schemata::ensure_schema(db, model, options);
+
+    // The second run is the one that matters. An operation that failed would
+    // have thrown above; one that ran but did not achieve anything shows up
+    // only here.
+    CHECK(schemata::verify_schema(db, model).empty());
+}
+
+inline void a_column_is_dropped_even_when_an_index_covers_it(const OpenFn& open) {
+    // SQLite refuses "DROP COLUMN" while an index names the column, and the
+    // MySQL family drops the index itself and then refuses the explicit DROP
+    // INDEX with 1091. Emitting the column drop first hits both.
+    auto db = open();
+    schemata::ensure_schema(*db, two_table_model());
+
+    schemata::Column extra;
+    extra.name     = "legacy_tag";
+    extra.type     = schemata::ColumnType::text;
+    extra.nullable = true;
+    // Bounded, because MySQL refuses to index an unbounded TEXT without a
+    // key length. Nothing to do with what is being tested; the column simply
+    // has to be indexable on every engine.
+    extra.max_length = 40;
+    db->execute(schemata::add_column_sql("users", extra, db->dialect(), ""));
+
+    schemata::Index ix;
+    ix.name    = "IX_users_legacy_tag";
+    ix.columns = {"legacy_tag"};
+    db->execute(schemata::create_index_sql("users", ix, db->dialect()));
+
+    applied_and_settled(*db, two_table_model());
+
+    // The snapshot is held by value first. `find()` returns a pointer into
+    // it, and a temporary would be gone before the next line reads it.
+    const auto after = schemata::read_schema(*db);
+    const auto* live = after.find("users");
+    CHECK(live != nullptr);
+    CHECK(live->find_column("legacy_tag") == nullptr);
+    CHECK(live->find_index("IX_users_legacy_tag") == nullptr);
+}
+
+inline void a_column_is_dropped_even_when_a_foreign_key_needs_it(const OpenFn& open) {
+    // InnoDB: "Cannot drop column 'legacy_ref': needed in a foreign key
+    // constraint". SQLite has no DROP CONSTRAINT and rebuilds the table
+    // instead, so it reaches the same place by another road -- worth running
+    // on all three to prove both roads arrive.
+    auto db = open();
+    schemata::ensure_schema(*db, two_table_model());
+
+    schemata::Column extra;
+    extra.name     = "legacy_ref";
+    extra.type     = schemata::ColumnType::int64;
+    extra.nullable = true;
+    db->execute(schemata::add_column_sql("posts", extra, db->dialect(), ""));
+
+    if (db->dialect() != schemata::Dialect::sqlite) {
+        db->execute(
+            "ALTER TABLE `posts` ADD CONSTRAINT `FK_posts_legacy` "
+            "FOREIGN KEY (`legacy_ref`) REFERENCES `users` (`id`)");
+    }
+
+    applied_and_settled(*db, two_table_model());
+
+    const auto after = schemata::read_schema(*db);
+    const auto* live = after.find("posts");
+    CHECK(live != nullptr);
+    CHECK(live->find_column("legacy_ref") == nullptr);
+}
+
+inline void a_column_is_dropped_even_when_a_trigger_names_it(const OpenFn& open) {
+    // SQLite only: on_update_now is a trigger there, the body says
+    // NEW.<column>, and SQLite refuses to drop a column any trigger mentions.
+    // On the MySQL family the clause lives in the column definition and goes
+    // with it, so there is nothing to order.
+    auto db = open();
+    if (db->dialect() != schemata::Dialect::sqlite) {
+        return;
+    }
+    schemata::ensure_schema(*db, two_table_model());
+
+    schemata::Column extra;
+    extra.name          = "touched_at";
+    extra.type          = schemata::ColumnType::timestamp;
+    extra.nullable      = true;
+    extra.on_update_now = true;
+    db->execute(schemata::add_column_sql("users", extra, db->dialect(), ""));
+
+    schemata::Table one;
+    one.name = "users";
+    one.columns.push_back(extra);
+    for (const auto& statement : schemata::table_trigger_statements(one, db->dialect())) {
+        db->execute(statement);
+    }
+
+    // The reader has to recognise it before the differ can drop it.
+    const auto  snapshot = schemata::read_schema(*db);
+    const auto* before   = snapshot.find("users");
+    CHECK(before != nullptr);
+    CHECK(before->find_column("touched_at") != nullptr);
+    CHECK(before->find_column("touched_at")->on_update_now);
+
+    applied_and_settled(*db, two_table_model());
+
+    CHECK(schemata::read_schema(*db).find("users")->find_column("touched_at") == nullptr);
+}
+
+inline void extra_tables_are_dropped_parents_last(const OpenFn& open) {
+    // Named so that name order -- what the reader hands over -- is the exact
+    // reverse of the order a foreign key permits.
+    auto db = open();
+    schemata::ensure_schema(*db, two_table_model());
+
+    const bool sqlite = db->dialect() == schemata::Dialect::sqlite;
+    db->execute(sqlite ? "CREATE TABLE aaa_parent (id INTEGER PRIMARY KEY)"
+                       : "CREATE TABLE `aaa_parent` (`id` INT PRIMARY KEY) ENGINE=InnoDB");
+    db->execute(sqlite ? "CREATE TABLE zzz_child (id INTEGER PRIMARY KEY, "
+                         "parent_id INTEGER REFERENCES aaa_parent(id))"
+                       : "CREATE TABLE `zzz_child` (`id` INT PRIMARY KEY, "
+                         "`parent_id` INT, CONSTRAINT `FK_zzz` FOREIGN KEY (`parent_id`) "
+                         "REFERENCES `aaa_parent` (`id`)) ENGINE=InnoDB");
+
+    // A row in the child, so SQLite's deferred check has something to refuse
+    // as well -- without it SQLite would drop the parent quite happily and
+    // the test would pass on the one engine for the wrong reason.
+    db->execute(sqlite ? "INSERT INTO aaa_parent (id) VALUES (1)"
+                       : "INSERT INTO `aaa_parent` (`id`) VALUES (1)");
+    db->execute(sqlite ? "INSERT INTO zzz_child (id, parent_id) VALUES (1, 1)"
+                       : "INSERT INTO `zzz_child` (`id`, `parent_id`) VALUES (1, 1)");
+
+    schemata::DiffOptions options;
+    options.allow_destructive  = true;
+    options.drop_extra_tables  = true;
+    options.ignore_fingerprint = true;
+    schemata::ensure_schema(*db, two_table_model(), options);
+
+    const auto after = schemata::read_schema(*db);
+    CHECK(after.find("aaa_parent") == nullptr);
+    CHECK(after.find("zzz_child") == nullptr);
+}
+
 inline void unknown_tables_are_left_alone_by_default(const OpenFn& open) {
     // A database routinely holds tables that are none of Schemata's business.
     auto db = open();

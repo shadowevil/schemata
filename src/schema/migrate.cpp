@@ -581,8 +581,28 @@ MigrateResult migrate_locked(driver::Connection& c, const std::vector<Migration>
     return result;
 }
 
+/// The same refusal `ensure_schema()` makes, for the same reason.
+///
+/// A migration is a sequence of statements, most of them DDL, and the
+/// Migrator records progress per statement precisely because the MySQL family
+/// commits DDL implicitly. Run inside a caller's transaction, that implicit
+/// commit ends their transaction partway through and nothing afterwards can
+/// tell.
+void refuse_inside_a_transaction(const driver::Connection& connection) {
+    if (!connection.in_transaction()) {
+        return;
+    }
+    throw migration_error(
+        "schemata: migrate() cannot run inside a transaction you opened. On MySQL and "
+        "MariaDB DDL commits implicitly, so the first migration statement would end your "
+        "transaction without saying so and a later rollback would silently do nothing. "
+        "Finish the transaction first, then migrate.");
+}
+
 MigrateResult migrate(driver::Connection& c, const std::vector<Migration>& migrations,
                       const MigrateOptions& options) {
+    refuse_inside_a_transaction(c);
+
     MigrateResult result;
     if (migrations.empty()) {
         return result;

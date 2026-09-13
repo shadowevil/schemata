@@ -341,4 +341,326 @@ inline void a_second_transaction_on_one_context_is_refused(const OpenFn& open) {
     CHECK_NOTHROW(ctx.transaction([] {}));
 }
 
+
+inline void a_bare_transaction_beside_a_scope_is_refused(const OpenFn& open) {
+    // The refusal used to live on the Context, which only knew about its own
+    // Scope. A bare Transaction on the same connection walked straight past
+    // it -- and on the MySQL family that second BEGIN is what commits the
+    // outer transaction's work, so the guard was missing in exactly the case
+    // that loses data.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    User u = make_user("bare@example.com");
+    {
+        auto scope = ctx.begin();
+        ctx.add(u);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+        CHECK_THROWS_AS(schemata::Transaction(*db), schemata::query_build_error);
+
+        scope.rollback();
+    }
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{0});
+}
+
+inline void a_second_context_on_one_connection_is_refused(const OpenFn& open) {
+    // The realistic shape of the same hole: two Contexts, one connection,
+    // each opening a transaction of its own. Neither knows about the other,
+    // so only the connection is in a position to refuse.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    a(*db, model);
+    Context    b(*db, model);
+    a.ensure_schema();
+
+    User u = make_user("ctxa@example.com");
+    {
+        auto outer = a.begin();
+        a.add(u);
+        CHECK_EQ(a.save_changes(), std::size_t{1});
+
+        CHECK_THROWS_AS((void)b.begin(), schemata::query_build_error);
+
+        outer.rollback();
+    }
+    CHECK_EQ(a.query<User>().count(), std::int64_t{0});
+}
+
+inline void committing_nothing_is_refused_rather_than_reported_as_saved(const OpenFn& open) {
+    // A COMMIT with nothing open succeeds silently on the MySQL family, so
+    // "the server accepted it" is not evidence the work survived. That is how
+    // a deadlock, or an implicit commit, turns into a save that reports
+    // success and left nothing behind.
+    auto db = open();
+    CHECK_THROWS_AS(db->commit(), schemata::query_build_error);
+
+    // A rollback with nothing open stays quiet, because destructors call it
+    // while an exception is already unwinding.
+    CHECK_NOTHROW(db->rollback());
+
+    // And the ordinary sequence is unaffected.
+    CHECK_NOTHROW(db->begin());
+    CHECK_NOTHROW(db->commit());
+    CHECK_THROWS_AS(db->commit(), schemata::query_build_error);
+}
+
+inline void schema_work_inside_a_transaction_is_refused(const OpenFn& open) {
+    // On the MySQL family DDL commits implicitly, so ensure_schema() inside a
+    // caller's transaction ends it without saying so -- and then the caller's
+    // rollback puts the already-committed insert back as pending, and the
+    // retry writes it a second time. One row in, two rows out.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    User u = make_user("ddl@example.com");
+    {
+        auto scope = ctx.begin();
+        ctx.add(u);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+        CHECK_THROWS_AS(ctx.ensure_schema(), schemata::schema_error);
+
+        scope.rollback();
+    }
+
+    // The transaction was still the caller's to roll back, and it did.
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{0});
+
+    // Exactly one row after the retry, which is the whole point.
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{1});
+}
+
+inline void staging_left_unresolved_is_refused_rather_than_repeated(const OpenFn& open) {
+    // save_within() stages what it applied so a rollback can put it back. If
+    // the transaction ends without commit_within() or rollback_within(), that
+    // staging outlives the transaction it describes -- and merging it into the
+    // next one inserts the committed rows again.
+    //
+    // Nothing here can tell whether they survived, so neither guess is safe
+    // and the honest answer is to refuse.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    schemata::ChangeTracker tracker(model);
+    User                    first = make_user("first@example.com");
+
+    {
+        schemata::Transaction txn(*db);
+        tracker.add(first);
+        CHECK_EQ(tracker.save_within(*db), std::size_t{1});
+        txn.commit();
+        // Deliberately no commit_within().
+    }
+
+    CHECK(tracker.has_staged_work());
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{1});
+
+    User second = make_user("second@example.com");
+    tracker.add(second);
+
+    {
+        schemata::Transaction txn(*db);
+        CHECK_THROWS_AS(tracker.save_within(*db), schemata::query_build_error);
+    }
+
+    // Outside a transaction too: the same staging, the same refusal.
+    CHECK_THROWS_AS(tracker.save_changes(*db), schemata::query_build_error);
+
+    // Still one row. Without the refusal, "first" would be here twice.
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{1});
+
+    // Saying how it went clears it, and work resumes normally.
+    tracker.commit_within();
+    CHECK(!tracker.has_staged_work());
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{1});
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{2});
+}
+
+inline void save_within_needs_a_transaction_to_be_within(const OpenFn& open) {
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    schemata::ChangeTracker tracker(model);
+    User                    u = make_user("loose@example.com");
+    tracker.add(u);
+
+    CHECK_THROWS_AS(tracker.save_within(*db), schemata::query_build_error);
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{0});
+}
+
+inline void a_committed_scope_can_be_followed_by_another(const OpenFn& open) {
+    // begin / work / commit, then a second transaction in the same function,
+    // with the first Scope still in view. Ordinary code, and it was refused
+    // because only the destructor released the Context's flag.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    User first = make_user("phase1@example.com");
+    {
+        auto phase1 = ctx.begin();
+        ctx.add(first);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        phase1.commit();
+        CHECK(phase1.finished());
+
+        User second = make_user("phase2@example.com");
+        {
+            auto phase2 = ctx.begin();
+            ctx.add(second);
+            CHECK_EQ(ctx.save_changes(), std::size_t{1});
+            phase2.commit();
+        }
+        CHECK_EQ(ctx.query<User>().count(), std::int64_t{2});
+        ctx.forget(second);
+    }
+}
+
+
+inline void a_savepoint_rollback_takes_its_saves_back_with_it(const OpenFn& open) {
+    // The refusal to nest transactions points the caller at savepoints, so
+    // savepoints had better not lose their work. They did: rollback_to()
+    // takes the rows away and the tracker goes on believing they were saved,
+    // so the commit baselines them and save_changes() afterwards reports
+    // nothing to do. The rows are gone and nothing was raised.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    User kept    = make_user("kept@example.com");
+    User dropped = make_user("dropped@example.com");
+
+    {
+        auto scope = ctx.begin();
+
+        ctx.add(kept);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+        ctx.savepoint("sp");
+        ctx.add(dropped);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        CHECK_EQ(ctx.query<User>().count(), std::int64_t{2});
+
+        ctx.rollback_to("sp");
+        CHECK_EQ(ctx.query<User>().count(), std::int64_t{1});
+
+        scope.commit();
+    }
+
+    // One row committed, and the other is pending again rather than lost.
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{1});
+    CHECK_EQ(dropped.id, std::int64_t{0});
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{2});
+}
+
+inline void a_released_savepoint_keeps_its_work(const OpenFn& open) {
+    // The other half: release means "this is part of the transaction after
+    // all", so nothing goes back to pending.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    User u = make_user("released@example.com");
+    {
+        auto scope = ctx.begin();
+        ctx.savepoint("sp");
+        ctx.add(u);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        ctx.release_savepoint("sp");
+        scope.commit();
+    }
+
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{1});
+    CHECK_EQ(ctx.save_changes(), std::size_t{0});
+}
+
+inline void a_savepoint_outside_a_transaction_is_refused(const OpenFn& open) {
+    // SQLite's SAVEPOINT quietly opens a transaction and the MySQL family's
+    // does not, so the same three lines roll back on one engine and commit on
+    // the other. Refusing is the only answer that means the same thing
+    // everywhere.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    CHECK_THROWS_AS(ctx.savepoint("loose"), schemata::query_build_error);
+    CHECK_THROWS_AS(ctx.rollback_to("loose"), schemata::query_build_error);
+    CHECK_THROWS_AS(ctx.release_savepoint("loose"), schemata::query_build_error);
+
+    // And a name that was never taken is named, rather than silently ignored.
+    {
+        auto scope = ctx.begin();
+        CHECK_THROWS_AS(ctx.rollback_to("never"), schemata::query_build_error);
+        scope.rollback();
+    }
+}
+
+inline void a_rolled_back_parent_key_is_not_written_into_a_child(const OpenFn& open) {
+    // rollback_within() puts the parent's generated key back, but a copy the
+    // caller took into the child by hand is beyond its reach. The retry then
+    // inserts the parent under a new id while the child still carries the old
+    // one -- which on SQLite attaches the child to whatever row took that id,
+    // silently, and on the MySQL family fails forever against a row that was
+    // never there.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    User author = make_user("author@example.com");
+    Post book{};
+    book.title = "C";
+
+    {
+        auto scope = ctx.begin();
+        ctx.add(author);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+        book.author_id = author.id;  // the ordinary way to relate two new rows
+        ctx.add(book);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+        scope.rollback();
+    }
+
+    // The parent's key was put back; the child's copy of it was not, and
+    // could not be.
+    CHECK_EQ(author.id, std::int64_t{0});
+    CHECK(book.author_id != 0);
+
+    // So the retry is refused, naming the column that is wrong, rather than
+    // writing a key pointing at a row that never existed.
+    CHECK_THROWS_AS(ctx.save_changes(), schemata::query_build_error);
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{0});
+    CHECK_EQ(ctx.query<Post>().count(), std::int64_t{0});
+
+    // Re-propagating by hand is what the message asks for, and it works.
+    ctx.forget(book);
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+    book.author_id = author.id;
+    ctx.add(book);
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+    CHECK_EQ(ctx.query<Post>().count(), std::int64_t{1});
+    CHECK(schemata::from<Post>(*db, model)
+              .where(schemata::col(&Post::author_id) == author.id)
+              .first()
+              .has_value());
+}
+
 } // namespace sch_test::context_roundtrip

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <typeindex>
 #include <vector>
@@ -146,6 +147,36 @@ public:
     /// driving a `Transaction` by hand has to do it itself.
     std::size_t save_within(driver::Connection& connection);
 
+    /// How much work is staged right now.
+    ///
+    /// The counterpart to a savepoint. A savepoint marks a place in the
+    /// transaction the caller can return to; this marks the matching place
+    /// in the staging, so returning to one can return to the other.
+    ///
+    /// Opaque on purpose: the numbers mean nothing outside this class, and a
+    /// mark taken from one tracker must not be given to another.
+    struct StageMark {
+        std::size_t entries = 0;
+        std::size_t keys    = 0;
+    };
+
+    [[nodiscard]] StageMark stage_mark() const noexcept;
+
+    /// Undo the staging back to `mark`, as a `ROLLBACK TO SAVEPOINT` undoes
+    /// the rows.
+    ///
+    /// Without this, a rollback to a savepoint takes the rows away and
+    /// leaves the tracker believing they were saved -- so the commit that
+    /// follows baselines them, `save_changes()` reports nothing to do, and
+    /// the work is gone with nothing raised to say so.
+    void rollback_within_to(StageMark mark) noexcept;
+
+    /// Whether a `save_within()` is still waiting to be resolved.
+    ///
+    /// True between a `save_within()` and the `commit_within()` or
+    /// `rollback_within()` that says how it went.
+    [[nodiscard]] bool has_staged_work() const noexcept { return staged_.has_value(); }
+
     /// The transaction a `save_within()` joined has committed.
     ///
     /// What was applied is now permanent, so the staged undo is dropped and
@@ -182,6 +213,28 @@ private:
         void*         entity = nullptr;
         const Column* column = nullptr;
         Value         previous;
+
+        /// Whose key it is, so a child pointing at it can be recognised.
+        std::string   table;
+    };
+
+    /// A generated key that was handed out and then taken back.
+    ///
+    /// Putting the key back in the parent is only half the repair. A caller
+    /// who copied it into a child -- `book.author_id = author.id`, the
+    /// ordinary way to relate two new rows -- still holds it, and nothing
+    /// here can reach into that copy: it is a plain assignment in their code,
+    /// not something the tracker was told about.
+    ///
+    /// So the value is remembered instead, and the next save refuses to
+    /// write a foreign key still pointing at it. The alternative is what used
+    /// to happen: on SQLite the id gets reused by somebody else and the child
+    /// silently attaches to the wrong parent, and on the MySQL family every
+    /// subsequent save fails with a foreign key violation against a row that
+    /// was never there.
+    struct StaleKey {
+        std::string table;
+        Value       value;
     };
 
     /// A save that has been applied but whose transaction has not resolved.
@@ -191,6 +244,14 @@ private:
     struct Staged {
         std::vector<Entry>      entries;
         std::vector<WrittenKey> keys;
+
+        /// Which transaction this was staged inside.
+        ///
+        /// Without it, `save_within()` cannot tell a second save in the same
+        /// transaction from the first save in a new one, and the two want
+        /// opposite treatment: the first merges into the staging, the second
+        /// means the staging belongs to a transaction nobody resolved.
+        std::uint64_t generation = 0;
     };
 
     /// True when anything is actually pending: an insert, a delete, or a
@@ -206,7 +267,11 @@ private:
     std::size_t apply_all(driver::Connection& connection, std::vector<WrittenKey>& written_keys);
 
     /// Put generated keys back the way they were before they were written.
-    static void undo_written_keys(const std::vector<WrittenKey>& keys) noexcept;
+    /// Put generated keys back, and remember what was taken away.
+    ///
+    /// Not static any more: the keys it withdraws have to be recorded, so a
+    /// child still holding a copy of one can be caught before it is written.
+    void undo_written_keys(const std::vector<WrittenKey>& keys) noexcept;
 
     /// The updates and deletes, once the inserts have landed.
     std::size_t apply_rest(driver::Connection&             connection,
@@ -224,6 +289,22 @@ private:
 
     const Model*       model_;
     std::vector<Entry> entries_;
+
+    /// Refuse to carry staging across a transaction boundary.
+    ///
+    /// Staged work is only meaningful while the transaction that produced it
+    /// is still open. Once it has ended without either resolve being called,
+    /// nothing here knows whether those rows survived -- and both guesses are
+    /// wrong in a way that shows up as data: keeping the staging re-inserts
+    /// them if the transaction committed, discarding it loses them if it did
+    /// not.
+    void require_live_staging(const driver::Connection& connection) const;
+
+    /// Refuse to write a foreign key pointing at a row that was rolled back.
+    void require_no_stale_foreign_keys() const;
+
+    /// Keys handed out and then taken back, until a save gets past them.
+    std::vector<StaleKey> stale_keys_;
 
     /// Set between a `save_within()` and the commit or rollback that decides
     /// whether it counted.

@@ -1,6 +1,7 @@
 #include <schemata/sqlite.h>
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <format>
 #include <limits>
@@ -126,6 +127,27 @@ public:
     }
 
     void bind(int index, double value) override {
+        // SQLite has no representation for NaN and stores one as NULL, with
+        // no error. In a nullable column that is silent data loss: the row
+        // reads back as "not measured" and nothing downstream can tell it
+        // from a value that was never written. In a NOT NULL column it does
+        // raise, but blames the constraint -- "NOT NULL constraint failed" --
+        // which sends the caller looking for a column they definitely set.
+        //
+        // The infinities are refused alongside it for the same reason the
+        // uint64 bind above refuses what it cannot hold: MySQL and MariaDB
+        // reject all three with 1264, and a value that stores on one engine
+        // and not another is the divergence this library exists to remove.
+        if (!std::isfinite(value)) {
+            throw query_build_error(std::format(
+                "schemata: {} cannot be stored in a SQLite REAL column. SQLite has no "
+                "representation for it and would write NULL instead, silently, so a "
+                "nullable column could not tell the value from one that was never "
+                "written -- and MySQL and MariaDB refuse it outright. Store a sentinel "
+                "the column can hold, or leave it null deliberately.",
+                std::isnan(value) ? "NaN" : (value > 0 ? "positive infinity"
+                                                       : "negative infinity")));
+        }
         check(sqlite3_bind_double(stmt_, index + 1, value), "bind double");
     }
 
@@ -324,7 +346,7 @@ public:
 
     // -- transactions ----------------------------------------------------
 
-    void begin() override {
+    void do_begin() override {
         // IMMEDIATE rather than DEFERRED. SQLite allows exactly one writer,
         // and a deferred transaction takes the write lock on first write --
         // which means contention surfaces partway through, after work has
@@ -333,9 +355,15 @@ public:
         execute("BEGIN IMMEDIATE");
     }
 
-    void commit() override { execute("COMMIT"); }
+    void do_commit() override { execute("COMMIT"); }
 
-    void rollback() override { execute("ROLLBACK"); }
+    void do_rollback() override { execute("ROLLBACK"); }
+
+    /// Autocommit off means a transaction is open. No round trip: SQLite is
+    /// a library, and this reads a flag it already maintains.
+    [[nodiscard]] std::optional<bool> server_in_transaction() const override {
+        return sqlite3_get_autocommit(handle_) == 0;
+    }
 
     void savepoint(std::string_view name) override {
         execute(std::format("SAVEPOINT {}", quote_identifier(name, Dialect::sqlite)));

@@ -378,6 +378,10 @@ SQLITE_SCHEMA_TEST(a_column_removed_behind_our_back_is_healed)
 SQLITE_SCHEMA_TEST(the_fingerprint_fast_path_does_not_see_outside_changes)
 SQLITE_SCHEMA_TEST(destructive_operations_are_refused_by_default)
 SQLITE_SCHEMA_TEST(unknown_tables_are_left_alone_by_default)
+SQLITE_SCHEMA_TEST(a_column_is_dropped_even_when_an_index_covers_it)
+SQLITE_SCHEMA_TEST(a_column_is_dropped_even_when_a_foreign_key_needs_it)
+SQLITE_SCHEMA_TEST(a_column_is_dropped_even_when_a_trigger_names_it)
+SQLITE_SCHEMA_TEST(extra_tables_are_dropped_parents_last)
 SQLITE_SCHEMA_TEST(an_unindexed_foreign_key_does_not_drift)
 SQLITE_SCHEMA_TEST(an_explicit_restrict_action_does_not_drift)
 SQLITE_SCHEMA_TEST(a_second_run_over_a_plain_relation_changes_nothing)
@@ -431,12 +435,65 @@ SQLITE_TRACKER_TEST(a_failed_save_leaves_nothing_behind)
 SQLITE_TRACKER_TEST(forget_discards_a_pending_change)
 SQLITE_TRACKER_TEST(re_registering_replaces_the_pending_state)
 SQLITE_TRACKER_TEST(a_delete_follows_the_snapshotted_key)
+SQLITE_TRACKER_TEST(a_delete_follows_the_snapshot_taken_when_tracking_began)
 SQLITE_TRACKER_TEST(a_save_with_nothing_pending_opens_no_transaction)
 SQLITE_TRACKER_TEST(an_unregistered_entity_is_refused)
 
 // ---------------------------------------------------------------------------
 // Context and transactions, run identically against every engine
 // ---------------------------------------------------------------------------
+
+TEST(sqlite, a_non_finite_double_is_refused_rather_than_stored_as_null) {
+    // SQLite writes NaN as NULL and says nothing, so a nullable column cannot
+    // tell the value from one that was never written. On a NOT NULL column it
+    // does raise, but blames the constraint, which sends the caller looking
+    // for a column they definitely set.
+    //
+    // MySQL and MariaDB refuse all three with 1264, so refusing here is also
+    // what makes the same code mean the same thing on every engine.
+    auto db = schemata::sqlite(":memory:");
+    db->execute("CREATE TABLE m (id INTEGER PRIMARY KEY, v REAL NULL)");
+
+    const auto bind_and_step = [&](double value) {
+        auto stmt = db->prepare("INSERT INTO m (v) VALUES (?)");
+        stmt->bind(0, value);
+        (void)stmt->step();
+    };
+
+    CHECK_THROWS_AS(bind_and_step(std::numeric_limits<double>::quiet_NaN()),
+                    schemata::query_build_error);
+    CHECK_THROWS_AS(bind_and_step(std::numeric_limits<double>::infinity()),
+                    schemata::query_build_error);
+    CHECK_THROWS_AS(bind_and_step(-std::numeric_limits<double>::infinity()),
+                    schemata::query_build_error);
+
+    // Nothing was written by any of them.
+    auto count = db->prepare("SELECT COUNT(*) FROM m");
+    CHECK(count->step());
+    CHECK_EQ(count->get_int64(0), std::int64_t{0});
+
+    // Everything finite still goes through, including the extremes and the
+    // negative zero SQLite cannot keep the sign of.
+    CHECK_NOTHROW(bind_and_step(0.0));
+    CHECK_NOTHROW(bind_and_step(-0.0));
+    CHECK_NOTHROW(bind_and_step(std::numeric_limits<double>::max()));
+    CHECK_NOTHROW(bind_and_step(std::numeric_limits<double>::lowest()));
+    CHECK_NOTHROW(bind_and_step(std::numeric_limits<double>::denorm_min()));
+
+    auto after = db->prepare("SELECT COUNT(*) FROM m");
+    CHECK(after->step());
+    CHECK_EQ(after->get_int64(0), std::int64_t{5});
+
+    // The message names the value rather than the column, so the reader is
+    // pointed at what they passed instead of at a constraint they did not
+    // violate.
+    try {
+        bind_and_step(std::numeric_limits<double>::quiet_NaN());
+        CHECK(false);
+    } catch (const schemata::query_build_error& e) {
+        CHECK(std::string_view(e.what()).find("NaN") != std::string_view::npos);
+    }
+}
 
 #include "context_roundtrip.h"
 
@@ -455,6 +512,17 @@ SQLITE_CONTEXT_TEST(a_failed_save_inside_a_transaction_leaves_it_retryable)
 SQLITE_CONTEXT_TEST(a_save_inside_a_rolled_back_transaction_stays_pending)
 SQLITE_CONTEXT_TEST(a_committed_transaction_still_baselines_the_save)
 SQLITE_CONTEXT_TEST(a_second_transaction_on_one_context_is_refused)
+SQLITE_CONTEXT_TEST(a_bare_transaction_beside_a_scope_is_refused)
+SQLITE_CONTEXT_TEST(a_second_context_on_one_connection_is_refused)
+SQLITE_CONTEXT_TEST(committing_nothing_is_refused_rather_than_reported_as_saved)
+SQLITE_CONTEXT_TEST(schema_work_inside_a_transaction_is_refused)
+SQLITE_CONTEXT_TEST(staging_left_unresolved_is_refused_rather_than_repeated)
+SQLITE_CONTEXT_TEST(save_within_needs_a_transaction_to_be_within)
+SQLITE_CONTEXT_TEST(a_committed_scope_can_be_followed_by_another)
+SQLITE_CONTEXT_TEST(a_savepoint_rollback_takes_its_saves_back_with_it)
+SQLITE_CONTEXT_TEST(a_released_savepoint_keeps_its_work)
+SQLITE_CONTEXT_TEST(a_savepoint_outside_a_transaction_is_refused)
+SQLITE_CONTEXT_TEST(a_rolled_back_parent_key_is_not_written_into_a_child)
 
 // ---------------------------------------------------------------------------
 // Loading navigations with include(), run identically against every engine

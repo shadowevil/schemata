@@ -249,6 +249,31 @@ void check_foreign_keys(driver::Connection& c, const std::vector<std::string>& t
         "rolled back:\n{}", found, detail));
 }
 
+/// Refuse schema work inside a transaction the caller owns.
+///
+/// On the MySQL family DDL commits implicitly, so a `CREATE TABLE` issued
+/// inside a transaction ends it -- silently, and taking with it whatever the
+/// caller had done so far. The rollback they issue afterwards then rolls back
+/// nothing, while every guard above this one still believes the transaction
+/// was open. That is how one row becomes two: the work is committed by the
+/// DDL and put back as pending by the rollback.
+///
+/// SQLite would nest a BEGIN here instead and be refused, so the refusal is
+/// unconditional: one rule, said once, rather than an engine-dependent
+/// surprise.
+void refuse_inside_a_transaction(const driver::Connection& connection,
+                                 std::string_view          what) {
+    if (!connection.in_transaction()) {
+        return;
+    }
+    throw schema_error(std::format(
+        "schemata: {} cannot run inside a transaction you opened. On MySQL and MariaDB "
+        "DDL commits implicitly, so the schema change would end your transaction without "
+        "saying so and a later rollback would silently do nothing. Finish the "
+        "transaction first, then change the schema.",
+        what));
+}
+
 } // namespace
 
 std::string recorded_fingerprint(driver::Connection& c) {
@@ -293,6 +318,8 @@ SchemaDiff verify_schema(driver::Connection& connection, const Model& model) {
 
 EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
                            const DiffOptions& options) {
+    refuse_inside_a_transaction(connection, "ensure_schema()");
+
     const auto dialect = connection.dialect();
     guard_model(model, dialect);
 

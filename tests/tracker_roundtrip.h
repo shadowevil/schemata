@@ -298,6 +298,49 @@ inline void re_registering_replaces_the_pending_state(const OpenFn& open) {
     CHECK_EQ(schemata::from<User>(*db, model).count(), std::int64_t{1});
 }
 
+inline void a_delete_follows_the_snapshot_taken_when_tracking_began(const OpenFn& open) {
+    // The same hazard in the order that actually defeated the guard. Mutating
+    // the key *before* remove() rather than after meant the re-registration
+    // re-captured the snapshot from the mutated entity, so the delete was
+    // addressed by the new key -- deleting nothing if no such row existed, and
+    // somebody else's row if one did.
+    //
+    // `apply_rest` says it addresses the DELETE by the snapshot for exactly
+    // this reason. Re-capturing on re-registration quietly took that away.
+    auto db = open();
+    schemata::ensure_schema(*db, blog_model());
+
+    const auto    model = blog_model();
+    ChangeTracker tracker(model);
+
+    User doomed    = make_user("doomed@example.com");
+    User bystander = make_user("bystander@example.com");
+    tracker.add(doomed);
+    tracker.add(bystander);
+    tracker.save_changes(*db);
+
+    const auto doomed_id    = doomed.id;
+    const auto bystander_id = bystander.id;
+
+    // Track it, change the key, then ask for it to go.
+    tracker.track(doomed);
+    doomed.id = bystander_id;
+    tracker.remove(doomed);
+    tracker.save_changes(*db);
+
+    // The row that was asked for is gone; the one whose key was borrowed is
+    // untouched.
+    CHECK(!schemata::from<User>(*db, model)
+               .where(schemata::col(&User::id) == doomed_id)
+               .first()
+               .has_value());
+    CHECK(schemata::from<User>(*db, model)
+              .where(schemata::col(&User::id) == bystander_id)
+              .first()
+              .has_value());
+    CHECK_EQ(schemata::from<User>(*db, model).count(), std::int64_t{1});
+}
+
 inline void a_delete_follows_the_snapshotted_key(const OpenFn& open) {
     // A key reassigned on a tracked entity must not redirect the delete onto
     // an unrelated row. The update path refuses the change outright; the

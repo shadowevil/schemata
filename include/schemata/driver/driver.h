@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -133,10 +134,69 @@ public:
     // changes cannot participate in a transaction. The Migrator records
     // progress per statement for exactly this reason.
 
-    virtual void begin()    = 0;
-    virtual void commit()   = 0;
-    virtual void rollback() = 0;
+    /// Whether a transaction is open on this connection.
+    ///
+    /// Counted here rather than asked of the server, because the servers do
+    /// not agree and two of them answer wrongly. On the MySQL family a
+    /// `COMMIT` with nothing open succeeds quietly and DDL commits behind
+    /// your back, so "is my transaction still there?" has no answer at the
+    /// wire level -- the connection that issued the statements is the only
+    /// thing in a position to know. One count here is what lets the RAII
+    /// guard, the change tracker and the nesting refusal agree.
+    ///
+    /// It tracks what Schemata was asked to do. A caller who issues `BEGIN`
+    /// through `execute()` goes around it, which is their business; the
+    /// documented way in is these three.
+    [[nodiscard]] bool in_transaction() const noexcept { return in_transaction_; }
 
+    /// Bumped every time a transaction begins on this connection.
+    ///
+    /// `in_transaction()` cannot tell a second transaction from the first,
+    /// and something that staged work inside one needs to. Pairing the two
+    /// answers the question that actually matters: is this the same
+    /// transaction my work is sitting in?
+    [[nodiscard]] std::uint64_t transaction_generation() const noexcept {
+        return transaction_generation_;
+    }
+
+    /// Begin a transaction.
+    ///
+    /// Refuses to nest. Neither engine nests, and the two disagree about
+    /// what happens if you try: SQLite raises, and MySQL's START TRANSACTION
+    /// silently commits whatever was in flight, so the engine that destroys
+    /// data is the one that says nothing. Refusing here means the check runs
+    /// before the statement that would have done the damage.
+    void begin();
+
+    /// Commit.
+    ///
+    /// Refuses when nothing is open rather than sending a `COMMIT` the MySQL
+    /// family accepts and quietly does nothing with -- which is how work gets
+    /// reported as saved after a deadlock or an implicit commit has already
+    /// thrown the transaction away.
+    void commit();
+
+    /// Roll back. Does nothing when nothing is open.
+    ///
+    /// Quiet rather than strict, because this is what destructors call while
+    /// an exception is already unwinding.
+    void rollback();
+
+    /// Raw savepoints.
+    ///
+    /// Two things these do not do, both of which `Context::savepoint()` does.
+    ///
+    /// They do not coordinate with a change tracker: a `rollback_to()` takes
+    /// the rows away, and a tracker that staged them goes on believing they
+    /// were saved, so the commit baselines them and the work is gone with
+    /// nothing raised.
+    ///
+    /// And they do not agree across engines about what happens with no
+    /// transaction open. SQLite's `SAVEPOINT` quietly starts one, so the
+    /// rollback works; the MySQL family's does not, so the rows are already
+    /// committed and the `ROLLBACK TO` fails with "SAVEPOINT does not exist"
+    /// having undone nothing. That divergence is the server's, and it is
+    /// left intact here rather than papered over -- these are the raw calls.
     virtual void savepoint(std::string_view name)    = 0;
     virtual void release_savepoint(std::string_view name) = 0;
     virtual void rollback_to(std::string_view name)  = 0;
@@ -149,6 +209,42 @@ public:
     /// wait_timeout, eight hours by default, and a pool that hands out a
     /// dead connection is worse than no pool at all.
     [[nodiscard]] virtual bool is_alive() = 0;
+
+protected:
+    // The statements themselves. The public trio above keeps the count and
+    // then calls these, so a driver never has to remember to.
+    virtual void do_begin()    = 0;
+    virtual void do_commit()   = 0;
+    virtual void do_rollback() = 0;
+
+    /// What the server says about whether a transaction is open right now.
+    ///
+    /// The count above tracks what Schemata was asked to do, which is not
+    /// always what happened: a deadlock, a lock-wait timeout or a `KILL`
+    /// rolls the transaction back server-side, DDL on the MySQL family
+    /// commits it, and a caller can issue `ROLLBACK` through `execute()`.
+    /// Every one of those leaves the count saying "open" and the server
+    /// saying otherwise, and a `COMMIT` sent into that gap succeeds while
+    /// committing nothing.
+    ///
+    /// Both engines can answer -- `sqlite3_get_autocommit`, and the MySQL
+    /// client's `SERVER_STATUS_IN_TRANS` -- and both answer from memory the
+    /// last statement already updated, so asking costs no round trip.
+    /// `std::nullopt` means this driver cannot say, and the count stands
+    /// alone.
+    [[nodiscard]] virtual std::optional<bool> server_in_transaction() const {
+        return std::nullopt;
+    }
+
+    /// Forget any transaction this connection believed it had.
+    ///
+    /// For a driver that has just reconnected, or otherwise knows the
+    /// server-side transaction is gone.
+    void forget_transaction() noexcept { in_transaction_ = false; }
+
+private:
+    bool          in_transaction_         = false;
+    std::uint64_t transaction_generation_ = 0;
 };
 
 } // namespace schemata::driver

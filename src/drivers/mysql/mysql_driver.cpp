@@ -110,6 +110,22 @@ constexpr unsigned kServerLost           = 2013;  // CR_SERVER_LOST
     raise(dialect, mysql_errno(handle), mysql_sqlstate(handle), mysql_error(handle), context);
 }
 
+/// Whether this error ended the whole transaction, not just the statement.
+///
+/// InnoDB resolves a deadlock by rolling one session back entirely, and a
+/// lock-wait timeout does the same wherever innodb_rollback_on_timeout is
+/// set. The statement's own exception says what failed; this is what stops
+/// the connection believing its transaction is still there afterwards, and a
+/// later COMMIT succeeding having committed nothing.
+///
+/// Read from the error code rather than the client's status flags, which the
+/// two client libraries do not expose the same way.
+[[nodiscard]] bool ends_the_transaction(unsigned int code) noexcept {
+    constexpr unsigned int deadlock          = 1213;
+    constexpr unsigned int lock_wait_timeout = 1205;
+    return code == deadlock || code == lock_wait_timeout;
+}
+
 [[noreturn]] void raise_stmt(MYSQL_STMT* stmt, Dialect dialect, std::string_view context) {
     raise(dialect, mysql_stmt_errno(stmt), mysql_stmt_sqlstate(stmt),
           mysql_stmt_error(stmt), context);
@@ -194,8 +210,12 @@ enum class Storage { integer, real, text };
 
 class MySqlStatement final : public driver::Statement {
 public:
-    MySqlStatement(MYSQL_STMT* stmt, Dialect dialect, std::int64_t* affected)
-        : stmt_(stmt), dialect_(dialect), affected_(affected) {
+    MySqlStatement(MYSQL_STMT* stmt, Dialect dialect, std::int64_t* affected,
+                   bool* transaction_lost)
+        : stmt_(stmt),
+          dialect_(dialect),
+          affected_(affected),
+          transaction_lost_(transaction_lost) {
         const auto params = mysql_stmt_param_count(stmt_);
         param_slots_.resize(params);
         param_binds_.resize(params);
@@ -224,6 +244,12 @@ public:
     }
 
     ~MySqlStatement() override { mysql_stmt_close(stmt_); }
+
+    void note_if_transaction_lost(unsigned int code) noexcept {
+        if (transaction_lost_ != nullptr && ends_the_transaction(code)) {
+            *transaction_lost_ = true;
+        }
+    }
 
     // -- binding ---------------------------------------------------------
 
@@ -463,6 +489,7 @@ private:
             raise_stmt(stmt_, dialect_, "binding parameters");
         }
         if (mysql_stmt_execute(stmt_) != 0) {
+            note_if_transaction_lost(mysql_stmt_errno(stmt_));
             raise_stmt(stmt_, dialect_, "executing statement");
         }
         executed_ = true;
@@ -570,6 +597,11 @@ private:
     MYSQL_STMT*   stmt_;
     Dialect       dialect_;
     std::int64_t* affected_;
+
+    /// The connection's flag, so a statement that lost the transaction can
+    /// say so where the commit will look. Owned by the connection, which
+    /// outlives every statement prepared on it.
+    bool*         transaction_lost_ = nullptr;
     bool          executed_ = false;
 
     std::vector<Slot>        param_slots_;
@@ -614,11 +646,15 @@ public:
             mysql_stmt_close(stmt);
             raise(dialect_, code, state, message, std::format("preparing '{}'", sql));
         }
-        return std::make_unique<MySqlStatement>(stmt, dialect_, &affected_);
+        return std::make_unique<MySqlStatement>(stmt, dialect_, &affected_,
+                                                &transaction_lost_);
     }
 
     void execute(std::string_view sql) override {
         if (mysql_real_query(handle_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
+            if (ends_the_transaction(mysql_errno(handle_))) {
+                transaction_lost_ = true;
+            }
             raise_conn(handle_, dialect_, std::format("executing '{}'", sql));
         }
 
@@ -666,9 +702,39 @@ public:
 
     // -- transactions ----------------------------------------------------
 
-    void begin() override { execute("START TRANSACTION"); }
-    void commit() override { execute("COMMIT"); }
-    void rollback() override { execute("ROLLBACK"); }
+    void do_begin() override {
+        transaction_lost_ = false;
+        execute("START TRANSACTION");
+    }
+    void do_commit() override { execute("COMMIT"); }
+    void do_rollback() override { execute("ROLLBACK"); }
+
+    /// Only ever answers "gone", and only when the server said so.
+    ///
+    /// `std::nullopt` is the honest default: the state lives in the status
+    /// flags of every packet, but libmysqlclient exposes `MYSQL::server_status`
+    /// and MariaDB Connector/C does not, so one source file cannot read it on
+    /// both -- and reaching into a vendor struct laid out the way one of them
+    /// lays it out is how a library starts caring which client it was linked
+    /// against. What can be known portably is known: a statement that came
+    /// back with a deadlock or lock-wait timeout took the transaction with
+    /// it, and that is recorded here.
+    [[nodiscard]] std::optional<bool> server_in_transaction() const override {
+        return transaction_lost_ ? std::optional<bool>{false} : std::nullopt;
+    }
+
+    // The rest of the story, for the reader who wonders why this is not a
+    // straight read of the connection's state. The state is in the
+    // status flags of every packet the server sends, but the two client
+    // libraries do not agree on how to read it: libmysqlclient exposes
+    // `MYSQL::server_status` and MariaDB Connector/C does not, so the same
+    // source file cannot reach it on both. Reaching into a vendor struct
+    // that happens to be laid out the way one of them lays it out is how a
+    // library starts caring which client it was linked against.
+    //
+    // The case that matters is covered instead where it happens: a statement
+    // the server rolls the transaction back for says so in its error code,
+    // and `note_transaction_ended_by` below records it.
 
     void savepoint(std::string_view name) override {
         execute(std::format("SAVEPOINT {}", quote_identifier(name, dialect_)));
@@ -692,6 +758,10 @@ public:
 
 private:
     MYSQL*       handle_;
+
+    /// Set when a statement came back with an error that rolls the whole
+    /// transaction back. Cleared by the next begin().
+    bool         transaction_lost_ = false;
     Dialect      dialect_;
     std::int64_t affected_ = 0;
 };
