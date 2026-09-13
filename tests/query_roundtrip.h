@@ -633,6 +633,42 @@ inline void where_none_finds_the_orphans(const OpenFn& open) {
     CHECK_EQ(quiet.size(), std::size_t{2});
 }
 
+inline void a_child_can_be_filtered_by_its_parent_column(const OpenFn& open) {
+    // The other correlation direction. Post::author is a reference
+    // navigation, so the key is on this side and the subquery selects the
+    // parent -- the opposite of the collection case, and the one more likely
+    // to be emitted backwards.
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    // Carol (id 3) is the inactive user and has no posts; make bob inactive
+    // so the filter has something to exclude.
+    (void)schemata::from<User>(*db, model)
+        .where(schemata::col(&User::id) == std::int64_t{2})
+        .update(schemata::set(&User::active, false));
+
+    const auto live = schemata::from<Post>(*db, model)
+                          .where_any(&Post::author, schemata::col(&User::active) == true)
+                          .order_by(&Post::id)
+                          .to_vector();
+
+    // Alice is still active and wrote posts 10 and 11; bob wrote 12.
+    CHECK_EQ(live.size(), std::size_t{2});
+    if (live.size() == 2) {
+        CHECK_EQ(live[0].id, std::int64_t{10});
+        CHECK_EQ(live[1].id, std::int64_t{11});
+    }
+
+    const auto dormant = schemata::from<Post>(*db, model)
+                             .where_none(&Post::author, schemata::col(&User::active) == true)
+                             .to_vector();
+    CHECK_EQ(dormant.size(), std::size_t{1});
+    if (!dormant.empty()) {
+        CHECK_EQ(dormant.front().id, std::int64_t{12});
+    }
+}
+
 inline void a_relationship_filter_does_not_duplicate_the_parent(const OpenFn& open) {
     // The reason this is an EXISTS and not a join: author 1 has two matching
     // posts, and a join would return that user twice.
