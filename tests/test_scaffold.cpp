@@ -389,24 +389,27 @@ TEST(core, metadata_is_escaped_into_the_generated_source) {
     // a column could carry a payload and the generated header would run it.
     // The quieter one is worse: a single backslash produced a header that
     // still compiled and still mapped a column, just not the one it read.
+    //
+    // These are all names Schemata will model. The ones it will not -- a
+    // control character in a name, ill-formed UTF-8 -- are refused before
+    // they reach the emitter now, and are checked separately below.
     SchemaSnapshot snapshot;
 
     SnapshotTable table;
 
-    // The table name reaches a comment as well as a literal, and a comment
-    // ends at the first newline -- so this one would close the comment and
-    // leave the rest of itself as code.
-    table.name = "quo" + std::string(1, DQ) + "te" + std::string(1, NL) + "struct Boom {};";
+    // The table name reaches a comment as well as a literal.
+    table.name = "quo" + std::string(1, DQ) + "te*/ struct Boom {};";
 
     auto id = column("id", ColumnType::int64);
     id.primary_key = true;
     table.columns.push_back(id);
 
     table.columns.push_back(column("back" + std::string(1, BS) + "slash", ColumnType::text));
-    table.columns.push_back(column("new" + std::string(1, NL) + "line", ColumnType::text));
+    table.columns.push_back(column("ends" + std::string(1, BS), ColumnType::text));
+    table.columns.push_back(column("#include <cstdio>", ColumnType::text));
 
     auto kind = column("kind", ColumnType::text);
-    kind.allowed = {"pl" + std::string(1, DQ) + "ain", "b" + std::string(1, BS) + "s"};
+    kind.allowed = {"pl" + std::string(1, DQ) + "ain", "ordinary"};
     table.columns.push_back(kind);
 
     SnapshotIndex index;
@@ -421,32 +424,42 @@ TEST(core, metadata_is_escaped_into_the_generated_source) {
         all += file.content;
     }
 
-    // The payload never begins a line of its own, in a literal or a comment.
+    // The quote is escaped wherever the name reaches a literal, so the
+    // payload after it stays inside the string rather than becoming code.
+    // The name reaches comments too, but those are `//` comments, where the
+    // only thing that could end one early is a newline -- and a name holding
+    // one is refused before it gets here.
+    CHECK(all.find("quo" + std::string(1, BS) + std::string(1, DQ) + "te") !=
+          std::string::npos);
     CHECK(all.find(std::string(1, NL) + "struct Boom") == std::string::npos);
 
     // Column names reach only literals and identifiers, so the raw form must
     // be absent outright. Neither can occur inside its own escaped form: the
     // escape puts a character between two the raw name has adjacent.
     CHECK(all.find("back" + std::string(1, BS) + "slash") == std::string::npos);
-    CHECK(all.find("new" + std::string(1, NL) + "line") == std::string::npos);
 
     // Each one is there, escaped.
     CHECK(all.find("back" + std::string(2, BS) + "slash") != std::string::npos);
-    CHECK(all.find("new" + std::string(1, BS) + "nline") != std::string::npos);
+    CHECK(all.find("ends" + std::string(2, BS)) != std::string::npos);
     CHECK(all.find("pl" + std::string(1, BS) + std::string(1, DQ) + "ain") != std::string::npos);
-    CHECK(all.find("b" + std::string(2, BS) + "s") != std::string::npos);
     CHECK(all.find("idx" + std::string(1, BS) + std::string(1, DQ) + "name") != std::string::npos);
+
+    // A preprocessor directive is data, never a line of its own.
+    CHECK(all.find(std::string(1, NL) + "#include <cstdio>") == std::string::npos);
 
     // A control byte goes out as three octal digits rather than a hex escape,
     // which in C++ takes as many hex digits as follow and would swallow the
-    // next character of the name.
+    // next character. It reaches the emitter through an enumeration's values,
+    // which are data rather than identifiers and so are not refused for it.
     SchemaSnapshot bell;
     SnapshotTable  bt;
     bt.name = "t";
     auto key = column("id", ColumnType::int64);
     key.primary_key = true;
     bt.columns.push_back(key);
-    bt.columns.push_back(column("a" + std::string(1, char{7}) + "1", ColumnType::text));
+    auto rings = column("rings", ColumnType::text);
+    rings.allowed = {"a" + std::string(1, char{7}) + "1", "quiet"};
+    bt.columns.push_back(rings);
     bell.tables.push_back(bt);
 
     std::string rung;
@@ -454,6 +467,108 @@ TEST(core, metadata_is_escaped_into_the_generated_source) {
         rung += file.content;
     }
     CHECK(rung.find("a" + std::string(1, BS) + "0071") != std::string::npos);
+}
+
+TEST(core, a_schema_the_model_would_refuse_is_refused_when_it_is_read) {
+    // The scaffolder applied its collision guard and nothing else, so it
+    // reported success on databases whose model validate() immediately
+    // refuses. The consumer found out at run time, a compile and a link away
+    // from the schema that caused it, with nothing pointing back.
+    //
+    // Every name below is a legal database object. That is exactly why this
+    // has to be said when reading: the engines permit more than Schemata can
+    // model portably, and the reader is the only place that sees both.
+    const auto refuse = [](SnapshotTable table, Dialect dialect) {
+        SchemaSnapshot snapshot;
+        snapshot.dialect = dialect;
+        auto id = column("id", ColumnType::int64);
+        id.primary_key = true;
+        table.columns.insert(table.columns.begin(), id);
+        snapshot.tables.push_back(std::move(table));
+        try {
+            (void)emit(snapshot, {});
+        } catch (const schemata::schema_error& e) {
+            return std::string(e.what());
+        }
+        return std::string{};
+    };
+
+    // A control character in a column name. MySQL accepts all of these.
+    {
+        SnapshotTable t;
+        t.name = "t";
+        t.columns.push_back(column("new" + std::string(1, NL) + "line", ColumnType::text));
+        const auto said = refuse(t, Dialect::mysql);
+        CHECK(!said.empty());
+        CHECK(said.find("control character") != std::string::npos);
+    }
+
+    // A trailing space on a table name. SQLite accepts it.
+    {
+        SnapshotTable t;
+        t.name = "trailing space ";
+        t.columns.push_back(column("v", ColumnType::text));
+        const auto said = refuse(t, Dialect::sqlite);
+        CHECK(!said.empty());
+        CHECK(said.find("space") != std::string::npos);
+    }
+
+    // Ill-formed UTF-8, which MySQL takes and then silently truncates -- so
+    // the model would ask for one name and the database would hold another,
+    // forever.
+    {
+        SnapshotTable t;
+        t.name = "t";
+        t.columns.push_back(column("caf" + std::string(1, static_cast<char>(0xE9)),
+                                   ColumnType::text));
+        const auto said = refuse(t, Dialect::mysql);
+        CHECK(!said.empty());
+        CHECK(said.find("UTF-8") != std::string::npos);
+    }
+
+    // An enumeration value holding a quote or a backslash: the engines escape
+    // those differently, so the column would accept different values on each.
+    {
+        SnapshotTable t;
+        t.name = "t";
+        auto v = column("v", ColumnType::text);
+        v.allowed = {"a" + std::string(1, BS) + "b", "plain"};
+        t.columns.push_back(v);
+        const auto said = refuse(t, Dialect::mysql);
+        CHECK(!said.empty());
+        CHECK(said.find("backslash") != std::string::npos);
+    }
+
+    // And an index name is checked like any other.
+    {
+        SnapshotTable t;
+        t.name = "t";
+        t.columns.push_back(column("v", ColumnType::text));
+        SnapshotIndex ix;
+        ix.name    = "idx" + std::string(1, NL) + "broken";
+        ix.columns = {"v"};
+        t.indexes.push_back(ix);
+        const auto said = refuse(t, Dialect::mysql);
+        CHECK(!said.empty());
+        CHECK(said.find("control character") != std::string::npos);
+    }
+
+    // Nothing here refuses an ordinary schema, which is the half that matters
+    // most: a guard that fires on real databases is worse than none.
+    {
+        SnapshotTable t;
+        t.name = "order_line";
+        t.columns.push_back(column("sku", ColumnType::text));
+        auto status = column("status", ColumnType::text);
+        status.allowed = {"new", "shipped", "cancelled"};
+        t.columns.push_back(status);
+        SnapshotIndex ix;
+        ix.name    = "IX_order_line_sku";
+        ix.columns = {"sku"};
+        t.indexes.push_back(ix);
+        CHECK(refuse(t, Dialect::mysql).empty());
+        CHECK(refuse(t, Dialect::sqlite).empty());
+    }
 }
 
 TEST(core, a_unique_index_keeps_the_name_the_database_gave_it) {

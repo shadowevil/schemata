@@ -462,3 +462,69 @@ static_assert(Comparand<std::chrono::sys_time<std::chrono::nanoseconds>, schemat
 static_assert(Comparand<schemata::timestamp, schemata::timestamp>);
 static_assert(!Comparand<std::chrono::seconds, schemata::timestamp>);
 static_assert(!Comparand<std::int64_t, schemata::timestamp>);
+
+TEST(expr, a_value_a_real_column_cannot_hold_is_refused) {
+    // The integral guards were added and the floating one was not, so a REAL
+    // column took anything at all. The comparand is narrowed to the column's
+    // own type before it is bound, so nothing fails -- the value simply
+    // becomes a different value and the predicate goes on to mean something
+    // the caller did not write.
+    //
+    // `f32 == 1e-300` became `f32 = 0` and matched every zero row. That
+    // reaches remove() as readily as it reaches to_vector().
+    CHECK_THROWS_AS(detail::require_representable<float>(1.0e-300), schemata::query_build_error);
+    CHECK_THROWS_AS(detail::require_representable<float>(-1.0e-300), schemata::query_build_error);
+    CHECK_THROWS_AS(detail::require_representable<float>(std::numeric_limits<double>::denorm_min()),
+                    schemata::query_build_error);
+
+    // And too large the other way, which becomes infinity and matches
+    // everything rather than nothing.
+    CHECK_THROWS_AS(detail::require_representable<float>(1.0e308), schemata::query_build_error);
+    CHECK_THROWS_AS(detail::require_representable<float>(-1.0e308), schemata::query_build_error);
+    CHECK_THROWS_AS(detail::require_representable<float>(std::numeric_limits<double>::max()),
+                    schemata::query_build_error);
+
+    // Zero itself is not "flushed to zero" -- it was already zero, and the
+    // comparison means exactly what it says.
+    CHECK_NOTHROW(detail::require_representable<float>(0.0));
+    CHECK_NOTHROW(detail::require_representable<float>(-0.0));
+
+    // Ordinary precision loss is inherent to a REAL column and is left alone.
+    // Refusing it would make the column unqueryable.
+    CHECK_NOTHROW(detail::require_representable<float>(0.1));
+    CHECK_NOTHROW(detail::require_representable<float>(1.0 / 3.0));
+    CHECK_NOTHROW(detail::require_representable<float>(16777217.0));
+
+    // The extremes a float can actually hold still go through.
+    CHECK_NOTHROW(detail::require_representable<float>(
+        static_cast<double>(std::numeric_limits<float>::max())));
+    CHECK_NOTHROW(detail::require_representable<float>(
+        static_cast<double>(std::numeric_limits<float>::denorm_min())));
+
+    // NaN narrows to NaN and means the same thing on both sides of the
+    // conversion, so there is nothing to refuse. Infinity given deliberately
+    // is likewise unchanged.
+    CHECK_NOTHROW(detail::require_representable<float>(
+        std::numeric_limits<double>::quiet_NaN()));
+    CHECK_NOTHROW(detail::require_representable<float>(
+        std::numeric_limits<double>::infinity()));
+
+    // A double column narrows nothing, so it still takes everything.
+    CHECK_NOTHROW(detail::require_representable<double>(1.0e-300));
+    CHECK_NOTHROW(detail::require_representable<double>(1.0e308));
+
+    // The message says which way it went wrong, so the reader knows whether
+    // to widen the column or to stop passing a value it cannot hold.
+    try {
+        detail::require_representable<float>(1.0e-300);
+        CHECK(false);
+    } catch (const schemata::query_build_error& e) {
+        CHECK(std::string_view(e.what()).find("zero") != std::string_view::npos);
+    }
+    try {
+        detail::require_representable<float>(1.0e308);
+        CHECK(false);
+    } catch (const schemata::query_build_error& e) {
+        CHECK(std::string_view(e.what()).find("infinity") != std::string_view::npos);
+    }
+}

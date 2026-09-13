@@ -69,6 +69,18 @@ struct Employee {
     std::vector<Employee> reports;
 };
 
+
+/// A table named the way an EF Core user would name it.
+///
+/// The default table name there is the class name, so `OrderLine` is the
+/// obvious spelling -- and on a server with `lower_case_table_names` set, it
+/// is stored as `orderline` and the differ used to look for it under the name
+/// it asked for and never find it.
+struct OrderLine {
+    std::int64_t id = 0;
+    std::string  sku;
+};
+
 } // namespace sample
 
 template <>
@@ -139,5 +151,14 @@ struct schemata::Entity<sample::Item> {
 
         e.belongs_to<sample::Category>(&sample::Item::category_id)
             .on_delete(schemata::ReferentialAction::restrict_);
+    }
+};
+
+template <>
+struct schemata::Entity<sample::OrderLine> {
+    static void describe(schemata::EntityBuilder<sample::OrderLine>& e) {
+        e.table("OrderLine");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, sku).max_length(40);
     }
 };

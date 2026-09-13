@@ -1026,11 +1026,30 @@ std::vector<const Table*> creation_order(const Model&              model,
 /// that is staying and references one that is going is a different matter,
 /// and the engine will refuse that with a message naming the constraint,
 /// which is the right outcome and one no ordering could avoid.
+/// Whether the model declares this live table.
+///
+/// The mirror of `SchemaSnapshot::find`, and it has to fold the same way.
+/// Asking the model for `orderline` when it declares `OrderLine` says no,
+/// and on a folding server that answer turns a table the model owns into one
+/// it does not -- proposed for dropping, on a `drop_extra_tables` run.
+[[nodiscard]] bool model_declares(const Model& desired, const SchemaSnapshot& actual,
+                                  std::string_view live) {
+    if (!actual.folds_table_names) {
+        return desired.find_table(live) != nullptr;
+    }
+    for (const auto& table : desired.tables()) {
+        if (actual.same_table_name(table.name, live)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] std::vector<const SnapshotTable*> drop_order(const SchemaSnapshot& actual,
                                                            const Model&          desired) {
     std::vector<const SnapshotTable*> remaining;
     for (const auto& live : actual.tables) {
-        if (desired.find_table(live.name) == nullptr) {
+        if (!model_declares(desired, actual, live.name)) {
             remaining.push_back(&live);
         }
     }

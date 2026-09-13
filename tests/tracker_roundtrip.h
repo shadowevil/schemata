@@ -15,6 +15,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include <schemata/core/error.h>
 #include <schemata/driver/driver.h>
@@ -296,6 +297,61 @@ inline void re_registering_replaces_the_pending_state(const OpenFn& open) {
     tracker.track(u);  // changed its mind
     CHECK_EQ(tracker.save_changes(*db), std::size_t{0});
     CHECK_EQ(schemata::from<User>(*db, model).count(), std::int64_t{1});
+}
+
+inline void a_key_changed_on_its_own_is_refused_like_any_other(const OpenFn& open) {
+    // The refusal in update_statement is good and says what to do instead.
+    // It was only ever reached when some *other* column had also changed,
+    // because has_work() skipped key and identity columns when deciding
+    // whether there was anything to do at all.
+    //
+    // So the same mistake got a clear exception or a silent success
+    // depending on what else happened to be pending, which is the worst of
+    // both: it reported 0 statements and returned normally, and the row in
+    // the database still had the old key.
+    auto db = open();
+    schemata::ensure_schema(*db, blog_model());
+
+    const auto    model = blog_model();
+    ChangeTracker tracker(model);
+
+    User u = make_user("keyed@example.com");
+    tracker.add(u);
+    tracker.save_changes(*db);
+
+    const auto real_id = u.id;
+
+    // Nothing else pending. This used to return 0 and say nothing.
+    u.id = real_id + 1000;
+    CHECK_THROWS_AS(tracker.save_changes(*db), schemata::query_build_error);
+
+    // The row is untouched, and so is the one that borrowed key would have
+    // hit if it had existed.
+    CHECK(schemata::from<User>(*db, model)
+              .where(schemata::col(&User::id) == real_id)
+              .first()
+              .has_value());
+    CHECK_EQ(schemata::from<User>(*db, model).count(), std::int64_t{1});
+
+    // The message names the column and says what to do, rather than
+    // reporting a count of zero.
+    try {
+        (void)tracker.save_changes(*db);
+        CHECK(false);
+    } catch (const schemata::query_build_error& e) {
+        const std::string_view what(e.what());
+        CHECK(what.find("primary key") != std::string_view::npos);
+        CHECK(what.find("users.id") != std::string_view::npos);
+    }
+
+    // Putting it back makes the tracker quiet again: the guard is about the
+    // value differing from the snapshot, not about having ever touched it.
+    u.id = real_id;
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{0});
+
+    // And an ordinary column change still saves normally afterwards.
+    u.email = "moved@example.com";
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{1});
 }
 
 inline void a_delete_follows_the_snapshot_taken_when_tracking_began(const OpenFn& open) {

@@ -203,3 +203,84 @@ TEST(core, the_identifier_limit_counts_characters_not_bytes) {
         CHECK(refused->find("Basic Multilingual Plane") != std::string::npos);
     }
 }
+
+TEST(core, an_identifier_that_is_not_utf8_is_refused) {
+    // The counting walk skipped continuation bytes without ever asking
+    // whether the sequence made sense, so an ill-formed name sailed through
+    // validation -- and then MySQL took the CREATE, dropped the offending
+    // byte, and stored a shorter name.
+    //
+    // The model asks for one name, the database has another, and the diff
+    // proposes adding one and dropping the other forever. Both are
+    // destructive, so ensure_schema refuses the whole diff from then on and
+    // the schema cannot be healed at all.
+    const std::string B = std::string(1, static_cast<char>(0xE9));
+
+    // "caf" + a lone latin-1 byte: what a name read from a cp1252 file looks
+    // like, which is how this reaches a real program on this platform.
+    for (const auto d : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        const auto problem = identifier_problem("caf" + B, d);
+        CHECK(problem.has_value());
+        if (problem) {
+            CHECK(problem->find("not valid UTF-8") != std::string::npos);
+        }
+    }
+
+    const auto refused = [](std::string bytes) {
+        return identifier_problem(bytes, Dialect::mysql).has_value();
+    };
+
+    // A continuation byte with nothing to continue.
+    CHECK(refused(std::string(1, static_cast<char>(0x80))));
+    CHECK(refused("a" + std::string(1, static_cast<char>(0xBF))));
+
+    // A sequence that runs off the end -- what substr() through the middle of
+    // a character leaves behind.
+    CHECK(refused(std::string("\xC3", 1)));
+    CHECK(refused(std::string("\xE4\xB8", 2)));
+    CHECK(refused(std::string("\xF0\x9F\x98", 3)));
+
+    // A lead byte followed by something that is not a continuation.
+    CHECK(refused(std::string("\xC3\x41", 2)));
+
+    // Overlong: U+002F spelled in two bytes, the classic way a "/" gets past
+    // something that only looks for the one-byte form.
+    CHECK(refused(std::string("\xC0\xAF", 2)));
+    CHECK(refused(std::string("\xE0\x80\xAF", 3)));
+
+    // A surrogate half, which UTF-8 has no encoding for.
+    CHECK(refused(std::string("\xED\xA0\x80", 3)));
+
+    // Past the last code point Unicode defines.
+    CHECK(refused(std::string("\xF5\x80\x80\x80", 4)));
+    CHECK(refused(std::string("\xFF", 1)));
+    CHECK(refused(std::string("\xFE", 1)));
+
+    // And none of this touches names that are genuinely UTF-8.
+    CHECK(!identifier_problem("plain", Dialect::mysql).has_value());
+    CHECK(!identifier_problem("café", Dialect::mysql).has_value());
+    CHECK(!identifier_problem("中文列", Dialect::mysql).has_value());
+    CHECK(!identifier_problem("naı̈ve", Dialect::mysql).has_value());
+    CHECK(!identifier_problem("\U0001F600", Dialect::sqlite).has_value());
+}
+
+TEST(core, an_invalid_byte_is_reported_as_invalid_rather_than_as_a_length) {
+    // Order matters for the message. A byte string that is not UTF-8 has no
+    // character count worth quoting, and quoting one describes a problem the
+    // reader does not have -- they would go and shorten a name whose length
+    // was never the issue.
+    const auto problem = identifier_problem(std::string(200, static_cast<char>(0xFF)),
+                                            Dialect::mysql);
+    CHECK(problem.has_value());
+    if (problem) {
+        CHECK(problem->find("not valid UTF-8") != std::string::npos);
+        CHECK(problem->find("limit is") == std::string::npos);
+    }
+
+    // A name that is valid and merely too long still says so.
+    const auto too_long = identifier_problem(std::string(65, 'a'), Dialect::mysql);
+    CHECK(too_long.has_value());
+    if (too_long) {
+        CHECK(too_long->find("limit is 64") != std::string::npos);
+    }
+}

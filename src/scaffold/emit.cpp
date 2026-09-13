@@ -1,4 +1,5 @@
 #include <schemata/scaffold/emit.h>
+#include <schemata/core/identifier.h>
 #include <schemata/core/error.h>
 #include <schemata/sql/ddl.h>
 
@@ -322,11 +323,69 @@ void append_members(std::string& out, const SnapshotTable& table) {
 /// Refusing beats disambiguating. A generated `a_b_2` would compile and map
 /// the wrong column just as quietly as the collision did; a caller who is
 /// told which two names collided can rename one, and only they know which.
+/// Everything `Model::validate()` would say about a name, said here instead.
+///
+/// The scaffolder's whole job is to turn a database into a model, and it was
+/// reporting success on databases whose model the rest of the library
+/// refuses. The failure landed at run time in the consumer's program, a
+/// compile and a link away from the thing that caused it, with nothing
+/// pointing back at the schema.
+///
+/// Every one of these is a legal database object. That is the point: the
+/// engines permit more than Schemata can model portably, and the honest place
+/// to say so is when reading, not when running.
+void check_name(std::vector<std::string>& problems, std::string_view what,
+                std::string_view name, Dialect dialect) {
+    if (const auto problem = identifier_problem(name, dialect)) {
+        problems.push_back(std::format("{} '{}': {}", what, name, *problem));
+    }
+}
+
 void guard_generatable(const SchemaSnapshot& snapshot, const Options& options) {
     std::vector<std::string> problems;
+    const auto               dialect = snapshot.dialect;
 
     std::map<std::string, std::string> entities;  // entity name -> first table
     for (const auto& table : snapshot.tables) {
+        check_name(problems, "table", table.name, dialect);
+        for (const auto& column : table.columns) {
+            check_name(problems,
+                       std::format("column '{}' of table", column.name).c_str(),
+                       column.name, dialect);
+        }
+        for (const auto& index : table.indexes) {
+            check_name(problems, "index", index.name, dialect);
+        }
+        for (const auto& fk : table.foreign_keys) {
+            if (!fk.name.empty()) {
+                check_name(problems, "foreign key", fk.name, dialect);
+            }
+        }
+
+        // An enumeration's values are part of its type, so they reach the DDL
+        // as syntax and the same rules apply to them as to a name.
+        for (const auto& column : table.columns) {
+            for (const auto& value : column.allowed) {
+                if (value.find('\'') != std::string::npos ||
+                    value.find('\\') != std::string::npos) {
+                    problems.push_back(std::format(
+                        "column '{}.{}' allows the value '{}', which holds a quote or a "
+                        "backslash; the engines escape those differently, so the column "
+                        "would accept different values on each",
+                        table.name, column.name, value));
+                }
+                if (is_mysql_family(dialect) &&
+                    std::any_of(value.begin(), value.end(),
+                                [](unsigned char c) { return c >= 0xF0; })) {
+                    problems.push_back(std::format(
+                        "column '{}.{}' allows the value '{}', which holds a character "
+                        "outside the Basic Multilingual Plane; these servers describe an "
+                        "enumeration in utf8mb3 and read it back as a question mark",
+                        table.name, column.name, value));
+                }
+            }
+        }
+
         const auto name = entity_name(table.name);
 
         const auto [seen, fresh] = entities.emplace(name, table.name);
@@ -361,7 +420,8 @@ void guard_generatable(const SchemaSnapshot& snapshot, const Options& options) {
     }
 
     std::string detail = std::format(
-        "schemata: this schema cannot be scaffolded into distinct C++; {} collision(s):\n",
+        "schemata: this schema cannot be scaffolded into a model Schemata can use; {} "
+        "problem(s):\n",
         problems.size());
     for (const auto& problem : problems) {
         detail += std::format("  - {}\n", problem);

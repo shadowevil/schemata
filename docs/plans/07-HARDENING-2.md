@@ -104,12 +104,12 @@ one of these needs a regression test that fails without it.
 
 | # | Finding | Severity | Engines | Sources | Status |
 |---|---|---|---|---|---|
-| **9** | `has_work()` skips primary key columns, so a key-only change is discarded and `save_changes()` reports success | silent wrong result | all | D-8, E-6 | pending |
-| **10** | A mixed-case table name never matches the folded name the server stored: permanent drift, and `ignore_fingerprint` throws 1050 | phantom drift + crash | mysql, mariadb | E-2 | pending |
-| **11** | `identifier_problem()` does not validate UTF-8; MySQL truncates the ill-formed name and the diff never converges | phantom drift | mysql | F-3 | pending |
-| **12** | Floating-point columns take no comparand guard at all -- `f32 == 1e-300` becomes `f32 = 0` | silent wrong result | all | D-10 | pending |
-| **13** | The scaffolder emits models its own `validate()` rejects: control characters, trailing spaces, `one_of()` values with quotes or backslashes | silent wrong result | all | F-2 | pending |
-| **14** | `SnapshotColumn::allowed` does not decode `\n` and `\r` in `ENUM` DDL, reporting a value the server will not accept | silent wrong result | mysql, mariadb | F-4 | pending |
+| **9** | `has_work()` skips primary key columns, so a key-only change is discarded and `save_changes()` reports success | silent wrong result | all | D-8, E-6 | **done** |
+| **10** | A mixed-case table name never matches the folded name the server stored: permanent drift, and `ignore_fingerprint` throws 1050 | phantom drift + crash | mysql, mariadb | E-2 | **done** |
+| **11** | `identifier_problem()` does not validate UTF-8; MySQL truncates the ill-formed name and the diff never converges | phantom drift | mysql | F-3 | **done** |
+| **12** | Floating-point columns take no comparand guard at all -- `f32 == 1e-300` becomes `f32 = 0` | silent wrong result | all | D-10 | **done** |
+| **13** | The scaffolder emits models its own `validate()` rejects: control characters, trailing spaces, `one_of()` values with quotes or backslashes | silent wrong result | all | F-2 | **done** |
+| **14** | `SnapshotColumn::allowed` does not decode `\n` and `\r` in `ENUM` DDL, reporting a value the server will not accept | silent wrong result | mysql, mariadb | F-4 | **done** |
 | **15** | `Context` accepts a temporary `Model` where `ChangeTracker` deletes it; `ensure_schema()` then silently does nothing | latent UAF | all | E-3 | **done** |
 
 ### Tier 3 -- blocked work and build breaks

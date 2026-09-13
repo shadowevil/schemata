@@ -373,6 +373,70 @@ inline void prepared_insert_reports_affected_rows(std::string_view p,
 
 // -- errors -----------------------------------------------------------------
 
+inline void enum_values_read_back_exactly_as_stored(std::string_view p,
+                                                    std::uint16_t    port,
+                                                    const ConnectFn& c) {
+    // `SnapshotColumn::allowed` is documented to report what the server
+    // stores, and for two of these it did not. MySQL and MariaDB render an
+    // ENUM's members into COLUMN_TYPE with some characters escaped and others
+    // written as themselves, and the reader only undid the two it had been
+    // told about.
+    //
+    // Measured on both servers rather than taken from a list of SQL escapes:
+    // a backslash and a quote come back doubled, newline, carriage return and
+    // NUL come back as two-character escapes, and everything else -- tab,
+    // backspace, ctrl-Z included -- comes back as the byte itself. Undoing
+    // a backslash-b as well would turn a member genuinely holding a backslash and a
+    // 'b' into one holding a backspace.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    const std::string BS(1, '\\');
+    db.execute("CREATE TABLE t (v ENUM('a" + BS + "nb','c" + BS + "td','e" + BS +
+               "rf','g" + BS + BS + "h','i''j','k" + BS + "0l','m" + BS + "Zn'))");
+
+    const auto  snapshot = schemata::read_schema(db);
+    const auto* table    = snapshot.find("t");
+    CHECK(table != nullptr);
+    if (table == nullptr) {
+        return;
+    }
+    const auto* column = table->find_column("v");
+    CHECK(column != nullptr);
+    if (column == nullptr) {
+        return;
+    }
+
+    const std::vector<std::string> want = {
+        std::string("a") + '\n' + "b",
+        std::string("c") + '\t' + "d",
+        std::string("e") + '\r' + "f",
+        std::string("g") + BS + "h",
+        std::string("i") + '\'' + "j",
+        std::string("k") + '\0' + "l",
+        std::string("m") + '\x1a' + "n",
+    };
+
+    CHECK_EQ(column->allowed.size(), want.size());
+    for (std::size_t i = 0; i < want.size() && i < column->allowed.size(); ++i) {
+        CHECK_EQ(column->allowed[i], want[i]);
+    }
+
+    // The test that matters more than byte equality: every value the reader
+    // reports is one the server will actually accept. A mis-decoded member is
+    // a string the column rejects, which is how a scaffolded one_of() ends up
+    // describing a column that cannot hold its own rows.
+    for (const auto& value : column->allowed) {
+        auto ins = db.prepare("INSERT INTO t (v) VALUES (?)");
+        ins->bind(0, value);
+        CHECK_NOTHROW((void)ins->step());
+    }
+
+    auto count = db.prepare("SELECT COUNT(*) FROM t");
+    CHECK(count->step());
+    CHECK_EQ(count->get_int64(0), static_cast<std::int64_t>(want.size()));
+}
+
 inline void maps_unique_violation(std::string_view p,
                                   std::uint16_t    port,
                                   const ConnectFn& c) {

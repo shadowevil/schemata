@@ -1,6 +1,9 @@
 #include <schemata/core/identifier.h>
 
 #include <format>
+#include <string>
+#include <optional>
+#include <cstdint>
 #include <stdexcept>
 
 namespace schemata {
@@ -42,9 +45,136 @@ std::string quote_identifier(std::string_view name, Dialect d) {
     return out;
 }
 
+/// What one pass over a name can tell us about it.
+struct Utf8Scan {
+    std::size_t                characters = 0;
+    bool                       has_astral = false;
+    std::optional<std::string> problem;
+};
+
+/// Decode `text` as UTF-8, counting characters and refusing what is not.
+///
+/// Strict about the things that are not merely unusual but genuinely
+/// ill-formed: a continuation byte with nothing to continue, a sequence that
+/// runs off the end, an overlong encoding, a surrogate half, or a lead byte
+/// for a code point past U+10FFFF. Every one of them is a byte string that no
+/// engine can agree with another about, and an identifier is the one place
+/// that cannot be shrugged off -- it reaches the DDL as syntax, and what the
+/// server stores is what the differ has to find again.
+[[nodiscard]] Utf8Scan scan_utf8(std::string_view text) {
+    Utf8Scan out;
+
+    for (std::size_t i = 0; i < text.size();) {
+        const auto lead = static_cast<unsigned char>(text[i]);
+
+        std::size_t  length = 0;
+        std::int32_t code   = 0;
+        if (lead < 0x80) {
+            length = 1;
+            code   = lead;
+        } else if ((lead & 0xE0) == 0xC0) {
+            length = 2;
+            code   = lead & 0x1F;
+        } else if ((lead & 0xF0) == 0xE0) {
+            length = 3;
+            code   = lead & 0x0F;
+        } else if ((lead & 0xF8) == 0xF0) {
+            length = 4;
+            code   = lead & 0x07;
+        } else if ((lead & 0xC0) == 0x80) {
+            out.problem = std::format(
+                "identifier is not valid UTF-8: byte {} is 0x{:02X}, a continuation byte "
+                "with no character to continue",
+                i, lead);
+            return out;
+        } else {
+            out.problem = std::format(
+                "identifier is not valid UTF-8: byte {} is 0x{:02X}, which cannot begin a "
+                "character",
+                i, lead);
+            return out;
+        }
+
+        if (i + length > text.size()) {
+            out.problem = std::format(
+                "identifier is not valid UTF-8: the character starting at byte {} needs {} "
+                "bytes and the name ends after {}",
+                i, length, text.size() - i);
+            return out;
+        }
+
+        for (std::size_t k = 1; k < length; ++k) {
+            const auto next = static_cast<unsigned char>(text[i + k]);
+            if ((next & 0xC0) != 0x80) {
+                out.problem = std::format(
+                    "identifier is not valid UTF-8: byte {} is 0x{:02X} where a "
+                    "continuation byte was expected",
+                    i + k, next);
+                return out;
+            }
+            code = (code << 6) | (next & 0x3F);
+        }
+
+        // An overlong encoding spells a small code point in more bytes than
+        // it needs. Every engine and every library disagrees about what to do
+        // with one, which is reason enough not to have any.
+        static constexpr std::int32_t smallest[] = {0, 0x00, 0x80, 0x800, 0x10000};
+        if (length > 1 && code < smallest[length]) {
+            out.problem = std::format(
+                "identifier is not valid UTF-8: the character starting at byte {} is "
+                "written in {} bytes but needs fewer, which no two decoders treat alike",
+                i, length);
+            return out;
+        }
+
+        if (code >= 0xD800 && code <= 0xDFFF) {
+            out.problem = std::format(
+                "identifier is not valid UTF-8: the character starting at byte {} is half "
+                "of a surrogate pair, which UTF-8 has no encoding for",
+                i);
+            return out;
+        }
+
+        if (code > 0x10FFFF) {
+            out.problem = std::format(
+                "identifier is not valid UTF-8: the character starting at byte {} is past "
+                "the last code point Unicode defines",
+                i);
+            return out;
+        }
+
+        out.has_astral = out.has_astral || code > 0xFFFF;
+        ++out.characters;
+        i += length;
+    }
+
+    return out;
+}
+
 std::optional<std::string> identifier_problem(std::string_view name, Dialect d) {
     if (name.empty()) {
         return "identifier is empty";
+    }
+
+    // One walk, decoding properly, because three separate questions turn on
+    // it: is this text at all, how many characters is it, and does any of
+    // them sit outside the Basic Multilingual Plane.
+    const Utf8Scan scan = scan_utf8(name);
+
+    // Validity first. A byte string that is not UTF-8 has no character count
+    // worth reporting, and reporting one would describe the wrong problem.
+    //
+    // Refused on every engine, not just the ones that notice. MySQL takes
+    // `CREATE TABLE` with an ill-formed name, silently drops the offending
+    // byte, and stores a shorter name -- so the model asks for `caf\xE9`, the
+    // database has `caf`, and the diff proposes adding one and dropping the
+    // other on every run. Both are destructive, so ensure_schema then refuses
+    // the whole diff and the schema cannot be healed at all. MariaDB rejects
+    // it outright (error 1300) and SQLite keeps the bytes without caring, so
+    // the same name means three different things -- which is exactly the kind
+    // of divergence this library exists to remove.
+    if (scan.problem) {
+        return scan.problem;
     }
 
     // Counted the way the servers count. MySQL and MariaDB cap an identifier
@@ -52,18 +182,10 @@ std::optional<std::string> identifier_problem(std::string_view name, Dialect d) 
     // accept -- a 64-character name of two-byte characters is 128 bytes and
     // perfectly legal, and scaffolding a database containing one produced a
     // model that ensure_schema then would not apply.
-    //
-    // Continuation bytes are the ones that do not start a character, so
-    // skipping them counts characters without decoding anything. Invalid
-    // UTF-8 cannot make this over-count: a stray continuation byte is skipped
-    // and a truncated sequence still starts exactly one character.
-    const auto limit      = max_identifier_length(d);
-    std::size_t characters = 0;
-    for (const unsigned char c : name) {
-        characters += (c & 0xC0) != 0x80 ? 1 : 0;
-    }
-    if (characters > limit) {
-        return std::format("identifier is {} characters, limit is {}", characters, limit);
+    const auto limit = max_identifier_length(d);
+    if (scan.characters > limit) {
+        return std::format("identifier is {} characters, limit is {}", scan.characters,
+                           limit);
     }
 
     if (name.find('\0') != std::string_view::npos) {
@@ -81,14 +203,10 @@ std::optional<std::string> identifier_problem(std::string_view name, Dialect d) 
     // Refusing here turns a permanently red deploy gate into one message. It
     // is only the *metadata* that cannot carry these: stored values are
     // untouched by this, and round-trip byte for byte.
-    if (is_mysql_family(d)) {
-        for (const unsigned char c : name) {
-            if (c >= 0xF0) {
-                return "identifier contains a character outside the Basic Multilingual "
-                       "Plane, which MySQL and MariaDB cannot describe in their own "
-                       "schema metadata even though they can store it in a column";
-            }
-        }
+    if (is_mysql_family(d) && scan.has_astral) {
+        return "identifier contains a character outside the Basic Multilingual "
+               "Plane, which MySQL and MariaDB cannot describe in their own "
+               "schema metadata even though they can store it in a column";
     }
 
     for (const char c : name) {

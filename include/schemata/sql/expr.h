@@ -247,8 +247,11 @@ template <typename F>
 /// of range and nothing is undefined; the query simply means something else.
 ///
 /// So an integral column takes whole numbers only, whatever type they arrive
-/// as. All of it arrives here because `Comparand` admits any plain number
-/// against any other, which is what makes `id == 5` ordinary.
+/// as. A floating column narrows rather than truncates, which is quieter
+/// still: a `float` column given 1e-300 gets zero and the predicate silently
+/// becomes one about zeroes. All of it arrives here because `Comparand`
+/// admits any plain number against any other, which is what makes `id == 5`
+/// ordinary.
 template <typename Wanted, typename Given>
 void require_representable(const Given& value) {
     constexpr bool integral_column = std::integral<Wanted> && !std::same_as<Wanted, bool>;
@@ -291,6 +294,44 @@ void require_representable(const Given& value) {
                 "schemata: the value compared against this column does not fit its type, "
                 "and narrowing it would change the query's meaning. Widen the column or "
                 "range-check the value first.");
+        }
+    } else if constexpr (std::floating_point<Wanted> && std::floating_point<Given> &&
+                         (sizeof(Given) > sizeof(Wanted))) {
+        // A REAL column is the quiet member of the family. The comparand is
+        // narrowed to the column's own type before it is bound, so a value
+        // the column cannot hold does not fail -- it becomes a different
+        // value, and the predicate goes on to mean something the caller did
+        // not write.
+        //
+        // Two of those changes are categorical rather than a matter of
+        // precision, and they are the ones worth refusing. `price == 1e-300`
+        // becomes `price = 0` and matches every zero row; `price < 1e308`
+        // becomes `price < inf` and matches everything. Ordinary precision
+        // loss -- 0.1 not being exactly 0.1 in a float -- is inherent to the
+        // column and is left alone, or a REAL column could not be queried at
+        // all.
+        //
+        // NaN is not refused here. It narrows to NaN, matches nothing either
+        // way, and means the same thing before and after.
+        if (!std::isnan(value)) {
+            const Wanted narrowed = static_cast<Wanted>(value);
+
+            if (std::isfinite(value) && !std::isfinite(narrowed)) {
+                throw query_build_error(
+                    "schemata: the value compared against this column is larger than the "
+                    "column's type can hold, and narrowing it turns it into infinity -- so "
+                    "the comparison would ask about every row rather than the ones "
+                    "intended. Widen the column, or compare against a value it can "
+                    "represent.");
+            }
+            if (value != Given{0} && narrowed == Wanted{0}) {
+                throw query_build_error(
+                    "schemata: the value compared against this column is smaller than the "
+                    "column's type can hold, and narrowing it turns it into zero -- so the "
+                    "comparison would ask about rows holding zero rather than the ones "
+                    "intended. Widen the column, or compare against a value it can "
+                    "represent.");
+            }
         }
     }
 }

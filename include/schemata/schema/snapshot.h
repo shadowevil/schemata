@@ -139,7 +139,27 @@ struct SchemaSnapshot {
     Dialect                    dialect = Dialect::sqlite;
     std::vector<SnapshotTable> tables;
 
+    /// Whether this server stored table names folded to lower case.
+    ///
+    /// `lower_case_table_names` is non-zero by default on Windows and macOS
+    /// and zero on Linux, so the same MySQL model is case-sensitive on one
+    /// host and not on another. It is read rather than assumed, because
+    /// guessing either way produces drift that never converges: a model
+    /// declaring `OrderLine` against a folding server finds no `OrderLine`,
+    /// proposes creating it on every run, and the healing run fails with
+    /// "table 'orderline' already exists".
+    ///
+    /// Table names only. Both servers store column and index names with the
+    /// case they were declared in, whatever this is set to.
+    ///
+    /// Always false on SQLite, which preserves case and compares it.
+    bool folds_table_names = false;
+
+    /// Find a table, under whatever name-folding this server does.
     [[nodiscard]] const SnapshotTable* find(std::string_view wanted) const;
+
+    /// Whether `a` and `b` name the same table on this server.
+    [[nodiscard]] bool same_table_name(std::string_view a, std::string_view b) const;
 };
 
 /// Read the live schema through a connection.

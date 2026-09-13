@@ -173,11 +173,35 @@ namespace {
                 break;
             }
             if (backslash_escapes && text[at] == '\\' && at + 1 < text.size()) {
-                // Only the two the servers actually emit. Anything else keeps
-                // its backslash: guessing at `\\n` would invent a newline that
-                // may not be in the value, and these engines write a real one
-                // as the byte itself.
+                // Exactly what MySQL and MariaDB emit in COLUMN_TYPE, measured
+                // rather than assumed, and identical on both: a backslash
+                // comes back doubled, a quote comes back doubled, and newline,
+                // carriage return and NUL come back as two-character escapes.
+                //
+                // Everything else is written as the byte itself -- tab,
+                // backspace and ctrl-Z included, which is worth saying because
+                // they are the ones a list of "SQL escapes" would tempt you to
+                // add. Adding `\\b` here would turn a member genuinely holding
+                // a backslash and a 'b' into one holding a backspace.
+                //
+                // A real backslash is never ambiguous with these, because a
+                // real one always arrives doubled.
                 const char next = text[at + 1];
+                if (next == 'n') {
+                    value += '\n';
+                    at += 2;
+                    continue;
+                }
+                if (next == 'r') {
+                    value += '\r';
+                    at += 2;
+                    continue;
+                }
+                if (next == '0') {
+                    value += '\0';
+                    at += 2;
+                    continue;
+                }
                 if (next == '\\' || next == '\'') {
                     value += next;
                     at += 2;
@@ -1119,6 +1143,16 @@ void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
     SchemaSnapshot snapshot;
     snapshot.dialect = c.dialect();
 
+    // Asked rather than assumed: the default is 1 on Windows and macOS and 0
+    // on Linux, so whether `OrderLine` and `orderline` are one table is a
+    // property of the host, not of the engine.
+    {
+        auto stmt = c.prepare("SELECT @@lower_case_table_names");
+        if (stmt->step() && !stmt->is_null(0)) {
+            snapshot.folds_table_names = stmt->get_int64(0) != 0;
+        }
+    }
+
     // The table's own default collation travels with its name, because the
     // scaffolder needs to know which columns deviate from it and which merely
     // inherit it.
@@ -1185,9 +1219,31 @@ std::vector<const SnapshotColumn*> SnapshotTable::key_columns() const {
     return keys;
 }
 
+bool SchemaSnapshot::same_table_name(std::string_view a, std::string_view b) const {
+    if (!folds_table_names) {
+        return a == b;
+    }
+    if (a.size() != b.size()) {
+        return false;
+    }
+    // ASCII only, deliberately. That is what `lower_case_table_names` does:
+    // the server lowercases on the way in without consulting a collation, so
+    // matching it means doing the same and no more.
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const auto fold = [](char c) {
+            return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+        };
+        if (fold(a[i]) != fold(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 const SnapshotTable* SchemaSnapshot::find(std::string_view wanted) const {
-    const auto it = std::find_if(tables.begin(), tables.end(),
-                                 [&](const SnapshotTable& t) { return t.name == wanted; });
+    const auto it = std::find_if(tables.begin(), tables.end(), [&](const SnapshotTable& t) {
+        return same_table_name(t.name, wanted);
+    });
     return it == tables.end() ? nullptr : &*it;
 }
 

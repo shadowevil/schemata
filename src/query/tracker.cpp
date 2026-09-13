@@ -96,9 +96,15 @@ bool ChangeTracker::has_work() const {
         }
         for (std::size_t i = 0; i < entry.table->columns.size(); ++i) {
             const Column& column = entry.table->columns[i];
-            if (column.identity || column.primary_key || !column.get) {
+            if (!column.get) {
                 continue;
             }
+            // Key and identity columns count too, though nothing will be
+            // written for them. `update_statement` refuses a key changed on a
+            // tracked entity, with a message that says what to do instead --
+            // and skipping them here meant that refusal was only ever reached
+            // when some *other* column had also changed. On its own, the same
+            // mistake returned 0 and reported success.
             if (!(column.get(entry.entity) == entry.snapshot[i])) {
                 return true;
             }

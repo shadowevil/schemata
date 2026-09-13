@@ -398,6 +398,51 @@ inline void extra_tables_are_dropped_parents_last(const OpenFn& open) {
     CHECK(after.find("zzz_child") == nullptr);
 }
 
+inline Model camel_case_model() {
+    Model m;
+    m.add<sample::OrderLine>();
+    return m;
+}
+
+inline void a_camel_cased_table_name_does_not_drift(const OpenFn& open) {
+    // With lower_case_table_names set -- the default on Windows and macOS --
+    // the server stores `OrderLine` as `orderline`. The differ compared names
+    // byte for byte, so it never found the table it had just created:
+    // permanent additive drift on a database that was correct, reported by
+    // the one call documented as a deploy gate.
+    //
+    // Masked only by the fingerprint fast path, and both documented ways out
+    // of that path went wrong -- verify_schema() reported drift forever, and
+    // ignore_fingerprint threw "table 'orderline' already exists".
+    auto       db    = open();
+    const auto model = camel_case_model();
+
+    const auto created = schemata::ensure_schema(*db, model);
+    CHECK(created.applied > 0);
+
+    // The gate.
+    CHECK(schemata::verify_schema(*db, model).empty());
+
+    // The healing path, which has to read rather than trust the fingerprint.
+    schemata::DiffOptions heal;
+    heal.ignore_fingerprint = true;
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model, heal));
+    CHECK(schemata::verify_schema(*db, model).empty());
+
+    // And the table must not look like a stranger to a run that drops them.
+    schemata::DiffOptions sweep;
+    sweep.ignore_fingerprint = true;
+    sweep.drop_extra_tables  = true;
+    sweep.allow_destructive  = true;
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model, sweep));
+
+    const auto after = schemata::read_schema(*db);
+    CHECK(after.find("OrderLine") != nullptr);
+
+    // Whatever case the server chose to store, asking either way finds it.
+    CHECK(after.find("orderline") != nullptr || !after.folds_table_names);
+}
+
 inline void unknown_tables_are_left_alone_by_default(const OpenFn& open) {
     // A database routinely holds tables that are none of Schemata's business.
     auto db = open();
