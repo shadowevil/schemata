@@ -336,7 +336,8 @@ window.SCHEMATA_DOCS.push({
   summary: 'The front door: one connection, one model, the changes pending on it, and RAII transactions that cannot be left open.',
   keywords: ['Context', 'DbContext', 'transaction', 'Transaction', 'Scope', 'begin', 'commit',
              'rollback', 'save_changes', 'find', 'query', 'add', 'track', 'remove', 'forget',
-             'savepoint', 'RAII', 'unit of work'],
+             'savepoint', 'RAII', 'unit of work', 'from_sql', 'rows_from_sql', 'execute_sql',
+             'raw sql'],
   body: String.raw`
 <h2 id="what">One unit of work</h2>
 
@@ -414,6 +415,28 @@ template &lt;typename T, typename V&gt;
   <p>There is no identity map. <code>db.track(*user)</code> registers the object
   <em>you</em> hold, so it must outlive the <code>Context</code> or be released with
   <code>forget()</code>.</p>
+</div>
+
+<h3 id="raw">Raw SQL on this connection</h3>
+
+<div class="api">
+  <div class="api-sig">template &lt;typename T&gt;
+[[nodiscard]] std::vector&lt;T&gt; from_sql(std::string_view sql,
+                                       const std::vector&lt;Value&gt;&amp; params = {}) const;
+
+template &lt;typename... Ts&gt;
+[[nodiscard]] auto rows_from_sql(std::string_view sql,
+                                 const std::vector&lt;Value&gt;&amp; params = {}) const;
+
+std::int64_t execute_sql(std::string_view sql,
+                         const std::vector&lt;Value&gt;&amp; params = {}) const;</div>
+  <div class="api-body">
+    <p>Hand-written SQL, run on this context's connection and inside whatever transaction it
+    is in. See <a href="#/raw-sql">Raw SQL</a> for what each one does.</p>
+    <p>That is the point of the forwarders: reaching for <code>connection()</code> to run a
+    statement is how one ends up outside the transaction the surrounding code thinks it is
+    in.</p>
+  </div>
 </div>
 
 <h2 id="writing">Writing</h2>
@@ -554,9 +577,11 @@ window.SCHEMATA_DOCS.push({
   id: 'queries',
   category: 'Data access',
   title: 'Queries',
-  summary: 'Query<T> end to end: filtering, ordering, paging, counting, including related rows, and reading the SQL before you run it.',
+  summary: 'Query<T> end to end: filtering, ordering, paging, projection, set-based writes, filtering by a relationship, and reading the SQL before you run it.',
   keywords: ['Query', 'where', 'order_by', 'take', 'skip', 'to_vector', 'first', 'count',
-             'any', 'remove', 'to_sql', 'include', 'from', 'SqlFragment', 'paging', 'eager',
+             'any', 'remove', 'update', 'set', 'set_null', 'Assignment', 'select',
+             'projection', 'distinct', 'where_any', 'where_none', 'EXISTS', 'to_sql',
+             'include', 'from', 'SqlFragment', 'paging', 'eager',
              'QueryPlan', 'Ordering', 'asc', 'desc'],
   body: String.raw`
 <h2 id="shape">One template deep</h2>
@@ -710,6 +735,123 @@ std::int64_t                   remove();</div>
   bounded set, select it first and delete by key.</p>
 </div>
 
+<h3 id="update">update()</h3>
+
+<div class="api">
+  <div class="api-sig">template &lt;typename... As&gt;
+std::int64_t Query::update(As&amp;&amp;... assignments);
+std::int64_t Query::update(const std::vector&lt;Assignment&gt;&amp; assignments);
+
+<span class="tok-comment">// Assignment builders, from &lt;schemata/sql/expr.h&gt;:</span>
+template &lt;typename C, typename M, typename V&gt; Assignment set(M C::*ptr, const V&amp; value);
+template &lt;typename C, typename M&gt;             Assignment set_null(M C::*ptr);</div>
+  <div class="api-body">
+    <p>Writes every matching row in <strong>one statement</strong>, and returns how many the
+    engine reported changed. The counterpart to <code>remove()</code>, and the way to avoid
+    loading ten thousand entities to flip one flag on each.</p>
+    <p><code>set()</code> is typed through the same rule the comparison operators use, so
+    <code>set(&amp;User::active, 5)</code> does not compile for the same reason
+    <code>col(&amp;User::active) == 5</code> does not.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp">auto changed = db.query&lt;User&gt;()
+                 .where(col(&amp;User::last_seen) &lt; cutoff)
+                 .update(set(&amp;User::active, false),
+                         set(&amp;User::deactivated_reason, "idle"));</code></pre>
+
+<div class="danger-note">
+  <span class="note-title">This bypasses the change tracker</span>
+  <p>Nothing is staged and nothing is snapshotted. An entity already tracked in a
+  <code>Context</code> keeps the values it had, so a later <code>save_changes()</code> on
+  that entity writes them back over this. Bulk writes and tracked writes are two ways of
+  owning the same row; pick one per row. <code>remove()</code> has the same property.</p>
+</div>
+
+<p>Four things are refused rather than attempted, each throwing
+<code>query_build_error</code> <span class="pill pill-throws">throws</span>:</p>
+
+<ul>
+  <li><strong>An empty assignment list.</strong> An empty <code>SET</code> is a syntax error
+      on both engines, and an update that changes nothing is a call that meant to change
+      something.</li>
+  <li><strong>Assigning a key column.</strong> A set-based key rewrite cannot be followed by
+      the change tracker, and where foreign keys are not enforced it silently orphans every
+      child row. Changing a key is a per-row decision with per-row consequences, so it goes
+      through a <code>Context</code> where those consequences are visible.</li>
+  <li><strong>Writing null into a NOT NULL column.</strong> Caught here rather than at the
+      server, where it arrives as a constraint violation naming the column but not the
+      call.</li>
+  <li><strong><code>take()</code> and <code>skip()</code>.</strong> The same reason
+      <code>remove()</code> refuses them: SQLite cannot express a limited
+      <code>UPDATE</code>, so honouring the bound would mean the same code updating ten rows
+      on one engine and all of them on the other.</li>
+</ul>
+
+<div class="warn">
+  <span class="note-title">The return value counts different things on different engines</span>
+  <p>SQLite reports rows <em>matched</em>; the MySQL family reports rows <em>changed</em>. A
+  row that is present and already holds the new values is counted by one and not the other,
+  so do not use the number as a test of whether the rows were there.</p>
+</div>
+
+<h2 id="projection">Projection &mdash; select()</h2>
+
+<div class="api">
+  <div class="api-sig">template &lt;typename... Items&gt;
+[[nodiscard]] auto Query::select(Items... items) const;</div>
+  <div class="api-body">
+    <p>Reads a subset of columns instead of whole entities. Each item is either a mapped
+    member or an <a href="#/aggregates">aggregate</a> over one.</p>
+    <p><strong>One item comes back as a plain vector</strong> of that type; two or more as a
+    vector of tuples, in the order named. A one-element tuple is a nuisance at every call
+    site and there is nothing it disambiguates.</p>
+    <p>The query itself is not modified, so one filter can be read several ways.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp">auto emails = db.query&lt;User&gt;().order_by(&amp;User::id).select(&amp;User::email);
+<span class="tok-comment">// std::vector&lt;std::string&gt;</span>
+
+auto pairs = db.query&lt;User&gt;().order_by(&amp;User::id).select(&amp;User::id, &amp;User::email);
+<span class="tok-comment">// std::vector&lt;std::tuple&lt;std::int64_t, std::string&gt;&gt;</span>
+
+for (const auto&amp; [id, email] : pairs) {
+    std::println("{} {}", id, email);
+}</code></pre>
+
+<p>A nullable column keeps its <code>std::optional</code> through the projection, so absent
+and empty stay different things.</p>
+
+<div class="note">
+  <span class="note-title">Why this is worth reaching for</span>
+  <p><code>to_vector()</code> always builds whole entities. On a table with forty columns,
+  asking for two still costs forty &mdash; over the wire, and again in construction.</p>
+</div>
+
+<h3 id="distinct">distinct()</h3>
+
+<div class="api">
+  <div class="api-sig">Query&amp; distinct(bool on = true);</div>
+  <div class="api-body">
+    <p>Emits <code>SELECT DISTINCT</code>, over whatever the select list is &mdash; which for
+    an unprojected query is every mapped column.</p>
+    <p><code>count()</code> follows: with <code>distinct()</code>, a grouping or an aggregate
+    in play it counts <em>result rows</em> rather than table rows, by running the query as a
+    derived table. Counting the table would answer a different question, and answer it
+    plausibly.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp">auto authors = db.query&lt;Post&gt;().distinct().select(&amp;Post::author_id);</code></pre>
+
+<div class="note">
+  <span class="note-title">select() and include() do not combine</span>
+  <p><code>include()</code> says "also load the related rows", and a projection has nowhere
+  to put them. Calling both throws <code>query_build_error</code> rather than silently
+  dropping one. <span class="pill pill-throws">throws</span></p>
+</div>
+
 <h2 id="include">include() &mdash; loading related rows</h2>
 
 <div class="api">
@@ -743,10 +885,70 @@ Query&amp; include(M T::*ptr);</div>
   enough to recognise in a slow query log.</p>
 </div>
 
+<h2 id="related">Filtering by a relationship</h2>
+
+<div class="api">
+  <div class="api-sig">template &lt;typename M&gt;
+Query&amp; where_any(M T::*nav, const Predicate&amp; inner = Predicate{});
+
+template &lt;typename M&gt;
+Query&amp; where_none(M T::*nav, const Predicate&amp; inner = Predicate{});</div>
+  <div class="api-body">
+    <p>Keeps only rows that have &mdash; or do not have &mdash; a related row satisfying
+    <code>inner</code>. With no <code>inner</code>, "has any related row at all", which is
+    also how you ask for the orphans.</p>
+    <p>Throws <code>query_build_error</code> if the member is not declared as a navigation,
+    with the same message shape <code>include()</code> uses.
+    <span class="pill pill-throws">throws</span></p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp">auto recent_authors = db.query&lt;User&gt;()
+                        .where_any(&amp;User::posts, col(&amp;Post::created_at) &gt;= march)
+                        .to_vector();
+
+auto silent = db.query&lt;User&gt;().where_none(&amp;User::posts).to_vector();
+
+<span class="tok-comment">// Both directions work. Post::author is a reference navigation, so the key is</span>
+<span class="tok-comment">// on this side and the subquery selects the parent:</span>
+auto live = db.query&lt;Post&gt;()
+              .where_any(&amp;Post::author, col(&amp;User::active) == true)
+              .to_vector();</code></pre>
+
+<div class="note">
+  <span class="note-title">A correlated EXISTS, not a join</span>
+  <p>The emitted statement keeps one table in its <code>FROM</code> clause:</p>
+  <pre><code data-lang="sql">SELECT "users"."id", ... FROM "users"
+WHERE EXISTS (SELECT 1 FROM "posts"
+              WHERE "posts"."author_id" = "users"."id"
+                AND ("posts"."view_count" &gt; ?))</code></pre>
+  <p>A join here would not merely repeat the parent &mdash; it would change the answer.
+  <code>take(10)</code> would bound child rows rather than parents, <code>count()</code>
+  would report matches rather than entities, and the materialiser would hand back the same
+  user once per qualifying post. Reading a child's columns is what
+  <a href="#/queries/include">include()</a> is for, and the two combine freely.</p>
+</div>
+
+<div class="warn">
+  <span class="note-title">The inner predicate names the related entity</span>
+  <p>Inside the subquery the queried entity is <em>not</em> in scope, so naming one of its
+  columns is refused. Admitting it would correlate the column to the outer row and quietly
+  match every child. <span class="pill pill-throws">throws</span></p>
+</div>
+
+<p><code>where_none(nav, p)</code> is not the negation of the inner predicate applied per
+related row: it asks that <em>no</em> related row satisfies <code>p</code>, which a row with
+no related rows also satisfies.</p>
+
 <h2 id="to-sql">Reading the SQL</h2>
 
 <div class="api">
   <div class="api-sig">[[nodiscard]] SqlFragment Query::to_sql() const;
+
+<span class="tok-comment">// The SQL a select() or an update() with these items would run:</span>
+template &lt;typename... Items&gt;
+[[nodiscard]] SqlFragment Query::to_sql(Items... items) const;
+[[nodiscard]] SqlFragment Query::update_sql(const std::vector&lt;Assignment&gt;&amp;) const;
 
 struct schemata::SqlFragment {
     std::string        text;
@@ -775,6 +977,333 @@ std::println(<span class="tok-str">"{}"</span>, sql.text);
 <code>SELECT *</code>. That lets the materialiser read them positionally without a second
 lookup, and it means a column added to the table out of band cannot shift the mapping
 underneath you.</p>
+`
+});
+
+/* ===================================================================== */
+
+window.SCHEMATA_DOCS.push({
+  id: 'aggregates',
+  category: 'Data access',
+  title: 'Aggregates and grouping',
+  summary: 'sum, avg, minimum, maximum, count and count_distinct; group_by and having; and the one query shape Schemata refuses on every engine.',
+  keywords: ['aggregate', 'sum', 'avg', 'average', 'minimum', 'maximum', 'min', 'max',
+             'count', 'count_distinct', 'group_by', 'GROUP BY', 'having', 'HAVING',
+             'Agg', 'Aggregate', 'AggregateOp', 'ONLY_FULL_GROUP_BY', 'total',
+             'select', 'grouping', 'DISTINCT'],
+  body: String.raw`
+<h2 id="scalar">One number</h2>
+
+<p>For a single figure over the filtered set there is a scalar form on
+<a href="#/queries">Query</a>:</p>
+
+<div class="api">
+  <div class="api-sig">template &lt;typename M&gt; auto Query::sum(M T::*ptr) const;
+template &lt;typename M&gt; std::optional&lt;double&gt; Query::avg(M T::*ptr) const;
+template &lt;typename M&gt; auto Query::minimum(M T::*ptr) const;
+template &lt;typename M&gt; auto Query::maximum(M T::*ptr) const;
+template &lt;typename M&gt; std::int64_t Query::count(M T::*ptr) const;
+template &lt;typename M&gt; std::int64_t Query::count_distinct(M T::*ptr) const;
+
+std::int64_t Query::count() const;            <span class="tok-comment">// COUNT(*)</span>
+template &lt;typename R&gt; R Query::total(const Agg&lt;R&gt;&amp;) const;</div>
+  <div class="api-body">
+    <p>Each runs one statement and respects the query's filter.</p>
+    <p><code>count()</code> with no argument is <code>COUNT(*)</code>;
+    <code>count(&amp;T::m)</code> is <code>COUNT(column)</code>, which on a nullable column is
+    deliberately not the same number.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp">auto q = db.query&lt;Sale&gt;().where(col(&amp;Sale::region) == "north");
+
+auto total   = q.sum(&amp;Sale::amount);        <span class="tok-comment">// std::optional&lt;double&gt;</span>
+auto mean    = q.avg(&amp;Sale::amount);        <span class="tok-comment">// std::optional&lt;double&gt;</span>
+auto biggest = q.maximum(&amp;Sale::amount);
+auto lines   = q.count();                   <span class="tok-comment">// std::int64_t</span>
+
+std::println("{} sales totalling {}", lines, total.value_or(0.0));</code></pre>
+
+<div class="warn">
+  <span class="note-title">Everything but count returns std::optional</span>
+  <p><code>SUM</code> of no rows is null, not zero. Reporting it as zero would turn "no sales
+  this month" into "sales of nothing this month" &mdash; the same number a real zero gives,
+  with no way to tell them apart. The same holds for a group whose values are all null.</p>
+  <p><code>COUNT</code> is the exception, and is zero.</p>
+</div>
+
+<div class="note">
+  <span class="note-title">Why minimum and maximum are spelled out</span>
+  <p><code>&lt;windows.h&gt;</code> defines <code>min</code> and <code>max</code> as
+  function-like macros. Such a macro expands wherever the name is followed by
+  <code>(</code> &mdash; including after a <code>.</code>, so
+  <code>query.min(&amp;T::m)</code> would break for any consumer who includes that header
+  without <code>NOMINMAX</code>. This library's headers are tested against exactly that.</p>
+</div>
+
+<h3 id="sum-type">What sum() returns</h3>
+
+<p>An integer column totals to <code>std::int64_t</code> so an exact total stays exact past
+2<sup>53</sup>; anything else totals to <code>double</code>. What that cannot carry is a
+total which overflows 64 bits &mdash; the MySQL family would have held it as
+<code>DECIMAL</code>, SQLite would have spilled to a float. Widening the return type to cover
+it would make every ordinary total awkward to use, so the limit is stated here instead.</p>
+
+<h2 id="builders">Aggregate builders</h2>
+
+<p>The free functions build an aggregate you can pass to <code>select()</code>,
+<code>having()</code> or <code>order_by()</code>. They live in
+<code>&lt;schemata/sql/expr.h&gt;</code>. <span class="pill pill-header">schemata/sql/expr.h</span></p>
+
+<div class="api">
+  <div class="api-sig">Agg&lt;std::int64_t&gt; count();
+template &lt;typename C, typename M&gt; Agg&lt;std::int64_t&gt; count(M C::*ptr);
+template &lt;typename C, typename M&gt; Agg&lt;std::int64_t&gt; count_distinct(M C::*ptr);
+template &lt;typename C, typename M&gt; Agg&lt;std::optional&lt;...&gt;&gt; sum(M C::*ptr);
+template &lt;typename C, typename M&gt; Agg&lt;std::optional&lt;double&gt;&gt; avg(M C::*ptr);
+template &lt;typename C, typename M&gt; Agg&lt;std::optional&lt;M&gt;&gt; minimum(M C::*ptr);
+template &lt;typename C, typename M&gt; Agg&lt;std::optional&lt;M&gt;&gt; maximum(M C::*ptr);</div>
+  <div class="api-body">
+    <p><code>Agg&lt;R&gt;</code> carries the C++ type its result comes back as, which is what
+    makes <code>select(sum(&amp;Sale::amount))</code> produce a number rather than a
+    <code>Value</code>, and <code>having(sum(&amp;Sale::amount) &gt; "x")</code> a compile
+    error.</p>
+    <p><code>sum</code> and <code>avg</code> require a numeric column; the rest accept any
+    storable one.</p>
+  </div>
+</div>
+
+<h2 id="grouping">group_by() and having()</h2>
+
+<div class="api">
+  <div class="api-sig">template &lt;typename... Ms&gt; Query&amp; group_by(Ms T::*... ptrs);
+Query&amp; having(const Predicate&amp; predicate);
+
+<span class="tok-comment">// Ordering by an aggregate:</span>
+template &lt;typename R&gt; Ordering asc(const Agg&lt;R&gt;&amp;);
+template &lt;typename R&gt; Ordering desc(const Agg&lt;R&gt;&amp;);
+template &lt;typename R&gt; Query&amp; order_by(const Agg&lt;R&gt;&amp;);</div>
+  <div class="api-body">
+    <p><code>having()</code> narrows the <em>groups</em>, and may name aggregates;
+    <code>where()</code> narrows the rows before they are grouped. Repeated
+    <code>having()</code> calls combine with AND, like <code>where()</code>.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp">auto by_author = db.query&lt;Post&gt;()
+                   .where(col(&amp;Post::published) == true)
+                   .group_by(&amp;Post::author_id)
+                   .having(count() &gt; 1)
+                   .order_by(desc(sum(&amp;Post::view_count)))
+                   .select(&amp;Post::author_id, count(), sum(&amp;Post::view_count));
+
+<span class="tok-comment">// std::vector&lt;std::tuple&lt;std::int64_t, std::int64_t, std::optional&lt;std::int64_t&gt;&gt;&gt;</span>
+for (const auto&amp; [author, posts, views] : by_author) {
+    std::println("{}: {} posts, {} views", author, posts, views.value_or(0));
+}</code></pre>
+
+<p>The select list and the grouping are the same mechanism: a select item is either a mapped
+member or an aggregate over one, so <code>select(&amp;Post::author_id, count())</code> is one
+list through one code path.</p>
+
+<h2 id="refusal">The query Schemata will not build</h2>
+
+<div class="danger-note">
+  <span class="note-title">A bare column beside an aggregate is refused on every engine</span>
+  <p>MySQL and MariaDB run with <code>ONLY_FULL_GROUP_BY</code> and reject a column that is
+  neither grouped nor aggregated. SQLite accepts the same query and answers it from an
+  <em>arbitrary row</em> of the group.</p>
+  <p>That is the exact shape of bug this library exists to prevent: code that passes on a
+  developer's SQLite and returns different numbers in production. So it is refused when the
+  query is built, before any SQL is emitted, on all three engines equally.
+  <span class="pill pill-throws">throws</span></p>
+</div>
+
+<pre><code data-lang="cpp"><span class="tok-comment">// Refused: title is neither grouped nor aggregated.</span>
+db.query&lt;Post&gt;()
+  .group_by(&amp;Post::author_id)
+  .select(&amp;Post::title, count());          <span class="tok-comment">// query_build_error</span>
+
+<span class="tok-comment">// Fixed either way round:</span>
+.select(&amp;Post::author_id, count())                  <span class="tok-comment">// drop it</span>
+.select(&amp;Post::author_id, maximum(&amp;Post::title))    <span class="tok-comment">// or aggregate it</span></code></pre>
+
+<p>The rule is checked over the <code>order_by()</code> terms as well, because a perfectly
+grouped select list with a bare column in its ordering is the version that actually gets
+written. Two related refusals come from the same check:</p>
+
+<ul>
+  <li><strong>A grouped query that never calls <code>select()</code></strong> would emit every
+      mapped column, and every one of them would break the rule. It is refused with a message
+      saying so, which is more useful than naming whichever column comes first.</li>
+  <li><strong>A bare column beside an aggregate with no <code>group_by()</code> at all</strong>
+      &mdash; there is no one row for it to come from.</li>
+</ul>
+
+<h2 id="reading">How results are read back</h2>
+
+<p>The engines do not agree about what an aggregate comes back as, so the type each column is
+read with is chosen from the model rather than from the engine:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Aggregate</th><th>Read as</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td><code>COUNT</code></td><td>int64</td><td>Always a whole number.</td></tr>
+    <tr><td><code>SUM</code> of an integer</td><td>int64</td>
+        <td>The MySQL family answers with <code>DECIMAL</code>; reading that as a double would
+            start losing whole units past 2<sup>53</sup>.</td></tr>
+    <tr><td><code>SUM</code> of a decimal</td><td>decimal</td>
+        <td>Read as digits and parsed, never fetched as a double.</td></tr>
+    <tr><td><code>AVG</code></td><td>real</td>
+        <td>Always fractional. Read as a float, since SQLite hands back a real and its text
+            rendering would be the only lossy step in the path.</td></tr>
+    <tr><td><code>MIN</code>, <code>MAX</code></td><td>the column's own type</td>
+        <td>The value stays in the column's domain, so it is read the way the column is.</td></tr>
+  </tbody>
+</table>
+</div>
+`
+});
+
+/* ===================================================================== */
+
+window.SCHEMATA_DOCS.push({
+  id: 'raw-sql',
+  category: 'Data access',
+  title: 'Raw SQL',
+  summary: 'from_sql, rows_from_sql and execute_sql: hand-written statements that still come back typed.',
+  keywords: ['raw', 'sql', 'from_sql', 'rows_from_sql', 'execute_sql', 'escape hatch',
+             'materialise_by_name', 'by name', 'CTE', 'window function', 'UNION',
+             'prepare', 'Value', 'parameters'],
+  body: String.raw`
+<h2 id="why">When the builder is not enough</h2>
+
+<p>The query builder covers filtering, projection, aggregation, grouping, paging and
+relationship filters. It does not cover window functions, <code>UNION</code>, recursive CTEs
+or an engine's own extensions, and it is not going to &mdash; there is no portable subset of
+those worth the surface area.</p>
+
+<p>What matters is that leaving the builder does not mean leaving the type system with it.
+Dropping to <code>Connection::prepare()</code> hands back untyped values one column at a
+time; these three functions hand back entities and tuples.</p>
+
+<h2 id="entities">from_sql &mdash; entities</h2>
+
+<div class="api">
+  <div class="api-sig">template &lt;typename T&gt;
+[[nodiscard]] std::vector&lt;T&gt; schemata::from_sql(
+    driver::Connection&amp;, const Model&amp;,
+    std::string_view sql, const std::vector&lt;Value&gt;&amp; params = {});
+
+<span class="tok-comment">// Or through a Context, which is the one to prefer:</span>
+template &lt;typename T&gt;
+[[nodiscard]] std::vector&lt;T&gt; Context::from_sql(
+    std::string_view sql, const std::vector&lt;Value&gt;&amp; params = {}) const;</div>
+  <div class="api-body">
+    <p>Runs the statement and materialises every row into <code>T</code>.</p>
+    <p>Nothing is tracked: these are plain entities, like everything
+    <code>to_vector()</code> returns. Pass one to <code>Context::track()</code> to make it
+    writable.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp">auto heavy = db.from_sql&lt;User&gt;(
+    "SELECT u.* FROM users u "
+    "JOIN orders o ON o.user_id = u.id "
+    "GROUP BY u.id HAVING COUNT(*) &gt; ?",
+    {schemata::Value{std::int64_t{5}}});</code></pre>
+
+<div class="warn">
+  <span class="note-title">Columns are matched by name, not by position</span>
+  <p>A hand-written <code>SELECT</code> will not be in the model's declaration order, and
+  reading it positionally puts values in the wrong fields wherever the types happen to line
+  up &mdash; silently. So <code>from_sql</code> matches on the column name: exactly first,
+  then case-insensitively over ASCII, because the engine families disagree about column-name
+  case and about nothing else here.</p>
+  <p>A mapped column the result does not carry is a <code>query_build_error</code> naming it,
+  rather than a null in a column the model says cannot be null. Alias computed columns to the
+  column's own name. <span class="pill pill-throws">throws</span></p>
+</div>
+
+<div class="note">
+  <span class="note-title">Generated SQL still reads positionally</span>
+  <p>Both are right for their input. Statements the library emits name every mapped column in
+  declaration order, so reading them positionally is fast and a column added out of band
+  cannot shift the mapping. That is <code>materialise()</code>; this is
+  <code>materialise_by_name()</code>.</p>
+</div>
+
+<h2 id="tuples">rows_from_sql &mdash; arbitrary columns</h2>
+
+<div class="api">
+  <div class="api-sig">template &lt;typename... Ts&gt;
+[[nodiscard]] auto schemata::rows_from_sql(
+    driver::Connection&amp;, std::string_view sql,
+    const std::vector&lt;Value&gt;&amp; params = {});
+
+template &lt;typename... Ts&gt;
+[[nodiscard]] auto Context::rows_from_sql(
+    std::string_view sql, const std::vector&lt;Value&gt;&amp; params = {}) const;</div>
+  <div class="api-body">
+    <p>Positional, not by name: there is no model to match against, and the caller has just
+    written the select list. The requested C++ type decides how each column is read, so a
+    column asked for as <code>std::string</code> is read as text whatever the engine thinks
+    it stored.</p>
+    <p>One type comes back as a plain vector rather than a vector of one-element tuples,
+    matching <a href="#/queries/projection">select()</a>. Asking for more columns than the
+    statement returns throws <code>query_build_error</code>.
+    <span class="pill pill-throws">throws</span></p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp">auto totals = db.rows_from_sql&lt;std::string, double&gt;(
+    "SELECT region, SUM(amount) FROM sales GROUP BY region");
+
+auto ids = db.rows_from_sql&lt;std::int64_t&gt;("SELECT id FROM posts ORDER BY id");
+<span class="tok-comment">// std::vector&lt;std::int64_t&gt;, not std::vector&lt;std::tuple&lt;std::int64_t&gt;&gt;</span></code></pre>
+
+<h2 id="nonquery">execute_sql &mdash; a parameterised write</h2>
+
+<div class="api">
+  <div class="api-sig">std::int64_t schemata::execute_sql(
+    driver::Connection&amp;, std::string_view sql,
+    const std::vector&lt;Value&gt;&amp; params = {});
+
+std::int64_t Context::execute_sql(
+    std::string_view sql, const std::vector&lt;Value&gt;&amp; params = {}) const;</div>
+  <div class="api-body">
+    <p>Runs a statement that returns no rows and reports the engine's affected-row count,
+    with the same caveat <code>Query::update()</code> carries: SQLite counts rows matched and
+    the MySQL family counts rows changed.</p>
+    <p><code>Connection::execute()</code> takes no parameters, so without this the only
+    parameterised write available is through an entity &mdash; which means a one-off
+    maintenance statement either interpolates its values or does not run here at all.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp">auto touched = db.execute_sql(
+    "UPDATE posts SET title = ? WHERE author_id = ?",
+    {schemata::Value{std::string{"Edited"}}, schemata::Value{std::int64_t{1}}});</code></pre>
+
+<h2 id="safety">What is still guaranteed, and what is not</h2>
+
+<p>Parameters are bound, never interpolated, so the values in them are closed the same way
+every other value in this library is. What the statement <em>does</em> is yours to get
+right: the SQL is not parsed, not rewritten and not checked against the model.</p>
+
+<div class="danger-note">
+  <span class="note-title">Raw writes bypass the change tracker</span>
+  <p>Exactly as <code>Query::update()</code> and <code>Query::remove()</code> do, and with
+  the same consequence: a tracked entity whose row this writes keeps the values it had.</p>
+</div>
+
+<div class="tip">
+  <span class="note-title">Go through the Context, not through connection()</span>
+  <p>Reaching for <code>Context::connection()</code> to run raw SQL is how a statement ends
+  up outside the transaction the surrounding code thinks it is in. The forwarders exist so
+  that never has to be remembered.</p>
+</div>
 `
 });
 

@@ -69,15 +69,16 @@ int main() {
     <p>The schema is defined by your C++ structs and one <code>describe()</code> per
     entity. There are no <code>.sql</code> files to keep in step.</p>
   </a>
-  <a class="card" href="#/ensure-verify">
+  <a class="card" href="#/ensure">
     <h4>A self-healing schema</h4>
     <p><code>ensure_schema()</code> compares the model against the live database and
     applies what is missing. Destructive changes are refused unless asked for.</p>
   </a>
   <a class="card" href="#/queries">
     <h4>A typed query DSL</h4>
-    <p><code>col(&amp;User::email) == 5</code> is a compile error. Every comparand is a
-    bound parameter; there is no literal node in the expression tree at all.</p>
+    <p>Filters, projection, aggregates and grouping, relationship filters, set-based
+    writes. <code>col(&amp;User::email) == 5</code> is a compile error, and every
+    comparand is a bound parameter.</p>
   </a>
   <a class="card" href="#/tracking">
     <h4>A change tracker</h4>

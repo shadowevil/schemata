@@ -193,6 +193,14 @@ window.SCHEMATA_DOCS.push({
              'delete_statement', 'capture', 'identity_column', 'snapshot', 'bound parameter',
              'materialise', 'read_column'],
   body: String.raw`
+<div class="note">
+  <span class="note-title">One row at a time</span>
+  <p>Everything here addresses a single entity by its key, which is what the change tracker
+  needs. For a statement that writes or deletes a whole matching set in one go, see
+  <a href="#/queries/update">Query::update()</a> and
+  <a href="#/queries/remove">Query::remove()</a>.</p>
+</div>
+
 <h2 id="shape">Type-erased on purpose</h2>
 
 <p>Everything in <code>&lt;schemata/sql/dml.h&gt;</code> takes an entity as
@@ -711,15 +719,22 @@ window.SCHEMATA_DOCS.push({
 <tr><td><code>sql/expr.h</code></td>
     <td><code>col</code>, <code>Predicate</code>, the comparison operators,
         <code>like</code>, <code>in</code>, <code>not_in</code>, <code>is_null</code>,
-        <code>is_not_null</code>, <code>SqlFragment</code>, <code>emit_expr</code></td></tr>
+        <code>is_not_null</code>, <code>SqlFragment</code>, <code>emit_expr</code>,
+        <code>Agg</code>, <code>count</code>, <code>count_distinct</code>,
+        <code>sum</code>, <code>avg</code>, <code>minimum</code>, <code>maximum</code>,
+        <code>Assignment</code>, <code>set</code>, <code>set_null</code></td></tr>
 <tr><td><code>sql/ddl.h</code></td><td>every schema statement emitter, <code>ColumnCollations</code></td></tr>
 <tr><td><code>sql/dml.h</code></td>
     <td><code>capture</code>, <code>insert_statement</code>, <code>update_statement</code>,
         <code>delete_statement</code>, <code>identity_column</code></td></tr>
-<tr><td><code>query/query.h</code></td><td><code>Query</code>, <code>from</code></td></tr>
+<tr><td><code>query/query.h</code></td>
+    <td><code>Query</code>, <code>from</code>, <code>from_sql</code>,
+        <code>rows_from_sql</code>, <code>execute_sql</code></td></tr>
 <tr><td><code>query/plan.h</code></td><td><code>QueryPlan</code>, <code>Ordering</code>, <code>asc</code>, <code>desc</code></td></tr>
 <tr><td><code>query/tracker.h</code></td><td><code>ChangeTracker</code>, <code>EntityState</code></td></tr>
-<tr><td><code>query/materialise.h</code></td><td><code>read_column</code>, <code>materialise</code>, <code>materialise_into</code></td></tr>
+<tr><td><code>query/materialise.h</code></td>
+    <td><code>read_column</code>, <code>materialise</code>, <code>materialise_into</code>,
+        <code>materialise_by_name</code></td></tr>
 <tr><td><code>context/context.h</code></td><td><code>Context</code>, <code>Transaction</code></td></tr>
 <tr><td><code>context/pool.h</code></td><td><code>ConnectionPool</code>, <code>PoolOptions</code>, <code>ConnectionFactory</code></td></tr>
 <tr><td><code>schema/snapshot.h</code></td>

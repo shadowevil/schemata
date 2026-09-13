@@ -31,6 +31,7 @@
     'Entity','EntityBuilder','ColumnBuilder','ForeignKeyBuilder','ColumnType','Dialect',
     'ReferentialAction','Value','ValueConverter','Blob','timestamp','date','Query',
     'QueryPlan','Predicate','ColumnExpr','Ordering','SqlFragment','ExprNode','Context',
+    'Aggregate','AggregateOp','Agg','Assignment','Exists',
     'Transaction','Scope','ChangeTracker','EntityState','ConnectionPool','PoolOptions',
     'ConnectionFactory','Lease','Connection','Statement','SqliteOptions','MySqlOptions',
     'MariaDbOptions','SchemaDiff','SchemaOperation','OperationKind','Severity',
