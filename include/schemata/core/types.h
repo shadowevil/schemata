@@ -74,6 +74,22 @@ enum class ColumnType {
 /// and less again as the row grows.
 inline constexpr int max_varchar_length = 16383;
 
+/// Where a declared length stops meaning `VARBINARY(n)` on the MySQL family.
+///
+/// The same 65535-byte row as `max_varchar_length` guards, counted in the
+/// unit the type uses: a `VARCHAR` measures characters and utf8mb4 spends
+/// four on each, so 16383 characters and 65532 bytes are the same budget
+/// written twice. The three bytes held back are the length prefix and the
+/// null flag, which is why `VARBINARY(65535)` is not a column either server
+/// will make -- MariaDB says so ("max = 65532; use BLOB or TEXT instead")
+/// and MySQL says the row is too long.
+///
+/// Above this a declared length selects a size variant, exactly as it does
+/// for text. Like `max_varchar_length` it is a ceiling on the type and not a
+/// length a real table reaches: the row cap counts the whole row, so a
+/// `VARBINARY(65532)` fits only in a table holding nothing else.
+inline constexpr int max_varbinary_length = 65532;
+
 /// Storage ceilings for the TEXT and BLOB families, in bytes.
 ///
 /// A declared length above `max_varchar_length` picks the narrowest of these

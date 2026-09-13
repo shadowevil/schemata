@@ -54,8 +54,14 @@ public:
     /// The longest value this column holds.
     ///
     /// For text and blob columns. The engine picks the narrowest type that
-    /// holds it: `VARCHAR(n)` up to `max_varchar_length`, then `TEXT`,
-    /// `MEDIUMTEXT` or `LONGTEXT`. Absent renders as `TEXT` or `BLOB`.
+    /// holds it: `VARCHAR(n)` up to `max_varchar_length` characters, then
+    /// `TEXT`, `MEDIUMTEXT` or `LONGTEXT`; and for a blob `VARBINARY(n)` up
+    /// to `max_varbinary_length` bytes, then `BLOB`, `MEDIUMBLOB` or
+    /// `LONGBLOB`. Absent renders as `TEXT` or `BLOB`.
+    ///
+    /// The two cut-overs are the same 65535-byte row seen twice: 16383
+    /// characters at utf8mb4's four bytes each is 65532 bytes, and three
+    /// bytes go to the length prefix and the null flag.
     ///
     /// Only enforced, and only compared, on the MySQL family. SQLite gives
     /// every textual column TEXT affinity whatever length is declared, so a

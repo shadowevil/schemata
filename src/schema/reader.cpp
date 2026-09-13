@@ -812,8 +812,11 @@ void read_sqlite_sequence(driver::Connection& c, SnapshotTable& table) {
 /// dropped it kept a trigger still rewriting the column on every update --
 /// both silent, and both clean according to verify_schema.
 ///
-/// Anything else stays in `triggers`, read so the rebuild can put it back:
-/// DROP TABLE takes its triggers with it and nothing else would.
+/// Every trigger is recorded either way. The unmodelled ones are read so the
+/// rebuild can put them back -- DROP TABLE takes its triggers with it and
+/// nothing else would -- and the modelled one is recorded because its name is
+/// database-scoped: another table holding that name is the one thing that
+/// stops `CREATE TRIGGER` from ever succeeding.
 void read_sqlite_triggers(driver::Connection& c, SnapshotTable& table) {
     auto stmt = c.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
                           "AND tbl_name = ? AND sql IS NOT NULL");
@@ -826,11 +829,15 @@ void read_sqlite_triggers(driver::Connection& c, SnapshotTable& table) {
                 return name == on_update_trigger_name(table.name, column.name);
             });
 
+        SnapshotTrigger trigger;
+        trigger.name = name;
+        trigger.sql  = stmt->get_string(1);
+
         if (owned != table.columns.end()) {
             owned->on_update_now = true;
-            continue;  // modelled now, so not one of the ones to replay
+            trigger.modelled     = true;
         }
-        table.triggers.push_back(stmt->get_string(1));
+        table.triggers.push_back(std::move(trigger));
     }
 }
 

@@ -116,10 +116,10 @@ one of these needs a regression test that fails without it.
 
 | # | Finding | Severity | Engines | Sources | Status |
 |---|---|---|---|---|---|
-| **16** | A column named `NULL` generates uncompilable C++; `<windows.h>` widens this to `interface`, `small`, `min`, `max` | build break | all | F-1 | pending |
-| **17** | An existing SQLite trigger holding the generated name blocks `ensure_schema()` permanently; `drop_extra_tables` does not rescue it | blocked | sqlite | D-5 | pending |
-| **18** | `max_length()` on a blob is never promoted out of `VARBINARY(n)`; the server refuses the DDL above 65532 | blocked | mysql, mariadb | D-6 | pending |
-| **19** | `find_package(Schemata)` hard-requires MySQL *and* MariaDB for a SQLite-only consumer, and every `COMPONENTS` name fails | packaging | all | F-6 | pending |
+| **16** | A column named `NULL` generates uncompilable C++; `<windows.h>` widens this to `interface`, `small`, `min`, `max` | build break | all | F-1 | **done** |
+| **17** | An existing SQLite trigger holding the generated name blocks `ensure_schema()` permanently; `drop_extra_tables` does not rescue it | blocked | sqlite | D-5 | **done** |
+| **18** | `max_length()` on a blob is never promoted out of `VARBINARY(n)`; the server refuses the DDL above 65532 | blocked | mysql, mariadb | D-6 | **done** |
+| **19** | `find_package(Schemata)` hard-requires MySQL *and* MariaDB for a SQLite-only consumer, and every `COMPONENTS` name fails | packaging | all | F-6 | **done** |
 
 ### Tier 4 -- guards, messages and consistency
 
@@ -185,3 +185,56 @@ work is the whole fix.
 `src/drivers/sqlite/sqlite_driver.cpp:129` calls `sqlite3_bind_double`
 unguarded, three lines after the `uint64` range check at `:119` whose message
 is the best in the library. The same shape of check is what is missing.
+
+---
+
+## Notes on the tier-3 items
+
+**Item 16's list cannot be complete, and says so.** A keyword is a fact about
+C++ and that set is exhaustive; a macro is whatever the consumer's headers
+defined. The set added covers the C and C++ standard libraries, `<windows.h>`
+and the compilers' non-strict predefines, which is where the collisions that
+actually happen come from. Two decisions worth keeping: only *object-like*
+macros are escaped, because a function-like one expands only before a `(` and
+`std::string assert{};` is a perfectly good member; and the same list applies
+on every platform, because a generated header whose member names depend on
+where it was produced is a header that cannot be checked in.
+
+**Item 17 is reclaimed rather than forced.** `DROP TRIGGER IF EXISTS` before
+every `CREATE TRIGGER` would have unwedged it in one line, and nobody would
+ever have seen what it took away. Instead the snapshot now records a trigger's
+name as well as its text, the differ can see which table is holding the name,
+and it emits a named destructive `drop_trigger` that appears in the plan and
+in `verify_schema`. A rebuild of the holding table is stopped from replaying
+the same trigger straight back afterwards.
+
+**Item 18 is one cut-over written in two units.** `max_varchar_length` is
+16383 characters and `max_varbinary_length` is 65532 bytes: the same
+65535-byte row, at utf8mb4's four bytes a character, less the length prefix
+and the null flag. The old blob path had no cut-over at all below 65536, so
+`max_length(65535)` -- the number a caller reaches for, since it is the
+library's own `max_text_length` -- rendered as `VARBINARY(65535)`, which both
+servers refuse. Five places shared the wrong constant: the renderer, the
+`renders_as_lob` test that governs defaults and index prefixes, `validate()`'s
+fixed-length check, the differ's `comparable_length`, and the manage-time
+default guard. Changing the renderer alone would have traded a blocked schema
+for permanent drift.
+
+**Item 19 needed the export split, not just the config.** Setting
+`Schemata_<comp>_FOUND` fixes `COMPONENTS` being refused, but a single targets
+file still names every client library in every archive's link interface, so
+reading it at all is what forces the consumer to find them. One export set per
+archive is what lets an unrequested engine go unread. Verified by linking and
+running a consumer against a full install with both client find-modules
+disabled outright -- a REQUIRED `find_package` for a disabled module is a hard
+error, so it configures only if the config genuinely never asks.
+
+**Found while fixing item 17, and fixed with it.** `diff_triggers` walked the
+model's columns and skipped any the snapshot did not have, so a column being
+*added* in that same run never got the trigger standing in for its
+`on_update_now`. The column arrived without the clause it was declared with,
+`ensure_schema()` reported success, and a `verify_schema()` immediately
+afterwards -- the documented deploy gate -- reported drift on a schema that had
+just been applied. It healed on the next run, which is worse rather than
+better: nothing about the first run said anything was left over. SQLite only,
+since the MySQL family writes the clause into the column definition.

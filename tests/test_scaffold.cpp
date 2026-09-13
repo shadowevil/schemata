@@ -469,6 +469,57 @@ TEST(core, metadata_is_escaped_into_the_generated_source) {
     CHECK(rung.find("a" + std::string(1, BS) + "0071") != std::string::npos);
 }
 
+TEST(core, a_column_named_after_a_macro_does_not_become_one) {
+    // `identifier()` escaped keywords and stopped there, so a column named
+    // NULL produced `std::optional<std::string> NULL{};` and the generated
+    // header did not compile -- in any translation unit, since <string>
+    // defines NULL. The scaffolder reported success and exit 0.
+    //
+    // <windows.h> widens it well past the standard library: `interface` and
+    // `small` are macros wherever it reached the translation unit first, and
+    // it reaches a great many of them.
+    SchemaSnapshot snapshot;
+    SnapshotTable  table;
+    table.name = "t";
+
+    auto id = column("id", ColumnType::int64);
+    id.primary_key = true;
+    table.columns.push_back(id);
+
+    for (const auto* name : {"NULL", "errno", "stdout", "EOF", "interface", "small",
+                             "min", "max", "DELETE", "ERROR", "unix"}) {
+        table.columns.push_back(column(name, ColumnType::text));
+    }
+
+    // Function-like macros are deliberately not escaped: one expands only
+    // when the next token is `(`, so `std::string assert{};` is a perfectly
+    // good member and suffixing it would be noise in every generated header.
+    table.columns.push_back(column("assert", ColumnType::text));
+    table.columns.push_back(column("offsetof", ColumnType::text));
+
+    snapshot.tables.push_back(table);
+
+    std::string all;
+    for (const auto& file : emit(snapshot, {})) {
+        all += file.content;
+    }
+
+    for (const auto* name : {"NULL", "errno", "stdout", "EOF", "interface", "small",
+                             "min", "max", "DELETE", "ERROR", "unix"}) {
+        // Declared under the escaped spelling ...
+        CHECK(all.find(std::string(" ") + name + "_{};") != std::string::npos);
+        // ... and never under the bare one, which would be the macro.
+        CHECK(all.find(std::string(" ") + name + "{};") == std::string::npos);
+    }
+
+    CHECK(all.find(" assert{};") != std::string::npos);
+    CHECK(all.find(" offsetof{};") != std::string::npos);
+
+    // The database name is untouched: the mapping is what makes the escaped
+    // member still read the right column.
+    CHECK(all.find("\"NULL\"") != std::string::npos);
+}
+
 TEST(core, a_schema_the_model_would_refuse_is_refused_when_it_is_read) {
     // The scaffolder applied its collision guard and nothing else, so it
     // reported success on databases whose model validate() immediately

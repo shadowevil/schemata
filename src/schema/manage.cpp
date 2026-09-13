@@ -124,7 +124,7 @@ void guard_server(driver::Connection& c, const Model& model,
                 ((column.type == ColumnType::text &&
                   (!column.max_length || *column.max_length > max_varchar_length)) ||
                  (column.type == ColumnType::blob &&
-                  (!column.max_length || *column.max_length > max_text_length)));
+                  (!column.max_length || *column.max_length > max_varbinary_length)));
 
             const bool null_default =
                 column.default_sql &&

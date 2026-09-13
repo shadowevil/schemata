@@ -237,6 +237,31 @@ archive.
 Including a backend header without linking its archive is a link error naming
 the missing factory, rather than a silent misconfiguration.
 
+## Consuming the installed package
+
+```bash
+cmake --install <build> --prefix <prefix>
+```
+
+```cmake
+find_package(Schemata CONFIG REQUIRED)                    # every archive installed
+find_package(Schemata CONFIG REQUIRED COMPONENTS sqlite)  # only the one
+
+target_link_libraries(app PRIVATE Schemata::core Schemata::sqlite)
+```
+
+Component names are the target names in lower case: `core`, `sqlite`,
+`mysql`, `mariadb`. Naming none asks for every archive the package was built
+with.
+
+**Ask for what you link.** A static archive keeps its private dependencies in
+its link interface, so `Schemata::mysql` names the MySQL client and the
+package must find that client before the target can be used. A plain
+`find_package` against an install carrying all three archives therefore needs
+all three client libraries present -- even in a program that only ever opens
+a SQLite file. Naming components loads only those archives, and looks for
+only their clients.
+
 ## Vendor libraries
 
 **Schemata ships no vendor files.** The implementer supplies SQLite, MySQL
@@ -278,10 +303,11 @@ directly.
 ctest --test-dir out/build/vs -C Debug
 ```
 
-Four suites: `core`, `sqlite`, `mysql`, `mariadb`. The first two need no
-server. The engine suites read credentials from the environment and **skip**
-rather than fail when unconfigured, so the suite stays green on a machine
-with no database. See [tests/README.md](tests/README.md).
+Six suites: `core`, `expr`, `diff_order`, `sqlite`, `mysql` and `mariadb`.
+The first four need no server. The engine suites read credentials from the
+environment and **skip** rather than fail when unconfigured, so the suite
+stays green on a machine with no database. See
+[tests/README.md](tests/README.md).
 
 Every live test creates its own scratch database and drops only that
 database in teardown. The suite is safe to point at a server holding real

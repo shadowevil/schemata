@@ -3,8 +3,11 @@
 
 #include <schemata/core/error.h>
 #include <schemata/sql/ddl.h>
+#include <schemata/schema/snapshot.h>
+#include <schemata/schema/differ.h>
 
 #include <string>
+#include <optional>
 
 using namespace schemata;
 using sample::Post;
@@ -272,6 +275,81 @@ TEST(core, text_length_decides_varchar_versus_text) {
 
     const Column unbounded = make_column("c", ColumnType::text);
     CHECK_EQ(column_type_sql(unbounded, Dialect::mysql), std::string("TEXT"));
+}
+
+TEST(core, blob_length_decides_varbinary_versus_blob) {
+    // The text path promoted at max_varchar_length and the blob path did not
+    // promote at all until 65536, so `max_length(65535)` on a blob rendered
+    // as VARBINARY(65535) -- which MariaDB refuses outright ("max = 65532;
+    // use BLOB or TEXT instead", 1074) and MySQL refuses as a row too large
+    // (1118). There was no length at which the column became a BLOB, so a
+    // model that asked for one could not be applied at all.
+    //
+    // 65535 is exactly the number a caller reaches for: it is the library's
+    // own max_text_length.
+    const auto sql = [](int length) {
+        Column c      = make_column("c", ColumnType::blob);
+        c.max_length  = length;
+        return column_type_sql(c, Dialect::mysql);
+    };
+
+    CHECK_EQ(sql(255), std::string("VARBINARY(255)"));
+    CHECK_EQ(sql(max_varbinary_length), std::string("VARBINARY(65532)"));
+    CHECK_EQ(sql(max_varbinary_length + 1), std::string("BLOB"));
+    CHECK_EQ(sql(max_text_length), std::string("BLOB"));
+    CHECK_EQ(sql(max_text_length + 1), std::string("MEDIUMBLOB"));
+    CHECK_EQ(sql(max_mediumtext_length), std::string("MEDIUMBLOB"));
+    CHECK_EQ(sql(max_mediumtext_length + 1), std::string("LONGBLOB"));
+
+    // Unbounded is still the unbounded spelling.
+    CHECK_EQ(column_type_sql(make_column("c", ColumnType::blob), Dialect::mysql),
+             std::string("BLOB"));
+
+    // The two cut-overs are the same 65535-byte row counted in different
+    // units: 16383 characters at utf8mb4's four bytes each.
+    CHECK_EQ(max_varbinary_length, max_varchar_length * 4);
+}
+
+TEST(core, a_promoted_blob_reports_no_length_so_it_does_not_drift) {
+    // The differ has to fold the model exactly the way the reader folds the
+    // server. A plain BLOB declares no length, and information_schema reports
+    // none -- so a model asking for 65535 must compare as "no length" or the
+    // column is rewritten on every single run.
+    Model m;
+    m.add<sample::Blobby>();
+
+    SnapshotTable live;
+    live.name = "blobby";
+
+    SnapshotColumn id;
+    id.name        = "id";
+    id.type        = ColumnType::int64;
+    id.nullable    = false;
+    id.primary_key = true;
+    id.identity    = true;
+    live.columns.push_back(id);
+
+    SnapshotColumn data;
+    data.name     = "data";
+    data.type     = ColumnType::blob;
+    data.nullable = false;
+    // What the reader reports for a column rendered as plain BLOB.
+    data.max_length = std::nullopt;
+    live.columns.push_back(data);
+
+    for (const auto dialect : {Dialect::mysql, Dialect::mariadb}) {
+        SchemaSnapshot snapshot;
+        snapshot.dialect = dialect;
+        snapshot.tables  = {live};
+
+        DiffOptions options;
+        options.ignore_fingerprint = true;
+        const auto diff = diff_schema(m, snapshot, dialect, options);
+        CHECK(diff.empty());
+        for (const auto& op : diff.operations) {
+            CHECK_EQ(op.description, std::string("<no drift expected>"));
+        }
+    }
 }
 
 TEST(core, renders_sqlite_types) {

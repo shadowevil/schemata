@@ -92,6 +92,22 @@ struct SnapshotForeignKey {
     ReferentialAction        on_update = ReferentialAction::no_action;
 };
 
+/// A trigger as the database holds it. SQLite only.
+struct SnapshotTrigger {
+    std::string name;
+
+    /// The `CREATE TRIGGER` text, exactly as `sqlite_master` stores it.
+    std::string sql;
+
+    /// Whether this is the trigger standing in for `on_update_now`.
+    ///
+    /// One Schemata wrote and Schemata owns: a rebuild regenerates it from
+    /// the model rather than replaying the stored text, so the column's
+    /// current declaration is what ends up in the database. The rest are the
+    /// user's and go back exactly as they were found.
+    bool modelled = false;
+};
+
 struct SnapshotTable {
     std::string                     name;
     std::vector<SnapshotColumn>     columns;
@@ -120,13 +136,16 @@ struct SnapshotTable {
     /// names a collation or is BINARY.
     std::string collation;
 
-    /// `CREATE TRIGGER` statements attached to this table, verbatim.
+    /// Every trigger attached to this table.
     ///
-    /// SQLite only, and read for one reason: a table rebuild drops the table,
-    /// which drops its triggers with it, so the procedure has to put them
-    /// back. Schemata does not model triggers and never diffs them -- this is
-    /// what it takes not to destroy one silently.
-    std::vector<std::string> triggers;
+    /// SQLite only, and read for two reasons. A table rebuild drops the
+    /// table, which drops its triggers with it, so the procedure has to put
+    /// them back: Schemata does not model triggers and never diffs them, and
+    /// this is what it takes not to destroy one silently. And a trigger name
+    /// is scoped to the database rather than to the table, so the name
+    /// standing in for `on_update_now` on one table can be held by a trigger
+    /// on another -- which has to be visible before it can be dealt with.
+    std::vector<SnapshotTrigger> triggers;
 
     [[nodiscard]] const SnapshotColumn*     find_column(std::string_view wanted) const;
     [[nodiscard]] const SnapshotIndex*      find_index(std::string_view wanted) const;

@@ -55,6 +55,10 @@ namespace {
         *column.max_length <= max_text_length) {
         return std::nullopt;  // renders as TEXT, which declares no length
     }
+    if (column.type == ColumnType::blob && *column.max_length > max_varbinary_length &&
+        *column.max_length <= max_text_length) {
+        return std::nullopt;  // renders as BLOB, which declares no length either
+    }
     if (column.type == ColumnType::blob && *column.max_length > max_text_length &&
         *column.max_length <= max_mediumtext_length) {
         return max_mediumtext_length;  // renders as MEDIUMBLOB
@@ -71,7 +75,7 @@ namespace {
 [[nodiscard]] bool comparable_fixed(const Column& column) {
     return column.fixed_length && comparable_length(column).has_value() &&
            *comparable_length(column) <=
-               (column.type == ColumnType::blob ? max_text_length : max_varchar_length);
+               (column.type == ColumnType::blob ? max_varbinary_length : max_varchar_length);
 }
 
 /// The collation any statement rewriting this column must carry.
@@ -517,7 +521,21 @@ void diff_triggers(SchemaDiff& diff, const Table& wanted, const SnapshotTable& a
 
     for (const auto& column : wanted.columns) {
         const SnapshotColumn* live = actual.find_column(column.name);
-        if (live == nullptr || live->on_update_now == column.on_update_now) {
+
+        // A column being added in this very run has no live counterpart --
+        // and no trigger either, which is exactly the state a declared
+        // clause has to change. Skipping it left the column arriving without
+        // the clause it was declared with: ensure_schema reported success,
+        // and a verify_schema immediately afterwards -- the documented
+        // deploy gate -- reported drift on a schema that had just been
+        // applied. It healed on the next run, which is worse rather than
+        // better: nothing about the first run said anything was left over.
+        //
+        // The ordering already holds. An add_column runs in the column
+        // phase and a create_trigger in the last one, so the column the
+        // trigger body names exists by the time it is created.
+        const bool live_has_trigger = live != nullptr && live->on_update_now;
+        if (live_has_trigger == column.on_update_now) {
             continue;
         }
 
@@ -713,7 +731,8 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
                                                 Dialect                           dialect,
                                                 const Collations&                 aliases,
                                                 const std::vector<RebuildReason>& reasons,
-                                                const SchemaDiff& superseded) {
+                                                const SchemaDiff&                 superseded,
+                                                const std::set<std::string>& reclaimed) {
     SchemaOperation op;
     op.kind     = OperationKind::rebuild_table;
     op.table    = wanted.name;
@@ -814,7 +833,16 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         op.statements.push_back(std::move(statement));
     }
     for (const auto& trigger : actual.triggers) {
-        op.statements.push_back(trigger);
+        if (trigger.modelled) {
+            continue;  // regenerated above, from the model's current column
+        }
+        if (reclaimed.contains(trigger.name)) {
+            // Another table needs this name and the diff has already dropped
+            // it. Putting it back here would hand the name straight back and
+            // leave the CREATE TRIGGER that wanted it failing again.
+            continue;
+        }
+        op.statements.push_back(trigger.sql);
     }
 
     return op;
@@ -1095,9 +1123,77 @@ std::vector<const Table*> creation_order(const Model&              model,
     return ordered;
 }
 
+/// Trigger names the model needs that a different table is already holding.
+///
+/// SQLite scopes a trigger name to the database, not to the table it fires
+/// on, and `on_update_trigger_name()` derives one from the table and column
+/// alone. Rename a table out of band and its trigger goes with it under the
+/// old name; the model still declares the old table, so the diff proposes
+/// creating it -- and `CREATE TRIGGER` fails on a name that is taken, which
+/// rolls the whole transaction back, `CREATE TABLE` included. It fails again
+/// on the next run and on every run after that. `drop_extra_tables` does not
+/// rescue it either: the create runs before the drop.
+///
+/// The name is in Schemata's own generated shape, so whatever holds it is
+/// this library's leftover rather than anyone's deliberate object. Reclaiming
+/// it is still a real drop of a trigger that has been rewriting a column, so
+/// it is an operation of its own -- destructive, named, and visible in the
+/// plan -- rather than an `IF EXISTS` nobody would ever see.
+///
+/// Maps the name to the table currently holding it, which is the one fact the
+/// old failure never said.
+[[nodiscard]] std::map<std::string, std::string> triggers_held_elsewhere(
+    const Model& desired, const SchemaSnapshot& actual, Dialect dialect) {
+    std::map<std::string, std::string> held;
+    if (is_mysql_family(dialect)) {
+        return held;  // the clause is part of the column definition there
+    }
+
+    for (const auto& table : desired.tables()) {
+        for (const auto& column : table.columns) {
+            if (!column.on_update_now) {
+                continue;
+            }
+            const auto wanted = on_update_trigger_name(table.name, column.name);
+            for (const auto& live : actual.tables) {
+                if (live.name == table.name) {
+                    continue;  // its own, and compared as its own
+                }
+                for (const auto& trigger : live.triggers) {
+                    if (trigger.name == wanted) {
+                        held.emplace(wanted, live.name);
+                    }
+                }
+            }
+        }
+    }
+    return held;
+}
+
 SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Dialect dialect,
                        const DiffOptions& options) {
     SchemaDiff diff;
+
+    // Before anything else. A trigger name held by another table blocks the
+    // CREATE TABLE that carries the trigger as well as the trigger itself, so
+    // nothing the model wants can be built until the name is free.
+    const auto held = triggers_held_elsewhere(desired, actual, dialect);
+    std::set<std::string> reclaimed;
+    for (const auto& [name, holder] : held) {
+        reclaimed.insert(name);
+
+        SchemaOperation op;
+        op.kind        = OperationKind::drop_trigger;
+        op.severity    = Severity::destructive;
+        op.table       = holder;
+        op.object      = name;
+        op.description = std::format(
+            "drop trigger '{}' on '{}', which is holding the name the model needs for a "
+            "trigger on another table (trigger names are database-wide on SQLite)",
+            name, holder);
+        op.statements.push_back(drop_trigger_sql(name, dialect));
+        diff.operations.push_back(std::move(op));
+    }
 
     std::vector<std::string> cyclic;
     const auto               ordered = creation_order(desired, &cyclic);
@@ -1182,7 +1278,7 @@ SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Diale
         // indexes included, so everything else proposed for it is redundant.
         diff.operations.push_back(
             rebuild_operation(table, *live, dialect, desired.collations(), reasons,
-                              table_diff));
+                              table_diff, reclaimed));
     }
 
     // Tables the database has and the model does not.

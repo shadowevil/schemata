@@ -93,6 +93,53 @@ const std::set<std::string_view>& keywords() {
     return all;
 }
 
+/// Object-like macros a generated header is likely to be compiled next to.
+///
+/// A keyword is a fact about C++ and the set above is complete. This one
+/// cannot be: a macro is whatever the consumer's own headers defined, and a
+/// column named `NULL` is uncompilable in every translation unit that has
+/// included anything at all. The list is therefore what is known to collide
+/// in practice rather than a claim to be exhaustive.
+///
+/// Only *object-like* macros are here. A function-like one expands only when
+/// the next token is `(`, so `std::string assert{};` is a perfectly good
+/// member and suffixing it would be noise.
+///
+/// The same list on every platform, deliberately. `min`, `max`, `interface`
+/// and `small` are only macros where `<windows.h>` reached the translation
+/// unit first, and `unix` only where the compiler is in its non-strict mode
+/// -- but a header whose member names depend on where it was generated is a
+/// header that cannot be checked in, and the whole point of scaffolding is
+/// to check the result in.
+const std::set<std::string_view>& macros() {
+    static const std::set<std::string_view> all{
+        // The C and C++ standard libraries.
+        "BUFSIZ",       "EOF",          "errno",        "EXIT_FAILURE",
+        "EXIT_SUCCESS", "HUGE_VAL",     "HUGE_VALF",    "HUGE_VALL",
+        "INFINITY",     "NAN",          "NDEBUG",       "NULL",
+        "RAND_MAX",     "SEEK_CUR",     "SEEK_END",     "SEEK_SET",
+        "stderr",       "stdin",        "stdout",
+
+        // <windows.h>, which a great many Windows translation units include
+        // before anything of their own.
+        "CONST",        "DELETE",       "ERROR",        "FALSE",
+        "far",          "IN",           "interface",    "max",
+        "min",          "near",         "OPTIONAL",     "OUT",
+        "pascal",       "small",        "TRUE",         "VOID",
+
+        // GCC and Clang define these unless asked for strict conformance,
+        // and CMake asks for the extensions by default.
+        "i386",         "linux",        "unix",
+    };
+    return all;
+}
+
+/// Whether a name cannot stand as an identifier where the generated code
+/// puts it.
+[[nodiscard]] bool is_reserved(const std::string& name) {
+    return keywords().contains(name) || macros().contains(name);
+}
+
 [[nodiscard]] bool is_identifier_char(char c) noexcept {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
            c == '_';
@@ -442,7 +489,7 @@ std::string identifier(std::string_view name) {
     if (out.front() >= '0' && out.front() <= '9') {
         out.insert(out.begin(), '_');
     }
-    if (keywords().contains(out)) {
+    if (is_reserved(out)) {
         out += '_';
     }
     return out;
@@ -456,7 +503,7 @@ std::string entity_name(std::string_view table) {
     if (name.front() >= '0' && name.front() <= '9') {
         name.insert(name.begin(), '_');
     }
-    if (keywords().contains(name)) {
+    if (is_reserved(name)) {
         name += '_';
     }
     return name;

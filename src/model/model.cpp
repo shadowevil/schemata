@@ -36,7 +36,7 @@ constexpr int innodb_max_key_bytes = 3072;
         return !column.max_length || *column.max_length > max_varchar_length;
     }
     if (column.type == ColumnType::blob) {
-        return !column.max_length || *column.max_length > max_text_length;
+        return !column.max_length || *column.max_length > max_varbinary_length;
     }
     return false;
 }
@@ -573,7 +573,7 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                     table.name, c.name));
             }
             if (c.fixed_length && c.max_length &&
-                *c.max_length > (c.type == ColumnType::blob ? max_text_length
+                *c.max_length > (c.type == ColumnType::blob ? max_varbinary_length
                                                             : max_varchar_length)) {
                 // Above the cut-over the column renders as a TEXT or BLOB
                 // variant, which has no fixed form at all. Silently dropping

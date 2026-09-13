@@ -66,6 +66,19 @@ jobs:
           cmake --build build-consumer --config Debug --parallel
           ctest --test-dir build-consumer -C Debug --output-on-failure
 
+      # Naming a component at all, on all three platforms. The config
+      # advertised COMPONENTS and then refused every name including its own,
+      # because it never set Schemata_<comp>_FOUND -- so this install, which
+      # carries only core and sqlite, is enough to catch that coming back.
+      # The engines job below covers the other half: not looking for a
+      # client library nobody asked for.
+      - name: Build a consumer that names its components
+        shell: bash
+        run: |
+          cmake -B build-consumer-sqlite -S tests/consumer             -DCMAKE_BUILD_TYPE=Debug             -DCMAKE_PREFIX_PATH="${PWD}/stage"             -DSCHEMATA_CONSUMER_COMPONENTS=sqlite
+          cmake --build build-consumer-sqlite --config Debug --parallel
+          ctest --test-dir build-consumer-sqlite -C Debug --output-on-failure
+
   # The engine suites need live servers. Service containers give both.
   #
   # Split by engine because the two client libraries cannot coexist:
@@ -135,3 +148,23 @@ jobs:
           SCHEMATA_TEST_MARIADB_USER: root
           SCHEMATA_TEST_MARIADB_PASSWORD: root
         run: ctest --test-dir build --output-on-failure
+
+      # The case the portable job cannot reach: an install carrying an
+      # engine archive, consumed by someone who only wants SQLite.
+      #
+      # A static archive keeps its private dependencies in its link
+      # interface, so sch_${{ matrix.engine }}'s exported target names its
+      # client library -- and the config used to resolve every client before
+      # it read any target at all, which meant this consumer could not
+      # configure without a database client it would never link.
+      #
+      # The find-module is disabled outright rather than merely unhinted: a
+      # REQUIRED find_package for a disabled module is a hard error, so this
+      # configures only if the config genuinely never asks for it. It cannot
+      # pass by finding the library anyway, which on this runner it would.
+      - name: Build a SQLite-only consumer against an install that has ${{ matrix.engine }}
+        run: |
+          cmake --install build --prefix "${PWD}/stage"
+          cmake -B build-consumer -S tests/consumer             -DCMAKE_BUILD_TYPE=Debug             -DCMAKE_PREFIX_PATH="${PWD}/stage"             -DSCHEMATA_CONSUMER_COMPONENTS=sqlite             -DCMAKE_DISABLE_FIND_PACKAGE_MySQLClient=ON             -DCMAKE_DISABLE_FIND_PACKAGE_MariaDBClient=ON
+          cmake --build build-consumer --parallel
+          ctest --test-dir build-consumer --output-on-failure

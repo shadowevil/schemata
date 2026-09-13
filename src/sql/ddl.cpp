@@ -185,15 +185,26 @@ struct CurrentTimeDefault {
 ///
 /// The cut-over is at the same place and for the same reason -- a row is
 /// 65535 bytes whatever is in it -- but a byte is a byte, so the limit is the
-/// length itself rather than a quarter of it.
+/// length itself rather than a quarter of it: `max_varbinary_length` is
+/// `max_varchar_length` times utf8mb4's four.
+///
+/// Getting that wrong was a blocked schema rather than a cosmetic one. The
+/// ceiling used to be `max_text_length`, so `max_length(65535)` on a blob --
+/// the natural thing to write, since that constant is the library's own --
+/// rendered as `VARBINARY(65535)`, which MariaDB refuses outright (1074) and
+/// MySQL refuses as a row too large (1118). There was no length at which the
+/// column became a BLOB and no message saying so.
 [[nodiscard]] std::string mysql_blob_sql(const Column& column) {
     if (!column.max_length) {
         return "BLOB";
     }
 
     const int length = *column.max_length;
-    if (length <= max_text_length) {
+    if (length <= max_varbinary_length) {
         return std::format("{}({})", column.fixed_length ? "BINARY" : "VARBINARY", length);
+    }
+    if (length <= max_text_length) {
+        return "BLOB";
     }
     if (length <= max_mediumtext_length) {
         return "MEDIUMBLOB";

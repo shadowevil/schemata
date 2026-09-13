@@ -193,9 +193,37 @@ else()
 endif()
 
 # ==========================================================================
+# One export set per archive rather than one for the package.
+#
+# A static library keeps its PRIVATE dependencies in its link interface --
+# they are still needed at the final link -- so sch_mysql's exported target
+# names MySQL::client. Read that in a consumer that only wants SQLite and
+# CMake fails on an imported target nobody defined, which is why the package
+# config used to find *both* client libraries before it would configure at
+# all. Splitting the export is what lets it find only what was asked for.
+#
+# The headers go with sch_core, engine ones included: <schemata/mysql.h>
+# declares a factory function and includes no vendor header, so it costs a
+# SQLite-only consumer a file on disk and nothing else.
 if(SCHEMATA_STANDALONE)
-    install(TARGETS ${_schemata_targets} ${_schemata_vendor_targets}
-            EXPORT   SchemataTargets
+    install(TARGETS sch_core
+            EXPORT   SchemataCoreTargets
             ARCHIVE  DESTINATION "${CMAKE_INSTALL_LIBDIR}"
             FILE_SET HEADERS)
+
+    if(TARGET sch_sqlite)
+        install(TARGETS sch_sqlite ${_schemata_vendor_targets}
+                EXPORT  SchemataSqliteTargets
+                ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+    endif()
+    if(TARGET sch_mysql)
+        install(TARGETS sch_mysql
+                EXPORT  SchemataMysqlTargets
+                ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+    endif()
+    if(TARGET sch_mariadb)
+        install(TARGETS sch_mariadb
+                EXPORT  SchemataMariadbTargets
+                ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+    endif()
 endif()

@@ -322,8 +322,9 @@ TEST(core, a_rebuild_recreates_the_triggers_it_is_about_to_drop) {
     // Schemata does not model triggers, so if the rebuild did not put them
     // back nothing would -- DROP TABLE takes them with it silently.
     auto live = live_table();
-    live.triggers.push_back(
-        "CREATE TRIGGER widgets_audit AFTER INSERT ON widgets BEGIN SELECT 1; END");
+    live.triggers.push_back(schemata::SnapshotTrigger{
+        .name = "widgets_audit",
+        .sql  = "CREATE TRIGGER widgets_audit AFTER INSERT ON widgets BEGIN SELECT 1; END"});
 
     const auto diff = diff_schema(widget_model(), snapshot_of(std::move(live)),
                                   Dialect::sqlite, DiffOptions{.allow_destructive = true});

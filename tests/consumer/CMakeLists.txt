@@ -14,6 +14,9 @@
 #   cmake -S tests/consumer -B <dir> -DCMAKE_PREFIX_PATH=<prefix>
 #   cmake --build <dir>
 #   ctest --test-dir <dir>
+#
+# Add -DSCHEMATA_CONSUMER_COMPONENTS=sqlite to build the partial case, which
+# is the one that was broken for as long as it existed.
 
 cmake_minimum_required(VERSION 3.21)
 project(schemata_consumer LANGUAGES CXX)
@@ -21,7 +24,21 @@ project(schemata_consumer LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(Schemata CONFIG REQUIRED)
+# Which components to ask for. Empty is the plain form -- everything the
+# package was built with -- and is what an implementer linking every engine
+# writes. Naming some is the case that used to be impossible: the config
+# resolved every client library before it read anything, so a consumer
+# wanting only SQLite could not configure without installing two database
+# clients it would never link, and no COMPONENTS name worked at all.
+set(SCHEMATA_CONSUMER_COMPONENTS "" CACHE STRING
+    "Components to pass to find_package(Schemata); empty asks for all of them")
+
+if(SCHEMATA_CONSUMER_COMPONENTS)
+    message(STATUS "consumer: asking for components [${SCHEMATA_CONSUMER_COMPONENTS}]")
+    find_package(Schemata CONFIG REQUIRED COMPONENTS ${SCHEMATA_CONSUMER_COMPONENTS})
+else()
+    find_package(Schemata CONFIG REQUIRED)
+endif()
 
 add_executable(consumer main.cpp)
 
@@ -37,6 +54,20 @@ foreach(_engine sqlite mysql mariadb)
         message(STATUS "consumer: linking Schemata::${_engine}")
     endif()
 endforeach()
+
+# An engine nobody asked for must not arrive anyway. This is the whole point
+# of the split: its targets file is never read, so its link interface never
+# names a client library the consumer has no reason to have.
+if(SCHEMATA_CONSUMER_COMPONENTS)
+    foreach(_engine sqlite mysql mariadb)
+        if(NOT _engine IN_LIST SCHEMATA_CONSUMER_COMPONENTS AND TARGET Schemata::${_engine})
+            message(FATAL_ERROR
+                "consumer: asked for [${SCHEMATA_CONSUMER_COMPONENTS}] and got "
+                "Schemata::${_engine} as well. The per-engine export is being read "
+                "whether or not it was requested.")
+        endif()
+    endforeach()
+endif()
 
 enable_testing()
 add_test(NAME consumer_runs COMMAND consumer)

@@ -81,7 +81,26 @@ struct OrderLine {
     std::string  sku;
 };
 
+/// A blob long enough to be promoted out of VARBINARY(n).
+///
+/// 65535 is the number a caller reaches for -- it is `max_text_length`, the
+/// library's own constant -- and it is three bytes past what a VARBINARY can
+/// declare.
+struct Blobby {
+    std::int64_t         id{};
+    schemata::Blob data;
+};
+
 } // namespace sample
+
+template <>
+struct schemata::Entity<sample::Blobby> {
+    static void describe(EntityBuilder<sample::Blobby>& e) {
+        e.table("blobby");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, data).max_length(schemata::max_text_length);
+    }
+};
 
 template <>
 struct schemata::Entity<sample::User> {

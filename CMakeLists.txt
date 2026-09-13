@@ -113,18 +113,29 @@ if(SCHEMATA_STANDALONE)
     set(SCHEMATA_NEEDS_SQLITE3       0)
     set(_schemata_modules "")
 
+    # What a consumer may name in COMPONENTS. `core` is always there; an
+    # engine is there when its archive was actually built, so asking for one
+    # that was skipped fails at find_package with the list of what there is,
+    # rather than at link with an undefined symbol.
+    set(SCHEMATA_AVAILABLE_COMPONENTS core)
+
+    if(TARGET sch_sqlite)
+        list(APPEND SCHEMATA_AVAILABLE_COMPONENTS sqlite)
+        # Only when SQLite came from the system: the amalgamation is built
+        # here and exported with the rest, so it needs no finding.
+        if(NOT TARGET sqlite3_amalgamation)
+            set(SCHEMATA_NEEDS_SQLITE3 1)
+        endif()
+    endif()
     if(TARGET sch_mysql)
+        list(APPEND SCHEMATA_AVAILABLE_COMPONENTS mysql)
         set(SCHEMATA_NEEDS_MYSQLCLIENT 1)
         list(APPEND _schemata_modules cmake/FindMySQLClient.cmake)
     endif()
     if(TARGET sch_mariadb)
+        list(APPEND SCHEMATA_AVAILABLE_COMPONENTS mariadb)
         set(SCHEMATA_NEEDS_MARIADBCLIENT 1)
         list(APPEND _schemata_modules cmake/FindMariaDBClient.cmake)
-    endif()
-    # Only when SQLite came from the system: the amalgamation is built here
-    # and exported with everything else, so it needs no finding.
-    if(TARGET sch_sqlite AND NOT TARGET sqlite3_amalgamation)
-        set(SCHEMATA_NEEDS_SQLITE3 1)
     endif()
 
     if(_schemata_modules)
@@ -132,10 +143,28 @@ if(SCHEMATA_STANDALONE)
                 DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Schemata/modules")
     endif()
 
-    install(EXPORT SchemataTargets
-            FILE        SchemataTargets.cmake
+    install(EXPORT SchemataCoreTargets
+            FILE        SchemataCoreTargets.cmake
             NAMESPACE   Schemata::
             DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Schemata")
+    if(TARGET sch_sqlite)
+        install(EXPORT SchemataSqliteTargets
+                FILE        SchemataSqliteTargets.cmake
+                NAMESPACE   Schemata::
+                DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Schemata")
+    endif()
+    if(TARGET sch_mysql)
+        install(EXPORT SchemataMysqlTargets
+                FILE        SchemataMysqlTargets.cmake
+                NAMESPACE   Schemata::
+                DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Schemata")
+    endif()
+    if(TARGET sch_mariadb)
+        install(EXPORT SchemataMariadbTargets
+                FILE        SchemataMariadbTargets.cmake
+                NAMESPACE   Schemata::
+                DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Schemata")
+    endif()
 
     configure_package_config_file(
         cmake/SchemataConfig.cmake.in

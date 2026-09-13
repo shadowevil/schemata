@@ -437,6 +437,58 @@ inline void enum_values_read_back_exactly_as_stored(std::string_view p,
     CHECK_EQ(count->get_int64(0), static_cast<std::int64_t>(want.size()));
 }
 
+inline void a_blob_too_long_for_varbinary_is_promoted(std::string_view p,
+                                                     std::uint16_t    port,
+                                                     const ConnectFn& c) {
+    // `max_length()` on a text column promoted to TEXT at 16384; on a blob
+    // it promoted to nothing until 65536, so VARBINARY(65535) reached the
+    // server. MariaDB refuses it ("Column length too big for column 'data'
+    // (max = 65532); use BLOB or TEXT instead", 1074) and MySQL refuses the
+    // row as too large (1118). There was no length at which the column
+    // became a BLOB and no message saying so -- the schema simply could not
+    // be applied, and Model::validate() passed it.
+    //
+    // 65535 is the number a caller writes, because it is `max_text_length`.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    schemata::Model m;
+    m.add<sample::Blobby>();
+
+    CHECK_NOTHROW(schemata::ensure_schema(db, m));
+
+    const auto  snapshot = schemata::read_schema(db);
+    const auto* table    = snapshot.find("blobby");
+    CHECK(table != nullptr);
+    if (table == nullptr) {
+        return;
+    }
+    const auto* data = table->find_column("data");
+    CHECK(data != nullptr);
+    if (data == nullptr) {
+        return;
+    }
+
+    // Promoted, and read back as the unbounded spelling it now is.
+    CHECK(data->type == schemata::ColumnType::blob);
+    CHECK(!data->max_length.has_value());
+
+    // It holds what it promised to hold.
+    auto ins = db.prepare("INSERT INTO blobby (data) VALUES (?)");
+    ins->bind(0, schemata::Blob(schemata::max_text_length, std::byte{0x41}));
+    CHECK_NOTHROW((void)ins->step());
+
+    auto size = db.prepare("SELECT LENGTH(data) FROM blobby");
+    CHECK(size->step());
+    CHECK_EQ(size->get_int64(0), static_cast<std::int64_t>(schemata::max_text_length));
+
+    // And the pair converges: the model folds its declared length the same
+    // way the reader folds the server, so a second run has nothing to say.
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK(schemata::ensure_schema(db, m, again).diff.empty());
+}
+
 inline void maps_unique_violation(std::string_view p,
                                   std::uint16_t    port,
                                   const ConnectFn& c) {

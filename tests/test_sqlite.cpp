@@ -758,7 +758,23 @@ struct Untouched {
     schemata::timestamp touched;
 };
 
+/// The same table before the column exists at all, so declaring the clause
+/// means adding the column and creating its trigger in one run.
+struct Bare {
+    std::int64_t id = 0;
+    std::string  body;
+};
+
 } // namespace on_update
+
+template <>
+struct schemata::Entity<on_update::Bare> {
+    static void describe(schemata::EntityBuilder<on_update::Bare>& e) {
+        e.table("rows");
+        e.key("id", &on_update::Bare::id).identity();
+        e.prop("body", &on_update::Bare::body).max_length(64);
+    }
+};
 
 template <>
 struct schemata::Entity<on_update::Row> {
@@ -807,9 +823,15 @@ TEST(sqlite, an_on_update_column_creates_its_trigger_and_says_so) {
         // Read back as the clause it is, not as an unexplained trigger.
         CHECK(touched->on_update_now);
     }
-    // And not also left in the unmodelled list, or a rebuild would put it
-    // back a second time alongside the one generated from the model.
-    CHECK_EQ(table->triggers.size(), std::size_t{0});
+    // Recorded -- a trigger name is database-wide on SQLite, so another
+    // table holding this one has to be visible before it can be dealt with
+    // -- but marked as Schemata's own. That is what stops a rebuild putting
+    // it back a second time alongside the one generated from the model.
+    CHECK_EQ(table->triggers.size(), std::size_t{1});
+    if (table->triggers.size() == std::size_t{1}) {
+        CHECK(table->triggers.front().modelled);
+        CHECK_EQ(table->triggers.front().name, std::string("trg_rows_touched_on_update"));
+    }
 
     CHECK(schemata::verify_schema(*db, m).empty());
 
@@ -846,6 +868,100 @@ TEST(sqlite, a_trigger_the_model_no_longer_asks_for_is_reported) {
     // Destructive on purpose: the trigger has been rewriting that column, so
     // a model that merely forgot to declare it is asking to stop.
     CHECK(diff.has_destructive());
+}
+
+TEST(sqlite, a_column_added_with_on_update_now_gets_its_trigger_in_the_same_run) {
+    // `diff_triggers` walks the model's columns and skips any the snapshot
+    // does not have, so a column being added in this very run was skipped --
+    // and the trigger standing in for its clause was never created. The
+    // column arrived, the clause did not, and ensure_schema returned
+    // success. A verify_schema immediately afterwards -- the documented
+    // deploy gate -- then reported drift on a schema that had just been
+    // applied.
+    auto db = memory_db();
+
+    Model before;
+    before.add<on_update::Bare>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, before));
+
+    // The same table, with the clause now declared on `touched`.
+    Model after;
+    after.add<on_update::Row>();
+
+    DiffOptions options;
+    options.ignore_fingerprint = true;
+    // A NOT NULL column with no default cannot be added to a table that has
+    // rows, so the add is destructive on its own terms. Nothing to do with
+    // the trigger.
+    options.allow_destructive = true;
+    CHECK_NOTHROW(schemata::ensure_schema(*db, after, options));
+
+    // One run, not two.
+    CHECK(schemata::verify_schema(*db, after).empty());
+
+    auto stmt = db->prepare("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' "
+                            "AND name = 'trg_rows_touched_on_update'");
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->get_int64(0), std::int64_t{1});
+}
+
+TEST(sqlite, a_trigger_name_left_on_a_renamed_table_does_not_wedge_the_schema) {
+    // A trigger name is scoped to the database on SQLite, not to the table
+    // it fires on, and the name is derived from the table and column alone.
+    // Rename the table out of band -- the ordinary thing someone does at a
+    // psql prompt -- and the trigger goes with it under its old name. The
+    // model still declares the old table, so the diff proposes creating it,
+    // and CREATE TRIGGER fails on a name that is taken. That rolls back the
+    // whole transaction, CREATE TABLE included, and the next run proposes
+    // exactly the same thing and fails exactly the same way. There was no
+    // option that got past it: drop_extra_tables does not help, because the
+    // create runs before the drop.
+    auto db = memory_db();
+
+    Model m;
+    m.add<on_update::Row>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, m));
+
+    // Out of band, and not by Schemata. SQLite moves the trigger with the
+    // table and leaves its name alone.
+    db->execute("ALTER TABLE rows RENAME TO rows_old");
+    {
+        auto held = db->prepare("SELECT tbl_name FROM sqlite_master WHERE type = 'trigger' "
+                                "AND name = 'trg_rows_touched_on_update'");
+        CHECK(held->step());
+        CHECK_EQ(held->get_string(0), std::string("rows_old"));
+    }
+
+    // Reading the database rather than trusting the fingerprint, because the
+    // model did not change here -- the database did, underneath it.
+    DiffOptions heal;
+    heal.ignore_fingerprint = true;
+    heal.allow_destructive  = true;
+
+    // This is the line that used to throw, every time, for ever:
+    //   executing 'CREATE TRIGGER "trg_rows_touched_on_update" AFTER UPDATE
+    //   ON "rows" ...': trigger "trg_rows_touched_on_update" already exists
+    // and with it the CREATE TABLE in the same transaction.
+    CHECK_NOTHROW(schemata::ensure_schema(*db, m, heal));
+
+    // The name is where the model says it should be now.
+    {
+        auto moved = db->prepare("SELECT tbl_name FROM sqlite_master WHERE type = 'trigger' "
+                                 "AND name = 'trg_rows_touched_on_update'");
+        CHECK(moved->step());
+        CHECK_EQ(moved->get_string(0), std::string("rows"));
+    }
+
+    // And it is a working trigger, not just a row in sqlite_master.
+    db->execute("INSERT INTO rows (body, touched) VALUES ('a', '2020-01-01 00:00:00.000000')");
+    db->execute("UPDATE rows SET body = 'b' WHERE id = 1");
+    auto stmt = db->prepare("SELECT touched FROM rows WHERE id = 1");
+    CHECK(stmt->step());
+    CHECK(stmt->get_string(0) != std::string("2020-01-01 00:00:00.000000"));
+
+    // Settled: a second run has nothing to say. The reclaim fires once,
+    // because the name it wanted is now where it belongs.
+    CHECK(schemata::ensure_schema(*db, m, heal).diff.empty());
 }
 
 TEST(sqlite, a_cold_pool_on_a_fresh_file_does_not_race_into_wal) {

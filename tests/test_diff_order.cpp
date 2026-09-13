@@ -85,6 +85,19 @@ Model one_column_model() {
     return m;
 }
 
+/// A table whose column carries `on_update_now`, which on SQLite is a
+/// trigger with a name this library chooses.
+struct Stamped {
+    std::int64_t        id{};
+    schemata::timestamp touched;
+};
+
+Model stamped_model() {
+    Model m;
+    m.add<Stamped>();
+    return m;
+}
+
 } // namespace
 
 template <>
@@ -93,6 +106,15 @@ struct schemata::Entity<Doc> {
         e.table("doc");
         SCH_KEY(e, id).identity();
         SCH_PROP(e, title).max_length(80);
+    }
+};
+
+template <>
+struct schemata::Entity<Stamped> {
+    static void describe(EntityBuilder<Stamped>& e) {
+        e.table("stamped");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, touched).on_update_now();
     }
 };
 
@@ -404,6 +426,115 @@ TEST(diff_order, a_table_that_is_staying_does_not_hold_up_a_drop) {
     const auto diff =
         diff_schema(one_column_model(), snapshot, Dialect::mysql, dropping_extras());
     CHECK(position_of_table(diff, "legacy") >= 0);
+}
+
+/// A table holding a trigger that belongs, by name, to another table.
+SnapshotTable table_holding(std::string name, std::string trigger) {
+    SnapshotTable t;
+    t.name = std::move(name);
+    t.columns.push_back(snap_key());
+    t.columns.push_back(snap_column("touched", ColumnType::timestamp));
+
+    SnapshotTrigger held;
+    held.name = std::move(trigger);
+    held.sql  = "CREATE TRIGGER \"" + held.name + "\" AFTER UPDATE ON \"" + t.name +
+               "\" FOR EACH ROW BEGIN SELECT 1; END";
+    t.triggers.push_back(std::move(held));
+    return t;
+}
+
+TEST(diff_order, a_trigger_name_another_table_is_holding_is_taken_back_first) {
+    // SQLite scopes a trigger name to the database, and the name is derived
+    // from the table and column alone. Rename a table out of band and its
+    // trigger goes with it under the old name; the model still declares the
+    // old table, so the diff proposes creating it -- and CREATE TRIGGER
+    // fails on a name that is taken, which rolls back the whole transaction,
+    // CREATE TABLE included. Every run after that fails the same way.
+    SchemaSnapshot snapshot;
+    snapshot.dialect = Dialect::sqlite;
+    snapshot.tables.push_back(table_holding("stamped_old", "trg_stamped_touched_on_update"));
+
+    const auto diff = diff_schema(stamped_model(), snapshot, Dialect::sqlite, DiffOptions{});
+
+    const int drop   = position_of(diff, OperationKind::drop_trigger);
+    const int create = position_of(diff, OperationKind::create_table);
+    CHECK(drop >= 0);
+    CHECK(create >= 0);
+    // Before the CREATE TABLE, because the trigger travels with it.
+    CHECK(drop < create);
+
+    const auto& op = diff.operations[static_cast<std::size_t>(drop)];
+    CHECK_EQ(op.object, std::string("trg_stamped_touched_on_update"));
+    CHECK(op.severity == Severity::destructive);
+    // The one fact the old failure never said: which table is holding it.
+    CHECK_EQ(op.table, std::string("stamped_old"));
+    CHECK(op.description.find("stamped_old") != std::string::npos);
+}
+
+TEST(diff_order, a_rebuild_does_not_hand_a_reclaimed_trigger_name_straight_back) {
+    // The holder is rebuilt in the same run. A rebuild drops the table and
+    // puts its unmodelled triggers back afterwards -- so replaying this one
+    // would recreate the name the diff has just taken away, and the
+    // CREATE TRIGGER that wanted it would fail exactly as before.
+    //
+    // The nullability change is what forces the rebuild: SQLite can add and
+    // drop a column in place, so a column difference alone would produce
+    // ordinary operations and never reach the replay.
+    SchemaSnapshot snapshot;
+    snapshot.dialect = Dialect::sqlite;
+
+    SnapshotTable holder = table_holding("doc", "trg_stamped_touched_on_update");
+    holder.columns.push_back(snap_column("title", ColumnType::text, true));
+    snapshot.tables.push_back(std::move(holder));
+
+    Model m;
+    m.add<Doc>().add<Stamped>();
+
+    const auto diff = diff_schema(m, snapshot, Dialect::sqlite,
+                                  DiffOptions{.allow_destructive = true});
+
+    CHECK(position_of(diff, OperationKind::drop_trigger) >= 0);
+    // Without a rebuild this test proves nothing, so say so here rather than
+    // let it pass silently if the differ ever stops needing one.
+    CHECK(position_of(diff, OperationKind::rebuild_table) >= 0);
+
+    for (const auto& op : diff.operations) {
+        if (op.kind != OperationKind::rebuild_table) {
+            continue;
+        }
+        for (const auto& statement : op.statements) {
+            CHECK(statement.find("trg_stamped_touched_on_update") == std::string::npos);
+        }
+    }
+}
+
+TEST(diff_order, a_table_holding_its_own_trigger_is_left_alone) {
+    // The half that matters more: nothing is reclaimed when the name is
+    // where it belongs. A guard that dropped and recreated the trigger on
+    // every run would be drift of its own.
+    SchemaSnapshot snapshot;
+    snapshot.dialect = Dialect::sqlite;
+
+    SnapshotTable live;
+    live.name = "stamped";
+    live.columns.push_back(snap_key());
+    auto touched = snap_column("touched", ColumnType::timestamp, false);
+    touched.on_update_now = true;
+    live.columns.push_back(touched);
+
+    SnapshotTrigger own;
+    own.name     = "trg_stamped_touched_on_update";
+    own.sql      = "CREATE TRIGGER \"trg_stamped_touched_on_update\" AFTER UPDATE ON "
+              "\"stamped\" FOR EACH ROW BEGIN SELECT 1; END";
+    own.modelled = true;
+    live.triggers.push_back(std::move(own));
+    snapshot.tables.push_back(std::move(live));
+
+    DiffOptions options;
+    options.ignore_fingerprint = true;
+    const auto diff = diff_schema(stamped_model(), snapshot, Dialect::sqlite, options);
+
+    CHECK(diff.empty());
 }
 
 } // namespace
