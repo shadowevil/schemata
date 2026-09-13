@@ -14,6 +14,19 @@
 
 namespace schemata {
 
+std::int64_t execute_sql(driver::Connection& connection, std::string_view sql,
+                         const std::vector<Value>& params) {
+    auto stmt = connection.prepare(sql);
+    bind_params(*stmt, params);
+
+    // Stepped to completion rather than once: a statement that returns rows
+    // is legal here (a caller may not care about them), and both drivers hold
+    // the connection busy until the result is drained.
+    while (stmt->step()) {
+    }
+    return connection.affected_rows();
+}
+
 void bind_params(driver::Statement& stmt, const std::vector<Value>& params) {
     for (std::size_t i = 0; i < params.size(); ++i) {
         const auto  index = static_cast<int>(i);

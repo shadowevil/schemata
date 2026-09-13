@@ -166,6 +166,41 @@ public:
         return query<T>().where(key_predicate(*keys.front(), std::forward<V>(key))).first();
     }
 
+    // -- raw SQL -------------------------------------------------------------
+
+    /// Read entities out of hand-written SQL, on this context's connection
+    /// and inside whatever transaction it is in.
+    ///
+    /// The point of the forwarder: reaching for `connection()` to run raw SQL
+    /// is how a statement ends up outside the transaction the surrounding
+    /// code thinks it is in.
+    ///
+    /// Columns are matched by name; nothing is tracked. Pass a result to
+    /// `track()` to make it writable.
+    template <typename T>
+    [[nodiscard]] std::vector<T> from_sql(std::string_view          sql,
+                                          const std::vector<Value>& params = {}) const {
+        return schemata::from_sql<T>(*connection_, *model_, sql, params);
+    }
+
+    /// Read arbitrary columns out of hand-written SQL, as the types named.
+    template <typename... Ts>
+        requires(sizeof...(Ts) > 0)
+    [[nodiscard]] auto rows_from_sql(std::string_view          sql,
+                                     const std::vector<Value>& params = {}) const {
+        return schemata::rows_from_sql<Ts...>(*connection_, sql, params);
+    }
+
+    /// Run a parameterised statement that returns no rows.
+    ///
+    /// Bypasses the change tracker exactly as `Query::update()` and
+    /// `Query::remove()` do, and with the same consequence: a tracked entity
+    /// whose row this writes keeps the values it had.
+    std::int64_t execute_sql(std::string_view          sql,
+                             const std::vector<Value>& params = {}) const {
+        return schemata::execute_sql(*connection_, sql, params);
+    }
+
     // -- writing -----------------------------------------------------------
 
     template <typename T>

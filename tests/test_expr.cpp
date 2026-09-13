@@ -528,3 +528,137 @@ TEST(expr, a_value_a_real_column_cannot_hold_is_refused) {
         CHECK(std::string_view(e.what()).find("infinity") != std::string_view::npos);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Aggregates
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// Lower a bare node, for the two alternatives that are not predicates.
+std::string sql_of_node(const ExprNode& node, Dialect dialect = Dialect::sqlite) {
+    return emit_expr(node, dialect, resolver(dialect)).text;
+}
+
+} // namespace
+
+TEST(expr, an_aggregate_wraps_its_column_in_its_function) {
+    CHECK_EQ(sql_of_node(ExprNode{sum(&Post::view_count).term()}),
+             std::string("SUM(\"posts\".\"view_count\")"));
+    CHECK_EQ(sql_of_node(ExprNode{avg(&Post::view_count).term()}),
+             std::string("AVG(\"posts\".\"view_count\")"));
+    CHECK_EQ(sql_of_node(ExprNode{minimum(&Post::view_count).term()}),
+             std::string("MIN(\"posts\".\"view_count\")"));
+    CHECK_EQ(sql_of_node(ExprNode{maximum(&Post::view_count).term()}),
+             std::string("MAX(\"posts\".\"view_count\")"));
+}
+
+TEST(expr, count_has_a_starred_form_and_a_distinct_one) {
+    CHECK_EQ(sql_of_node(ExprNode{count().term()}), std::string("COUNT(*)"));
+    CHECK_EQ(sql_of_node(ExprNode{count(&Post::author_id).term()}),
+             std::string("COUNT(\"posts\".\"author_id\")"));
+    CHECK_EQ(sql_of_node(ExprNode{count_distinct(&Post::author_id).term()}),
+             std::string("COUNT(DISTINCT \"posts\".\"author_id\")"));
+}
+
+TEST(expr, an_aggregate_with_no_op_is_the_bare_column) {
+    // The select list holds columns and aggregates in one list, so the bare
+    // case has to lower through the same node.
+    CHECK_EQ(sql_of_node(ExprNode{Aggregate{AggregateOp::none,
+                                            member_key(&Post::view_count), false}}),
+             std::string("\"posts\".\"view_count\""));
+}
+
+TEST(expr, an_aggregate_is_quoted_for_its_dialect) {
+    CHECK_EQ(sql_of_node(ExprNode{sum(&Post::view_count).term()}, Dialect::mysql),
+             std::string("SUM(`posts`.`view_count`)"));
+}
+
+TEST(expr, an_aggregate_compares_against_a_bound_value) {
+    const auto fragment = lower(sum(&Post::view_count) > 100);
+    CHECK_EQ(fragment.text, std::string("SUM(\"posts\".\"view_count\") > ?"));
+    CHECK_EQ(fragment.params.size(), std::size_t{1});
+    // SUM of an integer column totals as an integer, so the comparand is
+    // bound as one rather than as a double.
+    CHECK_EQ(fragment.params.front().as_int64(), std::int64_t{100});
+}
+
+TEST(expr, an_aggregate_binds_tightly_enough_not_to_be_parenthesised) {
+    CHECK_EQ(sql_of((count() > 1) && (col(&Post::author_id) == 2)),
+             std::string("COUNT(*) > ? AND \"posts\".\"author_id\" = ?"));
+}
+
+TEST(expr, a_sum_over_no_column_is_refused) {
+    // COUNT is the only aggregate with a starred form, so anything else
+    // reaching the emitter without a column is a corrupt tree, not SQL to
+    // guess at.
+    const ExprNode node{Aggregate{AggregateOp::sum, std::nullopt, false}};
+    CHECK_THROWS_AS(sql_of_node(node), schemata::schema_error);
+}
+
+// ---------------------------------------------------------------------------
+// EXISTS
+// ---------------------------------------------------------------------------
+
+namespace {
+
+Exists posts_of_user(std::string inner_sql = {}, std::vector<Value> params = {},
+                     bool negated = false) {
+    Exists node;
+    node.target_table     = "\"posts\"";
+    node.inner_column     = "\"posts\".\"author_id\"";
+    node.outer_column     = "\"users\".\"id\"";
+    node.predicate_sql    = std::move(inner_sql);
+    node.predicate_params = std::move(params);
+    node.negated          = negated;
+    return node;
+}
+
+} // namespace
+
+TEST(expr, exists_emits_a_correlated_subquery) {
+    CHECK_EQ(sql_of_node(ExprNode{posts_of_user()}),
+             std::string("EXISTS (SELECT 1 FROM \"posts\" WHERE "
+                         "\"posts\".\"author_id\" = \"users\".\"id\")"));
+}
+
+TEST(expr, a_negated_exists_says_so) {
+    CHECK_EQ(sql_of_node(ExprNode{posts_of_user({}, {}, true)}),
+             std::string("NOT EXISTS (SELECT 1 FROM \"posts\" WHERE "
+                         "\"posts\".\"author_id\" = \"users\".\"id\")"));
+}
+
+TEST(expr, an_inner_predicate_is_always_bracketed) {
+    // Unbracketed, `a = b AND x > ? OR y = ?` binds the OR loosest and the
+    // subquery matches every related row -- which reads as a correct answer.
+    const auto text = sql_of_node(
+        ExprNode{posts_of_user("\"posts\".\"a\" > ? OR \"posts\".\"b\" = ?",
+                               {Value{std::int64_t{1}}, Value{std::int64_t{2}}})});
+
+    CHECK_EQ(text, std::string("EXISTS (SELECT 1 FROM \"posts\" WHERE "
+                               "\"posts\".\"author_id\" = \"users\".\"id\" AND "
+                               "(\"posts\".\"a\" > ? OR \"posts\".\"b\" = ?))"));
+}
+
+TEST(expr, an_inner_predicate_contributes_its_parameters_in_place) {
+    // The subquery sits in the middle of the surrounding expression, so its
+    // parameters have to land between the ones on either side.
+    const Predicate whole = (col(&User::id) > 1) &&
+                            Predicate(detail::make(ExprNode{posts_of_user(
+                                "\"posts\".\"view_count\" > ?", {Value{std::int64_t{9}}})})) &&
+                            (col(&User::email) == "z");
+
+    const auto fragment = lower(whole);
+    CHECK_EQ(fragment.params.size(), std::size_t{3});
+    CHECK_EQ(fragment.params[0].as_int64(), std::int64_t{1});
+    CHECK_EQ(fragment.params[1].as_int64(), std::int64_t{9});
+    CHECK_EQ(fragment.params[2].as_text(), std::string("z"));
+}
+
+TEST(expr, exists_is_atomic_under_negation) {
+    // The parenthesised subquery binds on its own, so NOT does not need to
+    // wrap it again -- but it must not be left dangling either.
+    const Predicate one = Predicate(detail::make(ExprNode{posts_of_user()}));
+    CHECK_EQ(sql_of(!one), std::string("NOT EXISTS (SELECT 1 FROM \"posts\" WHERE "
+                                       "\"posts\".\"author_id\" = \"users\".\"id\")"));
+}

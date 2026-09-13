@@ -19,8 +19,11 @@
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
+#include <locale>
+#include <sstream>
 #include <stdexcept>
 #include <format>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -171,6 +174,29 @@ struct Slot {
     double            real    = 0.0;
     std::vector<char> buffer;
 };
+
+/// Read a floating-point value out of text the server sent.
+///
+/// Not `strtod`: that follows the host program's global C locale, where a
+/// comma is the decimal separator -- and `12.34` parsed under one of those
+/// stops at the point and silently becomes 12. A library has no business
+/// depending on what its caller set that to.
+///
+/// Not `from_chars` either, whose floating-point overload is still missing
+/// from some of the C++20 standard libraries this targets. A stream imbued
+/// with the classic locale is available everywhere and reads the same digits
+/// on every machine.
+///
+/// Reached whenever the MySQL family answers with `DECIMAL`, which it does
+/// for `AVG` and for `SUM` over an integer column, so it is on the path of
+/// every aggregate a query can ask for.
+[[nodiscard]] double parse_double(std::string_view text) {
+    std::istringstream stream{std::string(text)};
+    stream.imbue(std::locale::classic());
+    double value = 0.0;
+    stream >> value;
+    return stream.fail() ? 0.0 : value;
+}
 
 /// How a fetched column is held in its Slot.
 enum class Storage { integer, real, text };
@@ -394,11 +420,7 @@ public:
             case Storage::integer: return static_cast<double>(slot.integer);
             case Storage::text:    break;
         }
-        // from_chars for floating point is not universally available in the
-        // C++20 libraries this targets, so text-to-double goes through
-        // strtod on a NUL-terminated copy.
-        const std::string text(slot.buffer.data(), slot.buffer.size());
-        return std::strtod(text.c_str(), nullptr);
+        return parse_double(std::string_view(slot.buffer.data(), slot.buffer.size()));
     }
 
     [[nodiscard]] std::string get_string(int index) const override {

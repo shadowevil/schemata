@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <schemata/core/error.h>
@@ -307,6 +308,449 @@ inline void an_empty_table_yields_an_empty_vector(const OpenFn& open) {
     const auto rows = schemata::from<User>(*db, users_model()).to_vector();
     CHECK(rows.empty());
     CHECK_EQ(schemata::from<User>(*db, users_model()).count(), std::int64_t{0});
+}
+
+
+// ---------------------------------------------------------------------------
+// Aggregates, projection, bulk update, relationship filters and raw SQL.
+//
+// The query builder can express these without a database; what needs a live
+// server is whether the three engines agree about the answer. Every test here
+// exists because one of them could plausibly disagree.
+// ---------------------------------------------------------------------------
+
+/// Three posts across two of the three users, so one user has none.
+///
+/// The view counts are 3, 7 and 5: distinct, not in insertion order, and
+/// summing to 15 -- so a total, a maximum and a per-author grouping each have
+/// a different right answer and none of them can be produced by accident.
+inline void seed_posts(schemata::driver::Connection& db) {
+    auto stmt = db.prepare(
+        "INSERT INTO posts (id, author_id, title, body, view_count) VALUES "
+        "(10, 1, 'First', NULL, 3), "
+        "(11, 1, 'Second', NULL, 7), "
+        "(12, 2, 'Third', NULL, 5)");
+    (void)stmt->step();
+}
+
+inline void seed_blog(schemata::driver::Connection& db) {
+    seed(db);
+    seed_posts(db);
+}
+
+inline void aggregates_agree_with_the_rows(const OpenFn& open) {
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    auto posts = [&] { return schemata::from<Post>(*db, model); };
+
+    const auto total = posts().sum(&Post::view_count);
+    CHECK(total.has_value());
+    CHECK_EQ(*total, std::int64_t{15});
+
+    const auto mean = posts().avg(&Post::view_count);
+    CHECK(mean.has_value());
+    CHECK_EQ(*mean, 5.0);
+
+    const auto lowest = posts().minimum(&Post::view_count);
+    CHECK(lowest.has_value());
+    CHECK_EQ(*lowest, std::int32_t{3});
+
+    const auto highest = posts().maximum(&Post::view_count);
+    CHECK(highest.has_value());
+    CHECK_EQ(*highest, std::int32_t{7});
+
+    CHECK_EQ(posts().count(), std::int64_t{3});
+    CHECK_EQ(posts().count(&Post::view_count), std::int64_t{3});
+    // Two distinct authors across three posts.
+    CHECK_EQ(posts().count_distinct(&Post::author_id), std::int64_t{2});
+}
+
+inline void an_aggregate_respects_the_filter(const OpenFn& open) {
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    const auto total = schemata::from<Post>(*db, model)
+                           .where(schemata::col(&Post::author_id) == std::int64_t{1})
+                           .sum(&Post::view_count);
+
+    CHECK(total.has_value());
+    CHECK_EQ(*total, std::int64_t{10});
+}
+
+inline void an_aggregate_over_no_rows_is_null_and_not_zero(const OpenFn& open) {
+    // SUM of nothing is not zero, and reporting it as zero would turn "no
+    // sales this month" into "sales of nothing this month" -- the same number
+    // a real zero would give, with no way to tell them apart.
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    auto none = [&] {
+        return schemata::from<Post>(*db, model)
+            .where(schemata::col(&Post::author_id) == std::int64_t{999});
+    };
+
+    CHECK(!none().sum(&Post::view_count).has_value());
+    CHECK(!none().avg(&Post::view_count).has_value());
+    CHECK(!none().minimum(&Post::view_count).has_value());
+    CHECK(!none().maximum(&Post::view_count).has_value());
+
+    // COUNT is the exception, and is zero rather than null.
+    CHECK_EQ(none().count(), std::int64_t{0});
+    CHECK_EQ(none().count(&Post::view_count), std::int64_t{0});
+}
+
+inline void a_projection_returns_only_what_it_names(const OpenFn& open) {
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    // One item comes back as a plain vector rather than one-element tuples.
+    const auto emails = schemata::from<User>(*db, model)
+                            .order_by(&User::id)
+                            .select(&User::email);
+
+    CHECK_EQ(emails.size(), std::size_t{3});
+    CHECK_EQ(emails.front(), std::string("alice@example.com"));
+
+    // Two or more come back as tuples, in the order named.
+    const auto pairs = schemata::from<User>(*db, model)
+                           .order_by(&User::id)
+                           .select(&User::id, &User::email);
+
+    CHECK_EQ(pairs.size(), std::size_t{3});
+    CHECK_EQ(std::get<0>(pairs.front()), std::int64_t{1});
+    CHECK_EQ(std::get<1>(pairs.front()), std::string("alice@example.com"));
+
+    // A nullable column keeps its optional through the projection, so absent
+    // and empty stay different.
+    const auto names = schemata::from<User>(*db, model)
+                           .order_by(&User::id)
+                           .select(&User::display_name);
+    CHECK_EQ(names.size(), std::size_t{3});
+    CHECK(!names.front().has_value());
+}
+
+inline void a_grouped_query_returns_one_row_per_group(const OpenFn& open) {
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    const auto rows = schemata::from<Post>(*db, model)
+                          .group_by(&Post::author_id)
+                          .order_by(&Post::author_id)
+                          .select(&Post::author_id, schemata::count(),
+                                  schemata::sum(&Post::view_count));
+
+    CHECK_EQ(rows.size(), std::size_t{2});
+    if (rows.size() != 2) {
+        return;
+    }
+
+    CHECK_EQ(std::get<0>(rows[0]), std::int64_t{1});
+    CHECK_EQ(std::get<1>(rows[0]), std::int64_t{2});
+    CHECK(std::get<2>(rows[0]).has_value());
+    CHECK_EQ(*std::get<2>(rows[0]), std::int64_t{10});
+
+    CHECK_EQ(std::get<0>(rows[1]), std::int64_t{2});
+    CHECK_EQ(std::get<1>(rows[1]), std::int64_t{1});
+    CHECK_EQ(*std::get<2>(rows[1]), std::int64_t{5});
+}
+
+inline void having_narrows_the_groups_and_not_the_rows(const OpenFn& open) {
+    // The distinction matters: a WHERE that dropped the same rows would leave
+    // author 1 with one post rather than removing the group entirely.
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    const auto rows = schemata::from<Post>(*db, model)
+                          .group_by(&Post::author_id)
+                          .having(schemata::count() > 1)
+                          .select(&Post::author_id, schemata::count());
+
+    CHECK_EQ(rows.size(), std::size_t{1});
+    if (rows.empty()) {
+        return;
+    }
+    CHECK_EQ(std::get<0>(rows.front()), std::int64_t{1});
+    CHECK_EQ(std::get<1>(rows.front()), std::int64_t{2});
+}
+
+inline void a_grouped_result_can_be_ordered_by_its_aggregate(const OpenFn& open) {
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    const auto rows = schemata::from<Post>(*db, model)
+                          .group_by(&Post::author_id)
+                          .order_by(schemata::desc(schemata::sum(&Post::view_count)))
+                          .select(&Post::author_id, schemata::sum(&Post::view_count));
+
+    CHECK_EQ(rows.size(), std::size_t{2});
+    if (rows.size() != 2) {
+        return;
+    }
+    // Author 1 totals 10 and author 2 totals 5, so the bigger one leads.
+    CHECK_EQ(std::get<0>(rows[0]), std::int64_t{1});
+    CHECK_EQ(std::get<0>(rows[1]), std::int64_t{2});
+}
+
+inline void distinct_collapses_repeated_values(const OpenFn& open) {
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    // Three posts, two authors.
+    const auto authors = schemata::from<Post>(*db, model)
+                             .distinct()
+                             .order_by(&Post::author_id)
+                             .select(&Post::author_id);
+
+    CHECK_EQ(authors.size(), std::size_t{2});
+
+    // And count() has to count the result rows, not the table rows, or it
+    // reports three for a result that has two.
+    CHECK_EQ(schemata::from<Post>(*db, model).distinct().count(), std::int64_t{3});
+}
+
+inline void a_query_the_engines_would_disagree_about_is_refused(const OpenFn& open) {
+    // A bare column beside an aggregate: the MySQL family refuses it under
+    // ONLY_FULL_GROUP_BY, SQLite answers it from an arbitrary row of the
+    // group. Schemata refuses it on every engine, so the same code fails in
+    // the same place everywhere rather than passing here and diverging there.
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    CHECK_THROWS_AS((void)schemata::from<Post>(*db, model)
+                        .group_by(&Post::author_id)
+                        .select(&Post::title, schemata::count()),
+                    schemata::query_build_error);
+}
+
+inline void a_bulk_update_writes_every_matching_row(const OpenFn& open) {
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    const auto changed = schemata::from<Post>(*db, model)
+                             .where(schemata::col(&Post::author_id) == std::int64_t{1})
+                             .update(schemata::set(&Post::view_count, 0),
+                                     schemata::set(&Post::title, "Retracted"));
+
+    CHECK_EQ(changed, std::int64_t{2});
+
+    const auto retracted = schemata::from<Post>(*db, model)
+                               .where(schemata::col(&Post::title) == "Retracted")
+                               .count();
+    CHECK_EQ(retracted, std::int64_t{2});
+
+    // The row that did not match is untouched, which is the half a WHERE that
+    // silently matched everything would still pass without.
+    const auto other = schemata::from<Post>(*db, model)
+                           .where(schemata::col(&Post::id) == std::int64_t{12})
+                           .first();
+    CHECK(other.has_value());
+    if (other.has_value()) {
+        CHECK_EQ(other->view_count, std::int32_t{5});
+        CHECK_EQ(other->title, std::string("Third"));
+    }
+}
+
+inline void a_bulk_update_can_write_a_null(const OpenFn& open) {
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    (void)schemata::from<User>(*db, model)
+        .where(schemata::col(&User::id) == std::int64_t{2})
+        .update(schemata::set_null(&User::display_name));
+
+    const auto bob = schemata::from<User>(*db, model)
+                         .where(schemata::col(&User::id) == std::int64_t{2})
+                         .first();
+    CHECK(bob.has_value());
+    if (bob.has_value()) {
+        CHECK(!bob->display_name.has_value());
+    }
+}
+
+inline void a_bulk_update_of_a_key_is_refused_on_every_engine(const OpenFn& open) {
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    CHECK_THROWS_AS((void)schemata::from<Post>(*db, model).update(
+                        schemata::set(&Post::id, std::int64_t{99})),
+                    schemata::query_build_error);
+}
+
+inline void a_parent_can_be_filtered_by_a_child_column(const OpenFn& open) {
+    // The gap this closes: before where_any() there was no expression for
+    // this at all, because every emitted statement was a single-table SELECT.
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    const auto popular = schemata::from<User>(*db, model)
+                             .where_any(&User::posts, schemata::col(&Post::view_count) > 5)
+                             .order_by(&User::id)
+                             .to_vector();
+
+    // Only author 1 has a post above five views.
+    CHECK_EQ(popular.size(), std::size_t{1});
+    if (!popular.empty()) {
+        CHECK_EQ(popular.front().id, std::int64_t{1});
+    }
+
+    // With no predicate it is "has any related row at all".
+    const auto authors =
+        schemata::from<User>(*db, model).where_any(&User::posts).order_by(&User::id).to_vector();
+    CHECK_EQ(authors.size(), std::size_t{2});
+}
+
+inline void where_none_finds_the_orphans(const OpenFn& open) {
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    const auto silent = schemata::from<User>(*db, model).where_none(&User::posts).to_vector();
+    CHECK_EQ(silent.size(), std::size_t{1});
+    if (!silent.empty()) {
+        CHECK_EQ(silent.front().id, std::int64_t{3});
+    }
+
+    // With a predicate it means "no related row satisfies this", which a row
+    // with no related rows also satisfies -- so carol is still in the answer.
+    const auto quiet = schemata::from<User>(*db, model)
+                           .where_none(&User::posts, schemata::col(&Post::view_count) > 5)
+                           .order_by(&User::id)
+                           .to_vector();
+    CHECK_EQ(quiet.size(), std::size_t{2});
+}
+
+inline void a_relationship_filter_does_not_duplicate_the_parent(const OpenFn& open) {
+    // The reason this is an EXISTS and not a join: author 1 has two matching
+    // posts, and a join would return that user twice.
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    const auto rows = schemata::from<User>(*db, model)
+                          .where_any(&User::posts, schemata::col(&Post::view_count) > 0)
+                          .to_vector();
+
+    CHECK_EQ(rows.size(), std::size_t{2});
+    // And the count agrees with the row count, which it would not if the
+    // statement fanned out.
+    CHECK_EQ(schemata::from<User>(*db, model)
+                 .where_any(&User::posts, schemata::col(&Post::view_count) > 0)
+                 .count(),
+             std::int64_t{2});
+}
+
+inline void a_relationship_filter_composes_with_an_ordinary_one(const OpenFn& open) {
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    const auto rows = schemata::from<User>(*db, model)
+                          .where(schemata::col(&User::active) == true)
+                          .where_any(&User::posts, schemata::col(&Post::view_count) > 5)
+                          .to_vector();
+
+    CHECK_EQ(rows.size(), std::size_t{1});
+}
+
+inline void raw_sql_materialises_entities_by_name(const OpenFn& open) {
+    // The select list is deliberately in a different order from the model, so
+    // a positional read would put created_at in id and fail loudly -- or, on a
+    // less lucky schema, quietly.
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    const auto rows = schemata::from_sql<User>(
+        *db, model,
+        "SELECT created_at, active, display_name, email, id FROM users WHERE id = ?",
+        {schemata::Value{std::int64_t{2}}});
+
+    CHECK_EQ(rows.size(), std::size_t{1});
+    if (rows.empty()) {
+        return;
+    }
+    CHECK_EQ(rows.front().id, std::int64_t{2});
+    CHECK_EQ(rows.front().email, std::string("bob@example.com"));
+    CHECK(rows.front().display_name.has_value());
+}
+
+inline void raw_sql_missing_a_mapped_column_is_refused(const OpenFn& open) {
+    // Reported by name rather than read as a null, because a null in a column
+    // the model says is not nullable is a value nobody wrote.
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    CHECK_THROWS_AS((void)schemata::from_sql<User>(*db, model, "SELECT id, email FROM users"),
+                    schemata::query_build_error);
+}
+
+inline void raw_sql_reads_arbitrary_columns_as_the_types_named(const OpenFn& open) {
+    auto db = open();
+    seed_blog(*db);
+
+    const auto rows = schemata::rows_from_sql<std::int64_t, std::int64_t>(
+        *db,
+        "SELECT author_id, SUM(view_count) FROM posts GROUP BY author_id ORDER BY author_id");
+
+    CHECK_EQ(rows.size(), std::size_t{2});
+    if (rows.size() != 2) {
+        return;
+    }
+    CHECK_EQ(std::get<0>(rows[0]), std::int64_t{1});
+    CHECK_EQ(std::get<1>(rows[0]), std::int64_t{10});
+
+    // One type flattens, matching select().
+    const auto ids = schemata::rows_from_sql<std::int64_t>(
+        *db, "SELECT id FROM posts ORDER BY id");
+    CHECK_EQ(ids.size(), std::size_t{3});
+    CHECK_EQ(ids.front(), std::int64_t{10});
+}
+
+inline void raw_sql_asking_for_more_columns_than_it_returns_is_refused(const OpenFn& open) {
+    auto db = open();
+    seed_blog(*db);
+
+    // Wrapped in a lambda because the comma in the template argument list
+    // would otherwise be read as a second macro argument.
+    const auto ask_for_two = [&] {
+        (void)schemata::rows_from_sql<std::int64_t, std::string>(*db, "SELECT id FROM posts");
+    };
+    CHECK_THROWS_AS(ask_for_two(), schemata::query_build_error);
+}
+
+inline void execute_sql_binds_its_parameters(const OpenFn& open) {
+    // The only parameterised write available without this is through an
+    // entity, which means a one-off maintenance statement either interpolates
+    // its values or does not run here at all.
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+
+    const auto changed =
+        schemata::execute_sql(*db, "UPDATE posts SET title = ? WHERE author_id = ?",
+                              {schemata::Value{std::string("Edited")},
+                               schemata::Value{std::int64_t{1}}});
+    CHECK_EQ(changed, std::int64_t{2});
+
+    CHECK_EQ(schemata::from<Post>(*db, model)
+                 .where(schemata::col(&Post::title) == "Edited")
+                 .count(),
+             std::int64_t{2});
 }
 
 } // namespace sch_test::query_roundtrip

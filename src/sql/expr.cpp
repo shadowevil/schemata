@@ -99,6 +99,61 @@ struct Emitter {
         out.text += to_string(node.op);
     }
 
+    void write(const Aggregate& node) {
+        if (!node.is_aggregate()) {
+            // A select list holds bare columns and aggregates in one list, so
+            // the bare case is emitted here rather than being a separate node
+            // the caller has to choose between.
+            if (!node.member) {
+                throw schema_error("schemata: a column reference names no member");
+            }
+            out.text += resolve(*node.member);
+            return;
+        }
+
+        out.text += to_string(node.op);
+        out.text += '(';
+        if (node.distinct) {
+            out.text += "DISTINCT ";
+        }
+        if (node.member) {
+            out.text += resolve(*node.member);
+        } else if (node.op == AggregateOp::count) {
+            out.text += '*';
+        } else {
+            // COUNT is the only aggregate with a starred form. Reaching this
+            // means something built a SUM over no column at all.
+            throw schema_error(std::format(
+                "schemata: {} names no column, and only COUNT has a starred form",
+                to_string(node.op)));
+        }
+        out.text += ')';
+    }
+
+    void write(const Exists& node) {
+        // The correlated equality goes first so a reader sees immediately
+        // which relationship this is, and so the inner predicate -- the part
+        // the caller wrote -- reads as the narrowing it is.
+        out.text += node.negated ? "NOT EXISTS (SELECT 1 FROM " : "EXISTS (SELECT 1 FROM ";
+        out.text += node.target_table;
+        out.text += " WHERE ";
+        out.text += node.inner_column;
+        out.text += " = ";
+        out.text += node.outer_column;
+        if (!node.predicate_sql.empty()) {
+            // Parenthesised unconditionally: the inner predicate was lowered
+            // on its own, so nothing here knows whether its top operator
+            // binds looser than the AND it is joined with, and an unbracketed
+            // OR would quietly widen the match to every related row.
+            out.text += " AND (";
+            out.text += node.predicate_sql;
+            out.text += ')';
+            out.params.insert(out.params.end(), node.predicate_params.begin(),
+                              node.predicate_params.end());
+        }
+        out.text += ')';
+    }
+
     void write(const InList& node) {
         if (node.values.empty()) {
             // `IN ()` is a syntax error on both engines, so an empty set
@@ -154,6 +209,18 @@ std::string_view to_string(UnaryOp op) noexcept {
         case UnaryOp::not_:        return "NOT";
         case UnaryOp::is_null:     return "IS NULL";
         case UnaryOp::is_not_null: return "IS NOT NULL";
+    }
+    return "?";
+}
+
+std::string_view to_string(AggregateOp op) noexcept {
+    switch (op) {
+        case AggregateOp::none:  return "";
+        case AggregateOp::count: return "COUNT";
+        case AggregateOp::sum:   return "SUM";
+        case AggregateOp::avg:   return "AVG";
+        case AggregateOp::min:   return "MIN";
+        case AggregateOp::max:   return "MAX";
     }
     return "?";
 }

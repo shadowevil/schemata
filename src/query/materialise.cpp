@@ -36,6 +36,27 @@ namespace {
     return value;
 }
 
+/// Compare two names, folding ASCII letters and nothing else.
+///
+/// Deliberately not std::tolower, which follows the host program's global C
+/// locale -- something a library has no control over. Under tr_TR on glibc it
+/// maps 'I' to a dotless i, so a column named `ID` would stop matching `id`
+/// depending on what the calling program set the locale to.
+[[nodiscard]] bool equal_ascii_ignoring_case(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    const auto fold = [](char c) {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (fold(a[i]) != fold(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 Value read_column(const driver::Statement& row, int index, ColumnType type) {
@@ -118,6 +139,68 @@ void materialise(const Table& table, const driver::Statement& row, void* entity)
                 table.name, column.name));
         }
         column.set(entity, read_column(row, static_cast<int>(i), column.type));
+    }
+}
+
+void materialise_by_name(const Table& table, const driver::Statement& row, void* entity) {
+    const int count = row.column_count();
+
+    std::vector<std::string> names;
+    names.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        names.push_back(row.column_name(i));
+    }
+
+    for (const Column& column : table.columns) {
+        if (!column.set) {
+            throw query_build_error(std::format(
+                "schemata: column '{}.{}' has no accessor and cannot be materialised",
+                table.name, column.name));
+        }
+
+        int found = -1;
+        for (int i = 0; i < count; ++i) {
+            if (names[static_cast<std::size_t>(i)] == column.name) {
+                found = i;
+                break;
+            }
+        }
+
+        if (found < 0) {
+            // The engines disagree about column-name case and about nothing
+            // else here, so a fold is tried before giving up. An ambiguous
+            // fold is reported rather than resolved: picking one of two
+            // columns that differ only in case is a guess, and a guess in a
+            // materialiser is a value in the wrong field.
+            int matches = 0;
+            for (int i = 0; i < count; ++i) {
+                if (equal_ascii_ignoring_case(names[static_cast<std::size_t>(i)],
+                                              column.name)) {
+                    ++matches;
+                    found = i;
+                }
+            }
+            if (matches > 1) {
+                throw query_build_error(std::format(
+                    "schemata: the result has {} columns whose names differ from '{}' only "
+                    "in case, so which one maps to '{}.{}' is not decidable; alias them "
+                    "apart in the SELECT",
+                    matches, column.name, table.name, column.name));
+            }
+            if (matches == 0) {
+                found = -1;
+            }
+        }
+
+        if (found < 0) {
+            throw query_build_error(std::format(
+                "schemata: the result has no column named '{}', which '{}' maps; a raw "
+                "SELECT must name every mapped column, aliased to the column's own name "
+                "where it is computed",
+                column.name, table.name));
+        }
+
+        column.set(entity, read_column(row, found, column.type));
     }
 }
 

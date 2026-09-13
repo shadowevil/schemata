@@ -84,6 +84,40 @@ cartesian product, a `DISTINCT`, or a window function away from being one:
 the parent keys have to be known before the children can be asked for. Where
 that round trip matters, write the join by hand.
 
+**Filtering by a navigation.** `where_any()` and `where_none()` lower to a
+correlated `EXISTS` rather than a join, for the same reason and one more:
+
+    SELECT <parents> FROM users
+    WHERE EXISTS (SELECT 1 FROM posts
+                  WHERE posts.author_id = users.id AND (posts.view_count > ?))
+
+A join here would not merely repeat the parent -- it would change the answer.
+`take(10)` would bound child rows rather than parents, `count()` would report
+matches rather than entities, and the materialiser would hand back the same
+user once per qualifying post. `EXISTS` keeps the `FROM` clause one table, so
+every one of those keeps meaning what it meant, and the planner gets a
+semi-join it can stop at the first match of.
+
+The inner predicate resolves against the *target* entity. That is not the
+outer scope with an exception carved in it: inside the subquery a member of
+the queried entity genuinely is not in scope, and admitting one would
+correlate it to the outer row and quietly match every child. So it is
+refused, and the one rule the outer resolver enforces -- "only columns of the
+queried entity" -- is the rule that must not be reused there.
+
+What this does not buy is reading a child's columns in the parent's result.
+That is `include()`, in its second statement.
+
+**Grouping is where the engines disagree.** The MySQL family runs with
+`ONLY_FULL_GROUP_BY` and refuses a bare column that is neither grouped nor
+aggregated; SQLite accepts it and answers from an arbitrary row of the group.
+Passing that through would produce a query that works on a developer's SQLite
+and returns different numbers in production -- the exact failure this library
+exists to prevent. So the select list, the grouping and the ordering are
+checked against each other before any SQL is emitted, on every engine
+equally, and a query the two families would answer differently is refused on
+both.
+
 ### D4 -- One differ, three front doors
 
     ensure_schema()   build and heal: apply the diff now

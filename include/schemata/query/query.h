@@ -4,6 +4,8 @@
 #include <format>
 #include <memory>
 #include <optional>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -15,6 +17,46 @@
 #include <schemata/sql/expr.h>
 
 namespace schemata {
+
+namespace detail {
+
+/// What one `select()` item contributes: its C++ result type, and the
+/// runtime term the plan stores.
+///
+/// Two specialisations rather than an overload set, because the result type
+/// has to be available to build the tuple before anything is called.
+template <typename Item>
+struct select_result;
+
+template <typename C, typename M>
+struct select_result<M C::*> {
+    using type = M;
+    [[nodiscard]] static Aggregate term(M C::*ptr) {
+        return Aggregate{AggregateOp::none, member_key(ptr), false};
+    }
+};
+
+template <typename R>
+struct select_result<Agg<R>> {
+    using type = R;
+    [[nodiscard]] static Aggregate term(const Agg<R>& aggregate) { return aggregate.term(); }
+};
+
+/// Read one projected row into its tuple.
+///
+/// Positional, like the entity materialiser and for the same reason: the
+/// select list was emitted from this same list of items, in this order.
+template <typename Row, std::size_t... I>
+[[nodiscard]] Row read_row(const driver::Statement& row, const std::vector<ColumnType>& types,
+                           std::index_sequence<I...>) {
+    Row out;
+    (ValueConverter<std::tuple_element_t<I, Row>>::from_value(
+         read_column(row, static_cast<int>(I), types[I]), std::get<I>(out)),
+     ...);
+    return out;
+}
+
+} // namespace detail
 
 /// Bind a fragment's parameters to a prepared statement, in order.
 void bind_params(driver::Statement& stmt, const std::vector<Value>& params);
@@ -51,15 +93,47 @@ public:
         return *this;
     }
 
+    /// Narrow the groups, for a grouped query. Repeated calls are combined
+    /// with AND.
+    ///
+    /// `HAVING` rather than `WHERE`, so the predicate may name aggregates:
+    /// `having(sum(&Sale::amount) > 1000)`.
+    Query& having(const Predicate& predicate) {
+        plan_.having(predicate);
+        return *this;
+    }
+
+    /// Group the result. Every selected column that is not aggregated must
+    /// appear here, or the query is refused -- see `QueryPlan`.
+    template <typename... Ms>
+    Query& group_by(Ms T::*... ptrs) {
+        (plan_.group(member_key(ptrs)), ...);
+        return *this;
+    }
+
+    /// `SELECT DISTINCT`. Applies to whatever the select list is, which for
+    /// an unprojected query is every mapped column.
+    Query& distinct(bool on = true) {
+        plan_.distinct(on);
+        return *this;
+    }
+
     Query& order_by(Ordering term) {
-        plan_.order(term);
+        plan_.order(std::move(term));
         return *this;
     }
 
     /// Order ascending by a member, for the common case.
     template <typename C, typename M>
     Query& order_by(M C::*ptr) {
-        plan_.order(Ordering{member_key(ptr), false});
+        plan_.order(Ordering{Aggregate{AggregateOp::none, member_key(ptr), false}, false});
+        return *this;
+    }
+
+    /// Order ascending by an aggregate, for a grouped result.
+    template <typename R>
+    Query& order_by(const Agg<R>& aggregate) {
+        plan_.order(Ordering{aggregate.term(), false});
         return *this;
     }
 
@@ -87,6 +161,40 @@ public:
                 plan_.table().name));
         }
         includes_.push_back(key);
+        return *this;
+    }
+
+    /// Keep only rows that have at least one related row satisfying
+    /// `inner`.
+    ///
+    ///     ctx.query<User>()
+    ///        .where_any(&User::posts, col(&Post::created_at) >= march);
+    ///
+    /// `inner` names members of the *related* entity; naming a member of the
+    /// queried one is refused, because inside the subquery it is not in
+    /// scope. Omitting it entirely means "has any related row at all".
+    ///
+    /// Emitted as a correlated `EXISTS`, not a join, so the result is still
+    /// one row per matching entity -- paging, `count()` and the materialiser
+    /// all keep meaning what they meant. Reading the related rows is what
+    /// `include()` is for, and the two combine freely.
+    template <typename M>
+    Query& where_any(M T::*ptr, const Predicate& inner = Predicate{}) {
+        plan_.filter(plan_.related(member_key(ptr), inner, false));
+        return *this;
+    }
+
+    /// The negation: keep only rows with no related row satisfying `inner`.
+    ///
+    /// With no `inner`, "has no related rows at all" -- the orphan query,
+    /// which has no other spelling here.
+    ///
+    /// Note that `where_none(nav, p)` is not `!where_any(nav, p)` applied per
+    /// related row: it asks that *no* related row satisfies `p`, which a row
+    /// with no related rows also satisfies.
+    template <typename M>
+    Query& where_none(M T::*ptr, const Predicate& inner = Predicate{}) {
+        plan_.filter(plan_.related(member_key(ptr), inner, true));
         return *this;
     }
 
@@ -133,6 +241,68 @@ public:
         return rows;
     }
 
+    /// Read a subset of columns, or aggregates over them, instead of whole
+    /// entities.
+    ///
+    /// Each item is either a mapped member or an aggregate:
+    ///
+    ///     q.select(&User::id, &User::email);          // vector<tuple<...>>
+    ///     q.select(&User::email);                     // vector<string>
+    ///     q.group_by(&Sale::region)
+    ///      .select(&Sale::region, sum(&Sale::amount));
+    ///
+    /// A single item comes back as a plain vector of that type rather than a
+    /// vector of one-element tuples, because a one-element tuple is a
+    /// nuisance at every call site and there is nothing it disambiguates.
+    ///
+    /// Aggregates other than `count()` come back as `std::optional`: over a
+    /// group with no non-null values they are null, and `SUM` of nothing is
+    /// not zero.
+    ///
+    /// The query itself is not modified, so one filter can be read several
+    /// ways.
+    template <typename... Items>
+        requires(sizeof...(Items) > 0)
+    [[nodiscard]] auto select(Items... items) const {
+        using Row = std::tuple<typename detail::select_result<Items>::type...>;
+
+        if (!includes_.empty()) {
+            // Silently dropping them would be worse: include() says "also
+            // load the related rows", and a projection has nowhere to put
+            // them.
+            throw query_build_error(
+                "schemata: select() projects columns and include() loads related entities; "
+                "the two do not combine. Drop the include(), or read whole entities with "
+                "to_vector()");
+        }
+
+        Query copy = *this;
+        (copy.plan_.project(detail::select_result<Items>::term(items)), ...);
+
+        const auto fragment = copy.plan_.select_sql();
+        const auto types    = copy.plan_.projection_types();
+
+        auto stmt = connection_->prepare(fragment.text);
+        bind_params(*stmt, fragment.params);
+
+        std::vector<Row> rows;
+        while (stmt->step()) {
+            rows.push_back(
+                detail::read_row<Row>(*stmt, types, std::index_sequence_for<Items...>{}));
+        }
+
+        if constexpr (sizeof...(Items) == 1) {
+            std::vector<std::tuple_element_t<0, Row>> flat;
+            flat.reserve(rows.size());
+            for (Row& row : rows) {
+                flat.push_back(std::move(std::get<0>(row)));
+            }
+            return flat;
+        } else {
+            return rows;
+        }
+    }
+
     /// The first matching row, or nothing.
     ///
     /// Spelled as an optional rather than as a throwing accessor because a
@@ -156,6 +326,68 @@ public:
             return 0;
         }
         return stmt->get_int64(0);
+    }
+
+    /// One aggregate over the whole filtered set.
+    ///
+    /// The scalar shorthand for `select(aggregate).front()`, for the common
+    /// case of wanting one number rather than a grouped result.
+    ///
+    ///     const auto total = q.total(sum(&Sale::amount)).value_or(0.0);
+    ///
+    /// Named `total` rather than `aggregate` because `aggregate` reads as a
+    /// verb at the call site and this returns a value.
+    template <typename R>
+    [[nodiscard]] R total(const Agg<R>& aggregate) const {
+        auto rows = select(aggregate);
+        if (rows.empty()) {
+            // An ungrouped aggregate always returns exactly one row, so this
+            // is unreachable through the query builder. It is here so that a
+            // grouped query misused this way yields the empty answer rather
+            // than reading past the end.
+            return R{};
+        }
+        return std::move(rows.front());
+    }
+
+    /// `SUM`, `AVG`, `MIN`, `MAX` and `COUNT(column)` over the filtered set.
+    ///
+    /// `minimum` and `maximum` rather than `min` and `max` because
+    /// `<windows.h>` defines those as function-like macros, which expand
+    /// after a `.` just as readily as anywhere else.
+    ///
+    /// All but `count` return `std::optional`: over no rows, or over rows
+    /// that are all null there, the answer is null and not zero.
+    template <typename M>
+    [[nodiscard]] auto sum(M T::*ptr) const {
+        return total(schemata::sum(ptr));
+    }
+
+    template <typename M>
+    [[nodiscard]] std::optional<double> avg(M T::*ptr) const {
+        return total(schemata::avg(ptr));
+    }
+
+    template <typename M>
+    [[nodiscard]] auto minimum(M T::*ptr) const {
+        return total(schemata::minimum(ptr));
+    }
+
+    template <typename M>
+    [[nodiscard]] auto maximum(M T::*ptr) const {
+        return total(schemata::maximum(ptr));
+    }
+
+    /// How many rows have a non-null value in this column, which on a
+    /// nullable column is deliberately not the same as `count()`.
+    template <typename M>
+    [[nodiscard]] std::int64_t count(M T::*ptr) const {
+        return total(schemata::count(ptr));
+    }
+
+    template <typename M>
+    [[nodiscard]] std::int64_t count_distinct(M T::*ptr) const {
+        return total(schemata::count_distinct(ptr));
     }
 
     /// Whether anything matches.
@@ -191,11 +423,66 @@ public:
         return connection_->affected_rows();
     }
 
+    /// Update every matching row in one statement, returning how many the
+    /// engine reported changed.
+    ///
+    ///     ctx.query<User>()
+    ///        .where(col(&User::last_seen) < cutoff)
+    ///        .update(set(&User::active, false));
+    ///
+    /// **This bypasses the change tracker.** Nothing here is staged, nothing
+    /// is snapshotted, and an entity already tracked in a `Context` keeps the
+    /// values it had -- so a later `save_changes()` on that entity will write
+    /// them back over this. Bulk writes and tracked writes are two ways of
+    /// owning the same row; pick one per row. `remove()` has the same
+    /// property.
+    ///
+    /// A query with no filter updates the whole table, which is what the call
+    /// says, so it is not refused -- but it is worth reading twice.
+    ///
+    /// Assigning to a key column is refused: a set-based key rewrite cannot
+    /// be tracked, and where foreign keys are not enforced it silently
+    /// orphans related rows.
+    ///
+    /// The return value is the engine's own count, and the two engine
+    /// families count differently: SQLite reports rows *matched*, the MySQL
+    /// family reports rows *changed*, so a row already holding the new values
+    /// is counted by one and not the other. Do not use it as a test of
+    /// whether the rows were there.
+    template <typename... As>
+        requires(sizeof...(As) > 0 && (std::same_as<std::decay_t<As>, Assignment> && ...))
+    std::int64_t update(As&&... assignments) {
+        return update(std::vector<Assignment>{std::forward<As>(assignments)...});
+    }
+
+    /// The same, for a list built programmatically.
+    std::int64_t update(const std::vector<Assignment>& assignments) {
+        const auto fragment = plan_.update_sql(assignments);
+        auto       stmt     = connection_->prepare(fragment.text);
+        bind_params(*stmt, fragment.params);
+        (void)stmt->step();
+        return connection_->affected_rows();
+    }
+
     /// The SQL this query would run, without running it.
     ///
     /// The seam the emitter tests use, and the one to reach for when a query
     /// does something unexpected.
     [[nodiscard]] SqlFragment to_sql() const { return plan_.select_sql(); }
+
+    /// The SQL a `select()` with these items would run, without running it.
+    template <typename... Items>
+        requires(sizeof...(Items) > 0)
+    [[nodiscard]] SqlFragment to_sql(Items... items) const {
+        Query copy = *this;
+        (copy.plan_.project(detail::select_result<Items>::term(items)), ...);
+        return copy.plan_.select_sql();
+    }
+
+    /// The SQL an `update()` with these assignments would run.
+    [[nodiscard]] SqlFragment update_sql(const std::vector<Assignment>& assignments) const {
+        return plan_.update_sql(assignments);
+    }
 
 private:
     static QueryPlan make_plan(driver::Connection& connection, const Model& model) {
@@ -225,6 +512,110 @@ private:
 template <typename T>
 [[nodiscard]] Query<T> from(driver::Connection& connection, const Model& model) {
     return Query<T>(connection, model);
+}
+
+// ---------------------------------------------------------------------------
+// Raw SQL, typed
+// ---------------------------------------------------------------------------
+
+/// Run a statement that returns no rows, with bound parameters.
+///
+/// `Connection::execute` takes no parameters, so without this the only
+/// parameterised write available is through an entity. Returns the engine's
+/// affected-row count, with the caveat `Query::update()` documents: SQLite
+/// counts rows matched and the MySQL family counts rows changed.
+///
+/// The SQL is the caller's and is not inspected. Parameters are bound, so the
+/// values in them are closed the same way every other value here is; what the
+/// statement *does* is the caller's to get right.
+std::int64_t execute_sql(driver::Connection& connection, std::string_view sql,
+                         const std::vector<Value>& params = {});
+
+/// Read entities out of hand-written SQL.
+///
+/// The escape hatch that keeps the types: anything the query builder cannot
+/// express -- a window function, a `UNION`, a recursive CTE, an engine's own
+/// extension -- can still come back as mapped entities rather than as columns
+/// read one at a time.
+///
+///     auto users = schemata::from_sql<User>(
+///         conn, model,
+///         "SELECT u.* FROM users u JOIN orders o ON o.user_id = u.id "
+///         "GROUP BY u.id HAVING COUNT(*) > ?",
+///         {schemata::Value{std::int64_t{5}}});
+///
+/// Columns are matched **by name**, so the `SELECT` must name every mapped
+/// column, aliased to the column's own name where it is computed. A missing
+/// one is an error naming it rather than a silent null.
+///
+/// Nothing here is tracked: these are plain entities, like everything
+/// `to_vector()` returns. Pass one to `Context::track()` to make it writable.
+template <typename T>
+[[nodiscard]] std::vector<T> from_sql(driver::Connection& connection, const Model& model,
+                                      std::string_view          sql,
+                                      const std::vector<Value>& params = {}) {
+    const Table* table = model.find<T>();
+    if (table == nullptr) {
+        throw query_build_error(
+            "schemata: this entity is not registered in the model; call add<T>() first");
+    }
+
+    auto stmt = connection.prepare(sql);
+    bind_params(*stmt, params);
+
+    std::vector<T> rows;
+    while (stmt->step()) {
+        T entity{};
+        materialise_by_name(*table, *stmt, &entity);
+        rows.push_back(std::move(entity));
+    }
+    return rows;
+}
+
+/// Read arbitrary columns out of hand-written SQL, as the types named here.
+///
+///     auto totals = schemata::rows_from_sql<std::string, double>(
+///         conn, "SELECT region, SUM(amount) FROM sales GROUP BY region");
+///
+/// Positional, not by name: there is no model to match against, and the
+/// caller has just written the select list. The requested C++ type decides
+/// how each column is read, so a column asked for as `std::string` is read as
+/// text whatever the engine thinks it stored.
+///
+/// One type comes back as a plain vector rather than a vector of
+/// one-element tuples, matching `Query::select()`.
+template <typename... Ts>
+    requires(sizeof...(Ts) > 0)
+[[nodiscard]] auto rows_from_sql(driver::Connection& connection, std::string_view sql,
+                                 const std::vector<Value>& params = {}) {
+    using Row = std::tuple<Ts...>;
+
+    const std::vector<ColumnType> types{ValueConverter<Ts>::column_type()...};
+
+    auto stmt = connection.prepare(sql);
+    bind_params(*stmt, params);
+
+    if (stmt->column_count() < static_cast<int>(sizeof...(Ts))) {
+        throw query_build_error(std::format(
+            "schemata: {} column(s) were asked for but the statement returns {}",
+            sizeof...(Ts), stmt->column_count()));
+    }
+
+    std::vector<Row> rows;
+    while (stmt->step()) {
+        rows.push_back(detail::read_row<Row>(*stmt, types, std::index_sequence_for<Ts...>{}));
+    }
+
+    if constexpr (sizeof...(Ts) == 1) {
+        std::vector<std::tuple_element_t<0, Row>> flat;
+        flat.reserve(rows.size());
+        for (Row& row : rows) {
+            flat.push_back(std::move(std::get<0>(row)));
+        }
+        return flat;
+    } else {
+        return rows;
+    }
 }
 
 } // namespace schemata

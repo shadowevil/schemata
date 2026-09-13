@@ -8,10 +8,12 @@ it, heals drift, attests that a live database matches, and can scaffold
 entities back out of a database that already exists.
 
 > **Status: usable, not yet stable.** Drivers, model, DDL, schema reader and
-> differ, `ensure_schema`/`verify_schema`, the query DSL with `include()`,
-> the materialiser, the change tracker, the connection pool and `Context`,
-> and the scaffolder all work and are tested against live SQLite, MySQL and
-> MariaDB, including the SQLite table rebuild and the migration history.
+> differ, `ensure_schema`/`verify_schema`, the query DSL -- filters,
+> `include()`, projection, aggregates and grouping, relationship filters,
+> set-based writes and a typed raw-SQL escape hatch -- the materialiser, the
+> change tracker, the connection pool and `Context`, and the scaffolder all
+> work and are tested against live SQLite, MySQL and MariaDB, including the
+> SQLite table rebuild and the migration history.
 > See [docs/plans](docs/plans).
 
 ## Why
@@ -111,6 +113,98 @@ auto authors = schemata::from<User>(*db, model)
 repeated across its children and two navigations never multiply against each
 other. Nothing is lazy: a navigation nobody included costs no statement, and
 a navigation is not a column, so declaring one cannot change the schema.
+
+### Aggregates, projection and grouping
+
+`select()` names what comes back: mapped members, aggregates, or both. One
+item yields a plain vector, two or more a vector of tuples.
+
+```cpp
+auto emails = q.select(&User::email);                    // vector<string>
+auto pairs  = q.select(&User::id, &User::email);         // vector<tuple<...>>
+
+auto by_author = schemata::from<Post>(*db, model)
+                     .group_by(&Post::author_id)
+                     .having(schemata::count() > 1)
+                     .order_by(schemata::desc(schemata::sum(&Post::view_count)))
+                     .select(&Post::author_id,
+                             schemata::count(),
+                             schemata::sum(&Post::view_count));
+```
+
+For one number there is a scalar form: `q.sum(&Post::view_count)`, `.avg()`,
+`.minimum()`, `.maximum()`, `.count(&Post::view_count)`,
+`.count_distinct(...)`. Everything but `count` returns `std::optional`,
+because `SUM` of no rows is null and not zero. `minimum` and `maximum` are
+spelled out because `<windows.h>` defines `min` and `max` as function-like
+macros.
+
+A grouped query that the two engine families would answer *differently* is
+refused on all of them. The MySQL family runs with `ONLY_FULL_GROUP_BY` and
+rejects a bare column that is neither grouped nor aggregated; SQLite accepts
+it and answers from an arbitrary row of the group. That divergence is the
+shape of bug this library exists to prevent, so it is caught when the query
+is built rather than by whichever engine happens to be underneath.
+
+### Filtering by a relationship
+
+```cpp
+auto recent_authors = schemata::from<User>(*db, model)
+                          .where_any(&User::posts, col(&Post::created_at) >= march)
+                          .to_vector();
+
+auto silent = schemata::from<User>(*db, model).where_none(&User::posts).to_vector();
+```
+
+A correlated `EXISTS`, not a join, for the reason `include()` is two
+statements: the `FROM` clause stays one table, so a parent with two matching
+children still comes back once and `count()` still agrees with the row count.
+The inner predicate names members of the *related* entity; naming one of the
+queried entity is refused, because inside the subquery it is not in scope.
+
+### Set-based writes
+
+```cpp
+auto changed = schemata::from<User>(*db, model)
+                   .where(col(&User::last_seen) < cutoff)
+                   .update(schemata::set(&User::active, false));
+
+auto removed = schemata::from<User>(*db, model)
+                   .where(col(&User::active) == false)
+                   .remove();
+```
+
+One statement, whatever the row count. Both bypass the change tracker, so an
+entity already tracked in a `Context` keeps the values it had -- bulk writes
+and tracked writes are two ways of owning the same row, and a row wants one
+of them. Assigning to a key column is refused: a set-based key rewrite cannot
+be tracked, and where foreign keys are not enforced it silently orphans
+related rows.
+
+### When the builder is not enough
+
+Hand-written SQL still comes back typed:
+
+```cpp
+auto users = ctx.from_sql<User>(
+    "SELECT u.* FROM users u JOIN orders o ON o.user_id = u.id "
+    "GROUP BY u.id HAVING COUNT(*) > ?",
+    {schemata::Value{std::int64_t{5}}});
+
+auto totals = ctx.rows_from_sql<std::string, double>(
+    "SELECT region, SUM(amount) FROM sales GROUP BY region");
+
+auto touched = ctx.execute_sql("UPDATE posts SET title = ? WHERE author_id = ?",
+                               {schemata::Value{std::string("Edited")},
+                                schemata::Value{std::int64_t{1}}});
+```
+
+`from_sql` matches result columns to mapped columns **by name**, since a
+hand-written `SELECT` will not be in declaration order; a mapped column the
+result does not carry is an error naming it rather than a silent null.
+`rows_from_sql` is positional and reads each column as the type asked for.
+Going through the `Context` rather than reaching for `connection()` is what
+keeps a raw statement inside the transaction the surrounding code is in.
 
 ### Schema management
 

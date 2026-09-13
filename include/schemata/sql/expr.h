@@ -54,8 +54,24 @@ enum class UnaryOp {
     is_not_null,
 };
 
+/// What an aggregate does to the rows of a group.
+///
+/// `none` is not an aggregate at all -- it is a bare column reference. It is
+/// a member of this enumeration rather than a separate case because a select
+/// list mixes the two freely (`region, SUM(amount)`), and one representation
+/// for both is what lets the grouping rule below be checked in one pass.
+enum class AggregateOp {
+    none,
+    count,
+    sum,
+    avg,
+    min,
+    max,
+};
+
 [[nodiscard]] std::string_view to_string(BinaryOp op) noexcept;
 [[nodiscard]] std::string_view to_string(UnaryOp op) noexcept;
+[[nodiscard]] std::string_view to_string(AggregateOp op) noexcept;
 
 struct ExprNode;
 
@@ -98,8 +114,51 @@ struct InList {
     bool               negated = false;
 };
 
+/// One item of a select list, or one aggregate inside a `HAVING` clause.
+///
+/// `op == AggregateOp::none` means the bare column, which is why this doubles
+/// as the select-list item type: `SELECT region, SUM(amount)` is two of
+/// these, and `GROUP BY` validation only has to walk one list.
+///
+/// `member` is absent only for `COUNT(*)`, the one aggregate that does not
+/// name a column.
+struct Aggregate {
+    AggregateOp              op = AggregateOp::none;
+    std::optional<MemberKey> member;
+    bool                     distinct = false;
+
+    [[nodiscard]] bool is_aggregate() const noexcept { return op != AggregateOp::none; }
+};
+
+/// `EXISTS (SELECT 1 FROM <target> WHERE <correlation> AND <predicate>)`.
+///
+/// Built from a navigation the model already declares, so the correlation is
+/// resolved rather than spelled out.
+///
+/// Everything here arrives already rendered, because all of it needs the
+/// model: the two correlated column names, and the inner predicate, whose
+/// members belong to the *target* entity and so resolve against a different
+/// table than everything around it. Keeping the rendering out here is what
+/// lets the emitter stay free of the model layer -- the property that makes
+/// every operator and quoting rule testable with a two-line resolver.
+struct Exists {
+    /// The inner table, quoted.
+    std::string target_table;
+
+    /// The correlated equality, both sides quoted and table-qualified.
+    std::string inner_column;
+    std::string outer_column;
+
+    /// The caller's narrowing, already lowered against the target table.
+    /// Empty means "any related row at all".
+    std::string        predicate_sql;
+    std::vector<Value> predicate_params;
+
+    bool negated = false;
+};
+
 struct ExprNode {
-    std::variant<ColumnRef, Literal, Binary, Unary, InList> node;
+    std::variant<ColumnRef, Literal, Binary, Unary, InList, Aggregate, Exists> node;
 };
 
 // ---------------------------------------------------------------------------
@@ -570,6 +629,173 @@ template <typename C, typename M, typename V>
     requires Comparand<V, query_operand_t<M>>
 [[nodiscard]] Predicate not_in(ColumnExpr<C, M> column, const std::vector<V>& values) {
     return detail::in_range(column, values, true);
+}
+
+// ---------------------------------------------------------------------------
+// Aggregates
+// ---------------------------------------------------------------------------
+
+/// An aggregate, carrying the C++ type its result comes back as.
+///
+/// One template deep like `ColumnExpr`, and for the same reason: `R` is what
+/// makes `select(sum(&Sale::amount))` produce a `double` rather than a
+/// `Value`, and what makes `having(sum(&Sale::amount) > "x")` a compile
+/// error. Past construction everything is the runtime `Aggregate` node.
+///
+/// `R` is the *final* result type, optional included. Every aggregate but
+/// `COUNT` returns null over a group with no non-null values -- `SUM` of
+/// nothing is not zero -- so those are spelled `std::optional<...>` here
+/// rather than quietly turning a null into a default-constructed value.
+template <typename R>
+class Agg {
+public:
+    using result_type = R;
+
+    explicit Agg(Aggregate node) : node_(std::move(node)) {}
+
+    [[nodiscard]] const Aggregate& term() const noexcept { return node_; }
+    [[nodiscard]] ExprPtr          node() const { return detail::make(ExprNode{node_}); }
+
+private:
+    Aggregate node_;
+};
+
+namespace detail {
+
+/// What `SUM` of a column comes back as.
+///
+/// An integer column sums to an integer, which keeps an exact total exact --
+/// going through `double` would start losing whole units past 2^53. Anything
+/// else sums to `double`.
+///
+/// The one case this cannot carry is a total that overflows 64 bits. MySQL
+/// returns `DECIMAL` for an integer `SUM` and would have held it; SQLite
+/// would have spilled to a float. Neither is representable in the type the
+/// call site asked for, so the limit is documented rather than hidden behind
+/// a wider return type nobody wants for an ordinary total.
+template <typename M>
+using sum_result_t =
+    std::conditional_t<std::integral<query_operand_t<M>>, std::int64_t, double>;
+
+template <typename C, typename M>
+[[nodiscard]] Aggregate agg_node(AggregateOp op, M C::*ptr, bool distinct = false) {
+    return Aggregate{op, member_key(ptr), distinct};
+}
+
+} // namespace detail
+
+/// `COUNT(*)` -- how many rows are in the group.
+[[nodiscard]] inline Agg<std::int64_t> count() {
+    return Agg<std::int64_t>(Aggregate{AggregateOp::count, std::nullopt, false});
+}
+
+/// `COUNT(column)` -- how many rows have a non-null value there.
+///
+/// Deliberately different from `count()` on a nullable column, which is the
+/// whole reason to spell it this way.
+template <typename C, typename M>
+    requires Storable<query_operand_t<M>>
+[[nodiscard]] Agg<std::int64_t> count(M C::*ptr) {
+    return Agg<std::int64_t>(detail::agg_node(AggregateOp::count, ptr));
+}
+
+/// `COUNT(DISTINCT column)`.
+template <typename C, typename M>
+    requires Storable<query_operand_t<M>>
+[[nodiscard]] Agg<std::int64_t> count_distinct(M C::*ptr) {
+    return Agg<std::int64_t>(detail::agg_node(AggregateOp::count, ptr, true));
+}
+
+/// `SUM(column)`. Null over a group with no non-null values, which is not
+/// the same as zero and is not reported as zero.
+template <typename C, typename M>
+    requires detail::PlainNumber<query_operand_t<M>>
+[[nodiscard]] Agg<std::optional<detail::sum_result_t<M>>> sum(M C::*ptr) {
+    return Agg<std::optional<detail::sum_result_t<M>>>(
+        detail::agg_node(AggregateOp::sum, ptr));
+}
+
+/// `AVG(column)`. Always fractional, whatever the column holds.
+template <typename C, typename M>
+    requires detail::PlainNumber<query_operand_t<M>>
+[[nodiscard]] Agg<std::optional<double>> avg(M C::*ptr) {
+    return Agg<std::optional<double>>(detail::agg_node(AggregateOp::avg, ptr));
+}
+
+/// `MIN(column)` and `MAX(column)`, in the column's own type.
+///
+/// Spelled out rather than `min` and `max` because `<windows.h>` defines
+/// those as function-like macros, and a function-like macro expands wherever
+/// the name is followed by `(` -- including `schemata::min(...)` and
+/// `query.min(...)`. A consumer who includes `<windows.h>` without
+/// `NOMINMAX` is ordinary, and this library's headers are tested against
+/// exactly that.
+template <typename C, typename M>
+    requires Storable<query_operand_t<M>>
+[[nodiscard]] Agg<std::optional<query_operand_t<M>>> minimum(M C::*ptr) {
+    return Agg<std::optional<query_operand_t<M>>>(detail::agg_node(AggregateOp::min, ptr));
+}
+
+template <typename C, typename M>
+    requires Storable<query_operand_t<M>>
+[[nodiscard]] Agg<std::optional<query_operand_t<M>>> maximum(M C::*ptr) {
+    return Agg<std::optional<query_operand_t<M>>>(detail::agg_node(AggregateOp::max, ptr));
+}
+
+// An aggregate compares against a value the same way a column does, so that
+// `having(sum(&Sale::amount) > 1000)` type-checks against what SUM returns
+// rather than against what the column holds.
+#define SCHEMATA_AGG_COMPARISON(symbol, op)                                                   \
+    template <typename R, typename V>                                                         \
+        requires Comparand<V, query_operand_t<R>>                                             \
+    [[nodiscard]] Predicate operator symbol(const Agg<R>& agg, const V& value) {              \
+        return Predicate(detail::make(ExprNode{Binary{                                        \
+            op, agg.node(),                                                                   \
+            detail::make(ExprNode{                                                            \
+                Literal{detail::operand_value<query_operand_t<R>>(value)}})}}));              \
+    }
+
+SCHEMATA_AGG_COMPARISON(==, BinaryOp::eq)
+SCHEMATA_AGG_COMPARISON(!=, BinaryOp::ne)
+SCHEMATA_AGG_COMPARISON(<, BinaryOp::lt)
+SCHEMATA_AGG_COMPARISON(<=, BinaryOp::le)
+SCHEMATA_AGG_COMPARISON(>, BinaryOp::gt)
+SCHEMATA_AGG_COMPARISON(>=, BinaryOp::ge)
+
+#undef SCHEMATA_AGG_COMPARISON
+
+// ---------------------------------------------------------------------------
+// Assignments, for a set-based UPDATE
+// ---------------------------------------------------------------------------
+
+/// One `SET column = ?` clause.
+///
+/// The value is a bound parameter like every other, so a bulk update is
+/// sanitised by the same property as everything else here: values never
+/// reach the SQL text.
+struct Assignment {
+    MemberKey member;
+    Value     value;
+};
+
+/// Assign a value to a mapped member, for `Query::update()`.
+///
+/// Typed through the same `Comparand` rule the comparison operators use, so
+/// `set(&User::active, 5)` does not compile for the same reason
+/// `col(&User::active) == 5` does not.
+template <typename C, typename M, typename V>
+    requires Storable<query_operand_t<M>> && Comparand<V, query_operand_t<M>>
+[[nodiscard]] Assignment set(M C::*ptr, const V& value) {
+    return Assignment{member_key(ptr), detail::operand_value<query_operand_t<M>>(value)};
+}
+
+/// Assign null. Separate from the typed overload because `std::nullopt` has
+/// no column type to convert against, and because writing a null into a
+/// column the model says is not nullable should be caught where the plan can
+/// see the column -- which `Query::update()` does.
+template <typename C, typename M>
+[[nodiscard]] Assignment set_null(M C::*ptr) {
+    return Assignment{member_key(ptr), Value{}};
 }
 
 } // namespace schemata

@@ -28,6 +28,21 @@ namespace schemata {
 /// the mapping.
 void materialise(const Table& table, const driver::Statement& row, void* entity);
 
+/// Fill one entity from the current row, matching result columns to mapped
+/// columns *by name*.
+///
+/// The counterpart to `materialise` for SQL this library did not write. A
+/// hand-written `SELECT` will not name the columns in the model's declaration
+/// order, and reading it positionally would put the values in the wrong
+/// fields whenever the two happened to be the same width -- silently, and
+/// with no type error to stop it where the types line up.
+///
+/// Matching is exact first, then case-insensitive over ASCII, because the two
+/// engine families disagree about column-name case and neither disagrees
+/// about anything else. A mapped column the result does not carry is an
+/// error naming that column, not a null.
+void materialise_by_name(const Table& table, const driver::Statement& row, void* entity);
+
 /// Fill an entity of a known type.
 template <typename T>
 void materialise_into(const Table& table, const driver::Statement& row, T& entity) {

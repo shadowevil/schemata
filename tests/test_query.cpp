@@ -227,3 +227,361 @@ TEST(core, ordering_alone_does_not_block_a_delete) {
     plan.order(asc(&User::id));
     CHECK_NOTHROW(plan.delete_sql());
 }
+
+// ---------------------------------------------------------------------------
+// Projection and aggregates
+// ---------------------------------------------------------------------------
+
+TEST(core, a_projection_replaces_the_column_list) {
+    auto plan = plan_for_users();
+    plan.project(Aggregate{AggregateOp::none, member_key(&User::email), false});
+    plan.project(Aggregate{AggregateOp::none, member_key(&User::id), false});
+
+    CHECK_EQ(select_from_users(plan),
+             std::string("SELECT \"users\".\"email\", \"users\".\"id\" FROM \"users\""));
+}
+
+TEST(core, distinct_reaches_the_select) {
+    auto plan = plan_for_users();
+    plan.project(Aggregate{AggregateOp::none, member_key(&User::active), false});
+    plan.distinct(true);
+
+    CHECK_EQ(select_from_users(plan),
+             std::string("SELECT DISTINCT \"users\".\"active\" FROM \"users\""));
+}
+
+TEST(core, every_aggregate_emits_its_own_function) {
+    const struct {
+        AggregateOp op;
+        const char* text;
+    } cases[] = {
+        {AggregateOp::sum, "SUM"},
+        {AggregateOp::avg, "AVG"},
+        {AggregateOp::min, "MIN"},
+        {AggregateOp::max, "MAX"},
+    };
+
+    for (const auto& one : cases) {
+        auto plan = plan_for_users();
+        plan.project(Aggregate{one.op, member_key(&User::id), false});
+        CHECK_EQ(select_from_users(plan),
+                 std::string("SELECT ") + one.text + "(\"users\".\"id\") FROM \"users\"");
+    }
+}
+
+TEST(core, count_star_names_no_column_and_count_distinct_does) {
+    {
+        auto plan = plan_for_users();
+        plan.project(count().term());
+        CHECK_EQ(select_from_users(plan), std::string("SELECT COUNT(*) FROM \"users\""));
+    }
+    {
+        auto plan = plan_for_users();
+        plan.project(count_distinct(&User::email).term());
+        CHECK_EQ(select_from_users(plan),
+                 std::string("SELECT COUNT(DISTINCT \"users\".\"email\") FROM \"users\""));
+    }
+}
+
+TEST(core, grouping_emits_group_by_and_having_in_order) {
+    auto plan = plan_for_users();
+    plan.project(Aggregate{AggregateOp::none, member_key(&User::active), false});
+    plan.project(count().term());
+    plan.group(member_key(&User::active));
+    plan.having(count() > 1);
+    plan.order(desc(count()));
+
+    const auto fragment = plan.select_sql();
+    CHECK_EQ(fragment.text,
+             std::string("SELECT \"users\".\"active\", COUNT(*) FROM \"users\" "
+                         "GROUP BY \"users\".\"active\" HAVING COUNT(*) > ? "
+                         "ORDER BY COUNT(*) DESC"));
+    // The HAVING comparand is bound like every other value.
+    CHECK_EQ(fragment.params.size(), std::size_t{1});
+}
+
+TEST(core, where_comes_before_group_by_and_having_after_it) {
+    // The three clauses are easy to emit in the wrong order, and the engines
+    // report that as a syntax error a long way from the call that caused it.
+    auto plan = plan_for_users();
+    plan.filter(col(&User::active) == true);
+    plan.project(Aggregate{AggregateOp::none, member_key(&User::active), false});
+    plan.project(count().term());
+    plan.group(member_key(&User::active));
+    plan.having(count() >= 2);
+
+    const auto text      = plan.select_sql().text;
+    const auto where_at  = text.find(" WHERE ");
+    const auto group_at  = text.find(" GROUP BY ");
+    const auto having_at = text.find(" HAVING ");
+
+    CHECK(where_at != std::string::npos);
+    CHECK(where_at < group_at);
+    CHECK(group_at < having_at);
+}
+
+TEST(core, an_ungrouped_column_beside_an_aggregate_is_refused) {
+    // The MySQL family refuses this under ONLY_FULL_GROUP_BY and SQLite
+    // answers it from an arbitrary row of the group, so the same code would
+    // return different numbers on a developer machine and in production.
+    auto plan = plan_for_users();
+    plan.project(Aggregate{AggregateOp::none, member_key(&User::email), false});
+    plan.project(count().term());
+    plan.group(member_key(&User::active));
+
+    CHECK_THROWS_AS(plan.select_sql(), schemata::query_build_error);
+}
+
+TEST(core, a_column_beside_an_aggregate_with_no_grouping_is_refused) {
+    auto plan = plan_for_users();
+    plan.project(Aggregate{AggregateOp::none, member_key(&User::email), false});
+    plan.project(count().term());
+
+    CHECK_THROWS_AS(plan.select_sql(), schemata::query_build_error);
+}
+
+TEST(core, ordering_by_an_ungrouped_column_is_refused_too) {
+    // ORDER BY is the half that is easy to forget: the select list can be
+    // perfectly grouped and the ordering still name a bare column.
+    auto plan = plan_for_users();
+    plan.project(Aggregate{AggregateOp::none, member_key(&User::active), false});
+    plan.project(count().term());
+    plan.group(member_key(&User::active));
+    plan.order(asc(&User::email));
+
+    CHECK_THROWS_AS(plan.select_sql(), schemata::query_build_error);
+}
+
+TEST(core, a_grouped_query_that_selects_nothing_is_refused) {
+    // Without a select list this would emit every mapped column, and every
+    // one of them would break the rule above.
+    auto plan = plan_for_users();
+    plan.group(member_key(&User::active));
+    CHECK_THROWS_AS(plan.select_sql(), schemata::query_build_error);
+}
+
+TEST(core, a_grouped_column_may_be_selected_and_ordered_by) {
+    auto plan = plan_for_users();
+    plan.project(Aggregate{AggregateOp::none, member_key(&User::active), false});
+    plan.project(count().term());
+    plan.group(member_key(&User::active));
+    plan.order(asc(&User::active));
+
+    CHECK_NOTHROW((void)plan.select_sql());
+}
+
+TEST(core, counting_a_grouped_or_distinct_query_counts_result_rows) {
+    // COUNT(*) over the table would answer a different question, and answer
+    // it plausibly -- which is the dangerous kind of wrong.
+    {
+        auto plan = plan_for_users();
+        plan.project(Aggregate{AggregateOp::none, member_key(&User::active), false});
+        plan.project(count().term());
+        plan.group(member_key(&User::active));
+
+        CHECK_EQ(plan.count_sql().text,
+                 std::string("SELECT COUNT(*) FROM (SELECT \"users\".\"active\", COUNT(*) "
+                             "FROM \"users\" GROUP BY \"users\".\"active\") "
+                             "AS \"schemata_rows\""));
+    }
+    {
+        auto plan = plan_for_users();
+        plan.project(Aggregate{AggregateOp::none, member_key(&User::active), false});
+        plan.distinct(true);
+
+        CHECK_EQ(plan.count_sql().text,
+                 std::string("SELECT COUNT(*) FROM (SELECT DISTINCT \"users\".\"active\" "
+                             "FROM \"users\") AS \"schemata_rows\""));
+    }
+}
+
+TEST(core, counting_a_distinct_query_with_no_projection_names_every_column) {
+    // The inner select has to name what the query would actually return.
+    // Standing a constant in for an absent projection makes it
+    // `SELECT DISTINCT 1`, which collapses every row to one -- so a DISTINCT
+    // query over whole entities reported a count of 1 on all three engines.
+    auto plan = plan_for_users();
+    plan.distinct(true);
+
+    CHECK_EQ(plan.count_sql().text,
+             std::string("SELECT COUNT(*) FROM (SELECT DISTINCT ") + user_columns +
+                 " FROM \"users\") AS \"schemata_rows\"");
+}
+
+TEST(core, an_ordinary_count_is_still_a_plain_count) {
+    // The wrapping above must not become the general case: it is a derived
+    // table the planner has to run, for a query that did not need one.
+    auto plan = plan_for_users();
+    plan.filter(col(&User::active) == true);
+    CHECK_EQ(plan.count_sql().text,
+             std::string("SELECT COUNT(*) FROM \"users\" WHERE \"users\".\"active\" = ?"));
+}
+
+TEST(core, a_projection_reports_the_types_to_read_it_back_as) {
+    auto plan = plan_for_users();
+    plan.project(Aggregate{AggregateOp::none, member_key(&User::email), false});
+    plan.project(count().term());
+    plan.project(Aggregate{AggregateOp::sum, member_key(&User::id), false});
+    plan.project(Aggregate{AggregateOp::avg, member_key(&User::id), false});
+    plan.project(Aggregate{AggregateOp::max, member_key(&User::created_at), false});
+
+    const auto types = plan.projection_types();
+    CHECK_EQ(types.size(), std::size_t{5});
+    CHECK(types[0] == ColumnType::text);
+    CHECK(types[1] == ColumnType::int64);
+    // An integer total stays an integer, so it stays exact past 2^53.
+    CHECK(types[2] == ColumnType::int64);
+    // An average is always fractional.
+    CHECK(types[3] == ColumnType::real);
+    // MIN and MAX stay in the column's own domain.
+    CHECK(types[4] == ColumnType::timestamp);
+}
+
+TEST(core, shaping_clauses_do_not_combine_with_remove) {
+    auto plan = plan_for_users();
+    plan.distinct(true);
+    CHECK_THROWS_AS(plan.delete_sql(), schemata::query_build_error);
+}
+
+// ---------------------------------------------------------------------------
+// Set-based UPDATE
+// ---------------------------------------------------------------------------
+
+TEST(core, update_names_columns_unqualified_and_binds_every_value) {
+    auto plan = plan_for_users();
+    plan.filter(col(&User::active) == true);
+
+    const auto fragment =
+        plan.update_sql({set(&User::active, false), set(&User::email, "x@example.com")});
+
+    CHECK_EQ(fragment.text,
+             std::string("UPDATE \"users\" SET \"active\" = ?, \"email\" = ? "
+                         "WHERE \"users\".\"active\" = ?"));
+    // Two assignments and one filter comparand, in that order.
+    CHECK_EQ(fragment.params.size(), std::size_t{3});
+}
+
+TEST(core, an_update_with_nothing_to_set_is_refused) {
+    auto plan = plan_for_users();
+    CHECK_THROWS_AS(plan.update_sql({}), schemata::query_build_error);
+}
+
+TEST(core, an_update_that_assigns_a_key_column_is_refused) {
+    // A set-based key rewrite cannot be followed by the change tracker, and
+    // where foreign keys are not enforced it silently orphans children.
+    auto plan = plan_for_users();
+    CHECK_THROWS_AS(plan.update_sql({set(&User::id, std::int64_t{7})}),
+                    schemata::query_build_error);
+}
+
+TEST(core, an_update_that_nulls_a_not_null_column_is_refused) {
+    // Caught here rather than at the server, where it arrives as a
+    // constraint violation naming the column but not the call.
+    auto plan = plan_for_users();
+    CHECK_THROWS_AS(plan.update_sql({set_null(&User::email)}), schemata::query_build_error);
+    // The nullable one is fine.
+    CHECK_NOTHROW((void)plan.update_sql({set_null(&User::display_name)}));
+}
+
+TEST(core, an_update_with_paging_is_refused_rather_than_ignored) {
+    // The same reason remove() refuses it: SQLite cannot express
+    // UPDATE ... LIMIT, so honouring it would mean the same code updating
+    // ten rows on one engine and all of them on the other.
+    auto plan = plan_for_users();
+    plan.limit(10);
+    CHECK_THROWS_AS(plan.update_sql({set(&User::active, false)}), schemata::query_build_error);
+}
+
+TEST(core, an_update_is_quoted_for_its_dialect) {
+    auto plan = plan_for_users(Dialect::mysql);
+    CHECK_EQ(plan.update_sql({set(&User::active, false)}).text,
+             std::string("UPDATE `users` SET `active` = ?"));
+}
+
+// ---------------------------------------------------------------------------
+// Relationship filters
+// ---------------------------------------------------------------------------
+
+TEST(core, a_collection_navigation_correlates_the_child_key_to_the_parent) {
+    auto plan = plan_for_users();
+    plan.filter(plan.related(member_key(&User::posts), col(&Post::view_count) > 10, false));
+
+    CHECK_EQ(plan.select_sql().text,
+             std::string("SELECT ") + user_columns +
+                 " FROM \"users\" WHERE EXISTS (SELECT 1 FROM \"posts\" WHERE "
+                 "\"posts\".\"author_id\" = \"users\".\"id\" AND "
+                 "(\"posts\".\"view_count\" > ?))");
+}
+
+TEST(core, a_reference_navigation_correlates_the_other_way) {
+    // Post::author holds the key on this side, so the subquery selects the
+    // parent and the correlation runs from the child column.
+    QueryPlan plan(model(), *model().find<Post>(), Dialect::sqlite);
+    plan.filter(plan.related(member_key(&Post::author), col(&User::active) == true, false));
+
+    const auto text = plan.select_sql().text;
+    CHECK(text.find("EXISTS (SELECT 1 FROM \"users\" WHERE \"users\".\"id\" = "
+                    "\"posts\".\"author_id\" AND (\"users\".\"active\" = ?))") !=
+          std::string::npos);
+}
+
+TEST(core, a_relationship_filter_with_no_predicate_asks_only_that_one_exists) {
+    auto plan = plan_for_users();
+    plan.filter(plan.related(member_key(&User::posts), Predicate{}, false));
+
+    const auto text = plan.select_sql().text;
+    CHECK(text.find("EXISTS (SELECT 1 FROM \"posts\" WHERE \"posts\".\"author_id\" = "
+                    "\"users\".\"id\")") != std::string::npos);
+}
+
+TEST(core, a_negated_relationship_filter_emits_not_exists) {
+    auto plan = plan_for_users();
+    plan.filter(plan.related(member_key(&User::posts), Predicate{}, true));
+    CHECK(plan.select_sql().text.find("NOT EXISTS (SELECT 1 FROM \"posts\"") !=
+          std::string::npos);
+}
+
+TEST(core, an_inner_predicate_is_parenthesised_so_an_or_cannot_widen_it) {
+    // Without the brackets this reads as
+    //     author_id = users.id AND view_count > ? OR title = ?
+    // which AND binds tighter than -- so every post in the table with that
+    // title would satisfy the subquery, for every user.
+    auto plan = plan_for_users();
+    plan.filter(plan.related(member_key(&User::posts),
+                             (col(&Post::view_count) > 10) || (col(&Post::title) == "x"),
+                             false));
+
+    const auto text = plan.select_sql().text;
+    CHECK(text.find("AND (\"posts\".\"view_count\" > ? OR \"posts\".\"title\" = ?)") !=
+          std::string::npos);
+}
+
+TEST(core, an_inner_predicate_naming_the_outer_entity_is_refused) {
+    // Inside the subquery the queried entity is not in scope, so this would
+    // silently correlate to the outer row and match every child.
+    auto plan = plan_for_users();
+    CHECK_THROWS_AS(
+        (void)plan.related(member_key(&User::posts), col(&User::active) == true, false),
+        schemata::query_build_error);
+}
+
+TEST(core, filtering_on_a_member_that_is_not_a_navigation_is_refused) {
+    auto plan = plan_for_users();
+    CHECK_THROWS_AS((void)plan.related(member_key(&User::email), Predicate{}, false),
+                    schemata::query_build_error);
+}
+
+TEST(core, a_relationship_filter_binds_its_parameters_in_clause_order) {
+    // The subquery comparands have to land between the ones around them, or
+    // every parameter after it is bound to the wrong placeholder.
+    auto plan = plan_for_users();
+    plan.filter(col(&User::id) > 1);
+    plan.filter(plan.related(member_key(&User::posts), col(&Post::view_count) > 10, false));
+    plan.filter(col(&User::email) == "z@example.com");
+
+    const auto fragment = plan.select_sql();
+    CHECK_EQ(fragment.params.size(), std::size_t{3});
+    CHECK_EQ(fragment.params[0].as_int64(), std::int64_t{1});
+    CHECK_EQ(fragment.params[1].as_int64(), std::int64_t{10});
+    CHECK_EQ(fragment.params[2].as_text(), std::string("z@example.com"));
+}
