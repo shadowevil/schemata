@@ -459,8 +459,8 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                             table.name, c.name, value));
                     }
                     if (is_mysql_family(dialect) &&
-                        std::any_of(value.begin(), value.end(), [](unsigned char c) {
-                            return c >= 0xF0;
+                        std::any_of(value.begin(), value.end(), [](unsigned char byte) {
+                            return byte >= 0xF0;
                         })) {
                         // An enumeration's values *are* its type, so they live
                         // in the schema metadata rather than in a column, and
