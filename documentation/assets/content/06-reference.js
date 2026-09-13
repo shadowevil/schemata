@@ -416,8 +416,25 @@ or native codes.</p>
 <ul>
   <li>The entity is not registered in the model.</li>
   <li><code>find()</code> is used on a composite primary key.</li>
-  <li><code>include()</code> names a member that is not a navigation.</li>
-  <li><code>remove()</code> is combined with <code>take()</code> or <code>skip()</code>.</li>
+  <li><code>include()</code> names a member that is not a navigation, or
+      <code>where_any()</code> / <code>where_none()</code> does.</li>
+  <li><code>remove()</code> or <code>update()</code> is combined with <code>take()</code> or
+      <code>skip()</code>, or with a clause that shapes a result set
+      (<code>select()</code>, <code>group_by()</code>, <code>having()</code>,
+      <code>distinct()</code>).</li>
+  <li><code>update()</code> is given nothing to set, assigns a key column, or writes null
+      into a NOT NULL one &mdash; see
+      <a href="#/queries/update">Query::update()</a>.</li>
+  <li><code>select()</code> is combined with <code>include()</code>.</li>
+  <li>A grouped query names a column that is neither grouped nor aggregated, in its select
+      list or its ordering &mdash; the one refusal that exists because the engines would
+      <em>disagree</em> rather than because one of them would fail. See
+      <a href="#/aggregates/refusal">Aggregates and grouping</a>.</li>
+  <li>The inner predicate of <code>where_any()</code> names a column of the queried entity
+      rather than the related one, where it would not be in scope.</li>
+  <li>A raw <code>from_sql</code> result is missing a mapped column, or carries two whose
+      names differ from it only in case; or <code>rows_from_sql</code> asks for more columns
+      than the statement returns &mdash; see <a href="#/raw-sql">Raw SQL</a>.</li>
   <li>A comparand does not fit the column's type &mdash; see
       <a href="#/predicates">Predicates</a>.</li>
 </ul>
