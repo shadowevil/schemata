@@ -60,11 +60,13 @@ inline int run(int argc, char** argv) {
     int passed = 0;
     int failed = 0;
     int skipped = 0;
+    int matched = 0;
 
     for (const auto& c : registry()) {
         if (!filter.empty() && c.suite != filter) {
             continue;
         }
+        ++matched;
         std::string label;
         label.append(c.suite).append(".").append(c.name);
 
@@ -96,6 +98,15 @@ inline int run(int argc, char** argv) {
     }
 
     std::printf("\n%d passed, %d failed, %d skipped\n", passed, failed, skipped);
+
+    if (matched == 0 && !filter.empty()) {
+        // A suite that matches nothing is a registration that rotted, not
+        // a suite that is clean. Reporting it green is how a whole file's
+        // worth of tests goes unrun without anyone noticing.
+        std::printf("no tests in suite '%.*s'\n", static_cast<int>(filter.size()),
+                    filter.data());
+        return 1;
+    }
 
     if (failed > 0) {
         return 1;

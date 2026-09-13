@@ -7,6 +7,7 @@
 add_executable(sch_tests
     main.cpp
     test_ddl.cpp
+    test_diff_order.cpp
     test_dml.cpp
     test_expr.cpp
     test_query.cpp
@@ -28,7 +29,13 @@ target_compile_definitions(sch_tests PRIVATE _CRT_SECURE_NO_WARNINGS)
 schemata_configure_target(sch_tests)
 set_target_properties(sch_tests PROPERTIES FOLDER "Schemata/tests")
 
+# One entry per suite. A suite with no entry here is compiled, linked and
+# never run -- which is how the expr suite sat unexecuted by CTest -- so the
+# harness now fails a filter that matches nothing, and a new suite announces
+# itself the first time this list is out of date.
 add_test(NAME core COMMAND sch_tests core)
+add_test(NAME expr COMMAND sch_tests expr)
+add_test(NAME diff_order COMMAND sch_tests diff_order)
 
 # Engine suites are compiled in only when that engine was built, and skip at
 # runtime when no server is configured. A machine with no database still
