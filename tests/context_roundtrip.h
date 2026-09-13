@@ -120,6 +120,35 @@ inline void a_key_that_cannot_be_the_key_is_refused(const OpenFn& open) {
     CHECK(!ctx.find<User>(u.id + 1000).has_value());
 }
 
+inline void a_write_that_matches_no_row_is_not_an_error(const OpenFn& open) {
+    // Entity Framework Core raises DbUpdateConcurrencyException here and
+    // Schemata does not, so the difference is documented on save_changes()
+    // and pinned here. Someone arriving from EF Core will otherwise assume
+    // the guarantee exists, and the shape of the assumption is dangerous: a
+    // lost update reads exactly like a successful one.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    User u = make_user("bob@example.com");
+    ctx.add(u);
+    ctx.save_changes();
+
+    // The row goes out from under the tracked entity, which is what a second
+    // writer doing the same work looks like.
+    auto wipe = db->prepare("DELETE FROM users WHERE id = ?");
+    wipe->bind(0, u.id);
+    (void)wipe->step();
+
+    u.display_name = "Renamed";
+    ctx.track(u);
+    CHECK_NOTHROW((void)ctx.save_changes());
+
+    // Nothing came back, and nothing said so.
+    CHECK(!ctx.find<User>(u.id).has_value());
+}
+
 inline void a_committed_transaction_keeps_its_work(const OpenFn& open) {
     auto       db    = open();
     const auto model = blog_model();

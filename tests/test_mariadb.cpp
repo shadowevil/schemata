@@ -167,6 +167,7 @@ MARIADB_TRACKER_TEST(an_unregistered_entity_is_refused)
 MARIADB_CONTEXT_TEST(a_context_builds_and_queries)
 MARIADB_CONTEXT_TEST(find_loads_a_row_by_key)
 MARIADB_CONTEXT_TEST(a_key_that_cannot_be_the_key_is_refused)
+MARIADB_CONTEXT_TEST(a_write_that_matches_no_row_is_not_an_error)
 MARIADB_CONTEXT_TEST(a_committed_transaction_keeps_its_work)
 MARIADB_CONTEXT_TEST(an_uncommitted_transaction_rolls_back)
 MARIADB_CONTEXT_TEST(save_changes_joins_an_open_transaction)
@@ -250,6 +251,7 @@ MARIADB_MIGRATION_TEST(an_empty_list_is_a_no_op)
 MARIADB_MIGRATION_TEST(a_migration_with_no_statements_still_counts_as_run)
 
 #define MARIADB_TYPES_TEST(name) TEST(mariadb, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MARIADB_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::types_roundtrip::name([&scratch] { return scratch.connect(); }); }
+#define MARIADB_TYPES_TEST_ARG(name, arg) TEST(mariadb, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MARIADB_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::types_roundtrip::name([&scratch] { return scratch.connect(); }, arg); }
 
 MARIADB_TYPES_TEST(every_integer_width_survives_the_round_trip)
 MARIADB_TYPES_TEST(the_widths_schema_does_not_drift)
@@ -263,6 +265,7 @@ MARIADB_TYPES_TEST(text_and_binary_values_survive_the_round_trip)
 MARIADB_TYPES_TEST(the_precise_schema_does_not_drift)
 MARIADB_TYPES_TEST(a_decimal_column_is_not_a_double)
 MARIADB_TYPES_TEST(decimal_values_keep_their_digits)
+MARIADB_TYPES_TEST_ARG(decimal_precision_is_enforced_only_where_it_can_be, true)
 MARIADB_TYPES_TEST(a_decimal_wider_than_a_double_is_refused)
 MARIADB_TYPES_TEST(a_narrowed_timestamp_column_says_so)
 MARIADB_TYPES_TEST(the_post_schema_does_not_drift)

@@ -531,6 +531,67 @@ inline void decimal_values_keep_their_digits(const OpenFn& open) {
     CHECK_EQ(back.front().plain, 0.25);
 }
 
+/// What `.decimal(p, s)` actually does, per engine.
+///
+/// `enforced` says whether this engine applies the declared scale and
+/// precision. The MySQL family does; SQLite has affinities rather than types
+/// and stores what it was given. The divergence is documented on
+/// `ColumnBuilder::decimal` and pinned here, because a doc comment that
+/// nothing checks is a doc comment that goes stale -- and this one is about
+/// money.
+inline void decimal_precision_is_enforced_only_where_it_can_be(const OpenFn& open,
+                                                               bool          enforced) {
+    auto db = open();
+    schemata::ensure_schema(*db, precise_model());
+
+    const auto model = precise_model();
+
+    // cpu_pct is DECIMAL(5,2). 12.345 has one digit too many after the point.
+    {
+        Precise row;
+        row.id      = 1;
+        row.cpu_pct = 12.345;
+        row.load1   = 1.0;
+        row.plain   = 0.25;
+
+        schemata::Context context(*db, model);
+        context.add(row);
+        context.save_changes();
+    }
+
+    const auto back = schemata::from<Precise>(*db, model).to_vector();
+    CHECK_EQ(back.size(), std::size_t{1});
+    if (back.empty()) {
+        return;
+    }
+
+    if (enforced) {
+        // Rounded to the declared scale by the server, silently.
+        CHECK_EQ(back.front().cpu_pct, 12.35);
+    } else {
+        // Kept whole. The same model, the same C++, a different stored value.
+        CHECK_EQ(back.front().cpu_pct, 12.345);
+    }
+
+    // And a value past the declared precision: refused by one engine and
+    // accepted by the other, which is the half that turns a passing test into
+    // a production failure.
+    Precise big;
+    big.id      = 2;
+    big.cpu_pct = 1.0e8;  // DECIMAL(5,2) holds up to 999.99
+    big.load1   = 1.0;
+    big.plain   = 0.25;
+
+    schemata::Context context(*db, model);
+    context.add(big);
+
+    if (enforced) {
+        CHECK_THROWS_AS(context.save_changes(), schemata::database_error);
+    } else {
+        CHECK_NOTHROW(context.save_changes());
+    }
+}
+
 inline void a_decimal_wider_than_a_double_is_refused(const OpenFn& open) {
     // Sixteen digits is past what a double carries reversibly, and the value
     // travels through one. Storing the column would mean writing numbers that

@@ -506,6 +506,7 @@ TEST(sqlite, a_non_finite_double_is_refused_rather_than_stored_as_null) {
 SQLITE_CONTEXT_TEST(a_context_builds_and_queries)
 SQLITE_CONTEXT_TEST(find_loads_a_row_by_key)
 SQLITE_CONTEXT_TEST(a_key_that_cannot_be_the_key_is_refused)
+SQLITE_CONTEXT_TEST(a_write_that_matches_no_row_is_not_an_error)
 SQLITE_CONTEXT_TEST(a_committed_transaction_keeps_its_work)
 SQLITE_CONTEXT_TEST(an_uncommitted_transaction_rolls_back)
 SQLITE_CONTEXT_TEST(save_changes_joins_an_open_transaction)
@@ -908,6 +909,74 @@ TEST(sqlite, a_column_added_with_on_update_now_gets_its_trigger_in_the_same_run)
     CHECK_EQ(stmt->get_int64(0), std::int64_t{1});
 }
 
+TEST(sqlite, a_trigger_wearing_the_right_name_is_not_taken_on_trust) {
+    // The reader recognised the clause by the trigger's name alone, so
+    // replacing the library's trigger with one of the same name and any body
+    // at all made the schema read clean for ever. verify_schema() -- the
+    // documented deploy gate -- attested a database in which the column the
+    // model said would update itself never did, and an arbitrary statement
+    // ran on every UPDATE instead.
+    //
+    // That is the worst shape a check can fail in: not a wrong answer, but a
+    // confident right one about something it never looked at.
+    auto db = memory_db();
+
+    Model m;
+    m.add<on_update::Row>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, m));
+    CHECK(schemata::verify_schema(*db, m).empty());
+
+    // Out of band: same name, different behaviour. This one stamps a fixed
+    // date instead of the current time, which is easy to see from the outside.
+    db->execute("DROP TRIGGER \"trg_rows_touched_on_update\"");
+    db->execute(
+        "CREATE TRIGGER \"trg_rows_touched_on_update\" AFTER UPDATE ON \"rows\" "
+        "FOR EACH ROW WHEN NEW.\"touched\" = OLD.\"touched\" "
+        "BEGIN UPDATE \"rows\" SET \"touched\" = '2000-01-01 00:00:00.000000' "
+        "WHERE rowid = NEW.rowid; END");
+
+    // It really is hijacked: the column does not update itself any more.
+    db->execute("INSERT INTO rows (body, touched) VALUES ('a', '1999-01-01 00:00:00.000000')");
+    db->execute("UPDATE rows SET body = 'b' WHERE id = 1");
+    {
+        auto stmt = db->prepare("SELECT touched FROM rows WHERE id = 1");
+        CHECK(stmt->step());
+        CHECK_EQ(stmt->get_string(0), std::string("2000-01-01 00:00:00.000000"));
+    }
+
+    // This is the line that used to report nothing.
+    const auto drift = schemata::verify_schema(*db, m);
+    CHECK(!drift.empty());
+
+    bool replaced = false;
+    for (const auto& op : drift.operations) {
+        if (op.kind == schemata::OperationKind::create_trigger &&
+            op.object == "trg_rows_touched_on_update") {
+            replaced = true;
+        }
+    }
+    CHECK(replaced);
+
+    // And healing it restores the behaviour rather than merely the name.
+    DiffOptions heal;
+    heal.ignore_fingerprint = true;
+    heal.allow_destructive  = true;
+    CHECK_NOTHROW(schemata::ensure_schema(*db, m, heal));
+
+    db->execute("UPDATE rows SET body = 'c' WHERE id = 1");
+    {
+        auto stmt = db->prepare("SELECT touched FROM rows WHERE id = 1");
+        CHECK(stmt->step());
+        CHECK(stmt->get_string(0) != std::string("2000-01-01 00:00:00.000000"));
+    }
+
+    // Settled: the trigger it wrote is the one it recognises, so a second run
+    // has nothing to say. Without that the fix would trade a silent lie for a
+    // schema that never converges.
+    CHECK(schemata::verify_schema(*db, m).empty());
+    CHECK(schemata::ensure_schema(*db, m, heal).diff.empty());
+}
+
 TEST(sqlite, a_trigger_name_left_on_a_renamed_table_does_not_wedge_the_schema) {
     // A trigger name is scoped to the database on SQLite, not to the table
     // it fires on, and the name is derived from the table and column alone.
@@ -1131,6 +1200,10 @@ SQLITE_TYPES_TEST(text_and_binary_values_survive_the_round_trip)
 SQLITE_TYPES_TEST(the_precise_schema_does_not_drift)
 SQLITE_TYPES_TEST(a_decimal_column_is_not_a_double)
 SQLITE_TYPES_TEST(decimal_values_keep_their_digits)
+TEST(sqlite, decimal_precision_is_enforced_only_where_it_can_be) {
+    sch_test::types_roundtrip::decimal_precision_is_enforced_only_where_it_can_be(
+        [] { return schemata::sqlite(":memory:"); }, false);
+}
 SQLITE_TYPES_TEST(a_decimal_wider_than_a_double_is_refused)
 SQLITE_TYPES_TEST(a_narrowed_timestamp_column_says_so)
 SQLITE_TYPES_TEST(the_post_schema_does_not_drift)

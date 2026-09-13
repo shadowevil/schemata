@@ -104,6 +104,28 @@ public:
     /// still travels through a `double`, which round-trips up to
     /// `max_exact_decimal_digits` exactly; `validate()` refuses more rather
     /// than storing a number that cannot come back.
+    ///
+    /// **Not enforced on SQLite, and this one costs money.** SQLite has
+    /// affinities rather than types: the column is spelled `DECIMAL(p,s)` and
+    /// stored as given, so nothing is rounded to `scale` and nothing is
+    /// range-checked against `precision`. The same model therefore stores
+    /// different values on different engines, with no error on either side:
+    ///
+    ///     .decimal(12, 4)   1.00005  ->  mysql 1.0001     sqlite 1.00005
+    ///     .decimal(15, 0)   2.5      ->  mysql 3          sqlite 2.5
+    ///     .decimal(12, 4)   1.0e9    ->  mysql *refused*  sqlite 1000000000
+    ///
+    /// A team that develops against SQLite and deploys to the MySQL family
+    /// will see totals change at the boundary, and a value SQLite accepted in
+    /// testing is rejected in production with error 1264.
+    ///
+    /// Schemata does not round on SQLite's behalf. Doing so would make the
+    /// library rewrite a value the caller supplied, on one engine only, to
+    /// match another engine's rules -- a claim about the data that only its
+    /// owner can make. If exact agreement across engines matters more than
+    /// the decimal spelling, store minor units in an integer column instead:
+    /// that means the same thing everywhere, which is the only guarantee
+    /// worth relying on.
     ColumnBuilder& decimal(int precision, int scale) {
         col().type      = ColumnType::decimal;
         col().precision = precision;
@@ -137,6 +159,16 @@ public:
     /// For a `std::string` member. The C++ side stays a string rather than
     /// becoming a generated enum: an enumeration in the database is a set of
     /// values, and a row written before a value was removed still holds it.
+    ///
+    /// An enumeration's values *are* its type, so they live in the schema
+    /// metadata rather than in a column -- and the MySQL family describes its
+    /// own metadata in utf8mb3. A value holding a character outside the Basic
+    /// Multilingual Plane goes in and reads back as `?`, so the column would
+    /// drift against the model for ever. `validate()` refuses those there
+    /// rather than letting the schema reach a state no run can settle. The
+    /// restriction is on the enumeration's *values*, not on what a text
+    /// column may hold: an ordinary column stores them and returns them
+    /// unchanged.
     ColumnBuilder& one_of(std::vector<std::string> values) {
         col().allowed = std::move(values);
         return *this;
@@ -257,6 +289,26 @@ public:
     ///
     /// Called more than once to declare a composite key; the columns form
     /// the key in declaration order.
+    ///
+    /// **A composite key gives up every relationship.** The table itself is
+    /// fully usable -- DDL, insert, update, delete, querying, ordering,
+    /// paging and scaffolding all work exactly as they do for a single-column
+    /// key -- but nothing may reference it and nothing may navigate from it:
+    ///
+    ///   - `find()` takes a single-column key and says so;
+    ///   - `belongs_to()` takes one member pointer, so it cannot express a
+    ///     reference to a two-column key, and `validate()` refuses the
+    ///     malformed foreign key it would produce;
+    ///   - `has_many()` cannot target a composite-keyed parent, because
+    ///     `include()` follows a single-column key.
+    ///
+    /// Each of those is refused at `validate()` with a message naming it, so
+    /// nothing here fails quietly or late -- but the last one refuses the
+    /// whole model, which means `ensure_schema()` will not create the tables
+    /// either. Declaring a composite key is therefore a decision about the
+    /// entity's relationships as much as about its identity. A surrogate
+    /// single-column key with a unique index over the natural columns keeps
+    /// both.
     template <typename M>
         requires Storable<M>
     ColumnBuilder key(std::string name, M T::*ptr) {

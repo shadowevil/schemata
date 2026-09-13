@@ -506,96 +506,150 @@ void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
     }
 }
 
-/// Create or drop the trigger standing in for `on_update_now` on SQLite.
+/// Create, replace or drop the trigger standing in for `on_update_now` on
+/// SQLite.
 ///
 /// A separate object there, so it is compared as one rather than folded into
 /// the column: a table rebuild to add or remove a trigger would be a great
 /// deal of machinery for something DROP TRIGGER already does, and on the
 /// MySQL family the clause is part of the column definition and is compared
 /// with it.
+///
+/// Walked from both sides on purpose. The model's columns say what should
+/// exist; the snapshot's triggers say what does, including the ones no model
+/// column can account for -- a trigger left behind by a dropped column, and a
+/// trigger whose name is the library's but whose body is not.
 void diff_triggers(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
                    Dialect dialect) {
     if (is_mysql_family(dialect)) {
         return;  // said in the column definition, and compared there
     }
 
-    for (const auto& column : wanted.columns) {
-        const SnapshotColumn* live = actual.find_column(column.name);
+    const auto live_trigger = [&](std::string_view name) -> const SnapshotTrigger* {
+        for (const auto& trigger : actual.triggers) {
+            if (trigger.name == name) {
+                return &trigger;
+            }
+        }
+        return nullptr;
+    };
 
-        // A column being added in this very run has no live counterpart --
-        // and no trigger either, which is exactly the state a declared
-        // clause has to change. Skipping it left the column arriving without
-        // the clause it was declared with: ensure_schema reported success,
-        // and a verify_schema immediately afterwards -- the documented
-        // deploy gate -- reported drift on a schema that had just been
-        // applied. It healed on the next run, which is worse rather than
-        // better: nothing about the first run said anything was left over.
-        //
-        // The ordering already holds. An add_column runs in the column
-        // phase and a create_trigger in the last one, so the column the
-        // trigger body names exists by the time it is created.
-        const bool live_has_trigger = live != nullptr && live->on_update_now;
-        if (live_has_trigger == column.on_update_now) {
+    const auto drop = [&](std::string_view name, std::string description) {
+        SchemaOperation op;
+        op.kind        = OperationKind::drop_trigger;
+        op.severity    = Severity::destructive;
+        op.table       = wanted.name;
+        op.object      = std::string(name);
+        op.description = std::move(description);
+        op.statements.push_back(drop_trigger_sql(name, dialect));
+        diff.operations.push_back(std::move(op));
+    };
+
+    std::set<std::string> declared;
+
+    for (const auto& column : wanted.columns) {
+        if (!column.on_update_now) {
             continue;
         }
 
         const auto name = on_update_trigger_name(wanted.name, column.name);
+        declared.insert(name);
+
+        const SnapshotColumn* live = actual.find_column(column.name);
+
+        // A column being added in this very run has no live counterpart --
+        // and no trigger either, which is exactly the state a declared clause
+        // has to change. Skipping it left the column arriving without the
+        // clause it was declared with: ensure_schema reported success, and a
+        // verify_schema immediately afterwards -- the documented deploy gate
+        // -- reported drift on a schema that had just been applied.
+        //
+        // The ordering already holds. An add_column runs in the column phase
+        // and a create_trigger in the last one, so the column the trigger
+        // body names exists by the time it is created.
+        if (live != nullptr && live->on_update_now) {
+            continue;  // there, and doing what the model says
+        }
+
+        // The name may be taken on this very table by a trigger whose body is
+        // not the generated one. The reader reports that as no clause at all,
+        // deliberately: a trigger that does something else is not this clause,
+        // whatever it is called. But CREATE TRIGGER will not take a name that
+        // is in use, so it has to go first.
+        const SnapshotTrigger* held = live_trigger(name);
+        if (held != nullptr) {
+            drop(name, std::format(
+                           "drop trigger '{}' on '{}': it has the name the model's "
+                           "on_update_now uses and a body that does something else, so "
+                           "the column was not updating itself",
+                           name, wanted.name));
+        }
 
         SchemaOperation op;
-        op.table  = wanted.name;
-        op.object = name;
+        op.kind     = OperationKind::create_trigger;
+        op.severity = Severity::additive;
+        op.table    = wanted.name;
+        op.object   = name;
+        op.description =
+            held != nullptr
+                ? std::format("create trigger '{}' so '{}.{}' updates itself, replacing "
+                              "the one that held its name",
+                              name, wanted.name, column.name)
+                : std::format("create trigger '{}' so '{}.{}' updates itself", name,
+                              wanted.name, column.name);
 
-        if (column.on_update_now) {
-            op.kind     = OperationKind::create_trigger;
-            op.severity = Severity::additive;
-            op.description =
-                std::format("create trigger '{}' so '{}.{}' updates itself", name,
-                            wanted.name, column.name);
-
-            Table one;
-            one.name = wanted.name;
-            one.columns.push_back(column);
-            for (auto& statement : table_trigger_statements(one, dialect)) {
-                op.statements.push_back(std::move(statement));
-            }
-        } else {
-            // Destructive because it is not the absence of a thing but the
-            // presence of one: the trigger has been rewriting that column on
-            // every update, and a model that simply forgot to declare it
-            // would be asking to stop.
-            op.kind     = OperationKind::drop_trigger;
-            op.severity = Severity::destructive;
-            op.description =
-                std::format("drop trigger '{}' on '{}' (not in the model)", name, wanted.name);
-            op.statements.push_back(drop_trigger_sql(name, dialect));
+        Table one;
+        one.name = wanted.name;
+        one.columns.push_back(column);
+        for (auto& statement : table_trigger_statements(one, dialect)) {
+            op.statements.push_back(std::move(statement));
         }
 
         diff.operations.push_back(std::move(op));
     }
 
-    // A column the model has dropped takes its trigger with it -- and must.
-    // The trigger body names NEW.<column>, and SQLite refuses to drop a
-    // column any trigger still mentions, so without this the drop fails and
-    // keeps failing: there is no option and no retry that gets past it.
+    // Everything in the library's own namespace that the model does not ask
+    // for. Three cases arrive here and the loop above can see none of them:
+    // a column that has stopped declaring the clause, a column the model has
+    // dropped entirely, and a trigger wearing the library's name for a column
+    // that never declared it.
     //
-    // The loop above cannot see this one. It walks the model's columns, and
-    // this column is no longer among them.
+    // The dropped-column case is not optional. The trigger body names
+    // NEW.<column>, and SQLite refuses to drop a column any trigger still
+    // mentions, so without this the drop fails and keeps failing: there is no
+    // option and no retry that gets past it.
+    //
+    // Read from both sides of the snapshot, because either one alone misses
+    // something. A live column carrying the clause names a trigger that must
+    // go even where no trigger was recorded against it; a trigger in the
+    // library's namespace must go even where no live column claims it, which
+    // is exactly the hijacked case -- the reader reports no clause there, so
+    // there is no column to find it by.
+    std::set<std::string> unwanted;
+
     for (const auto& live : actual.columns) {
-        if (!live.on_update_now || wanted.find_column(live.name) != nullptr) {
+        if (!live.on_update_now) {
             continue;
         }
+        const auto* column = wanted.find_column(live.name);
+        if (column != nullptr && column->on_update_now) {
+            continue;
+        }
+        unwanted.insert(on_update_trigger_name(wanted.name, live.name));
+    }
 
-        const auto name = on_update_trigger_name(wanted.name, live.name);
+    for (const auto& trigger : actual.triggers) {
+        if (trigger.modelled) {
+            unwanted.insert(trigger.name);
+        }
+    }
 
-        SchemaOperation op;
-        op.kind        = OperationKind::drop_trigger;
-        op.severity    = Severity::destructive;
-        op.table       = wanted.name;
-        op.object      = name;
-        op.description = std::format("drop trigger '{}' along with column '{}.{}'", name,
-                                     wanted.name, live.name);
-        op.statements.push_back(drop_trigger_sql(name, dialect));
-        diff.operations.push_back(std::move(op));
+    for (const auto& name : unwanted) {
+        if (declared.contains(name)) {
+            continue;
+        }
+        drop(name, std::format("drop trigger '{}' on '{}' (not in the model)", name,
+                               wanted.name));
     }
 }
 

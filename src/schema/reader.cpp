@@ -802,6 +802,33 @@ void read_sqlite_sequence(driver::Connection& c, SnapshotTable& table) {
     }
 }
 
+/// Two SQL statements, compared as the same statement.
+///
+/// SQLite stores `CREATE TRIGGER` text verbatim, so today this is an exact
+/// match and the normalisation does nothing. It is here so that a future
+/// version which reformats what it stores produces a corrected trigger rather
+/// than a schema that reports drift on every run and never settles.
+[[nodiscard]] bool same_statement(std::string_view a, std::string_view b) {
+    const auto squeeze = [](std::string_view text) {
+        std::string out;
+        bool        space = false;
+        for (const char c : text) {
+            const bool blank = c == ' ' || c == '\t' || c == '\n' || c == '\r';
+            if (blank) {
+                space = true;
+                continue;
+            }
+            if (space && !out.empty()) {
+                out += ' ';
+            }
+            space = false;
+            out += c;
+        }
+        return out;
+    };
+    return squeeze(a) == squeeze(b);
+}
+
 /// The CREATE TRIGGER text of every trigger on a table Schemata does not
 /// model, and `on_update_now` for the one it does.
 ///
@@ -812,9 +839,23 @@ void read_sqlite_sequence(driver::Connection& c, SnapshotTable& table) {
 /// dropped it kept a trigger still rewriting the column on every update --
 /// both silent, and both clean according to verify_schema.
 ///
+/// Recognised by its name *and* by its body. The name alone was enough for a
+/// while, and it made `verify_schema()` attest a database whose behaviour was
+/// not the model's: replace the library's trigger with one of the same name
+/// and a hostile body and the schema read clean for ever, while an arbitrary
+/// statement ran on every UPDATE and the column the model said would update
+/// itself never did.
+///
+/// Comparing the body is safe here in a way it would not be for a hand-written
+/// object, because this one is generated: SQLite stores the `CREATE TRIGGER`
+/// text exactly as it was given, so the comparison is against a string this
+/// library wrote. The one thing that rewrites it is `ALTER TABLE ... RENAME`,
+/// and a trigger that has moved to a renamed table is not this table's trigger
+/// any more -- which the differ deals with separately.
+///
 /// Every trigger is recorded either way. The unmodelled ones are read so the
 /// rebuild can put them back -- DROP TABLE takes its triggers with it and
-/// nothing else would -- and the modelled one is recorded because its name is
+/// nothing else would -- and a modelled one is recorded because its name is
 /// database-scoped: another table holding that name is the one thing that
 /// stops `CREATE TRIGGER` from ever succeeding.
 void read_sqlite_triggers(driver::Connection& c, SnapshotTable& table) {
@@ -834,8 +875,23 @@ void read_sqlite_triggers(driver::Connection& c, SnapshotTable& table) {
         trigger.sql  = stmt->get_string(1);
 
         if (owned != table.columns.end()) {
-            owned->on_update_now = true;
-            trigger.modelled     = true;
+            // In Schemata's own namespace, so the model owns the name: a
+            // rebuild regenerates it rather than replaying whatever is there.
+            trigger.modelled = true;
+
+            // But the clause is only present if the trigger actually does
+            // what the clause means. A body that is not the generated one is
+            // reported as no clause at all, and the differ replaces it.
+            Table  one;
+            one.name = table.name;
+            Column column;
+            column.name          = owned->name;
+            column.on_update_now = true;
+            one.columns.push_back(std::move(column));
+
+            const auto wanted = table_trigger_statements(one, Dialect::sqlite);
+            owned->on_update_now =
+                wanted.size() == 1 && same_statement(wanted.front(), trigger.sql);
         }
         table.triggers.push_back(std::move(trigger));
     }

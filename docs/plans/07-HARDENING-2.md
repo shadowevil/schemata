@@ -138,12 +138,12 @@ one of these needs a regression test that fails without it.
 
 | # | Finding | Severity | Engines | Sources | Status |
 |---|---|---|---|---|---|
-| **28** | `.decimal(precision, scale)` is not honoured on SQLite and the header carries no caveat, unlike its neighbours | docs | sqlite | E-4 | pending |
+| **28** | `.decimal(precision, scale)` is not honoured on SQLite and the header carries no caveat, unlike its neighbours | docs | sqlite | E-4 | **done** (documented; not enforced on SQLite by design) |
 | **29** | A savepoint outside a transaction commits on the MySQL family and rolls back on SQLite | docs | all | E-7 | **done** (`Context::savepoint()` refuses; raw call documented) |
-| **30** | A hand-edited `on_update_now` trigger with the right name is invisible to `verify_schema()` | docs | sqlite | D-12 | pending |
-| **31** | A composite-keyed table is fully usable alone and completely inert relationally; no single doc comment says so | docs | all | E-9 | pending |
-| **32** | No optimistic concurrency: an `UPDATE`/`DELETE` matching zero rows is not reported, where EF Core raises | docs | all | E-10 | pending |
-| **33** | Astral characters in `ENUM` values cannot be read back through utf8mb3 `information_schema`, so the round trip closes on a model that is wrong about reality | docs | mysql, mariadb | F (attribution) | pending |
+| **30** | A hand-edited `on_update_now` trigger with the right name is invisible to `verify_schema()` | docs | sqlite | D-12 | **done** (fixed, not merely documented) |
+| **31** | A composite-keyed table is fully usable alone and completely inert relationally; no single doc comment says so | docs | all | E-9 | **done** (documented) |
+| **32** | No optimistic concurrency: an `UPDATE`/`DELETE` matching zero rows is not reported, where EF Core raises | docs | all | E-10 | **done** (documented) |
+| **33** | Astral characters in `ENUM` values cannot be read back through utf8mb3 `information_schema`, so the round trip closes on a model that is wrong about reality | docs | mysql, mariadb | F (attribution) | **done** (guard already present; documented) |
 
 ---
 
@@ -289,3 +289,57 @@ not fail -- it stops, inside `GET_LOCK`, for ever. That is the finding exactly
 as reported, and it is why the verification for this one was run per engine:
 MariaDB fails fast with `within -1s` and can be asserted on, MySQL has to be
 observed and then killed.
+
+---
+
+## Notes on the tier-5 items
+
+Tier 5 was classified as documentation. One of the five turned out not to be.
+
+**Item 30 was fixed rather than documented, because it was an attestation
+hole.** The reader recognised the `on_update_now` trigger by its name alone,
+so replacing the library's trigger with one of the same name and any body at
+all made the schema read clean for ever: `verify_schema()` -- the documented
+deploy gate -- attested a database in which the column that was supposed to
+update itself never did, while an arbitrary statement ran on every UPDATE.
+That is the worst shape a check can fail in. Not a wrong answer, but a
+confident right one about something it never looked at, in the one function
+this library offers as proof that a schema is what the model says.
+
+Comparing the body is safe here in a way it would not be for a hand-written
+object: the trigger is generated, and SQLite stores `CREATE TRIGGER` text
+exactly as given, so the comparison is against a string this library wrote --
+verified byte-identical before the change was made. The one thing that
+rewrites it is `ALTER TABLE ... RENAME`, and a trigger that has moved to a
+renamed table is not this table's trigger any more, which item 17 already
+handles. A mismatched body is now reported as no clause at all and the differ
+drops and recreates it, which needed `diff_triggers` walking the snapshot's
+triggers as well as the model's columns: a hijacked trigger belongs to no
+model column, so nothing driven from the model could see it.
+
+**Item 28 is documented and deliberately not enforced.** SQLite has affinities
+rather than types, so `.decimal(12, 4)` is a spelling there and not a rule:
+1.00005 stays 1.00005 where the MySQL family rounds it to 1.0001, and 1e9 is
+stored where the MySQL family refuses it with 1264. Schemata could round on
+bind to match, and does not. That would have the library rewrite a value the
+caller supplied, on one engine only, to satisfy another engine's rules -- a
+claim about the data that only its owner can make. The doc now says so
+bluntly, names the boundary cases, and points at storing minor units in an
+integer column, which means the same thing everywhere.
+
+**Item 32 is documented and not closed.** EF Core raises on an UPDATE that
+matches no row; Schemata returns normally. The obvious cheap check -- treat
+zero affected rows as a lost update -- is not portable: the MySQL family
+reports rows *changed* rather than rows *matched*, so a row that is present
+and already holds the new values reports zero there and one on SQLite.
+Closing it properly means a version column, which is a feature. The doc says
+what is not promised, why the cheap version is unavailable, and how to get
+the guarantee from the model you already have.
+
+**Every documentation claim added here has a test behind it.** The composite
+key's three refusals, the astral enumeration value, the decimal divergence per
+engine, and the silent zero-row write are all asserted, including the halves
+that must keep working -- a composite-keyed table alone still validates
+clean, and an astral value in an ordinary text column is untouched. A doc
+comment nothing checks is a doc comment that goes stale, and two of these are
+about money and lost writes.

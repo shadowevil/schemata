@@ -195,6 +195,27 @@ public:
     /// when to commit -- and until they do, what was applied stays pending
     /// in the tracker, so a rollback leaves it retryable rather than
     /// silently dropping it.
+    ///
+    /// **There is no optimistic concurrency, and none is planned here.** An
+    /// UPDATE or DELETE that matches no row is not an error: the statement
+    /// ran, nothing matched, and `save_changes()` returns normally. Entity
+    /// Framework Core raises `DbUpdateConcurrencyException` in the same
+    /// situation, so this is worth stating plainly rather than leaving to be
+    /// discovered -- Schemata models no concurrency token, reads no row
+    /// version, and makes no claim that the row you loaded is the row you
+    /// wrote to.
+    ///
+    /// It is not an oversight that could be closed cheaply. The obvious
+    /// check -- treat zero affected rows as a lost update -- is not portable:
+    /// the MySQL family reports rows *changed* rather than rows *matched*, so
+    /// a row that is present and already holds the new values reports zero
+    /// there and one on SQLite. Distinguishing them means either a
+    /// connection flag that changes what `affected_rows()` means for every
+    /// caller, or a version column, which is a feature rather than a guard.
+    ///
+    /// Until there is one, express it in the model you already have: give the
+    /// row a version or updated-at column and make the write conditional on
+    /// it with `where()`, then check the affected count yourself.
     std::size_t save_changes() {
         return connection_->in_transaction() ? tracker_.save_within(*connection_)
                                              : tracker_.save_changes(*connection_);

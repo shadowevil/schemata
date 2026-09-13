@@ -39,6 +39,36 @@ struct CompositeIdentity {
     std::string  label;
 };
 
+/// A composite-keyed parent, and the two shapes of relationship that cannot
+/// reach it. Everything about the parent on its own is ordinary; it is only
+/// the relationships that are refused.
+struct Warehouse {
+    std::int64_t              tenant_id = 0;
+    std::string               code;
+    std::string               name;
+    std::vector<struct Bin>   bins;
+};
+
+struct Bin {
+    std::int64_t id      = 0;
+    std::string  wh_code;
+    std::string  label;
+};
+
+/// The same parent with nothing pointing at it, which must stay usable.
+struct LoneWarehouse {
+    std::int64_t tenant_id = 0;
+    std::string  code;
+    std::string  name;
+};
+
+/// An enumeration carrying a character the MySQL family cannot describe in
+/// its own metadata.
+struct Astral {
+    std::int64_t id = 0;
+    std::string  mood;
+};
+
 /// Two tables whose index names collide. Legal on MySQL, where index names
 /// are scoped to the table; not on SQLite, where they are database-wide.
 struct CollidingLeft {
@@ -113,6 +143,48 @@ struct DefaultingChild {
 };
 
 } // namespace
+
+template <>
+struct schemata::Entity<Warehouse> {
+    static void describe(EntityBuilder<Warehouse>& e) {
+        e.table("warehouse");
+        SCH_KEY(e, tenant_id);
+        SCH_KEY(e, code).max_length(16);
+        SCH_PROP(e, name).max_length(64);
+        e.has_many("bins", &Warehouse::bins, &Bin::wh_code);
+    }
+};
+
+template <>
+struct schemata::Entity<Bin> {
+    static void describe(EntityBuilder<Bin>& e) {
+        e.table("bin");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, wh_code).max_length(16);
+        SCH_PROP(e, label).max_length(64);
+    }
+};
+
+template <>
+struct schemata::Entity<LoneWarehouse> {
+    static void describe(EntityBuilder<LoneWarehouse>& e) {
+        e.table("lone_warehouse");
+        SCH_KEY(e, tenant_id);
+        SCH_KEY(e, code).max_length(16);
+        SCH_PROP(e, name).max_length(64);
+    }
+};
+
+template <>
+struct schemata::Entity<Astral> {
+    static void describe(EntityBuilder<Astral>& e) {
+        e.table("astral");
+        SCH_KEY(e, id).identity();
+        // U+1F389, outside the Basic Multilingual Plane.
+        SCH_PROP(e, mood).one_of({"\xF0\x9F\x8E\x89", "plain"});
+    }
+};
+
 
 template <>
 struct schemata::Entity<OptionalKey> {
@@ -697,3 +769,45 @@ TEST(core, a_name_full_of_sql_is_legal_and_stays_legal) {
     CHECK(collation_problem("with space").has_value());
     CHECK(!collation_problem("utf8mb4_0900_ai_ci").has_value());
 }
+
+TEST(core, a_composite_key_is_usable_alone_and_inert_relationally) {
+    // Pinned because the doc comment on key() now claims it. A composite key
+    // costs every declared relationship: nothing may reference the table and
+    // nothing may navigate from it. Each refusal is precise and early, which
+    // is the good half -- but the combined effect is a decision about the
+    // entity's relationships, not only about its identity, and that is worth
+    // a test as well as a sentence.
+    {
+        Model m;
+        m.add<Warehouse>().add<Bin>();
+        const auto problems = m.validate(Dialect::sqlite);
+        CHECK(!problems.empty());
+        CHECK(reports(problems, "single-column key"));
+    }
+
+    // The half that matters more: the table on its own is entirely ordinary.
+    for (const auto dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        Model m;
+        m.add<LoneWarehouse>();
+        CHECK(m.validate(dialect).empty());
+    }
+}
+
+TEST(core, an_enumeration_value_the_server_cannot_describe_is_refused) {
+    // An enumeration's values are its type, so they live in the schema
+    // metadata -- and the MySQL family describes its own metadata in utf8mb3.
+    // A value outside the Basic Multilingual Plane goes in and reads back as
+    // '?', so the column would drift against the model for ever.
+    Model m;
+    m.add<Astral>();
+
+    const auto problems = m.validate(Dialect::mysql);
+    CHECK(!problems.empty());
+    CHECK(reports(problems, "Basic Multilingual Plane"));
+    CHECK(reports(m.validate(Dialect::mariadb), "Basic Multilingual Plane"));
+
+    // SQLite writes the values into a CHECK constraint rather than a type, so
+    // there is no metadata encoding to lose them and nothing to refuse.
+    CHECK(m.validate(Dialect::sqlite).empty());
+}
+
