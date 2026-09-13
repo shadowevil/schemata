@@ -140,6 +140,79 @@ const std::set<std::string_view>& macros() {
     return keywords().contains(name) || macros().contains(name);
 }
 
+/// One code point, and how many bytes it took.
+///
+/// Deliberately permissive, and deliberately not `scan_utf8` from
+/// `core/identifier.cpp`. That one answers "is this a legal identifier",
+/// where the only useful reply to a malformed byte is to refuse. This one
+/// answers "what shall I call this in C++", where refusing is not on offer:
+/// something has to come out, and it has to be the same something every time.
+/// A byte that begins no valid sequence is read as the single code point of
+/// that value, which keeps the mapping total and deterministic.
+struct CodePoint {
+    char32_t    value = 0;
+    std::size_t bytes = 1;
+};
+
+[[nodiscard]] CodePoint read_code_point(std::string_view text, std::size_t at) {
+    const auto byte = static_cast<unsigned char>(text[at]);
+    if (byte < 0x80) {
+        return {byte, 1};
+    }
+
+    std::size_t length = 0;
+    char32_t    value  = 0;
+    if ((byte & 0xE0) == 0xC0) {
+        length = 2;
+        value  = byte & 0x1FU;
+    } else if ((byte & 0xF0) == 0xE0) {
+        length = 3;
+        value  = byte & 0x0FU;
+    } else if ((byte & 0xF8) == 0xF0) {
+        length = 4;
+        value  = byte & 0x07U;
+    } else {
+        return {byte, 1};  // a continuation byte or 0xF8+, standing alone
+    }
+
+    if (at + length > text.size()) {
+        return {byte, 1};
+    }
+    for (std::size_t i = 1; i < length; ++i) {
+        const auto next = static_cast<unsigned char>(text[at + i]);
+        if ((next & 0xC0) != 0x80) {
+            return {byte, 1};
+        }
+        value = (value << 6) | (next & 0x3FU);
+    }
+    return {value, length};
+}
+
+/// A code point C++ has no letter for, written so that two different ones are
+/// never the same text.
+///
+/// Every non-ASCII byte used to become a single `_`, which threw away
+/// everything that told two names apart: the six bytes of a two-character CJK
+/// name became `______`, and so did the next one. The collision guard then
+/// refused the schema -- correctly, on the evidence it had -- so a Japanese,
+/// Chinese, Korean, Russian, Greek, Hebrew, Arabic or Thai schema with two
+/// same-length non-ASCII columns in one table could not be scaffolded at all.
+/// The guard's message blamed the schema for a property of the mangling.
+///
+/// Six hex digits always, so the escape is self-delimiting and needs no
+/// separator. That is not cosmetic: any separator would be an underscore, and
+/// an escape beside a real underscore in the name would produce `__`, which
+/// is reserved to the implementation everywhere in C++.
+[[nodiscard]] std::string escape_code_point(char32_t value, char prefix) {
+    static constexpr char digits[] = "0123456789ABCDEF";
+
+    std::string out(1, prefix);
+    for (int shift = 20; shift >= 0; shift -= 4) {
+        out += digits[(static_cast<std::uint32_t>(value) >> shift) & 0xFU];
+    }
+    return out;
+}
+
 [[nodiscard]] bool is_identifier_char(char c) noexcept {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
            c == '_';
@@ -178,10 +251,26 @@ const std::set<std::string_view>& macros() {
 }
 
 /// `blog_posts` -> `BlogPosts`. Separators are dropped.
+///
+/// A code point with no ASCII letter is spelled out rather than dropped. It
+/// used to be skipped along with the separators, so a table named entirely in
+/// one script produced the empty string and fell back to `Entity` -- and the
+/// next such table produced `Entity` too, so both wanted the same file and
+/// the scaffold refused the schema.
 [[nodiscard]] std::string pascal_case(std::string_view name) {
     std::string out;
     bool        capitalise = true;
-    for (const char c : name) {
+    for (std::size_t at = 0; at < name.size();) {
+        const auto point = read_code_point(name, at);
+        at += point.bytes;
+
+        if (point.value >= 0x80) {
+            out += escape_code_point(point.value, 'U');
+            capitalise = true;  // whatever follows starts a new word
+            continue;
+        }
+
+        const char c = static_cast<char>(point.value);
         if (!is_identifier_char(c) || c == '_') {
             capitalise = true;
             continue;
@@ -388,9 +477,87 @@ void check_name(std::vector<std::string>& problems, std::string_view what,
     }
 }
 
+/// Whether `text` is a plain C++ identifier that is free to use as one.
+[[nodiscard]] bool is_usable_identifier(std::string_view text) {
+    if (text.empty()) {
+        return false;
+    }
+    if (text.front() >= '0' && text.front() <= '9') {
+        return false;
+    }
+    for (const char c : text) {
+        if (!is_identifier_char(c)) {
+            return false;
+        }
+    }
+    return !is_reserved(std::string(text));
+}
+
+/// Check the two names that did not come from the database.
+///
+/// Every name read from a schema is escaped on the way into the generated
+/// source. `context` and `name_space` are not read from a schema -- they come
+/// from the caller, which for the CLI means an argument, which for a pipeline
+/// means whatever is in a CI variable. They were written through verbatim.
+///
+/// That is worse than mangling. `--namespace "x{}int*pwned=nullptr;namespace_y"`
+/// produced a header that closed the namespace, declared a global and opened
+/// another one, and the tool reported success. It is the operator's own
+/// argument, so it is a footgun rather than a privilege boundary -- right up
+/// to the moment the argument comes from somewhere the operator did not type.
+///
+/// Refused rather than rewritten, because both names are load-bearing: the
+/// context name is also the file name and the model factory's name, and a
+/// caller who asked for one thing and silently got another cannot include the
+/// result.
+void guard_option_names(const Options& options, std::vector<std::string>& problems) {
+    if (!is_usable_identifier(options.context)) {
+        problems.push_back(std::format(
+            "the context name '{}' is not a C++ identifier; it names the generated "
+            "context file, its type and its model factory, so it must be a plain "
+            "identifier that is not a keyword or a common macro",
+            options.context));
+    }
+
+    // Empty is global scope, which is a real choice and stays available.
+    if (options.name_space.empty()) {
+        return;
+    }
+
+    // `a::b` is legitimate and already worked, so the rule is a list of
+    // identifiers rather than a single one. A leading or trailing `::` would
+    // produce `namespace ::a {`, which is not a namespace definition at all.
+    std::size_t at    = 0;
+    bool        valid = true;
+    while (at <= options.name_space.size()) {
+        const auto end = options.name_space.find("::", at);
+        const auto part =
+            std::string_view(options.name_space)
+                .substr(at, end == std::string::npos ? std::string::npos : end - at);
+        if (!is_usable_identifier(part)) {
+            valid = false;
+            break;
+        }
+        if (end == std::string::npos) {
+            break;
+        }
+        at = end + 2;
+    }
+
+    if (!valid) {
+        problems.push_back(std::format(
+            "the namespace '{}' is not a namespace name; it must be one identifier, or "
+            "several joined by '::', each a plain identifier that is not a keyword or a "
+            "common macro. Leave it empty to generate at global scope",
+            options.name_space));
+    }
+}
+
 void guard_generatable(const SchemaSnapshot& snapshot, const Options& options) {
     std::vector<std::string> problems;
     const auto               dialect = snapshot.dialect;
+
+    guard_option_names(options, problems);
 
     std::map<std::string, std::string> entities;  // entity name -> first table
     for (const auto& table : snapshot.tables) {
@@ -480,8 +647,21 @@ void guard_generatable(const SchemaSnapshot& snapshot, const Options& options) {
 
 std::string identifier(std::string_view name) {
     std::string out;
-    for (const char c : name) {
-        out += is_identifier_char(c) ? c : '_';
+    for (std::size_t at = 0; at < name.size();) {
+        const auto point = read_code_point(name, at);
+        at += point.bytes;
+
+        // ASCII punctuation keeps the underscore it has always had: a column
+        // named `user-name` should read as `user_name`, and spelling the
+        // hyphen out would make every ordinary name worse to fix a problem
+        // ASCII never had. Two names that differ only there still collide,
+        // and the collision guard still says so.
+        if (point.value < 0x80) {
+            const char c = static_cast<char>(point.value);
+            out += is_identifier_char(c) ? c : '_';
+        } else {
+            out += escape_code_point(point.value, 'u');
+        }
     }
     if (out.empty()) {
         return "field_";

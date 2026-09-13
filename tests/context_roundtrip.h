@@ -12,6 +12,7 @@
 #include "sample_model.h"
 
 #include <cstdint>
+#include <limits>
 #include <functional>
 #include <memory>
 #include <string>
@@ -77,6 +78,45 @@ inline void find_loads_a_row_by_key(const OpenFn& open) {
     CHECK_EQ(found->email, std::string("bob@example.com"));
 
     // A key that is not there is an ordinary outcome, not a fault.
+    CHECK(!ctx.find<User>(u.id + 1000).has_value());
+}
+
+inline void a_key_that_cannot_be_the_key_is_refused(const OpenFn& open) {
+    // Two ways of asking for one row disagreed about identical mistakes.
+    // `where(col(&User::id) == 1.5)` raises, because the comparand guard
+    // knows the member's type; `find<User>(1.5)` quietly returned nothing,
+    // because a key converts by shape so that `find<User>(7)` works whether
+    // the column is int32 or int64.
+    //
+    // Returning nothing is the worst available answer: it is exactly what a
+    // row that is not there looks like, so the caller reads a bug as an empty
+    // result and moves on.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    User u = make_user("bob@example.com");
+    ctx.add(u);
+    ctx.save_changes();
+
+    // The one that matters most: 1.5 truncates to 1, which is a real key.
+    CHECK_THROWS_AS(ctx.find<User>(1.5), schemata::query_build_error);
+
+    CHECK_THROWS_AS(ctx.find<User>(std::numeric_limits<double>::quiet_NaN()),
+                    schemata::query_build_error);
+    CHECK_THROWS_AS(ctx.find<User>(1e308), schemata::query_build_error);
+
+    // Text against a numeric key: on the where() side this does not even
+    // compile, so matching nothing was never the agreed answer.
+    CHECK_THROWS_AS(ctx.find<User>("bob"), schemata::query_build_error);
+
+    // And every shape that has always worked still does. A key is normally
+    // written as a literal, so the int/long/whole-double spellings all have
+    // to keep reaching the same row.
+    CHECK(ctx.find<User>(u.id).has_value());
+    CHECK(ctx.find<User>(static_cast<int>(u.id)).has_value());
+    CHECK(ctx.find<User>(static_cast<double>(u.id)).has_value());
     CHECK(!ctx.find<User>(u.id + 1000).has_value());
 }
 

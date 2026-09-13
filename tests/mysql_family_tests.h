@@ -17,6 +17,7 @@
 #include "sample_model.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <span>
 #include <thread>
@@ -487,6 +488,63 @@ inline void a_blob_too_long_for_varbinary_is_promoted(std::string_view p,
     schemata::DiffOptions again;
     again.ignore_fingerprint = true;
     CHECK(schemata::ensure_schema(db, m, again).diff.empty());
+}
+
+inline void a_negative_lock_timeout_means_the_same_on_both(std::string_view p,
+                                                          std::uint16_t    port,
+                                                          const ConnectFn& c) {
+    // The value went straight to GET_LOCK, where the two servers read it in
+    // opposite directions: MySQL waits for ever on a negative timeout and
+    // MariaDB fails at once. A deploy that computes its timeout and lands
+    // below zero would therefore hang on one engine and fail on the other,
+    // and the message said "did not finish within -1s", which is nobody's
+    // intent written back at them.
+    //
+    // Zero is the reading both engines share, and it is already the
+    // documented shape for a deploy that would rather retry.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    // A second connection to the same scratch database, holding the lock
+    // ensure_schema() will want. The name is the library's own.
+    auto holder = s.connect();
+    auto take   = holder->prepare(
+        "SELECT GET_LOCK(CONCAT('schemata_migrate_', MD5(IFNULL(DATABASE(), ''))), 0)");
+    CHECK(take->step());
+    CHECK_EQ(take->get_int64(0), std::int64_t{1});
+
+    schemata::Model m;
+    m.add<sample::User>();
+
+    schemata::DiffOptions blocked;
+    blocked.lock_timeout_seconds = -1;
+
+    const auto  started = std::chrono::steady_clock::now();
+    std::string said;
+    try {
+        (void)schemata::ensure_schema(db, m, blocked);
+    } catch (const schemata::error& e) {
+        said = e.what();
+    }
+    const auto waited = std::chrono::steady_clock::now() - started;
+
+    // It gave up rather than waiting for ever. Generous, because this is a
+    // real server on a real machine -- the failing behaviour was an unbounded
+    // wait, so any bound at all distinguishes them.
+    CHECK(waited < std::chrono::seconds{5});
+
+    CHECK(!said.empty());
+    // And it says what it actually did, rather than quoting the value back.
+    CHECK(said.find("within 0s") != std::string::npos);
+    CHECK(said.find("-1s") == std::string::npos);
+
+    auto release = holder->prepare(
+        "SELECT RELEASE_LOCK(CONCAT('schemata_migrate_', MD5(IFNULL(DATABASE(), ''))))");
+    CHECK(release->step());
+
+    // With the lock free again the same call goes through, so nothing above
+    // broke the ordinary path.
+    CHECK_NOTHROW((void)schemata::ensure_schema(db, m, blocked));
 }
 
 inline void maps_unique_violation(std::string_view p,

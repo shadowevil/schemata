@@ -125,14 +125,14 @@ one of these needs a regression test that fails without it.
 
 | # | Finding | Severity | Engines | Sources | Status |
 |---|---|---|---|---|---|
-| **20** | `SqliteOptions::wal = true` makes a read-only database file unopenable | usability | sqlite | D-13 | pending |
+| **20** | `SqliteOptions::wal = true` makes a read-only database file unopenable | usability | sqlite | D-13 | **done** |
 | **21** | `Scope::commit()` does not clear `in_transaction_`, so begin/commit/begin is refused with a false message | usability | all | D-9 | **done** (fell out of item 3) |
-| **22** | Non-ASCII identifiers are mangled per byte, so any two same-length non-ASCII names in one table are refused outright | false positive | all | F-7 | pending |
-| **23** | `--namespace` and `--context` are pasted into generated C++ unvalidated -- an injection channel from a CI variable | injection | all | F-5 | pending |
-| **24** | `lock_timeout_seconds < 0` waits forever on MySQL and fails instantly on MariaDB | usability | mysql, mariadb | D-11 | pending |
-| **25** | `find()` bypasses the comparand guard that `where()` applies to the same mistake | consistency | all | D-15 | pending |
-| **26** | `validate()` accepts any table or column name while `Collations::add` demands a bare word | consistency | all | E-8 | pending |
-| **27** | CLI errors from library exceptions carry a doubled `schemata: schemata: ` prefix | usability | all | F-8 | pending |
+| **22** | Non-ASCII identifiers are mangled per byte, so any two same-length non-ASCII names in one table are refused outright | false positive | all | F-7 | **done** |
+| **23** | `--namespace` and `--context` are pasted into generated C++ unvalidated -- an injection channel from a CI variable | injection | all | F-5 | **done** |
+| **24** | `lock_timeout_seconds < 0` waits forever on MySQL and fails instantly on MariaDB | usability | mysql, mariadb | D-11 | **done** |
+| **25** | `find()` bypasses the comparand guard that `where()` applies to the same mistake | consistency | all | D-15 | **done** |
+| **26** | `validate()` accepts any table or column name while `Collations::add` demands a bare word | consistency | all | E-8 | **done** (documented; the rules differ by design) |
+| **27** | CLI errors from library exceptions carry a doubled `schemata: schemata: ` prefix | usability | all | F-8 | **done** |
 
 ### Tier 5 -- documentation and design decisions
 
@@ -238,3 +238,54 @@ afterwards -- the documented deploy gate -- reported drift on a schema that had
 just been applied. It healed on the next run, which is worse rather than
 better: nothing about the first run said anything was left over. SQLite only,
 since the MySQL family writes the clause into the column definition.
+
+---
+
+## Notes on the tier-4 items
+
+**Item 22 was narrowed after the first attempt overshot.** Escaping every
+non-identifier code point turned `user-name` into `u00002Dname`, which made
+every ordinary name worse to fix a problem ASCII never had. ASCII punctuation
+keeps the underscore it has always had; only code points at or above U+0080
+are spelled out. Two names differing only in punctuation still collide, and
+the collision guard still says so -- that part was never the defect.
+
+The escape is six hex digits with no separator, and that is load-bearing
+rather than tidy: any separator would be an underscore, and one landing beside
+a real underscore in the name would produce `__`, which C++ reserves to the
+implementation everywhere.
+
+**Item 24 is clamped, not refused.** Zero already means "do not wait", which
+is the documented shape for a deploy that would rather retry, and it is the
+reading both engines share. Refusing a negative value outright would turn a
+MySQL deploy that has been running for months into a hard failure over an
+arithmetic slip that never mattered there. The failure message now reports the
+value actually used, which is what made `within -1s` such a good tell.
+
+**Item 25 needed a runtime twin of a compile-time guard.**
+`where(col(&User::id) == 1.5)` knows the member's C++ type; `find<User>(1.5)`
+cannot, because a key converts by shape so that `find<User>(7)` works whether
+the column is int32 or int64. `require_key_representable` dispatches on the
+declared `ColumnType` and calls the same `require_representable` with the same
+messages, so the two paths now disagree about nothing. Returning `nullopt` was
+the worst available answer: it is exactly what a row that is not there looks
+like.
+
+**Item 26 is documentation, and deliberately not a code change.** The finding
+reads as a hole -- `validate()` accepts `ev"il; DROP TABLE item; --` while
+`Collations::add` refuses a space -- and the tempting fix is to make identifier
+names bare words too. That would refuse names real databases hold and that
+scaffold perfectly well today. The rules differ because the surfaces differ:
+an identifier is quoted by delimiter doubling, which is the complete escape in
+both families, so its rule only has to cover what the server will refuse; a
+collation cannot be portably quoted at all, so there the rule is the whole
+defence. Both doc comments now say this, and a test pins the behaviour so the
+"fix" cannot be applied by accident. Its test therefore guards a future
+regression rather than proving a present one -- the only item in this plan
+where that is true.
+
+**Item 24's proof is a hang.** With the clamp removed, the MySQL suite does
+not fail -- it stops, inside `GET_LOCK`, for ever. That is the finding exactly
+as reported, and it is why the verification for this one was run per engine:
+MariaDB fails fast with `within -1s` and can be asserted on, MySQL has to be
+observed and then killed.

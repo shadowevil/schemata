@@ -338,9 +338,18 @@ private:
     /// `column == key`, built without naming the entity's member type.
     template <typename V>
     [[nodiscard]] static Predicate key_predicate(const Column& column, V&& key) {
+        Value bound = to_key_value(std::forward<V>(key));
+
+        // The same guard `where()` applies, on the same values, with the same
+        // messages. Without it the two ways of asking for one row disagreed
+        // about identical mistakes: `where(col(&Parent::id) == 1.5)` raised
+        // and `find<Parent>(1.5)` returned nothing, which is indistinguishable
+        // from a row that simply is not there.
+        detail::require_key_matches(bound, column.type);
+
         return Predicate(detail::make(ExprNode{
             Binary{BinaryOp::eq, detail::make(ExprNode{ColumnRef{column.member}}),
-                   detail::make(ExprNode{Literal{to_key_value(std::forward<V>(key))}})}}));
+                   detail::make(ExprNode{Literal{std::move(bound)}})}}));
     }
 
     /// A key as a bound value.

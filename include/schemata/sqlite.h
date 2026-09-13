@@ -25,6 +25,12 @@ struct SqliteOptions {
     /// or one writer at a time, which makes any concurrent use fail with
     /// SQLITE_BUSY. WAL allows concurrent readers alongside a single
     /// writer, which is what a connection pool needs to be useful at all.
+    ///
+    /// A request, not a requirement. Setting the journal mode is itself a
+    /// write, so a read-only file cannot take one; rather than refuse to open
+    /// it, the connection keeps whatever mode the file already has. A
+    /// read-only database that was created in WAL mode stays in it and loses
+    /// nothing.
     bool wal = true;
 
     /// How long a blocked statement waits for a competing writer before

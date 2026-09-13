@@ -319,6 +319,14 @@ public:
     /// migration: illegal identifiers, duplicate columns, tables with no
     /// primary key, foreign keys pointing at tables that are not mapped.
     ///
+    /// "Illegal" means what the engine will refuse -- empty, too long,
+    /// ill-formed UTF-8, a control character, a trailing space -- and not what
+    /// a reviewer would dislike. A name full of quotes and semicolons passes,
+    /// because it is a legal name, it quotes correctly, and the rows behind it
+    /// are untouched; see `identifier_problem` for why filtering it would be
+    /// the weaker guard. Collation names are held to a stricter rule, for a
+    /// reason given in the same place.
+    ///
     /// \returns one description per problem, empty when the model is sound.
     [[nodiscard]] std::vector<std::string> validate(Dialect dialect) const;
 

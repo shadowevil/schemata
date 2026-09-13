@@ -17,9 +17,20 @@ namespace schemata::scaffold {
 
 struct Options {
     /// Namespace for the generated entities. Empty puts them at global scope.
+    ///
+    /// One identifier, or several joined by `::`. Refused by `emit()` if it is
+    /// anything else: unlike every name read from the database, this one is
+    /// written into the generated source as given, so a value that is not a
+    /// namespace name produces a file that does not compile -- or, if it came
+    /// from somewhere nobody typed it, one that compiles and does something
+    /// else.
     std::string name_space = "model";
 
     /// Base name for the context file and its model factory.
+    ///
+    /// A plain C++ identifier, and refused by `emit()` otherwise, for the same
+    /// reason and one more: it is also the file name, so it cannot be
+    /// quietly corrected without writing somewhere the caller is not looking.
     std::string context = "Schema";
 
     /// Emit an `#include "<Entity>.custom.inl"` hook inside each struct.

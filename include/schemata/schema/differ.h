@@ -114,6 +114,12 @@ struct DiffOptions {
     /// otherwise both compute the same work and both do it. The loser waits
     /// this long and then says so, rather than failing with whatever the
     /// engine happened to raise first.
+    ///
+    /// Zero does not wait at all, which is what a deploy that would rather
+    /// retry wants. A negative value is read as zero: passed through, the two
+    /// servers take it in opposite directions -- MySQL waits for ever, MariaDB
+    /// fails at once -- so a computed timeout that slipped below zero would
+    /// behave differently on each.
     int lock_timeout_seconds = 30;
 };
 

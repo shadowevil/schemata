@@ -88,7 +88,9 @@ struct MigrateOptions {
     /// Migrations take a lock for the whole run, so two application replicas
     /// starting at once cannot both apply the same backfill. This is how long
     /// the second one waits before giving up. Zero fails immediately, which
-    /// is what a deploy that would rather retry wants.
+    /// is what a deploy that would rather retry wants, and a negative value is
+    /// read as zero -- passed through, MySQL would wait for ever on it and
+    /// MariaDB would fail at once.
     ///
     /// The MySQL family only. SQLite's lock is the database's own write lock,
     /// so how long a second process waits for it is the connection's

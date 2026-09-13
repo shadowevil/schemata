@@ -7,6 +7,7 @@
 // schema -- take the same lock rather than each having their own idea of
 // whether one is needed.
 
+#include <algorithm>
 #include <format>
 #include <string_view>
 
@@ -36,8 +37,21 @@ public:
             return;
         }
 
+        // A negative timeout used to go straight to GET_LOCK, where the two
+        // servers read it in opposite directions: MySQL waits for ever and
+        // MariaDB fails at once. A deploy that computes its timeout and lands
+        // below zero would therefore hang on one engine and fail on the
+        // other, and the message said "within -1s", which is nobody's intent.
+        //
+        // Clamped rather than refused. Zero already means "do not wait",
+        // which is the documented shape for a deploy that would rather retry,
+        // and it is the reading both engines agree on. Refusing would turn a
+        // MySQL deploy that has been running for months into a hard failure
+        // over an arithmetic slip that never mattered there.
+        const auto wait = std::max(timeout_seconds, 0);
+
         auto stmt = c.prepare(std::format("SELECT GET_LOCK({}, ?)", lock_name_sql));
-        stmt->bind(0, static_cast<std::int64_t>(timeout_seconds));
+        stmt->bind(0, static_cast<std::int64_t>(wait));
 
         // GET_LOCK returns 1 when it has the lock, 0 on timeout, NULL on
         // error. Only 1 is good enough to go on.
@@ -47,7 +61,7 @@ public:
                 "schemata: another process is {} this database and did not finish within "
                 "{}s. Schema changes run one at a time, so that two replicas starting "
                 "together cannot both apply the same one.",
-                purpose, timeout_seconds));
+                purpose, wait));
         }
         held_ = true;
     }

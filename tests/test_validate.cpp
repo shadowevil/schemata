@@ -666,3 +666,34 @@ TEST(core, an_identifier_these_servers_cannot_describe_is_reported) {
     CHECK(!identifier_problem("café", Dialect::mysql).has_value());
     CHECK(!identifier_problem("日本語", Dialect::mysql).has_value());
 }
+
+TEST(core, a_name_full_of_sql_is_legal_and_stays_legal) {
+    // Pinned deliberately, because it looks like a hole and is not one.
+    // `Collations::add` refuses everything this name contains, so the two
+    // rules read as an inconsistency -- and the tempting "fix" is to make
+    // validate() demand a bare word too, which would refuse names that real
+    // databases hold and that scaffold perfectly well today.
+    //
+    // The rules differ because the surfaces differ. An identifier is quoted
+    // by delimiter doubling, which is the complete escape in both families,
+    // so the rule only has to cover what the server will refuse. A collation
+    // cannot be portably quoted at all, so there the rule is the whole
+    // defence.
+    const std::string hostile = "ev\"il; DROP TABLE item; --";
+
+    for (const auto dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        CHECK(!identifier_problem(hostile, dialect).has_value());
+
+        // And the quoting really is complete: the name comes back out as one
+        // identifier, with the delimiter doubled and nothing escaping it.
+        const auto quoted = quote_identifier(hostile, dialect);
+        CHECK(quoted.front() == quoted.back());
+        CHECK(quoted.find("DROP TABLE") != std::string::npos);
+    }
+
+    // The stricter rule still applies where there is no quoting to fall back
+    // on, which is the half that makes the asymmetry deliberate.
+    CHECK(collation_problem(hostile).has_value());
+    CHECK(collation_problem("with space").has_value());
+    CHECK(!collation_problem("utf8mb4_0900_ai_ci").has_value());
+}

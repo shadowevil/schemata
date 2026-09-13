@@ -40,6 +40,18 @@ namespace schemata {
 /// for being too long or ending in a space, and it is better to catch that
 /// while building the model than at migration time.
 ///
+/// What it deliberately does **not** do is demand a tidy name. A table called
+/// `ev"il; DROP TABLE item; --` passes, and should: it is a name the servers
+/// accept, delimiter doubling quotes it correctly, and the row it protects
+/// survives. Refusing it would be filtering, and filtering is the weaker of
+/// the two ways to close this surface -- it has to anticipate every hostile
+/// spelling, where quoting has to be right once.
+///
+/// That is why this is more permissive than `collation_problem` just below,
+/// which demands a bare word for the opposite reason: a collation name cannot
+/// be portably quoted at all, so there is nothing there to be right once.
+/// The two rules differ because the two surfaces differ, not by oversight.
+///
 /// \returns nothing if the identifier is acceptable, otherwise a short
 ///          description of the problem.
 [[nodiscard]] std::optional<std::string> identifier_problem(std::string_view name,
@@ -56,6 +68,12 @@ namespace schemata {
 ///
 /// Every real collation on all three engines is already such a word:
 /// `utf8mb4_0900_ai_ci`, `utf8mb4_uca1400_ai_ci`, `NOCASE`, `BINARY`, `RTRIM`.
+///
+/// Stricter than `identifier_problem` above, and for a reason that does not
+/// apply there: an identifier can be quoted, so its rule only has to be about
+/// what the server will accept. This one has no quoting to fall back on, so
+/// the rule is the whole defence. A name nobody would write is refused here
+/// and permitted there, which is the asymmetry working rather than failing.
 ///
 /// \returns nothing if the name is acceptable, otherwise a short description
 ///          of the problem.

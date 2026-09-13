@@ -336,6 +336,78 @@ void require_representable(const Given& value) {
     }
 }
 
+/// The same check, for a column whose type is only known at run time.
+///
+/// `where(col(&User::id) == 1.5)` knows the member's C++ type and refuses at
+/// the call. `find<User>(1.5)` does not: a key is written as a literal, so
+/// `find<User>(7)` has to work whether the column is int32 or int64, and the
+/// conversion goes by shape rather than by the exact declared type. That left
+/// the two paths disagreeing about the same mistake -- one raised, the other
+/// quietly matched nothing, which looks exactly like a row that is not there.
+///
+/// Dispatching on the declared ColumnType puts both on the same rules and the
+/// same messages.
+template <typename Given>
+void require_key_representable(ColumnType type, const Given& value) {
+    switch (type) {
+        case ColumnType::int8:   require_representable<std::int8_t>(value); return;
+        case ColumnType::int16:  require_representable<std::int16_t>(value); return;
+        case ColumnType::int32:  require_representable<std::int32_t>(value); return;
+        case ColumnType::int64:  require_representable<std::int64_t>(value); return;
+        case ColumnType::uint8:  require_representable<std::uint8_t>(value); return;
+        case ColumnType::uint16: require_representable<std::uint16_t>(value); return;
+        case ColumnType::uint32: require_representable<std::uint32_t>(value); return;
+        case ColumnType::uint64: require_representable<std::uint64_t>(value); return;
+        case ColumnType::real32: require_representable<float>(value); return;
+        case ColumnType::real:   require_representable<double>(value); return;
+
+        // Nothing to say. A key of one of these arrives as text or as a
+        // converter's own Value, and the numeric narrowing rules do not
+        // describe it.
+        case ColumnType::boolean:
+        case ColumnType::decimal:
+        case ColumnType::text:
+        case ColumnType::blob:
+        case ColumnType::timestamp:
+        case ColumnType::date:
+            return;
+    }
+}
+
+/// Check a key against the column it will be compared with.
+///
+/// Only the cases the compile-time path would also have stopped: a number
+/// that does not survive the trip into the column's type, and text where a
+/// number belongs. A key of the wrong shape is not merely a query that
+/// matches nothing -- on the `where()` side it does not compile at all.
+inline void require_key_matches(const Value& key, ColumnType type) {
+    const bool numeric_column =
+        type == ColumnType::int8 || type == ColumnType::int16 ||
+        type == ColumnType::int32 || type == ColumnType::int64 ||
+        type == ColumnType::uint8 || type == ColumnType::uint16 ||
+        type == ColumnType::uint32 || type == ColumnType::uint64 ||
+        type == ColumnType::real32 || type == ColumnType::real;
+
+    if (key.is_null()) {
+        throw query_build_error(
+            "schemata: a null key matches no row, because SQL comparison against null is "
+            "never true. Use where() with a null test if that is what the query means.");
+    }
+
+    if (std::holds_alternative<std::int64_t>(key.storage())) {
+        require_key_representable(type, key.as_int64());
+    } else if (std::holds_alternative<std::uint64_t>(key.storage())) {
+        require_key_representable(type, key.as_uint64());
+    } else if (std::holds_alternative<double>(key.storage())) {
+        require_key_representable(type, key.as_real());
+    } else if (numeric_column && std::holds_alternative<std::string>(key.storage())) {
+        throw query_build_error(
+            "schemata: this column holds numbers and the key is text, so the comparison "
+            "would match no row whatever is in the table. Pass a number, or look the row "
+            "up by a column that holds text.");
+    }
+}
+
 /// Convert a comparand to the column's own type before storing it.
 ///
 /// The conversion is what makes `email == "bob"` bind a string rather than a

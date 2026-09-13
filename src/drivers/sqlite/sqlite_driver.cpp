@@ -422,6 +422,18 @@ void enable_wal(sqlite3* db, std::chrono::milliseconds budget) {
         if (rc == SQLITE_OK) {
             return;
         }
+
+        // Changing the journal mode is a write, and a read-only file will not
+        // take one -- so asking for WAL made a database Schemata did not
+        // create impossible to open at all. WAL is an optimisation the caller
+        // asked for rather than something the library needs: a file already
+        // in WAL mode opens fine, and one in rollback-journal mode works,
+        // just with a reader or a writer at a time instead of both. Leaving
+        // the mode alone is the honest answer to "I cannot write here".
+        if (rc == SQLITE_READONLY) {
+            return;
+        }
+
         if ((rc != SQLITE_BUSY && rc != SQLITE_LOCKED) ||
             std::chrono::steady_clock::now() >= deadline) {
             raise(db, sqlite3_extended_errcode(db),

@@ -671,6 +671,123 @@ TEST(core, a_unique_index_keeps_the_name_the_database_gave_it) {
     CHECK(all.find(".unique()") != std::string::npos);
 }
 
+TEST(core, a_non_ascii_name_keeps_enough_of_itself_to_stay_distinct) {
+    // Every non-ASCII *byte* used to become a single underscore, so the six
+    // bytes of a two-character CJK name became '______' -- and so did the
+    // next one. The collision guard then refused the schema, correctly on the
+    // evidence it had, and its message blamed the schema for what was really
+    // a property of the mangling.
+    //
+    // That is not an exotic case. It meant a Japanese, Chinese, Korean,
+    // Russian, Greek, Hebrew, Arabic or Thai schema with two same-length
+    // non-ASCII columns in any one table could not be scaffolded at all.
+    const auto a = identifier("\xE5\x90\x8D\xE5\x89\x8D");  // U+540D U+524D
+    const auto b = identifier("\xE4\xBD\x8F\xE6\x89\x80");  // U+4F4F U+6240
+
+    CHECK(a != b);
+    CHECK_EQ(a, std::string("u00540Du00524D"));
+    CHECK_EQ(b, std::string("u004F4Fu006240"));
+
+    // Accented Latin keeps its ASCII letters, so the name is still readable.
+    CHECK_EQ(identifier("pr\xC3\xA9nom"), std::string("pru0000E9nom"));
+    CHECK(identifier("pr\xC3\xA9nom") != identifier("pr\xC3\xA8nom"));
+
+    // ASCII punctuation still becomes an underscore. Spelling a hyphen out
+    // would make every ordinary name worse to fix a problem ASCII never had.
+    CHECK_EQ(identifier("user-name"), std::string("user_name"));
+
+    // Six hex digits always, so an escape needs no separator. Any separator
+    // would be an underscore, and one beside a real underscore in the name
+    // would produce '__', which C++ reserves to the implementation everywhere.
+    CHECK(identifier("\xE5\x90\x8D_\xE5\x89\x8D").find("__") == std::string::npos);
+
+    // A table name made only of such characters used to produce the empty
+    // string and fall back to 'Entity' -- and so did the next one, so both
+    // wanted the same file.
+    CHECK(entity_name("\xE5\x90\x8D\xE5\x89\x8D") !=
+          entity_name("\xE4\xBD\x8F\xE6\x89\x80"));
+    CHECK(entity_name("\xE5\x90\x8D\xE5\x89\x8D") != std::string("Entity"));
+
+    // And the whole schema now generates rather than being refused.
+    SchemaSnapshot snapshot;
+    SnapshotTable  t;
+    t.name = "t";
+    auto id = column("id", ColumnType::int64);
+    id.primary_key = true;
+    t.columns.push_back(id);
+    t.columns.push_back(column("\xE5\x90\x8D\xE5\x89\x8D", ColumnType::text));
+    t.columns.push_back(column("\xE4\xBD\x8F\xE6\x89\x80", ColumnType::text));
+    snapshot.tables.push_back(t);
+
+    CHECK_NOTHROW((void)emit(snapshot, {}));
+}
+
+TEST(core, the_names_that_come_from_the_command_line_are_checked_too) {
+    // Every name read from the database is escaped on the way into the
+    // generated source. These two are not read from a database -- they come
+    // from the caller, which for a pipeline means whatever is in a CI
+    // variable -- and they were written through verbatim.
+    //
+    // That is worse than mangling: the namespace below closed the namespace,
+    // declared a global and opened another one, and the tool reported success.
+    SchemaSnapshot snapshot;
+    SnapshotTable  t;
+    t.name = "t";
+    auto id = column("id", ColumnType::int64);
+    id.primary_key = true;
+    t.columns.push_back(id);
+    snapshot.tables.push_back(t);
+
+    const auto refuse = [&](Options options) {
+        try {
+            (void)emit(snapshot, options);
+        } catch (const schemata::schema_error& e) {
+            return std::string(e.what());
+        }
+        return std::string{};
+    };
+
+    {
+        Options options;
+        options.name_space = "x{}int*pwned=nullptr;namespace_y";
+        const auto said = refuse(options);
+        CHECK(!said.empty());
+        CHECK(said.find("namespace") != std::string::npos);
+    }
+    {
+        Options options;
+        options.context = "1bad name!";
+        const auto said = refuse(options);
+        CHECK(!said.empty());
+        CHECK(said.find("context name") != std::string::npos);
+    }
+    // A keyword is not an identifier you can use, even though it is spelled
+    // like one.
+    {
+        Options options;
+        options.context = "class";
+        CHECK(!refuse(options).empty());
+    }
+    {
+        Options options;
+        options.name_space = "a::";
+        CHECK(!refuse(options).empty());
+    }
+    {
+        Options options;
+        options.name_space = "::a";
+        CHECK(!refuse(options).empty());
+    }
+
+    // The forms that must keep working. `a::b` was already legitimate, and
+    // empty is global scope, which is a real choice.
+    for (const char* ns : {"model", "a::b", "a::b::c", ""}) {
+        Options options;
+        options.name_space = ns;
+        CHECK(refuse(options).empty());
+    }
+}
+
 TEST(core, a_schema_that_cannot_be_generated_is_refused) {
     // Three ways two things became one, all of them silent. Columns differing
     // only in characters an identifier cannot hold collapsed to the same

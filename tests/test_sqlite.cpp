@@ -1,6 +1,7 @@
 #include "harness.h"
 
 #include <atomic>
+#include <chrono>
 
 #include <schemata/schema/snapshot.h>
 #include <schemata/sqlite.h>
@@ -8,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -503,6 +505,7 @@ TEST(sqlite, a_non_finite_double_is_refused_rather_than_stored_as_null) {
 
 SQLITE_CONTEXT_TEST(a_context_builds_and_queries)
 SQLITE_CONTEXT_TEST(find_loads_a_row_by_key)
+SQLITE_CONTEXT_TEST(a_key_that_cannot_be_the_key_is_refused)
 SQLITE_CONTEXT_TEST(a_committed_transaction_keeps_its_work)
 SQLITE_CONTEXT_TEST(an_uncommitted_transaction_rolls_back)
 SQLITE_CONTEXT_TEST(save_changes_joins_an_open_transaction)
@@ -962,6 +965,68 @@ TEST(sqlite, a_trigger_name_left_on_a_renamed_table_does_not_wedge_the_schema) {
     // Settled: a second run has nothing to say. The reclaim fires once,
     // because the name it wanted is now where it belongs.
     CHECK(schemata::ensure_schema(*db, m, heal).diff.empty());
+}
+
+TEST(sqlite, a_read_only_file_opens_even_though_wal_is_on_by_default) {
+    // Setting the journal mode is itself a write, so `PRAGMA journal_mode=WAL`
+    // on a read-only file fails with SQLITE_READONLY -- and that was raised
+    // out of the connect path, which made a read-only database impossible to
+    // open at all. It bit only files Schemata had not written: one already in
+    // WAL mode takes the pragma as a no-op.
+    //
+    // WAL is an optimisation the caller asked for, not something the library
+    // needs. Leaving the mode alone is the honest answer to "I cannot write
+    // here"; refusing to open is not.
+    const auto path = std::filesystem::temp_directory_path() /
+                      std::format("schemata_ro_{}.db", std::chrono::steady_clock::now()
+                                                            .time_since_epoch()
+                                                            .count());
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+
+    // Created in rollback-journal mode, which is what a file Schemata did not
+    // write most often is.
+    {
+        schemata::SqliteOptions options;
+        options.path = path.string();
+        options.wal  = false;
+        auto db      = schemata::sqlite(options);
+        db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
+        db->execute("INSERT INTO t (body) VALUES ('kept')");
+    }
+
+    std::filesystem::permissions(path,
+                                 std::filesystem::perms::owner_write |
+                                     std::filesystem::perms::group_write |
+                                     std::filesystem::perms::others_write,
+                                 std::filesystem::perm_options::remove, ec);
+    CHECK(!ec);
+
+    {
+        schemata::SqliteOptions options;
+        options.path = path.string();
+        // Left at its default on purpose: the point is that the default is
+        // not a trap on a file nobody can write.
+        CHECK(options.wal);
+
+        std::unique_ptr<schemata::driver::Connection> db;
+        CHECK_NOTHROW(db = schemata::sqlite(options));
+        if (db) {
+            auto stmt = db->prepare("SELECT body FROM t");
+            CHECK(stmt->step());
+            CHECK_EQ(stmt->get_string(0), std::string("kept"));
+
+            // And it really is read-only: the mode was left alone, not
+            // forced, so nothing was written to get here.
+            auto mode = db->prepare("PRAGMA journal_mode");
+            CHECK(mode->step());
+            CHECK(mode->get_string(0) != std::string("wal"));
+        }
+    }
+
+    std::filesystem::permissions(path, std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::add, ec);
+    std::filesystem::remove(path, ec);
 }
 
 TEST(sqlite, a_cold_pool_on_a_fresh_file_does_not_race_into_wal) {
