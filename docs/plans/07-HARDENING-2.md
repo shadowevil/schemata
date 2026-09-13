@@ -1,0 +1,187 @@
+# Plan: hardening, round 2
+
+The merged result of three further adversarial trials -- D (the new and
+changed behaviour), E (composite keys, relationships, migrations at scale,
+value fidelity), F (the scaffolder, its guards, and the shipped package) --
+run against the **installed package** in sandboxes outside the git tree, on
+SQLite 3.53.4, MySQL 8.4.8 and MariaDB 12.3.3.
+
+Individual reports: [`trials/trial-d-newcode.md`](trials/trial-d-newcode.md),
+[`trials/trial-e-warehouse.md`](trials/trial-e-warehouse.md),
+[`trials/trial-f-scaffold.md`](trials/trial-f-scaffold.md).
+
+## Why
+
+Round 1 closed 20 items. This round was aimed deliberately at what round 1
+*changed* (D), at the ground round 1 never reached (E), and at the guards
+round 1 *added* (F). Between them the trials produced 15, 10 and 8 findings.
+The distribution is what matters.
+
+**Round 1's fixes held where they were tested directly.** The escaping fix is
+airtight -- 25 hostile column names compiled clean and round-tripped byte-exact,
+with the mangled-name case correctly emitting the explicit `e.prop("first
+name", &T::first_name)` form. The advisory lock does not serialise unrelated
+schemas and releases on a killed connection. The WAL cold-start retry survived
+32 threads and 12 processes on a brand-new file. The comparand guards are
+exact at every integer boundary, including the fractional refusal added at the
+very end of the round. The collision guard fires on everything constructible,
+names both sides, and writes nothing on refusal. All seven real `hbw_*`
+schemas -- 116 tables, 1489 columns -- scaffold, compile and diff clean.
+
+**What round 1 did not do is order the diff.** Three trials hit the same
+missing dependency sort from four directions: a column dropped before its
+index (E), before its foreign key (E), before its `on_update_now` trigger (D),
+and tables dropped in name order rather than reverse-creation order (E). On
+SQLite two of these wedge the schema permanently -- no option, no retry, no
+escape. `creation_order()` already does this topological sort, and is
+consulted only for creates.
+
+**Round 1's transaction work introduced two regressions and left one design
+hole.** `Scope::commit()` never clears `in_transaction_`, so a
+begin/commit/begin sequence is now refused with a message that is factually
+false (D9). The refusal message recommends `savepoint()`, which silently loses
+tracked work (D7). And `save_within()` cannot tell a second save inside one
+transaction from a first save in a new one, so an unpaired `commit_within()`
+duplicates a committed row in a *later* transaction (D14). The staging is
+correct given correct pairing and has no way to detect incorrect pairing.
+
+**The scaffolder does not hold its own output to the rules the rest of the
+library enforces** (F2). It applies the collision guard added in round 1 but
+never runs `identifier_problem()` or the `one_of()` rules over what it emits,
+so it reports success on legal database schemas the consumer's own
+`validate()` will refuse at runtime.
+
+**Two trials found the same defect independently**: `has_work()` skips primary
+key columns, so a key change with nothing else pending is silently discarded
+(D8, E6). Pursuing E6 further turned up something worse that neither trial
+saw: `ChangeTracker::enter` re-captures the snapshot on re-registration,
+defeating the protection `apply_rest` explicitly documents.
+
+## Verification
+
+20 of the 33 items below were **confirmed statically against the source**
+before this plan was written, independently of the trials' runs -- items 1, 2,
+3, 4, 8, 9, 10, 11, 12, 13, 15, 16, 18, 19, 21, 22, 23, 24, 25 and 27. The
+trial files note each one in place. The remainder rest on the trials' runs: items
+5, 6, 7, 14, 17, 20 and 26, plus the tier-5 documentation items, which are
+judgements rather than claims about code.
+
+One trial attribution was corrected: Trial E blamed the `has_work()` gate for
+its `remove()` finding. That is not the cause, and the real one (item 4) is
+materially more serious.
+
+## What this plan does not include
+
+Behaviour the trials correctly attributed to the servers rather than the
+library, recorded in the trial files: MySQL/MariaDB stripping trailing spaces
+from `ENUM` members; `-0.0` lost on SQLite and MariaDB but kept on MySQL;
+astral characters in `ENUM` values being unreadable through utf8mb3
+`information_schema` on both servers. Also excluded: Trial D's
+`t14_deadlock.cpp`, which did not reproduce because InnoDB consistently chose
+the other session as victim.
+
+---
+
+## Ordering
+
+Severity first, then cost. Within a tier the cheapest fix first, because every
+one of these needs a regression test that fails without it.
+
+### Tier 1 -- data corruption and loss
+
+| # | Finding | Severity | Engines | Sources | Status |
+|---|---|---|---|---|---|
+| **1** | Destructive operations carry no dependency ordering: column dropped before its index, its FK, or its `on_update_now` trigger; tables dropped in name order | permanent wedge | all | E-1a/b/c, D-4 | **done** |
+| **2** | `Transaction::commit()` cannot tell a real COMMIT from a no-op; DDL inside a `Scope` implicitly commits, then the retry duplicates the row | duplicate rows, silent loss | mysql, mariadb | D-1 | **done** |
+| **3** | Nested-transaction refusal is per-`Context`, not per-connection -- a bare `Transaction` or a second `Context` walks past it | duplicate rows | mysql, mariadb | D-2 | **done** |
+| **4** | `ChangeTracker::enter` re-captures the snapshot on re-registration, so `remove()` after a key change deletes the wrong row or none | silent data loss | all | E-6 (cause corrected) | **done** |
+| **5** | Unpaired `save_within()` merges into stale staging and duplicates a committed row in a *later* transaction | duplicate rows | all | D-14 | **done** |
+| **6** | Savepoints under a `Context` transaction silently lose tracked work -- and the nesting refusal recommends them | data loss | all | D-7 | **done** |
+| **7** | Retrying a rolled-back parent+child scope writes a stale foreign key: wrong parent on SQLite, permanently stuck on the MySQL family | silent wrong result | all | D-3 | **done** |
+| **8** | NaN into a nullable `double` is silently stored as NULL; the non-nullable case blames NOT NULL | silent data loss | sqlite | E-5 | **done** |
+
+### Tier 2 -- silent wrong results and phantom drift
+
+| # | Finding | Severity | Engines | Sources | Status |
+|---|---|---|---|---|---|
+| **9** | `has_work()` skips primary key columns, so a key-only change is discarded and `save_changes()` reports success | silent wrong result | all | D-8, E-6 | pending |
+| **10** | A mixed-case table name never matches the folded name the server stored: permanent drift, and `ignore_fingerprint` throws 1050 | phantom drift + crash | mysql, mariadb | E-2 | pending |
+| **11** | `identifier_problem()` does not validate UTF-8; MySQL truncates the ill-formed name and the diff never converges | phantom drift | mysql | F-3 | pending |
+| **12** | Floating-point columns take no comparand guard at all -- `f32 == 1e-300` becomes `f32 = 0` | silent wrong result | all | D-10 | pending |
+| **13** | The scaffolder emits models its own `validate()` rejects: control characters, trailing spaces, `one_of()` values with quotes or backslashes | silent wrong result | all | F-2 | pending |
+| **14** | `SnapshotColumn::allowed` does not decode `\n` and `\r` in `ENUM` DDL, reporting a value the server will not accept | silent wrong result | mysql, mariadb | F-4 | pending |
+| **15** | `Context` accepts a temporary `Model` where `ChangeTracker` deletes it; `ensure_schema()` then silently does nothing | latent UAF | all | E-3 | **done** |
+
+### Tier 3 -- blocked work and build breaks
+
+| # | Finding | Severity | Engines | Sources | Status |
+|---|---|---|---|---|---|
+| **16** | A column named `NULL` generates uncompilable C++; `<windows.h>` widens this to `interface`, `small`, `min`, `max` | build break | all | F-1 | pending |
+| **17** | An existing SQLite trigger holding the generated name blocks `ensure_schema()` permanently; `drop_extra_tables` does not rescue it | blocked | sqlite | D-5 | pending |
+| **18** | `max_length()` on a blob is never promoted out of `VARBINARY(n)`; the server refuses the DDL above 65532 | blocked | mysql, mariadb | D-6 | pending |
+| **19** | `find_package(Schemata)` hard-requires MySQL *and* MariaDB for a SQLite-only consumer, and every `COMPONENTS` name fails | packaging | all | F-6 | pending |
+
+### Tier 4 -- guards, messages and consistency
+
+| # | Finding | Severity | Engines | Sources | Status |
+|---|---|---|---|---|---|
+| **20** | `SqliteOptions::wal = true` makes a read-only database file unopenable | usability | sqlite | D-13 | pending |
+| **21** | `Scope::commit()` does not clear `in_transaction_`, so begin/commit/begin is refused with a false message | usability | all | D-9 | **done** (fell out of item 3) |
+| **22** | Non-ASCII identifiers are mangled per byte, so any two same-length non-ASCII names in one table are refused outright | false positive | all | F-7 | pending |
+| **23** | `--namespace` and `--context` are pasted into generated C++ unvalidated -- an injection channel from a CI variable | injection | all | F-5 | pending |
+| **24** | `lock_timeout_seconds < 0` waits forever on MySQL and fails instantly on MariaDB | usability | mysql, mariadb | D-11 | pending |
+| **25** | `find()` bypasses the comparand guard that `where()` applies to the same mistake | consistency | all | D-15 | pending |
+| **26** | `validate()` accepts any table or column name while `Collations::add` demands a bare word | consistency | all | E-8 | pending |
+| **27** | CLI errors from library exceptions carry a doubled `schemata: schemata: ` prefix | usability | all | F-8 | pending |
+
+### Tier 5 -- documentation and design decisions
+
+| # | Finding | Severity | Engines | Sources | Status |
+|---|---|---|---|---|---|
+| **28** | `.decimal(precision, scale)` is not honoured on SQLite and the header carries no caveat, unlike its neighbours | docs | sqlite | E-4 | pending |
+| **29** | A savepoint outside a transaction commits on the MySQL family and rolls back on SQLite | docs | all | E-7 | **done** (`Context::savepoint()` refuses; raw call documented) |
+| **30** | A hand-edited `on_update_now` trigger with the right name is invisible to `verify_schema()` | docs | sqlite | D-12 | pending |
+| **31** | A composite-keyed table is fully usable alone and completely inert relationally; no single doc comment says so | docs | all | E-9 | pending |
+| **32** | No optimistic concurrency: an `UPDATE`/`DELETE` matching zero rows is not reported, where EF Core raises | docs | all | E-10 | pending |
+| **33** | Astral characters in `ENUM` values cannot be read back through utf8mb3 `information_schema`, so the round trip closes on a model that is wrong about reality | docs | mysql, mariadb | F (attribution) | pending |
+
+---
+
+## Notes on the tier-1 items
+
+**Item 1 is one fix, not four.** `build_diff` appends `diff_columns`,
+`diff_indexes`, `diff_triggers` and `diff_foreign_keys` in that order
+(`src/schema/differ.cpp:1010-1013`) and nothing re-sorts afterwards; extra
+tables are appended in `actual.tables` order at `:1030`. The fix is a
+dependency sort over the operation list before it is applied, plus reverse
+creation order for `drop_table` -- `creation_order()` at `:876` already does
+the topological half and is called only for creates, at `:952`. On the MySQL
+family, a `DROP INDEX` whose index the engine removes implicitly with its last
+column must additionally be suppressed.
+
+**Items 2, 3 and 5 all reduce to the same missing fact**: nothing on
+`driver::Connection` knows whether a transaction is open. `in_transaction_` is
+a `Context` member consulted in exactly two places
+(`include/schemata/context/context.h:187` and `:251`). Moving that state onto
+the connection fixes the nesting refusal (3), lets `Transaction::commit()`
+raise instead of no-op (2), and gives `save_within()` the generation token it
+needs to detect an unpaired resolve (5). It also makes item 21 fall out.
+
+**Item 4 defeats a protection the code believes it has.** `apply_rest` deletes
+by `entry.snapshot` rather than the live entity and says why at
+`src/query/tracker.cpp:185-187` -- *"a key changed on a tracked entity would
+otherwise address a different row entirely, and delete it"*. But `enter()`
+(`:40-51`) overwrites that snapshot whenever an already-tracked entity is
+re-registered, which is exactly what `remove()` does. Keep the original
+snapshot, or refuse when the re-captured key differs from the one held.
+
+**Item 9 is reached through item 4's neighbour.** The guard in
+`update_statement` (`src/sql/dml.cpp:128-136`) is correct and well worded; it
+is simply never called, because `has_work()` (`src/query/tracker.cpp:73-88`)
+skips `column.primary_key` in its per-column loop. Counting key columns as
+work is the whole fix.
+
+**Item 8 is an asymmetry inside one function.**
+`src/drivers/sqlite/sqlite_driver.cpp:129` calls `sqlite3_bind_double`
+unguarded, three lines after the `uint64` range check at `:119` whose message
+is the best in the library. The same shape of check is what is missing.
