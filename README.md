@@ -415,7 +415,15 @@ resolving its symbols at runtime, is what makes that possible.
 
 ## Licence
 
-Not yet chosen. Worth deciding deliberately, since Oracle's
-`libmysqlclient` is GPL (with a FOSS exception) and MariaDB Connector/C is
-LGPL, which bears on how a consuming project can distribute a binary linking
-them.
+**None. All rights reserved.**
+
+Deliberate, not an oversight. No licence is granted, so nobody has the right
+to use, copy, modify or distribute this code. That is the intended state
+while the project is private, and it is written down here so the absence
+reads as a decision rather than as something forgotten.
+
+Choosing one later is worth doing deliberately, because the vendor clients
+bear on it: Oracle's `libmysqlclient` is GPL with a FOSS exception and
+MariaDB Connector/C is LGPL, which constrains how a binary linking either of
+them can be distributed. Schemata ships neither, so that question only
+arises for whoever builds and ships something against it.

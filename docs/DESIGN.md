@@ -464,13 +464,22 @@ not, since that needs `SQLITE_ENABLE_UPDATE_DELETE_LIMIT` at compile time.
 Rather than have the same call delete ten rows on one engine and all of them
 on the other, a delete carrying a limit is refused outright.
 
-## Open questions
+## Settled, for now
 
-### Licence
+### Licence -- none, all rights reserved
 
-Not yet chosen. Worth deciding deliberately: Oracle's `libmysqlclient` is
-GPL with a FOSS exception and MariaDB Connector/C is LGPL, which bears on
-how a consuming project can distribute a binary linking them.
+Held deliberately rather than left open. While the repository is private
+there is nobody to grant rights to, and an unlicensed repository already
+means all rights reserved -- so the decision is to say so explicitly rather
+than to pick a licence before there is a reason to.
+
+What a later choice has to account for: Schemata ships no vendor sources, but
+whoever builds against it links one. Oracle's `libmysqlclient` is GPL with a
+FOSS exception and MariaDB Connector/C is LGPL, and which of those a binary
+carries constrains how that binary may be distributed. The constraint lands
+on the consumer rather than on this repository, which falls out of D6: not
+shipping the clients keeps the obligation where the linking decision is
+actually made.
 
 ## Prior art
 
