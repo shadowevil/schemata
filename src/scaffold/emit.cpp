@@ -508,7 +508,11 @@ struct CodePoint {
             literal += ".0";  // `1` is an int, and `1f` is not a literal at all
         }
         if (column.type == ColumnType::real32) {
-            if (std::fabs(value) > std::numeric_limits<float>::max()) {
+            // The comparison happens in double, so the bound is spelled as
+            // one. Promoting float's maximum inside the comparison is what
+            // -Wdouble-promotion exists to point at.
+            constexpr auto float_max = static_cast<double>(std::numeric_limits<float>::max());
+            if (std::fabs(value) > float_max) {
                 return {};
             }
             literal += 'f';

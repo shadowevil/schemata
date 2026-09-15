@@ -426,6 +426,17 @@ public:
     /// The shape to reach for: it cannot forget the commit, cannot leak the
     /// transaction on an exception, and keeps the Context's own bookkeeping
     /// straight.
+    /// A body that never returns -- one ending in a throw, which is a
+    /// perfectly ordinary way to abandon a transaction -- makes the commit
+    /// below provably unreachable at that instantiation, and MSVC says so
+    /// (C4702). It only sees it with optimisation on, so a caller building
+    /// with /WX finds it in Release and not in Debug. The commit is right for
+    /// every body that does return, and the Scope rolls back for the ones
+    /// that do not.
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4702)
+#endif
     template <typename F>
     decltype(auto) transaction(F&& body) {
         Scope scope(*this, *connection_);
@@ -438,6 +449,9 @@ public:
             return result;
         }
     }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
     // -- schema ------------------------------------------------------------
 

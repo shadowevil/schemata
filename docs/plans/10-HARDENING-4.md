@@ -155,6 +155,9 @@ whoever found it.
 | **43** | `drop_extra_tables` proposes dropping any live table the model does not map, which includes a virtual table's shadow tables (`..._data`, `_idx`, `_content`): dropping one corrupts the FTS table that owns it | data corruption | sqlite | fixed |
 | **44** | A scaffolded foreign key whose parent table is not in the snapshot still emits `belongs_to<Parent>`, naming a type no generated header declares, so the output does not compile | blocked | all | fixed |
 | **45** | MySQL reports a string column default unquoted where MariaDB and SQLite quote it, so a scaffolded `.default_sql("x")` renders invalid DDL on MySQL -- and an unquoted default cannot be told from an expression such as `uuid()` | blocked | mysql | fixed |
+| **46** | `Context::transaction()` raises MSVC's C4702 (unreachable code) at an instantiation whose body always throws -- an ordinary way to abandon a transaction. MSVC only reports it with optimisation on, so a consumer building Release with `/WX` gets a build break inside our header that no Debug build shows | blocked (consumer) | all | fixed |
+| **47** | The `link_guard` probe compares each factory's address against `nullptr`. An optimiser knows a function's address is never null, folds the comparison, and drops both references -- so neither driver object is pulled from its archive, nothing collides, and the probe links. The test reported the guard broken in Release when the guard was sound | test coverage | mysql + mariadb | fixed |
+| **48** | CI built Debug in every one of its 17 jobs, so no warning that needs optimisation was ever seen -- which is how 46 and 47 reached `main` | test coverage | all | fixed |
 
 ---
 
@@ -205,9 +208,14 @@ Both were traced in the end, and both had a cause.
 
 ## Outcome
 
-All 45 items are closed: 42 fixed, 3 documented (12, 13, 36 -- each is
+All 48 items are closed: 45 fixed, 3 documented (12, 13, 36 -- each is
 behaviour that was correct and described wrongly, so the description changed).
 Every fix carries a regression test that was seen failing without it.
+
+Items 46-48 were found last, by building Release before tagging. CI had built
+Debug in all 17 jobs, so every warning that needs an optimiser was invisible
+to it; `portable` now runs both build types, and the packaging steps stay on
+Debug because what they check does not vary by build type.
 
 The work was split five ways -- the SQLite reader and rebuild, the server's
 keys and engines, transactions and the tracker, values and queries, the

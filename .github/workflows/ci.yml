@@ -13,13 +13,20 @@ env:
 jobs:
   # Core and SQLite need no server, so they run everywhere. This is the job
   # that proves the library is genuinely platform agnostic.
+  #
+  # Both build types, because the warnings that matter are not the same in
+  # each: MSVC only reports unreachable code with optimisation on, and an
+  # optimiser that folds a branch away is what makes a use of an uninitialised
+  # value visible. A Release-only break reached main once, so Release is a
+  # first-class leg rather than something checked before a tag.
   portable:
-    name: ${{ matrix.os }}
+    name: ${{ matrix.os }} ${{ matrix.build_type }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
+        build_type: [Debug, Release]
 
     steps:
       - uses: actions/checkout@v4
@@ -38,7 +45,7 @@ jobs:
         shell: bash
         run: |
           cmake -B build -S . \
-            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
             -DSCHEMATA_WERROR=ON \
             -DSCHEMATA_SQLITE_AMALGAMATION="${PWD}/vendor/sqlite" \
             -DSCHEMATA_BUILD_MYSQL=OFF \
@@ -46,21 +53,28 @@ jobs:
             -DSCHEMATA_BUILD_EXAMPLES=ON
 
       - name: Build
-        run: cmake --build build --config Debug --parallel 4
+        run: cmake --build build --config ${{ matrix.build_type }} --parallel 4
 
       - name: Test
-        run: ctest --test-dir build -C Debug --output-on-failure
+        run: ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure
 
       # Everything above reaches Schemata through targets this build defines
       # itself, so none of it reads the installed export, resolves its
       # dependencies, or looks for the scaffold binary. Three separate
       # defects lived in that blind spot at once. This step is the only one
       # that consumes the package the way an implementer does.
+      #
+      # Debug only, these three: what they check is the exported config --
+      # the targets it declares, the dependencies it resolves, the components
+      # it answers to -- none of which differs by build type. The Release leg
+      # is here for the compiler, not for the package.
       - name: Install the package
+        if: matrix.build_type == 'Debug'
         shell: bash
         run: cmake --install build --config Debug --prefix "${PWD}/stage"
 
       - name: Build a consumer against it
+        if: matrix.build_type == 'Debug'
         shell: bash
         run: |
           cmake -B build-consumer -S tests/consumer             -DCMAKE_BUILD_TYPE=Debug             -DCMAKE_PREFIX_PATH="${PWD}/stage"
@@ -74,6 +88,7 @@ jobs:
       # The engines job below covers the other half: not looking for a
       # client library nobody asked for.
       - name: Build a consumer that names its components
+        if: matrix.build_type == 'Debug'
         shell: bash
         run: |
           cmake -B build-consumer-sqlite -S tests/consumer             -DCMAKE_BUILD_TYPE=Debug             -DCMAKE_PREFIX_PATH="${PWD}/stage"             -DSCHEMATA_CONSUMER_COMPONENTS=sqlite

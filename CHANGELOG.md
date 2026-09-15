@@ -206,3 +206,7 @@ from a shipped version. They are what a caller who has been building against
   applies to them.
 - A scaffold of an adopted database is compiled, not only compared as text, so
   output that reads correctly but does not build fails the suite.
+- CI builds both Debug and Release on all three platforms. It built only Debug
+  before, so no warning that needs an optimiser was ever seen -- including one
+  in `<schemata/context/context.h>` that broke a consumer's Release build with
+  `/WX` and a transaction body that throws.
