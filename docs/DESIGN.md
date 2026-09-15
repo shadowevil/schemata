@@ -214,6 +214,20 @@ alike, naming the table and the engine. MyISAM, Aria and MEMORY accept
 existed, and drifted for ever. A table no model key touches is left on
 whatever engine it is on.
 
+**System-versioned tables.** MariaDB reports a table `WITH SYSTEM VERSIONING`
+under a `TABLE_TYPE` of its own; it is a table and is read as one. What the
+server will not do to it is add, change or drop a column, move its primary key,
+or create a unique index over it, while `@@system_versioning_alter_history`
+leaves the fate of the history unsaid (4119) -- a plain index, a foreign key, a
+rename and a drop it allows. `ensure_schema()` and `verify_schema()` refuse such
+a plan themselves, naming the table, the operations and that variable, rather
+than letting the server refuse it partway through. Schemata does not set the
+variable: whether the rows already in the history should read back under the new
+definition is a claim about that data, and the session making the change is the
+place to make it. The two columns holding the period are not the model's
+business either -- left implicit the server never reports them, and declared by
+name they are skipped, so neither spelling is proposed for dropping.
+
 **Startup cost.** `verify_schema()` is only marginally cheaper than
 `ensure_schema()`, because both pay the dominant cost of reading the live
 schema. The real lever is a model fingerprint stored in `__schemata_meta`:

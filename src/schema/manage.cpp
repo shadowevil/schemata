@@ -5,12 +5,14 @@
 #include <algorithm>
 #include <cstdint>
 #include <format>
+#include <map>
 #include <set>
 #include <vector>
 
 #include <schemata/core/error.h>
 #include <schemata/core/identifier.h>
 #include <schemata/schema/snapshot.h>
+#include <schemata/sql/ddl.h>
 
 namespace schemata {
 namespace {
@@ -241,6 +243,118 @@ void guard_storage_engines(const SchemaSnapshot& snapshot, const Model& model) {
     for (const auto& p : problems) {
         detail += std::format("  - {}\n", p);
     }
+    throw schema_error(detail);
+}
+
+/// Two names compared the way every engine compares a column or an index name.
+[[nodiscard]] bool same_ascii(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    const auto fold = [](char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (fold(a[i]) != fold(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Refuse the changes MariaDB will not make to a system-versioned table.
+///
+/// Such a table keeps its own history, and the server will not add, change or
+/// drop a column on it, move its primary key, or create a unique index over it
+/// while `@@system_versioning_alter_history` leaves the fate of the history
+/// unsaid -- it raises 4119 instead. Now that the reader reports these tables at
+/// all, the differ proposes exactly those ALTERs, and `ensure_schema()` ran them
+/// for the server to refuse partway through a plan, with a message about a
+/// variable and no mention of the model.
+///
+/// Only what the server actually refuses, tried against MariaDB 12.3 rather
+/// than reasoned from the manual: a plain `CREATE INDEX`, `DROP INDEX`, adding
+/// and dropping a foreign key, a rename and a drop all go through on a
+/// versioned table, and refusing those would block a heal the server allows.
+///
+/// Refused here rather than handled, because the way through is a decision
+/// about the rows already in the history -- whether they should read back under
+/// the new definition -- which belongs to whoever owns that data. The message
+/// says which session variable says so; setting it is theirs to do.
+void guard_versioned_tables(const SchemaSnapshot& snapshot, const Model& model,
+                            const std::vector<SchemaOperation>& operations) {
+    if (snapshot.dialect != Dialect::mariadb) {
+        return;  // MySQL has no such table
+    }
+
+    // A unique index is refused where a plain one is not, so which it is
+    // decides. The model says, since the index is one it declares -- by name on
+    // the table, or implied by a column marked unique().
+    const auto is_unique_index = [&](std::string_view table, std::string_view index) {
+        const Table* declared = model.find_table(table);
+        if (declared == nullptr) {
+            return false;
+        }
+        for (const auto& column : declared->columns) {
+            if (column.unique &&
+                same_ascii(implicit_unique_index_name(declared->name, column.name), index)) {
+                return true;
+            }
+        }
+        for (const auto& declared_index : declared->indexes) {
+            if (same_ascii(declared_index.name, index)) {
+                return declared_index.unique;
+            }
+        }
+        return false;
+    };
+
+    const auto refused = [&](const SchemaOperation& op) {
+        switch (op.kind) {
+            case OperationKind::add_column:
+            case OperationKind::alter_column:
+            case OperationKind::drop_column:
+            case OperationKind::alter_primary_key:
+                return true;
+            case OperationKind::create_index:
+                return is_unique_index(op.table, op.object);
+            default:
+                return false;
+        }
+    };
+
+    // Live name to what this run would do to it, so the message reads in the
+    // order the tables come back rather than the order the diff was built in.
+    std::map<std::string, std::vector<std::string>> blocked;
+    for (const auto& op : operations) {
+        const SnapshotTable* live = snapshot.find(op.table);
+        if (live != nullptr && live->system_versioned && refused(op)) {
+            blocked[live->name].push_back(op.description);
+        }
+    }
+
+    if (blocked.empty()) {
+        return;
+    }
+
+    std::string detail = "schemata: the model asks for changes MariaDB will not make to a "
+                         "system-versioned table:\n";
+    for (const auto& [table, changes] : blocked) {
+        detail += std::format(
+            "  - table '{}' is system-versioned, and the server refuses to add, change or "
+            "drop a column on it, to move its primary key, or to create a unique index over "
+            "it (4119). {} operation(s) in this run do that:\n",
+            table, changes.size());
+        for (const auto& change : changes) {
+            detail += std::format("      {}\n", change);
+        }
+    }
+    detail +=
+        "MariaDB makes such a change only while @@system_versioning_alter_history is KEEP, "
+        "which decides whether the rows already in the history read back under the new "
+        "definition -- a decision about that data, so Schemata does not make it. Run "
+        "SET SESSION system_versioning_alter_history = KEEP on the connection making the "
+        "change and call again, or leave the table out of the model.\n";
     throw schema_error(detail);
 }
 
@@ -486,6 +600,7 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
     // reason to refuse every schema change anywhere in the model -- including
     // the ones that emit nothing at all.
     guard_server(connection, model, result.diff.operations);
+    guard_versioned_tables(snapshot, model, result.diff.operations);
 
     guard_destructive(result.diff, options);
 
@@ -659,7 +774,14 @@ SchemaDiff verify_schema(driver::Connection& connection, const Model& model) {
 
     const auto snapshot = read_schema(connection);
     guard_storage_engines(snapshot, model);
-    return diff_schema(model, snapshot, connection.dialect());
+
+    const auto diff = diff_schema(model, snapshot, connection.dialect());
+
+    // After the diff, because it is the proposed changes that are refused
+    // rather than the table: a system-versioned table nothing would touch is
+    // attested like any other.
+    guard_versioned_tables(snapshot, model, diff.operations);
+    return diff;
 }
 
 EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
