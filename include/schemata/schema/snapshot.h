@@ -32,7 +32,21 @@ struct SnapshotColumn {
 
     bool nullable    = false;
     bool primary_key = false;
-    bool identity    = false;
+
+    /// Whether the engine generates this column's value when an insert leaves
+    /// it out: `AUTO_INCREMENT` on the MySQL family, and on SQLite the rowid
+    /// alias -- a rowid table's single-column primary key declared exactly
+    /// `INTEGER` -- whether or not AUTOINCREMENT follows it.
+    bool identity = false;
+
+    /// SQLite only: identity declared with AUTOINCREMENT.
+    ///
+    /// The keyword changes one thing about a rowid alias: a key is never handed
+    /// out twice, even after the row holding the highest one is deleted. It is
+    /// kept apart from `identity` so a plain alias is not mistaken for a column
+    /// the engine does not generate, which is what the application's inserts
+    /// then find out the hard way.
+    bool autoincrement = false;
 
     std::optional<int>         max_length;
     std::optional<std::string> default_sql;
@@ -65,6 +79,30 @@ struct SnapshotIndex {
     std::vector<std::string> columns;
     bool                     unique = false;
 
+    /// Whether a model could declare this index at all.
+    ///
+    /// Three shapes no model can express, and each of them read as an index
+    /// the model had dropped -- a destructive drop, on every run, which had
+    /// every later change to the table refused with it. They are left out of
+    /// the diff instead: `expression` is an index over an expression rather
+    /// than plain columns, `partial` one that indexes only some rows
+    /// (SQLite's `CREATE INDEX ... WHERE`), and `prefix` one over the first n
+    /// characters of a column (MySQL's `name(10)`).
+    bool expression = false;
+    bool partial    = false;
+    bool prefix     = false;
+
+    /// Per key column: whether the index sorts it descending, and the
+    /// collation it names when that is not the column's own.
+    ///
+    /// Parallel to `columns`, or empty where the engine was not asked. SQLite
+    /// only. The model says neither, so both used to disappear the first time
+    /// anything rebuilt the table -- `CREATE INDEX ix ON t(name COLLATE NOCASE
+    /// DESC)` came back as `CREATE INDEX ix ON t("name")`, which is a
+    /// different index for every query that used it.
+    std::vector<bool>        descending;
+    std::vector<std::string> collations;
+
     /// True when this index is the primary key rather than a separate object.
     ///
     /// Both engines report the primary key as an index. Treating it as one
@@ -90,6 +128,15 @@ struct SnapshotForeignKey {
     std::vector<std::string> referenced_columns;
     ReferentialAction        on_delete = ReferentialAction::no_action;
     ReferentialAction        on_update = ReferentialAction::no_action;
+
+    /// SQLite only: declared `DEFERRABLE INITIALLY DEFERRED`.
+    ///
+    /// The one spelling that actually defers the check to COMMIT, which is
+    /// what lets an application write a cycle of rows in any order. No model
+    /// declares it, so it is read to be named rather than to be compared: a
+    /// rebuild regenerates the constraint without it, and the writes that
+    /// relied on it start failing.
+    bool deferred = false;
 };
 
 /// A trigger as the database holds it. SQLite only.
@@ -106,6 +153,16 @@ struct SnapshotTrigger {
     /// current declaration is what ends up in the database. The rest are the
     /// user's and go back exactly as they were found.
     bool modelled = false;
+
+    /// Whether this is the library's trigger in the text an older release
+    /// wrote.
+    ///
+    /// Still the library's -- a rebuild regenerates it and never replays it --
+    /// but not the text the model means any more, so the column it stamps does
+    /// not read as carrying the clause. The differ replaces it with the
+    /// current text, which is a heal rather than a loss: the same clause,
+    /// keyed on the primary key instead of on rowid.
+    bool outdated = false;
 };
 
 struct SnapshotTable {
@@ -147,6 +204,38 @@ struct SnapshotTable {
     /// on another -- which has to be visible before it can be dealt with.
     std::vector<SnapshotTrigger> triggers;
 
+    // Everything below is SQLite, read out of the `CREATE TABLE` text the
+    // engine stores verbatim. None of it is ever compared against a model,
+    // which has no words for any of it. It is read so that a rebuild -- which
+    // regenerates the table from the model -- can say what it would take away
+    // instead of taking it away quietly. See `rebuild_losses` in the differ.
+
+    /// Every CHECK the table declares that the library did not write itself.
+    ///
+    /// As written, so it can be quoted back. The two the library does write --
+    /// `one_of` and the constraint that makes a column unsigned -- are
+    /// recognised on the column they constrain and read back into `allowed`
+    /// and the column's type, so they never appear here.
+    std::vector<std::string> checks;
+
+    /// The names of the table's generated columns.
+    ///
+    /// `pragma_table_info` leaves them out, so they are invisible to the rest
+    /// of the snapshot. No model declares one, and a rebuild loses both the
+    /// column and any index over it.
+    std::vector<std::string> generated_columns;
+
+    /// Every ON CONFLICT clause but the default, with what carries it.
+    std::vector<std::string> conflict_clauses;
+
+    /// Table options, which live after the closing parenthesis of the
+    /// `CREATE TABLE` -- where a regenerated statement has nothing. Losing the
+    /// first changes how every row is stored and what the old application's
+    /// queries cost; losing the second stops the table refusing text in an
+    /// INTEGER column.
+    bool without_rowid = false;
+    bool strict        = false;
+
     /// Find a column or an index by name, without regard to ASCII case -- the
     /// way every engine here compares those names.
     [[nodiscard]] const SnapshotColumn*     find_column(std::string_view wanted) const;
@@ -155,10 +244,40 @@ struct SnapshotTable {
     [[nodiscard]] std::vector<const SnapshotColumn*> key_columns() const;
 };
 
+/// A view as the database holds it. SQLite only.
+///
+/// A view is not a table and Schemata does not model one, so views take no
+/// part in a diff. They are read for a single purpose: a column a view names
+/// cannot be taken away without breaking the view, and SQLite's own check for
+/// that is switched off during a table rebuild.
+struct SnapshotView {
+    std::string name;
+    std::string sql;
+
+    /// Every identifier and bare word the statement uses, unquoted.
+    ///
+    /// Read as tokens, so a name inside a string literal or a comment is not
+    /// one of these and a quoted name is the name itself.
+    std::vector<std::string> identifiers;
+
+    /// Whether the statement names this identifier, as SQLite compares names.
+    ///
+    /// Deliberately blunt: it answers "somewhere in this view" rather than
+    /// "as a column of that table", because the second means resolving names
+    /// through every join and subquery the view may contain. The cost of
+    /// being told to look at a view that did not need changing is a minute;
+    /// the cost of the other mistake is a read path that fails in production.
+    [[nodiscard]] bool mentions(std::string_view identifier) const;
+};
+
 /// A live schema, read back.
 struct SchemaSnapshot {
     Dialect                    dialect = Dialect::sqlite;
     std::vector<SnapshotTable> tables;
+
+    /// The database's views. SQLite only, and never diffed -- see
+    /// `SnapshotView`.
+    std::vector<SnapshotView> views;
 
     /// Whether this server stored table names folded to lower case.
     ///
@@ -204,11 +323,12 @@ struct SchemaSnapshot {
 /// header.
 ///
 /// Schemata's own bookkeeping tables and the engines' internal tables are
-/// excluded, so the differ never proposes dropping them. So are views: a
-/// model describes tables, and a view is not one -- reporting them would have
-/// the differ propose dropping every view in the schema. They are invisible
-/// here rather than protected, so nothing else in the library knows about
-/// them either.
+/// excluded, so the differ never proposes dropping them. So are views, as
+/// *tables*: a model describes tables, and a view is not one -- listing them
+/// there would have the differ propose dropping every view in the schema.
+/// SQLite's views are read into `views` instead, where nothing diffs them and
+/// the one thing that reads them is the guard that refuses to take a column
+/// out from under one.
 [[nodiscard]] SchemaSnapshot read_schema(driver::Connection& connection);
 
 /// The granularity at which two types can be told apart on this engine.

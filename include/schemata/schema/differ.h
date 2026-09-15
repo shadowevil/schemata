@@ -145,6 +145,19 @@ struct DiffOptions {
 /// the failure that makes a differ untrustworthy. Defaults are still read
 /// into the snapshot and still emitted on CREATE; they are simply not a
 /// reason to propose an alteration.
+///
+/// An index no model could have declared -- over an expression, over some of
+/// the rows, over a column prefix, or over a generated column -- is left out
+/// for a related reason. Reported as an ordinary index it read as one the
+/// model had dropped, which is destructive, so an application that indexed
+/// its own data found every later change to that table refused along with it.
+/// It is neither proposed for dropping nor counted as drift. What is not
+/// silent is a SQLite rebuild, which regenerates the table from the model and
+/// would lose such an index along with anything else the model cannot say --
+/// a CHECK of the application's own, a UNIQUE constraint, a generated column,
+/// DEFERRABLE, WITHOUT ROWID, STRICT. A rebuild that would lose any of them is
+/// `destructive` whatever its reasons were, and its description names each
+/// one.
 [[nodiscard]] SchemaDiff diff_schema(const Model&          desired,
                                      const SchemaSnapshot& actual,
                                      Dialect               dialect,
