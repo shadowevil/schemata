@@ -1746,7 +1746,34 @@ struct TextShape {
     return {std::nullopt, false};
 }
 
-void read_mysql_columns(driver::Connection& c, SnapshotTable& table) {
+/// A value as the SQL literal that produces it.
+///
+/// A quote and a backslash are both doubled, which is how MariaDB reports one
+/// back and how both servers read one: the string this returns evaluates to
+/// the value it was given on either engine.
+[[nodiscard]] std::string quoted_sql_literal(std::string_view value) {
+    std::string out = "'";
+    for (const char ch : value) {
+        if (ch == '\'' || ch == '\\') {
+            out += ch;
+        }
+        out += ch;
+    }
+    out += '\'';
+    return out;
+}
+
+/// Whether a default of this type has to be quoted to be SQL.
+///
+/// A number reads the same either way. Everything else -- text, an
+/// enumeration's member, a date, a timestamp -- is a string literal, and
+/// `DEFAULT 2020-01-01 00:00:00` is not a statement any server will take.
+[[nodiscard]] bool default_needs_quoting(ColumnType type) {
+    return !is_integer(type) && type != ColumnType::boolean && type != ColumnType::real &&
+           type != ColumnType::real32 && type != ColumnType::decimal;
+}
+
+void read_mysql_columns(driver::Connection& c, SnapshotTable& table, Dialect dialect) {
     auto stmt = c.prepare(
         "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, "
         "       EXTRA, CHARACTER_MAXIMUM_LENGTH, COLUMN_KEY, "
@@ -1786,6 +1813,22 @@ void read_mysql_columns(driver::Connection& c, SnapshotTable& table) {
             // Only for a nullable column. On a NOT NULL column the word is a
             // real, if futile, default and saying so is the reader's job.
             if (!(column.nullable && upper(value) == "NULL")) {
+                // MySQL reports the value a literal default holds where
+                // MariaDB reports the SQL it was written as, so `DEFAULT 'new'`
+                // read back as `new` on one server and `'new'` on the other.
+                // A model declaring the default it wanted therefore drifted
+                // for ever on MySQL -- the same MODIFY proposed on every run
+                // -- and the scaffolder could not tell bare text from an
+                // expression like `uuid()`, so it wrote a default and no
+                // starting value.
+                //
+                // EXTRA is what tells the two apart: MySQL marks an expression
+                // default DEFAULT_GENERATED and a literal not at all. Quoted
+                // here, the two servers report one schema rather than two.
+                if (dialect == Dialect::mysql && !contains(extra, "DEFAULT_GENERATED") &&
+                    default_needs_quoting(column.type)) {
+                    value = quoted_sql_literal(value);
+                }
                 column.default_sql = std::move(value);
             }
         }
@@ -2001,7 +2044,7 @@ void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
         table.name      = std::move(entry.name);
         table.collation = std::move(entry.collation);
         table.engine    = std::move(entry.engine);
-        read_mysql_columns(c, table);
+        read_mysql_columns(c, table, snapshot.dialect);
         read_mysql_indexes(c, table);
         read_mysql_foreign_keys(c, table);
         mark_constraint_backed_indexes(table);

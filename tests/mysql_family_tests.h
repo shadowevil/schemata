@@ -58,6 +58,12 @@ struct schemata::Entity<sch_test::mysql_family::UnsignedKeyed> {
 
 namespace sch_test::mysql_family {
 
+/// A table whose text column carries a plain literal default.
+struct TextDefault {
+    std::int32_t id    = 0;
+    std::string  label = "new";
+};
+
 /// A table holding the two column kinds a server has and a model cannot
 /// declare a member for directly: one the server computes, and one stored as
 /// a run of bits.
@@ -71,6 +77,15 @@ struct GenAndBits {
 };
 
 } // namespace sch_test::mysql_family
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::TextDefault> {
+    static void describe(schemata::EntityBuilder<sch_test::mysql_family::TextDefault>& e) {
+        e.table("text_default");
+        SCH_KEY(e, id);
+        SCH_PROP(e, label).max_length(20).default_sql("'new'");
+    }
+};
 
 template <>
 struct schemata::Entity<sch_test::mysql_family::GenAndBits> {
@@ -1420,6 +1435,69 @@ inline void a_history_table_from_before_bytewise_ids_is_upgraded(std::string_vie
 
     // A second run finds nothing, and upgrades nothing a second time.
     CHECK(schemata::migrate(db, list).applied.empty());
+}
+
+inline void a_literal_default_is_read_as_sql_on_both_servers(std::string_view p,
+                                                             std::uint16_t    port,
+                                                             const ConnectFn& c) {
+    // MySQL reports a column default as the value it holds and MariaDB as the
+    // SQL it was written as, so `DEFAULT 'new'` read back as `new` on one
+    // server and `'new'` on the other. A model declaring the default it wanted
+    // therefore drifted for ever on MySQL -- the same MODIFY proposed on every
+    // run -- and a scaffold could not tell the bare text from an expression
+    // like uuid(), so it wrote a default no member started at.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    db.execute("CREATE TABLE defaults_read ("
+               "  id INT NOT NULL PRIMARY KEY,"
+               "  label VARCHAR(20) NOT NULL DEFAULT 'new',"
+               "  quoted VARCHAR(20) NOT NULL DEFAULT 'it''s',"
+               "  computed VARCHAR(40) NOT NULL DEFAULT (uuid()),"
+               "  counted INT NOT NULL DEFAULT 5)");
+
+    const auto  snapshot = schemata::read_schema(db);
+    const auto* table    = snapshot.find("defaults_read");
+    CHECK(table != nullptr);
+    if (table == nullptr) {
+        return;
+    }
+    const auto default_of = [&](const char* name) {
+        const auto* column = table->find_column(name);
+        return column != nullptr && column->default_sql ? *column->default_sql
+                                                        : std::string("<none>");
+    };
+
+    // The same SQL on both servers, which is what a model has to declare.
+    CHECK_EQ(default_of("label"), std::string("'new'"));
+    CHECK_EQ(default_of("quoted"), std::string("'it''s'"));
+    CHECK_EQ(default_of("counted"), std::string("5"));
+
+    // And an expression is still an expression rather than a quoted string.
+    CHECK(default_of("computed").find("uuid()") != std::string::npos);
+    CHECK(default_of("computed").front() != '\'');
+
+    // Read as a literal, the scaffold can start the member where a new row
+    // starts; read bare, it could not tell it from uuid() and left it out.
+    const auto  files = schemata::scaffold::emit(snapshot);
+    std::string entity;
+    for (const auto& file : files) {
+        if (file.path == "DefaultsRead.h") {
+            entity = file.content;
+        }
+    }
+    CHECK(entity.find("std::string label = \"new\";") != std::string::npos);
+
+    // A model declaring that default agrees with the database it creates.
+    schemata::Model model;
+    model.add<TextDefault>();
+    schemata::ensure_schema(db, model);
+
+    const auto drift = schemata::verify_schema(db, model);
+    CHECK(drift.empty());
+    if (!drift.empty()) {
+        std::printf("      unexpected drift:\n%s", drift.report().c_str());
+    }
 }
 
 inline void a_generated_column_and_a_bit_column_scaffold_and_round_trip(std::string_view p,
