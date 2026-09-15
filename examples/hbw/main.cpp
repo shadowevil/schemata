@@ -142,6 +142,7 @@ int apply_and_verify(const std::vector<Named>& models, const std::string& path) 
         if (!problems.empty()) {
             std::printf("  %-16s not portable here: %zu problem(s)\n", name,
                         problems.size());
+            ++bad;
             continue;
         }
 
@@ -173,12 +174,13 @@ int apply_and_verify(const std::vector<Named>& models, const std::string& path) 
 int main(int argc, char** argv) {
     const auto models = every_model();
 
-    // Reported, not counted. A model one engine cannot take is a fact about
-    // the schema rather than a defect in it; what must never happen is drift,
-    // which --apply is what checks. All six are clean on all three dialects
-    // as committed, so anything printed here is a regression or a lost edit.
-    validate_everywhere(models);
-    int bad = 0;
+    // Counted. A model one engine cannot take would be a fact about a schema
+    // rather than a defect in it, but all six are clean on all three dialects
+    // as committed, so anything printed here is a regression or a lost
+    // portability edit -- and CI runs this, where only the exit status is
+    // read. It used to be reported and not counted, which let a regeneration
+    // that dropped both edits pass.
+    int bad = validate_everywhere(models);
 
     for (int i = 1; i < argc; ++i) {
         if (std::string_view{argv[i]} == "--apply" && i + 1 < argc) {

@@ -42,7 +42,8 @@ jobs:
             -DSCHEMATA_WERROR=ON \
             -DSCHEMATA_SQLITE_AMALGAMATION="${PWD}/vendor/sqlite" \
             -DSCHEMATA_BUILD_MYSQL=OFF \
-            -DSCHEMATA_BUILD_MARIADB=OFF
+            -DSCHEMATA_BUILD_MARIADB=OFF \
+            -DSCHEMATA_BUILD_EXAMPLES=ON
 
       - name: Build
         run: cmake --build build --config Debug --parallel

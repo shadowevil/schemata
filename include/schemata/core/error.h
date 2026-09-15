@@ -125,8 +125,14 @@ public:
     using error::error;
 };
 
-/// A migration could not be applied, or the recorded history is
-/// inconsistent with the migrations present in the binary.
+/// `migrate()` was asked to run where it cannot run safely: inside a
+/// transaction the caller opened, whose implicit DDL commit on the MySQL
+/// family would end that transaction without a word.
+///
+/// Narrower than its name. A migration list or recorded history that does
+/// not hold together is a `schema_error`, like every other refusal to change
+/// a schema, and a statement the engine rejects is the engine's own
+/// `query_error`.
 class migration_error : public error {
 public:
     using error::error;

@@ -173,13 +173,17 @@ inline constexpr std::string_view migrations_table = "__schemata_migrations";
 /// divergence is exactly the kind this library exists to remove. It also
 /// keeps the recorded step count meaning what it says.
 ///
+/// \throws migration_error when called inside a transaction the caller
+///         opened, before anything is read or written.
 /// \throws schema_error when two migrations share an id, when a migration
 ///         has already run with different statements, when a new migration
 ///         sorts before one already applied, when an id is too long to
 ///         record or differs from another only in case, when a statement
 ///         string holds more than one statement, when another process holds
-///         the lock, or when a statement fails -- the last of which carries
-///         the engine's own message.
+///         the lock, or when a history row vanishes while its migration runs.
+/// \throws query_error (a `database_error`) when a statement fails, carrying
+///         the engine's own code and message. Progress up to that statement
+///         is kept on the MySQL family and rolled back on SQLite.
 MigrateResult migrate(driver::Connection& connection, const std::vector<Migration>& migrations,
                       const MigrateOptions& options = {});
 

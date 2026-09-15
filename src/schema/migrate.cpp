@@ -583,8 +583,8 @@ MigrateResult migrate_locked(driver::Connection& c, const std::vector<Migration>
 
 /// The same refusal `ensure_schema()` makes, for the same reason.
 ///
-/// A migration is a sequence of statements, most of them DDL, and the
-/// Migrator records progress per statement precisely because the MySQL family
+/// A migration is a sequence of statements, most of them DDL, and
+/// `migrate()` records progress per statement precisely because the MySQL family
 /// commits DDL implicitly. Run inside a caller's transaction, that implicit
 /// commit ends their transaction partway through and nothing afterwards can
 /// tell.

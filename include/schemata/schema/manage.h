@@ -57,7 +57,7 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
 /// honestly be reported as none: a gate that passes what the deploy will
 /// then refuse is worse than one that fails.
 ///
-/// 	hrows schema_error if the model is invalid for this dialect.
+/// \throws schema_error if the model is invalid for this dialect.
 ///
 /// Suitable as a deploy gate or a startup assertion:
 ///

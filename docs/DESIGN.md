@@ -275,8 +275,8 @@ inspecting message strings or native codes:
           not_null_violation
           check_violation
       query_build_error       refused before anything reached the server
-      schema_error
-      migration_error
+      schema_error            a schema or migration history that cannot be changed as asked
+      migration_error         migrate() called inside the caller's transaction
 
 `query_build_error` is the one most code meets first. It is Schemata refusing
 a statement, where `query_error` is the server refusing one: a predicate over

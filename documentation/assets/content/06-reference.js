@@ -447,7 +447,11 @@ or native codes.</p>
     <p>The live schema is not what the model expects, and healing it was not permitted &mdash;
     either because <code>verify_schema()</code> only reports, or because the diff contained a
     destructive operation that was not opted into.</p>
-    <p>Also raised by <code>migrate()</code> for every refusal it makes.</p>
+    <p>Also raised by <code>migrate()</code> for a migration list or recorded history that
+    does not hold together &mdash; a duplicate id, an applied migration whose statements
+    changed, a new one sorting before one already applied, a statement string holding two
+    statements &mdash; and when another process holds the migration lock. A statement the
+    engine rejects is the engine's own <code>query_error</code>.</p>
   </div>
 </div>
 
@@ -456,8 +460,11 @@ or native codes.</p>
 <div class="api">
   <div class="api-sig">class schemata::migration_error : public error {};</div>
   <div class="api-body">
-    <p>A migration could not be applied, or the recorded history is inconsistent with the
-    migrations present in the binary.</p>
+    <p><code>migrate()</code> was called inside a transaction the caller opened. On MySQL and
+    MariaDB its DDL would commit that transaction implicitly and a later rollback would do
+    nothing, so it refuses before reading or writing anything.</p>
+    <p>Narrower than its name: every other refusal <code>migrate()</code> makes is a
+    <a href="#/errors">schema_error</a>.</p>
   </div>
 </div>
 

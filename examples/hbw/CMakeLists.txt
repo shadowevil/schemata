@@ -24,3 +24,9 @@ set_target_properties(hbw_check PROPERTIES
     CXX_STANDARD 20
     CXX_STANDARD_REQUIRED ON
 )
+
+# Run as well as compiled, so CI checks what the target exists to check: every
+# model valid on all three dialects, and all six applied to a fresh SQLite
+# database with nothing drifting. In memory, so each run starts empty.
+add_test(NAME hbw_validates COMMAND hbw_check)
+add_test(NAME hbw_applies_without_drift COMMAND hbw_check --apply :memory:)
