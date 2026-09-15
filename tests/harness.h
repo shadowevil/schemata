@@ -14,12 +14,20 @@
 //     sch_tests            run everything
 //     sch_tests sqlite     run only the sqlite suite
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#ifndef _WIN32
+#include <spawn.h>
+#include <sys/wait.h>
+
+extern char** environ;
+#endif
 
 namespace sch_test {
 
@@ -87,18 +95,44 @@ inline std::string& executable_path() {
 ///
 /// \returns zero when the child succeeded. Anything else is a failure, and
 ///          what it means beyond that is up to the body.
+/// Safe to call from several threads at once, and the children then run at
+/// once too -- which a test of processes racing each other depends on.
 inline int run_child(std::string_view name, const std::vector<std::string>& arguments) {
+    std::fflush(stdout);
+#ifdef _WIN32
     std::string command = "\"" + executable_path() + "\" --child " + std::string(name);
     for (const auto& argument : arguments) {
         command += " \"" + argument + "\"";
     }
-#ifdef _WIN32
     // cmd.exe strips the first and last quote of a command that holds more
     // than two, so the whole line is wrapped once more to survive that.
     command = "\"" + command + "\"";
-#endif
-    std::fflush(stdout);
     return std::system(command.c_str());
+#else
+    // Not std::system. On macOS it serialises: children launched from eight
+    // threads ran one after another, each waiting for the last to exit, so
+    // the concurrent-ensure_schema test took three minutes there and raced
+    // nothing. A spawn and a wait on that one pid serialise nothing.
+    std::vector<std::string> owned{executable_path(), "--child", std::string(name)};
+    owned.insert(owned.end(), arguments.begin(), arguments.end());
+    std::vector<char*> argv;
+    for (auto& argument : owned) {
+        argv.push_back(argument.data());
+    }
+    argv.push_back(nullptr);
+
+    pid_t pid = 0;
+    if (posix_spawnp(&pid, argv[0], nullptr, nullptr, argv.data(), environ) != 0) {
+        return -1;
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) == -1) {
+        if (errno != EINTR) {
+            return -1;
+        }
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
 }
 
 inline int run(int argc, char** argv) {

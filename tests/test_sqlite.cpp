@@ -1498,7 +1498,10 @@ int ensure_one_file_child(int argc, char** argv) {
 
     { std::ofstream(argv[2]) << "ready"; }
 
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    // Longer than the parent waits for everyone to be ready. The parent fires
+    // the gun even when a sibling never made it, and a child that gave up on
+    // the same deadline would lose that race by a millisecond.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(180);
     while (!std::filesystem::exists(argv[1])) {
         if (std::chrono::steady_clock::now() > deadline) {
             std::printf("child: no starting signal\n");
@@ -1534,9 +1537,10 @@ TEST(sqlite, processes_building_one_new_file_together_do_not_collide) {
                                  std::chrono::steady_clock::now().time_since_epoch().count());
     std::filesystem::create_directories(dir);
 
-    constexpr int kChildren = 8;
-    constexpr int kRounds   = 3;
-    int           failures  = 0;
+    constexpr int kChildren     = 8;
+    constexpr int kRounds       = 3;
+    int           failures      = 0;
+    int           unready_rounds = 0;
 
     for (int round = 0; round < kRounds; ++round) {
         const auto database = dir / std::format("round_{}.db", round);
@@ -1561,8 +1565,9 @@ TEST(sqlite, processes_building_one_new_file_together_do_not_collide) {
         }
 
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        int        present  = 0;
         for (;;) {
-            int present = 0;
+            present = 0;
             for (const auto& file : ready) {
                 present += std::filesystem::exists(file) ? 1 : 0;
             }
@@ -1576,6 +1581,11 @@ TEST(sqlite, processes_building_one_new_file_together_do_not_collide) {
         for (auto& launcher : launchers) {
             launcher.join();
         }
+
+        // A round the children were not all ready for ran them one after
+        // another, and passing it would claim a race that never happened.
+        // That is how this test once passed on macOS for three minutes a run.
+        unready_rounds += present == kChildren ? 0 : 1;
         for (const int code : codes) {
             failures += code == 0 ? 0 : 1;
         }
@@ -1585,10 +1595,11 @@ TEST(sqlite, processes_building_one_new_file_together_do_not_collide) {
         CHECK(schemata::verify_schema(*db, concurrent_model()).empty());
     }
 
-    CHECK_EQ(failures, 0);
-
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
+
+    CHECK_EQ(unready_rounds, 0);
+    CHECK_EQ(failures, 0);
 }
 
 TEST(sqlite, a_read_only_file_opens_even_though_wal_is_on_by_default) {

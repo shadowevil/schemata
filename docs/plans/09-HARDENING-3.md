@@ -191,3 +191,14 @@ portability edits were reapplied. CI builds it and runs `hbw_check`.
 
 Item 47: `an_average_reads_the_same_under_a_comma_decimal_locale` runs on all
 three engines, and skips where no comma-decimal locale is installed.
+
+**Item 27's test raced nothing on macOS, and failed once.** CI's sqlite suite
+took 182 s on macOS against under a second on Linux: the harness launched
+children with `std::system`, which serialises on macOS, so the eight
+processes ran one after another. The parent then waited out its 60 s
+readiness deadline each round, and a child whose own 60 s deadline began a few
+milliseconds earlier could give up just before the starting signal -- which is
+what failed a docs-only commit. `run_child` now uses `posix_spawnp` and a wait
+on that one pid (checked on Linux: eight 1 s children in 1008 ms), each child
+waits longer than the parent, and a round the children were not all ready for
+fails the test rather than passing it.
