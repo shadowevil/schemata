@@ -439,7 +439,7 @@ void add_create_table(SchemaDiff& diff, const Table& table, Dialect dialect,
 
 void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
                   Dialect dialect, const Collations& aliases,
-                  std::vector<RebuildReason>* rebuild) {
+                  std::vector<RebuildReason>* rebuild, bool drops_in_place) {
     for (const auto& column : wanted.columns) {
         const SnapshotColumn* live = actual.find_column(column.name);
 
@@ -500,14 +500,23 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
         }
         // Always reported so verify_schema() shows the drift; whether it is
         // applied is decided by the caller's opt-in, not here.
+        auto description =
+            std::format("drop column '{}.{}' (not in the model)", wanted.name, live.name);
+
+        if (rebuild != nullptr && !drops_in_place) {
+            // An SQLite without DROP COLUMN. The rebuild leaves behind every
+            // column the model does not have, which is the drop.
+            rebuild->push_back(RebuildReason{std::move(description), Severity::destructive});
+            continue;
+        }
+
         SchemaOperation op;
         op.kind        = OperationKind::drop_column;
         op.severity    = Severity::destructive;
         op.table       = wanted.name;
         op.object      = live.name;
         op.statements.push_back(drop_column_sql(wanted.name, live.name, dialect));
-        op.description = std::format("drop column '{}.{}' (not in the model)", wanted.name,
-                                     live.name);
+        op.description = std::move(description);
         diff.operations.push_back(std::move(op));
     }
 }
@@ -1646,7 +1655,8 @@ SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Diale
         std::vector<RebuildReason> reasons;
         auto* rebuild = is_mysql_family(dialect) ? nullptr : &reasons;
 
-        diff_columns(table_diff, table, *live, dialect, desired.collations(), rebuild);
+        diff_columns(table_diff, table, *live, dialect, desired.collations(), rebuild,
+                     actual.drops_columns_in_place);
         diff_indexes(table_diff, table, *live, dialect);
         diff_triggers(table_diff, table, *live, dialect);
         diff_foreign_keys(table_diff, table, *live, actual, dialect, rebuild);

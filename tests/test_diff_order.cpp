@@ -211,6 +211,38 @@ TEST(diff_order, a_dropped_column_takes_its_on_update_trigger_with_it) {
     CHECK(op.severity == Severity::destructive);
 }
 
+TEST(diff_order, an_sqlite_without_drop_column_rebuilds_the_table_instead) {
+    // ALTER TABLE ... DROP COLUMN arrived in SQLite 3.35, and Debian 11 and
+    // RHEL 9 ship 3.34, where the statement is a syntax error on every run.
+    // The rebuild leaves the column behind instead -- still destructive, so
+    // still refused without the opt-in.
+    auto live                   = snapshot_of(doc_with_tag(), Dialect::sqlite);
+    live.drops_columns_in_place = false;
+
+    const auto diff = diff_schema(one_column_model(), live, Dialect::sqlite, DiffOptions{});
+
+    CHECK_EQ(position_of(diff, OperationKind::drop_column), -1);
+    const int rebuild = position_of(diff, OperationKind::rebuild_table);
+    CHECK(rebuild >= 0);
+    if (rebuild < 0) {
+        return;
+    }
+    const auto& op = diff.operations[static_cast<std::size_t>(rebuild)];
+    CHECK(op.severity == Severity::destructive);
+    CHECK(op.description.find("drop column 'doc.tag'") != std::string::npos);
+    bool copied = false;
+    for (const auto& statement : op.statements) {
+        CHECK(statement.find("DROP COLUMN") == std::string::npos);
+        // The copy names what survives, and the dropped column is not in it.
+        if (statement.starts_with("INSERT INTO")) {
+            copied = true;
+            CHECK(statement.find("\"tag\"") == std::string::npos);
+            CHECK(statement.find("\"title\"") != std::string::npos);
+        }
+    }
+    CHECK(copied);
+}
+
 TEST(diff_order, everything_that_names_a_column_comes_off_before_it) {
     // Trigger and index together on SQLite, which is where both apply: the
     // ordering has to hold between the teardown steps as well, not just

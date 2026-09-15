@@ -180,6 +180,15 @@ struct SchemaSnapshot {
     /// there on every host.
     bool folds_table_names = false;
 
+    /// Whether this engine can drop a column in place.
+    ///
+    /// SQLite gained `ALTER TABLE ... DROP COLUMN` in 3.35, and the SQLite a
+    /// distribution ships is often older: 3.34 on Debian 11 and RHEL 9. Where
+    /// this is false the differ rebuilds the table without the column instead
+    /// -- the same destructive change, made the long way round, and refused
+    /// without the same opt-in. True for a snapshot built by hand.
+    bool drops_columns_in_place = true;
+
     /// Find a table, under whatever name-folding this server does.
     [[nodiscard]] const SnapshotTable* find(std::string_view wanted) const;
 

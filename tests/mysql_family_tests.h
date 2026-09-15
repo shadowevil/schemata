@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <limits>
 #include <span>
 #include <thread>
@@ -533,10 +534,21 @@ inline void a_negative_lock_timeout_means_the_same_on_both(std::string_view p,
     auto& db = s.db();
 
     // A second connection to the same scratch database, holding the lock
-    // ensure_schema() will want. The name is the library's own.
-    auto holder = s.connect();
-    auto take   = holder->prepare(
-        "SELECT GET_LOCK(CONCAT('schemata_migrate_', MD5(IFNULL(DATABASE(), ''))), 0)");
+    // ensure_schema() will want. The name is the library's own: the MD5 one,
+    // or the SHA2 one on a server without MD5() (MySQL 9).
+    auto        holder    = s.connect();
+    std::string lock_name = "CONCAT('schemata_migrate_', MD5(IFNULL(DATABASE(), '')))";
+    auto        take      = [&] {
+        try {
+            return holder->prepare(std::format("SELECT GET_LOCK({}, 0)", lock_name));
+        } catch (const schemata::database_error& e) {
+            if (e.native_code() != 1305) {
+                throw;
+            }
+        }
+        lock_name = "CONCAT('schemata_migrate_', LEFT(SHA2(IFNULL(DATABASE(), ''), 256), 32))";
+        return holder->prepare(std::format("SELECT GET_LOCK({}, 0)", lock_name));
+    }();
     CHECK(take->step());
     CHECK_EQ(take->get_int64(0), std::int64_t{1});
 

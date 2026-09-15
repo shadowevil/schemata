@@ -441,6 +441,25 @@ Windows, Linux and macOS are all first class. There are no platform
 conditionals in the library: linking the vendor client directly, rather than
 resolving its symbols at runtime, is what makes that possible.
 
+### Engine versions
+
+CI runs the engine suites on every push against:
+
+| Engine | Supported | Tested |
+|---|---|---|
+| SQLite | 3.34 and later | 3.34.1, 3.35.5, 3.37.2, the distribution's (3.45 on Ubuntu 24.04), and the current amalgamation |
+| MySQL | 8.0 and later | 8.0, 8.4, and the newest 9.x |
+| MariaDB | 10.6 and later | 10.6, 10.11, 11.4 and 11.8 |
+
+Both servers are tested with `lower_case_table_names` at 0, the Linux default,
+and at 1, the Windows and macOS one.
+
+SQLite before 3.35 has no `ALTER TABLE ... DROP COLUMN`, so there a column
+leaving the model is dropped by rebuilding its table. The result, and the
+`allow_destructive` opt-in it needs, are the same either way. Older than 3.34
+is not supported: 3.31, the last release tested below it, refuses other
+statements the library emits.
+
 ## Licence
 
 **None. All rights reserved.**

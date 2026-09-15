@@ -200,6 +200,12 @@ window.SCHEMATA_DOCS.push({
       builds through the Ninja presets instead.</li>
   <li><strong>A client library for each engine you want</strong>, supplied by you.
       Schemata vendors nothing.</li>
+  <li><strong>SQLite 3.34, MySQL 8.0 or MariaDB 10.6, or newer.</strong> CI tests each
+      of those floors and the current releases, and both servers with
+      <code>lower_case_table_names</code> at 0 and at 1. SQLite before 3.35 has no
+      <code>DROP COLUMN</code>, so a column leaving the model is dropped there by
+      rebuilding its table &mdash; the same change, behind the same
+      <code>allow_destructive</code> opt-in.</li>
 </ul>
 
 <h2 id="archives">The four archives</h2>

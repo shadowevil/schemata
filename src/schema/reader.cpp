@@ -974,6 +974,11 @@ void read_sqlite_triggers(driver::Connection& c, SnapshotTable& table) {
     // does.
     snapshot.folds_table_names = true;
 
+    // ALTER TABLE ... DROP COLUMN arrived in 3.35. A version the library will
+    // not say is taken as having it, which is every SQLite built this decade.
+    const auto version = parse_server_version(c.server_version());
+    snapshot.drops_columns_in_place = !version.known() || version >= ServerVersion{3, 35, 0};
+
     for (const auto& name : sqlite_table_names(c)) {
         SnapshotTable table;
         table.name = name;

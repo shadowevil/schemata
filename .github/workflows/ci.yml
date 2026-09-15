@@ -333,8 +333,9 @@ jobs:
 
   # The SQLite a distribution ships rather than the one the portable job
   # fetches. An application linking the system library gets whatever that
-  # is: 3.26 on RHEL 8, 3.31 on Ubuntu 20.04, 3.34 on Debian 11 and RHEL 9,
-  # 3.37 on Ubuntu 22.04.
+  # is: 3.34 on Debian 11 and RHEL 9, 3.37 on Ubuntu 22.04. 3.34 is the
+  # oldest supported; it has no DROP COLUMN, so it is the leg that exercises
+  # dropping a column by rebuilding the table. 3.35 is the first with it.
   sqlite-versions:
     name: sqlite ${{ matrix.version }}
     runs-on: ubuntu-latest
@@ -343,8 +344,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { version: "3.26.0", number: "3260000", year: "2018" }
-          - { version: "3.31.1", number: "3310100", year: "2020" }
           - { version: "3.34.1", number: "3340100", year: "2021" }
           - { version: "3.35.5", number: "3350500", year: "2021" }
           - { version: "3.37.2", number: "3370200", year: "2022" }
