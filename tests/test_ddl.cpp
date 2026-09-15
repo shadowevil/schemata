@@ -730,6 +730,85 @@ TEST(core, dropping_an_index_names_the_table_only_on_mysql) {
 }
 
 // ---------------------------------------------------------------------------
+// The trigger standing in for on_update_now
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// A table with a text key and a column the library maintains.
+Table stamped_table() {
+    Table t;
+    t.name = "wr_products";
+
+    Column sku      = make_column("sku", ColumnType::text);
+    sku.primary_key = true;
+    sku.max_length  = 20;
+    t.columns.push_back(std::move(sku));
+
+    Column touched      = make_column("touched", ColumnType::timestamp);
+    touched.on_update_now = true;
+    t.columns.push_back(std::move(touched));
+
+    return t;
+}
+
+} // namespace
+
+TEST(core, the_on_update_trigger_finds_its_row_by_primary_key) {
+    // Pinned as a whole string, because the reader recognises this library's
+    // own trigger by regenerating this text and comparing it: a change here
+    // that is not matched there reads every existing trigger as somebody
+    // else's and leaves a second one beside it.
+    const auto statements = table_trigger_statements(stamped_table(), Dialect::sqlite);
+
+    CHECK_EQ(statements.size(), std::size_t{1});
+    CHECK_EQ(statements.front(),
+             std::string("CREATE TRIGGER \"trg_wr_products_touched_on_update\" "
+                         "AFTER UPDATE ON \"wr_products\" FOR EACH ROW "
+                         "WHEN NEW.\"touched\" IS OLD.\"touched\" "
+                         "BEGIN UPDATE \"wr_products\" SET \"touched\" = "
+                         "strftime('%Y-%m-%d %H:%M:%f', 'now') "
+                         "WHERE \"sku\" = NEW.\"sku\"; END"));
+
+    // `IS`, not `=`: `=` is NULL rather than true when the column holds NULL,
+    // so a maintained timestamp that began empty was never stamped at all.
+    CHECK(contains(statements.front(), "IS OLD."));
+
+    // And not rowid, which a WITHOUT ROWID table does not have and a column
+    // called `rowid` hides.
+    CHECK(!contains(statements.front(), "rowid"));
+}
+
+TEST(core, the_on_update_trigger_keys_on_every_column_of_a_composite_key) {
+    Table t = stamped_table();
+
+    Column region      = make_column("region", ColumnType::text);
+    region.primary_key = true;
+    t.columns.insert(t.columns.begin() + 1, std::move(region));
+
+    const auto statements = table_trigger_statements(t, Dialect::sqlite);
+    CHECK_EQ(statements.size(), std::size_t{1});
+    CHECK(contains(statements.front(),
+                   "WHERE \"sku\" = NEW.\"sku\" AND \"region\" = NEW.\"region\""));
+}
+
+TEST(core, the_on_update_trigger_falls_back_to_rowid_without_a_key) {
+    // A table Schemata did not write may have no declared key at all, and
+    // SQLite's own rowid is then the only way to name the row.
+    Table t = stamped_table();
+    t.columns.front().primary_key = false;
+
+    const auto statements = table_trigger_statements(t, Dialect::sqlite);
+    CHECK_EQ(statements.size(), std::size_t{1});
+    CHECK(contains(statements.front(), "WHERE rowid = NEW.rowid"));
+}
+
+TEST(core, the_mysql_family_says_the_clause_in_the_column_instead) {
+    CHECK(table_trigger_statements(stamped_table(), Dialect::mysql).empty());
+    CHECK(table_trigger_statements(stamped_table(), Dialect::mariadb).empty());
+}
+
+// ---------------------------------------------------------------------------
 // ALTER
 // ---------------------------------------------------------------------------
 

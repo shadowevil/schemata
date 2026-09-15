@@ -1353,4 +1353,41 @@ inline void a_history_table_from_before_bytewise_ids_is_upgraded(std::string_vie
     CHECK(schemata::migrate(db, list).applied.empty());
 }
 
+inline void an_index_the_model_cannot_express_is_left_out_of_the_diff(std::string_view p,
+                                                                     std::uint16_t    port,
+                                                                     const ConnectFn& c) {
+    // No model can declare a prefix index, or on MySQL one over an expression.
+    // Each read as an index the model had dropped -- destructive -- so every
+    // later change to the model, additive ones included, was refused until the
+    // application gave its index up.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    schemata::Model m;
+    m.add<UnsignedKeyed>();
+    CHECK_NOTHROW(schemata::ensure_schema(db, m));
+
+    db.execute("CREATE INDEX ix_label_prefix ON unsigned_keyed (label(4))");
+    const bool functional = db.dialect() == Dialect::mysql;
+    if (functional) {
+        db.execute("CREATE INDEX ix_label_lower ON unsigned_keyed ((lower(label)))");
+    }
+
+    const auto drift = schemata::verify_schema(db, m);
+    if (!drift.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__,
+                         "indexes no model can declare read as drift:\n" + drift.report());
+    }
+
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK(schemata::ensure_schema(db, m, again).diff.empty());
+
+    auto stmt = db.prepare("SELECT COUNT(DISTINCT INDEX_NAME) FROM information_schema.STATISTICS "
+                           "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'unsigned_keyed' "
+                           "AND INDEX_NAME LIKE 'ix_label_%'");
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->get_int64(0), functional ? std::int64_t{2} : std::int64_t{1});
+}
+
 } // namespace sch_test::mysql_family

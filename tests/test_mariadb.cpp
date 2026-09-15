@@ -52,6 +52,7 @@ MARIADB_TEST(a_table_name_the_server_folds_past_ascii_is_refused)
 MARIADB_TEST(every_long_text_and_blob_length_converges)
 MARIADB_TEST(an_index_over_a_fixed_binary_column_is_built)
 MARIADB_TEST(a_history_table_from_before_bytewise_ids_is_upgraded)
+MARIADB_TEST(an_index_the_model_cannot_express_is_left_out_of_the_diff)
 
 TEST(mariadb, reports_mariadb_dialect) {
     // The point of a separate archive: a MariaDB server must be recognised
@@ -336,6 +337,10 @@ MARIADB_TYPES_TEST(an_updated_row_gets_a_new_timestamp)
 MARIADB_TYPES_TEST(an_explicitly_set_timestamp_is_left_alone)
 MARIADB_TYPES_TEST(an_update_that_changes_nothing_moves_the_timestamp_only_on_sqlite)
 MARIADB_TYPES_TEST(an_enumeration_value_holding_a_parenthesis_reads_back_whole)
+MARIADB_TYPES_TEST(an_enumeration_on_a_column_named_with_a_quote_settles)
+MARIADB_TYPES_TEST(a_default_that_reads_like_the_enumeration_check_settles)
+MARIADB_TYPES_TEST(a_timestamp_holding_null_moves_on_update)
+MARIADB_TYPES_TEST(an_update_assigning_the_timestamp_its_own_value_moves_it_only_on_sqlite)
 
 #define MARIADB_COLLATION_TEST(name) TEST(mariadb, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MARIADB_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::collation_roundtrip::name([&scratch] { return scratch.connect(); }); }
 

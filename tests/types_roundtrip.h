@@ -868,3 +868,152 @@ inline void an_enumeration_value_holding_a_parenthesis_reads_back_whole(const Op
 }
 
 } // namespace sch_test::types_roundtrip
+
+namespace sch_test::types_roundtrip {
+
+/// An enumeration on a column whose name holds a double quote.
+struct QuotedName {
+    std::int32_t id = 0;
+    std::string  v;
+};
+
+/// A column with no enumeration, whose default is the text of one.
+struct CheckLookalike {
+    std::int32_t id = 0;
+    std::string  v;
+};
+
+/// A maintained timestamp that may hold NULL.
+struct Stamp {
+    std::int32_t                       id = 0;
+    std::string                        title;
+    std::optional<schemata::timestamp> touched;
+};
+
+} // namespace sch_test::types_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::types_roundtrip::QuotedName> {
+    static void describe(schemata::EntityBuilder<sch_test::types_roundtrip::QuotedName>& e) {
+        using Q = sch_test::types_roundtrip::QuotedName;
+        e.table("quoted_enum");
+        e.key("id", &Q::id);
+        e.prop("we\"ird", &Q::v).one_of({"a", "b"});
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::types_roundtrip::CheckLookalike> {
+    static void describe(schemata::EntityBuilder<sch_test::types_roundtrip::CheckLookalike>& e) {
+        using C = sch_test::types_roundtrip::CheckLookalike;
+        e.table("check_lookalike");
+        e.key("id", &C::id);
+        e.prop("v", &C::v).max_length(40).default_sql("'CHECK (\"v\" IN (''zz''))'");
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::types_roundtrip::Stamp> {
+    static void describe(schemata::EntityBuilder<sch_test::types_roundtrip::Stamp>& e) {
+        using S = sch_test::types_roundtrip::Stamp;
+        e.table("stamps");
+        e.key("id", &S::id);
+        e.prop("title", &S::title).max_length(40);
+        e.prop("touched", &S::touched).on_update_now();
+    }
+};
+
+namespace sch_test::types_roundtrip {
+
+inline void an_enumeration_on_a_column_named_with_a_quote_settles(const OpenFn& open) {
+    // SQLite keeps an enumeration in a CHECK, and the reader looked for it by
+    // searching the DDL for the column's name in quotes -- the raw name, where
+    // the statement doubles a quote inside it. It found nothing, read no
+    // values, and proposed a rebuild to add them on every run.
+    auto db = open();
+
+    Model m;
+    m.add<QuotedName>();
+    schemata::ensure_schema(*db, m);
+
+    const auto  snapshot = schemata::read_schema(*db);
+    const auto* table    = snapshot.find("quoted_enum");
+    CHECK(table != nullptr);
+    if (table != nullptr) {
+        const auto* v = table->find_column("we\"ird");
+        CHECK(v != nullptr);
+        if (v != nullptr) {
+            CHECK(v->allowed == (std::vector<std::string>{"a", "b"}));
+        }
+    }
+
+    CHECK(schemata::verify_schema(*db, m).empty());
+
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK(schemata::ensure_schema(*db, m, again).diff.empty());
+}
+
+inline void a_default_that_reads_like_the_enumeration_check_settles(const OpenFn& open) {
+    // The same search ran over the raw DDL, string literals and all, so a
+    // default whose text is the CHECK matched before anything else did: the
+    // column read back an enumeration of fragments and was rebuilt every run.
+    auto db = open();
+
+    Model m;
+    m.add<CheckLookalike>();
+    schemata::ensure_schema(*db, m);
+
+    const auto  snapshot = schemata::read_schema(*db);
+    const auto* table    = snapshot.find("check_lookalike");
+    CHECK(table != nullptr);
+    if (table != nullptr) {
+        const auto* v = table->find_column("v");
+        CHECK(v != nullptr && v->allowed.empty());
+    }
+
+    CHECK(schemata::verify_schema(*db, m).empty());
+
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK(schemata::ensure_schema(*db, m, again).diff.empty());
+}
+
+inline void a_timestamp_holding_null_moves_on_update(const OpenFn& open) {
+    // The SQLite trigger tested `NEW.c = OLD.c`, which is NULL rather than
+    // true when the column holds NULL -- so a maintained timestamp that began
+    // empty stayed empty through every update. The servers stamp it.
+    auto db = open();
+
+    Model m;
+    m.add<Stamp>();
+    schemata::ensure_schema(*db, m);
+
+    exec(*db, "INSERT INTO stamps (id, title, touched) VALUES (1, 'before', NULL)");
+    exec(*db, "UPDATE stamps SET title = 'after' WHERE id = 1");
+
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM stamps WHERE touched IS NULL"), std::int64_t{0});
+}
+
+inline void an_update_assigning_the_timestamp_its_own_value_moves_it_only_on_sqlite(
+    const OpenFn& open) {
+    // The other half of the documented divergence, pinned. A trigger sees the
+    // row before and after and nothing of the statement, so assigning the
+    // value the column already holds looks exactly like not assigning it, and
+    // is overwritten. The MySQL family knows the column was named, and leaves
+    // it alone.
+    auto db = open();
+    schemata::ensure_schema(*db, post_model());
+
+    exec(*db, "INSERT INTO posts (id, status, severity, title, created_at, updated_at) "
+              "VALUES (1, 'draft', 'log', 'before', '2020-01-01 00:00:00.000000', "
+              "'2020-01-01 00:00:00.000000')");
+    exec(*db, "UPDATE posts SET title = 'after', updated_at = updated_at WHERE id = 1");
+
+    const auto kept = scalar(
+        *db, "SELECT COUNT(*) FROM posts WHERE updated_at = '2020-01-01 00:00:00.000000'");
+    CHECK_EQ(kept, db->dialect() == schemata::Dialect::sqlite ? std::int64_t{0}
+                                                              : std::int64_t{1});
+}
+
+} // namespace sch_test::types_roundtrip

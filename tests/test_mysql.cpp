@@ -54,6 +54,7 @@ MYSQL_TEST(a_table_name_the_server_folds_past_ascii_is_refused)
 MYSQL_TEST(every_long_text_and_blob_length_converges)
 MYSQL_TEST(an_index_over_a_fixed_binary_column_is_built)
 MYSQL_TEST(a_history_table_from_before_bytewise_ids_is_upgraded)
+MYSQL_TEST(an_index_the_model_cannot_express_is_left_out_of_the_diff)
 
 TEST(mysql, reports_mysql_dialect) {
     sch_test::mysql_family::reports_expected_dialect(
@@ -320,6 +321,10 @@ MYSQL_TYPES_TEST(an_updated_row_gets_a_new_timestamp)
 MYSQL_TYPES_TEST(an_explicitly_set_timestamp_is_left_alone)
 MYSQL_TYPES_TEST(an_update_that_changes_nothing_moves_the_timestamp_only_on_sqlite)
 MYSQL_TYPES_TEST(an_enumeration_value_holding_a_parenthesis_reads_back_whole)
+MYSQL_TYPES_TEST(an_enumeration_on_a_column_named_with_a_quote_settles)
+MYSQL_TYPES_TEST(a_default_that_reads_like_the_enumeration_check_settles)
+MYSQL_TYPES_TEST(a_timestamp_holding_null_moves_on_update)
+MYSQL_TYPES_TEST(an_update_assigning_the_timestamp_its_own_value_moves_it_only_on_sqlite)
 
 #define MYSQL_COLLATION_TEST(name) TEST(mysql, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MYSQL_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::collation_roundtrip::name([&scratch] { return scratch.connect(); }); }
 
