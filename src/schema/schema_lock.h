@@ -55,7 +55,24 @@ public:
         // over an arithmetic slip that never mattered there.
         const auto wait = std::max(timeout_seconds, 0);
 
-        auto stmt = c.prepare(std::format("SELECT GET_LOCK({}, ?)", lock_name_sql));
+        // MD5 first, because it is the name every earlier build has used. A
+        // deploy that replaces replicas one at a time has old and new
+        // processes starting against the same database, and they only exclude
+        // each other if they ask for the same lock. MySQL 9 removed MD5()
+        // (1305, "FUNCTION db.MD5 does not exist"), and no earlier build ever
+        // ran there, so on a server without it the other name has nobody it
+        // needs to share with.
+        auto stmt = [&] {
+            try {
+                return c.prepare(std::format("SELECT GET_LOCK({}, ?)", name_));
+            } catch (const database_error& e) {
+                if (e.native_code() != 1305) {  // ER_SP_DOES_NOT_EXIST
+                    throw;
+                }
+            }
+            name_ = sha2_lock_name_sql;
+            return c.prepare(std::format("SELECT GET_LOCK({}, ?)", name_));
+        }();
         stmt->bind(0, static_cast<std::int64_t>(wait));
 
         // GET_LOCK returns 1 when it has the lock, 0 on timeout, NULL on
@@ -76,7 +93,7 @@ public:
             return;
         }
         try {
-            auto stmt = c_.prepare(std::format("SELECT RELEASE_LOCK({})", lock_name_sql));
+            auto stmt = c_.prepare(std::format("SELECT RELEASE_LOCK({})", name_));
             (void)stmt->step();
         } catch (...) {
             // The lock is held by the connection and goes when it does, so a
@@ -99,10 +116,16 @@ private:
     /// rewriting the same schema, and a migration running against a database
     /// another process is mid-way through building is the worst of the three
     /// orderings.
-    static constexpr std::string_view lock_name_sql =
+    static constexpr std::string_view md5_lock_name_sql =
         "CONCAT('schemata_migrate_', MD5(IFNULL(DATABASE(), '')))";
 
+    /// For a server without MD5(). Cut to 32 hex digits, the length of the
+    /// MD5 name, which keeps the whole name inside the 64-character cap.
+    static constexpr std::string_view sha2_lock_name_sql =
+        "CONCAT('schemata_migrate_', LEFT(SHA2(IFNULL(DATABASE(), ''), 256), 32))";
+
     driver::Connection& c_;
+    std::string_view    name_ = md5_lock_name_sql;
     bool                held_ = false;
 };
 

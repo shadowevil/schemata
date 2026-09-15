@@ -322,7 +322,15 @@ inline void a_restarted_migration_forgets_its_old_progress(const OpenFn& open) {
                   {"CREATE TABLE scratch_a (id INTEGER NOT NULL PRIMARY KEY)",
                    "INSERT INTO absent_table (id) VALUES (1)"}}};
     CHECK_THROWS_AS(schemata::migrate(*db, first), schemata::database_error);
-    CHECK_EQ(schemata::applied_migrations(*db).front().steps, std::size_t{1});
+    // Counted before the record is read: a run that failed for some other
+    // reason leaves no record, and reading one that is not there would take
+    // the whole suite down instead of failing this test.
+    auto recorded = schemata::applied_migrations(*db);
+    CHECK_EQ(recorded.size(), std::size_t{1});
+    if (recorded.empty()) {
+        return;
+    }
+    CHECK_EQ(recorded.front().steps, std::size_t{1});
 
     // Run 2: rewritten so its first statement is the backfill that must not
     // be skipped. It still fails, on its own second statement.
@@ -338,7 +346,12 @@ inline void a_restarted_migration_forgets_its_old_progress(const OpenFn& open) {
 
     // The backfill ran once, and the recorded progress counts *this* version.
     CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM ledger"), std::int64_t{1});
-    CHECK_EQ(schemata::applied_migrations(*db).front().steps, std::size_t{1});
+    recorded = schemata::applied_migrations(*db);
+    CHECK_EQ(recorded.size(), std::size_t{1});
+    if (recorded.empty()) {
+        return;
+    }
+    CHECK_EQ(recorded.front().steps, std::size_t{1});
 
     // Run 3: fix what statement 2 needed and run the same list again, with no
     // edit. It must resume at statement 2 and not re-run the backfill.

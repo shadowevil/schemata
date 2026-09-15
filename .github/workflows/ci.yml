@@ -46,7 +46,7 @@ jobs:
             -DSCHEMATA_BUILD_EXAMPLES=ON
 
       - name: Build
-        run: cmake --build build --config Debug --parallel
+        run: cmake --build build --config Debug --parallel 4
 
       - name: Test
         run: ctest --test-dir build -C Debug --output-on-failure
@@ -64,7 +64,7 @@ jobs:
         shell: bash
         run: |
           cmake -B build-consumer -S tests/consumer             -DCMAKE_BUILD_TYPE=Debug             -DCMAKE_PREFIX_PATH="${PWD}/stage"
-          cmake --build build-consumer --config Debug --parallel
+          cmake --build build-consumer --config Debug --parallel 4
           ctest --test-dir build-consumer -C Debug --output-on-failure
 
       # Naming a component at all, on all three platforms. The config
@@ -77,7 +77,7 @@ jobs:
         shell: bash
         run: |
           cmake -B build-consumer-sqlite -S tests/consumer             -DCMAKE_BUILD_TYPE=Debug             -DCMAKE_PREFIX_PATH="${PWD}/stage"             -DSCHEMATA_CONSUMER_COMPONENTS=sqlite
-          cmake --build build-consumer-sqlite --config Debug --parallel
+          cmake --build build-consumer-sqlite --config Debug --parallel 4
           ctest --test-dir build-consumer-sqlite -C Debug --output-on-failure
 
   # The engine suites need live servers. Service containers give both.
@@ -136,7 +136,7 @@ jobs:
           cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug -DSCHEMATA_WERROR=ON             ${{ matrix.cmake_flags }}
 
       - name: Build
-        run: cmake --build build --parallel
+        run: cmake --build build --parallel 4
 
       - name: Test
         env:
@@ -167,7 +167,7 @@ jobs:
         run: |
           cmake --install build --prefix "${PWD}/stage"
           cmake -B build-consumer -S tests/consumer             -DCMAKE_BUILD_TYPE=Debug             -DCMAKE_PREFIX_PATH="${PWD}/stage"             -DSCHEMATA_CONSUMER_COMPONENTS=sqlite             -DCMAKE_DISABLE_FIND_PACKAGE_MySQLClient=ON             -DCMAKE_DISABLE_FIND_PACKAGE_MariaDBClient=ON
-          cmake --build build-consumer --parallel
+          cmake --build build-consumer --parallel 4
           ctest --test-dir build-consumer --output-on-failure
 
   # Databases built by older Schemata commits, taken over by this one.
@@ -229,7 +229,7 @@ jobs:
           -DSCHEMATA_BUILD_UPGRADE_TESTS=ON ${{ matrix.cmake_flags }}
 
       - name: Build
-        run: cmake --build build --parallel
+        run: cmake --build build --parallel 4
 
       - name: Test
         env:
@@ -317,7 +317,7 @@ jobs:
           -DSCHEMATA_BUILD_${{ matrix.engine == 'mysql' && 'MARIADB' || 'MYSQL' }}=OFF
 
       - name: Build
-        run: cmake --build build --parallel
+        run: cmake --build build --parallel 4
 
       - name: Test
         env:
@@ -366,7 +366,7 @@ jobs:
           -DSCHEMATA_BUILD_MYSQL=OFF -DSCHEMATA_BUILD_MARIADB=OFF
 
       - name: Build
-        run: cmake --build build --parallel
+        run: cmake --build build --parallel 4
 
       - name: Test
         run: ctest --test-dir build -R "^(core|sqlite)$" --output-on-failure

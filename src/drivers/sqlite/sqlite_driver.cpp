@@ -372,7 +372,14 @@ public:
     }
 
     [[nodiscard]] std::int64_t affected_rows() const override {
+        // sqlite3_changes64 arrived in 3.37.0, and the SQLite a distribution
+        // ships is often older: 3.34 on Debian 11 and RHEL 9. The int count
+        // before it only differs past two billion rows in one statement.
+#if SQLITE_VERSION_NUMBER >= 3037000
         return sqlite3_changes64(handle_);
+#else
+        return sqlite3_changes(handle_);
+#endif
     }
 
     [[nodiscard]] std::int64_t last_insert_id() const override {
