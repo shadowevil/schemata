@@ -577,8 +577,7 @@ inline void a_negative_lock_timeout_means_the_same_on_both(std::string_view p,
     CHECK(said.find("within 0s") != std::string::npos);
     CHECK(said.find("-1s") == std::string::npos);
 
-    auto release = holder->prepare(
-        "SELECT RELEASE_LOCK(CONCAT('schemata_migrate_', MD5(IFNULL(DATABASE(), ''))))");
+    auto release = holder->prepare(std::format("SELECT RELEASE_LOCK({})", lock_name));
     CHECK(release->step());
 
     // With the lock free again the same call goes through, so nothing above

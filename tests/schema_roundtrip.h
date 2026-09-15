@@ -186,9 +186,20 @@ inline void an_added_column_is_applied(const OpenFn& open) {
     CHECK(schemata::verify_schema(*db, two_table_model()).empty());
 }
 
+/// Refuse a test that changes the database behind the library's back with
+/// `ALTER TABLE ... DROP COLUMN`, where the engine has none: SQLite before
+/// 3.35. What such a test checks does not depend on the engine version, so
+/// the newer SQLite and the servers keep covering it.
+inline void skip_without_drop_column(auto& db) {
+    if (!schemata::read_schema(db).drops_columns_in_place) {
+        SKIP("this SQLite has no DROP COLUMN to make the outside change with");
+    }
+}
+
 inline void a_column_removed_behind_our_back_is_healed(const OpenFn& open) {
     // Self-healing: something else dropped a column the model still declares.
     auto db = open();
+    skip_without_drop_column(*db);
     schemata::ensure_schema(*db, two_table_model());
     db->execute(schemata::drop_column_sql("users", "display_name", db->dialect()));
 
@@ -212,6 +223,7 @@ inline void the_fingerprint_fast_path_does_not_see_outside_changes(const OpenFn&
     // Documents the limit of the fast path rather than pretending it is not
     // there: the fingerprint tracks the model, not the database.
     auto db = open();
+    skip_without_drop_column(*db);
     schemata::ensure_schema(*db, two_table_model());
     db->execute(schemata::drop_column_sql("users", "display_name", db->dialect()));
 
