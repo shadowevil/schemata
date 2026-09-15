@@ -1375,6 +1375,8 @@ inline void a_history_table_from_before_bytewise_ids_is_upgraded(std::string_vie
 // Round 4: how a transaction ended, and what a session carries
 // ---------------------------------------------------------------------------
 
+#include "lost_reply_proxy.h"
+
 #include <optional>
 
 namespace sch_test::mysql_family {
@@ -1383,6 +1385,139 @@ inline std::int64_t scalar_of(schemata::driver::Connection& db, const std::strin
     auto stmt = db.prepare(sql);
     CHECK(stmt->step());
     return stmt->get_int64(0);
+}
+
+inline void a_commit_whose_reply_is_lost_is_left_for_the_caller_to_resolve(std::string_view p,
+                                                                          std::uint16_t    port,
+                                                                          const ConnectFn& c) {
+    // The server ran the COMMIT and the connection died before its reply
+    // arrived. Nothing on the client can tell that from a COMMIT that never
+    // got there, and the connection took it for the second: the committed
+    // rows went back to pending with their keys withdrawn, so the retry wrote
+    // every one of them again.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    schemata::Model model;
+    model.add<sample::User>().add<sample::Post>();
+    {
+        schemata::Context setup(db, model);
+        setup.ensure_schema();
+    }
+
+    auto options = server_options(p, port);
+    CHECK(options.has_value());
+    options->database             = s.name();
+    const std::string   upstream  = options->host;
+    const std::uint16_t upstream_port = options->port;
+    options->host                 = "127.0.0.1";
+
+    // Inside a Scope: the reply lost is the commit's own.
+    auto lost = transaction_user("lost@example.com");
+    {
+        LostReplyProxy relay(upstream, upstream_port);
+        options->port = relay.port();
+        auto              victim = c(*options);
+        schemata::Context ctx(*victim, model);
+        {
+            auto scope = ctx.begin();
+            ctx.add(lost);
+            CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+            relay.lose_next_reply();
+            try {
+                scope.commit();
+                CHECK(false);
+            } catch (const schemata::connection_error& e) {
+                CHECK(std::string_view(e.what()).find("unknown") != std::string_view::npos);
+            }
+        }
+        CHECK(relay.fired());
+        CHECK(victim->transaction_loss() ==
+              schemata::driver::Connection::TransactionLoss::outcome_unknown);
+
+        // The row may well exist, so the key it was given stays, and the
+        // staging waits for somebody who can look.
+        CHECK(lost.id != 0);
+        CHECK(ctx.tracker().has_staged_work());
+        CHECK_THROWS_AS(ctx.save_changes(), schemata::query_build_error);
+
+        // It did commit. Said so, nothing is pending and nothing is written twice.
+        CHECK_EQ(count_rows(db, "users"), std::int64_t{1});
+        ctx.tracker().commit_within();
+        ctx.forget(lost);
+    }
+
+    // Through save_changes(), which commits a transaction of its own, so the
+    // reply lost has to be the one to the COMMIT after its last statement.
+    // That statement is held on a row lock until the relay is armed, which
+    // makes the next request the client sends the COMMIT.
+    auto held = transaction_user("held@example.com");
+    {
+        schemata::Context plain(db, model);
+        plain.add(held);
+        CHECK_EQ(plain.save_changes(), std::size_t{1});
+        plain.forget(held);
+    }
+
+    LostReplyProxy relay(upstream, upstream_port);
+    options->port          = relay.port();
+    auto              victim    = c(*options);
+    const auto        victim_id = scalar_of(*victim, "SELECT CONNECTION_ID()");
+    schemata::Context ctx(*victim, model);
+    ctx.track(held);
+    held.display_name = "saved";
+    auto fresh        = transaction_user("fresh@example.com");
+    ctx.add(fresh);
+
+    auto blocker = s.connect();
+    auto watcher = s.connect();
+    blocker->begin();
+    blocker->execute(
+        std::format("UPDATE users SET display_name = 'blocker' WHERE id = {}", held.id));
+
+    std::string outcome = "save_changes() returned normally";
+    std::thread saver([&] {
+        try {
+            (void)ctx.save_changes();
+        } catch (const std::exception& e) {
+            outcome = e.what();
+        }
+    });
+
+    // Recorded rather than checked until the thread is joined: a failed CHECK
+    // throws, and leaving with the thread still joinable would end the suite.
+    bool held_up = false;
+    try {
+        const auto waiting = std::format("SELECT COUNT(*) FROM information_schema.PROCESSLIST "
+                                         "WHERE ID = {} AND INFO LIKE 'UPDATE%'",
+                                         victim_id);
+        for (int i = 0; i < 2000 && !held_up; ++i) {
+            auto stmt = watcher->prepare(waiting);
+            held_up   = stmt->step() && stmt->get_int64(0) != 0;
+            if (!held_up) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{10});
+            }
+        }
+    } catch (const std::exception&) {
+        held_up = false;
+    }
+    if (held_up) {
+        relay.lose_next_reply();
+    }
+    blocker->rollback();
+    saver.join();
+
+    CHECK(held_up);
+    CHECK(relay.fired());
+    CHECK(outcome.find("unknown") != std::string::npos);
+    CHECK(fresh.id != 0);
+    CHECK(ctx.tracker().has_staged_work());
+    CHECK_THROWS_AS(ctx.save_changes(), schemata::query_build_error);
+    CHECK_EQ(count_rows(db, "users"), std::int64_t{3});
+    ctx.tracker().commit_within();
+    ctx.forget(held);
+    ctx.forget(fresh);
 }
 
 inline void a_procedure_that_ends_the_transaction_is_not_reported_as_ddl(std::string_view p,

@@ -151,8 +151,17 @@ public:
     /// forgotten -- so calling twice does not repeat the work.
     ///
     /// \returns the number of statements executed.
-    /// \throws  anything the driver raises. The transaction is rolled back
-    ///          first, so a failed save leaves the database as it was.
+    /// \throws  anything the driver raises. A statement that fails is rolled
+    ///          back first, so a failed save leaves the database as it was.
+    ///
+    /// The exception is a commit whose outcome is unknown, which on MySQL and
+    /// MariaDB is what a connection lost under the `COMMIT` leaves: the server
+    /// may have committed it and died before the reply. Nothing is withdrawn
+    /// then -- the rows may be there, with the keys these entities were given
+    /// -- and the work is staged as `save_within()` stages it instead.
+    /// `has_staged_work()` reports that, every later save is refused, and
+    /// `commit_within()` or `rollback_within()` says which way it went once
+    /// the data has been checked.
     std::size_t save_changes(driver::Connection& connection);
 
     /// Apply every pending change without opening a transaction.
@@ -353,6 +362,15 @@ private:
 
     /// Mark what was applied as the new baseline and drop what was removed.
     void rebaseline();
+
+    /// Record applied work whose transaction has not resolved yet.
+    ///
+    /// Merged into whatever is staged already, which is what a second
+    /// `save_within()` inside the same transaction wants. `generation` is the
+    /// transaction the work was applied in, so staging left behind by one that
+    /// has since ended can be told from staging that is still live.
+    void stage(std::uint64_t generation, std::vector<Entry> entries,
+               std::vector<WrittenKey> keys);
 
     /// Put back everything staged from these positions onward.
     ///

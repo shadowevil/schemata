@@ -387,12 +387,13 @@ public:
         /// Called after the connection's own rollback, so what the connection
         /// learned while ending it is known first. Usually the work is gone
         /// and goes back to pending. But a transaction ended by a statement
-        /// inside it -- DDL's implicit commit, a COMMIT sent as raw SQL -- may
-        /// just as well have committed, and putting that work back as pending
-        /// is exactly how a retry writes it twice. Nothing here can tell
-        /// which, so the staging is left unresolved: the tracker refuses the
-        /// next save until the caller says, with commit_within() or
-        /// rollback_within().
+        /// inside it -- DDL's implicit commit, a stored procedure's own COMMIT
+        /// -- or one whose commit was sent and whose reply was lost with the
+        /// connection may just as well have committed, and putting that work
+        /// back as pending is exactly how a retry writes it twice. Nothing
+        /// here can tell which, so the staging is left unresolved: the tracker
+        /// refuses the next save until the caller says, with commit_within()
+        /// or rollback_within().
         void resolve_without_commit() noexcept {
             if (context_->connection_->transaction_loss() ==
                 driver::Connection::TransactionLoss::outcome_unknown) {

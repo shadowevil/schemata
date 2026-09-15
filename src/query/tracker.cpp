@@ -539,17 +539,58 @@ std::size_t ChangeTracker::save_changes(driver::Connection& connection) {
     // refused with nothing sent.
     const auto early = deletes_before_inserts();
 
+    // Every entity this save has work for, as it stands now. Only a commit
+    // whose outcome is unknown needs it, and by then the entities have been
+    // baselined -- so it is taken here, as save_within() takes it.
+    std::vector<Entry> before;
+    for (const Entry& entry : entries_) {
+        if (has_work(entry)) {
+            before.push_back(entry);
+        }
+    }
+
     std::size_t             applied = 0;
     std::vector<WrittenKey> written;
 
     connection.begin();
+    const auto generation = connection.transaction_generation();
+
+    // The apply and the commit fail differently, which is why they are no
+    // longer in one try. A statement that fails inside the transaction leaves
+    // nothing behind once it is rolled back; a commit can fail having done its
+    // work anyway.
     try {
         applied = apply_all(connection, written, early);
+    } catch (...) {
+        // Undone here rather than inside apply_all: those rows are gone, and
+        // an entity still holding one of their ids would hand it to a child on
+        // the retry.
+        undo_written_keys(written);
+        try {
+            connection.rollback();
+        } catch (...) {
+            // The original failure is the one worth reporting.
+        }
+        throw;
+    }
+
+    try {
         connection.commit();
     } catch (...) {
-        // Undone here rather than inside apply_all, so a commit that fails
-        // is covered too: either way those rows are gone and an entity still
-        // holding one of their ids would hand it to a child on the retry.
+        if (connection.transaction_loss() ==
+            driver::Connection::TransactionLoss::outcome_unknown) {
+            // The COMMIT may have been executed by a server that then lost the
+            // connection. Then the rows are there, with the keys these
+            // entities were given, and withdrawing them would write every one
+            // of them a second time on the retry. So the work is staged
+            // exactly as save_within() stages it and left for commit_within()
+            // or rollback_within(), once somebody has looked at the data.
+            // Every save until then is refused, because nothing else can be
+            // said about entities whose rows may or may not exist.
+            rebaseline();
+            stage(generation, std::move(before), std::move(written));
+            throw;
+        }
         undo_written_keys(written);
         try {
             connection.rollback();
@@ -561,6 +602,18 @@ std::size_t ChangeTracker::save_changes(driver::Connection& connection) {
 
     rebaseline();
     return applied;
+}
+
+void ChangeTracker::stage(std::uint64_t generation, std::vector<Entry> entries,
+                          std::vector<WrittenKey> keys) {
+    if (!staged_) {
+        staged_.emplace();
+    }
+    staged_->generation = generation;
+    staged_->entries.insert(staged_->entries.end(), std::make_move_iterator(entries.begin()),
+                            std::make_move_iterator(entries.end()));
+    staged_->keys.insert(staged_->keys.end(), std::make_move_iterator(keys.begin()),
+                         std::make_move_iterator(keys.end()));
 }
 
 void ChangeTracker::require_live_staging(const driver::Connection& connection) const {
@@ -651,15 +704,7 @@ std::size_t ChangeTracker::save_within(driver::Connection& connection) {
     }
 
     rebaseline();
-
-    if (!staged_) {
-        staged_.emplace();
-    }
-    staged_->generation = connection.transaction_generation();
-    staged_->entries.insert(staged_->entries.end(), std::make_move_iterator(before.begin()),
-                            std::make_move_iterator(before.end()));
-    staged_->keys.insert(staged_->keys.end(), std::make_move_iterator(written.begin()),
-                         std::make_move_iterator(written.end()));
+    stage(connection.transaction_generation(), std::move(before), std::move(written));
     return applied;
 }
 

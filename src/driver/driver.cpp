@@ -34,6 +34,15 @@ std::atomic<std::uint64_t> next_generation{0};
            "held may already be committed, so check the data before retrying anything.";
 }
 
+/// Appended to a COMMIT that failed with the connection under it.
+constexpr std::string_view lost_commit_note =
+    " The outcome of this commit is unknown. MySQL and MariaDB run the COMMIT on the server, "
+    "so the transaction may have been committed and the reply lost with the connection, or "
+    "rolled back as the session ended -- and nothing here can tell which, since reconnecting "
+    "asks a different session. Any work staged in this transaction has been left as it stands "
+    "rather than withdrawn: check the data, then say which way it went with "
+    "ChangeTracker::commit_within() or rollback_within().";
+
 } // namespace
 
 // Out-of-line so each vtable is emitted once here rather than in every
@@ -100,25 +109,50 @@ void Connection::commit() {
             "rollback_within().");
     }
 
+    // A refused COMMIT has not always ended the transaction. SQLite's busy
+    // COMMIT in rollback-journal mode leaves it active, holding its write lock
+    // -- and with the count already clear nothing would ever close it, so
+    // neither this connection nor anybody else on the file could write again
+    // until it closed. Where the server says it is still open, it is rolled
+    // back here, which is what makes "a failed commit means nothing happened"
+    // true wherever it is true at all.
+    const auto roll_back_if_still_open = [this](std::optional<bool> after) {
+        if (!after.has_value() || !*after) {
+            return false;
+        }
+        try {
+            do_rollback();
+        } catch (...) {
+            // The refused COMMIT is the failure worth reporting.
+        }
+        return true;
+    };
+
     // Cleared before the statement, so the statement hooks see a connection
     // that is ending its own transaction rather than one that lost it.
     in_transaction_ = false;
     try {
         do_commit();
+    } catch (const connection_error& e) {
+        if (roll_back_if_still_open(server_in_transaction()) || dialect() == Dialect::sqlite) {
+            throw;
+        }
+        // The MySQL family runs the COMMIT on the server, so a connection that
+        // dies under one takes the answer with it rather than the commit: the
+        // transaction may have been committed and the reply lost, or rolled
+        // back as the session ended. Recorded as unknown rather than guessed,
+        // and said out loud in the error, because the guess that a failed
+        // commit changed nothing is the one that quietly loses a write.
+        loss_ = TransactionLoss::outcome_unknown;
+        throw connection_error(std::format("{}{}", e.what(), lost_commit_note), e.dialect(),
+                               e.native_code(), e.sqlstate());
     } catch (...) {
-        // A refused COMMIT has not always ended the transaction. SQLite's
-        // busy COMMIT in rollback-journal mode leaves it active, holding its
-        // write lock -- and with the count already clear nothing would ever
-        // close it, so neither this connection nor anybody else on the file
-        // could write again until it closed. Where the server says it is still
-        // open, it is rolled back here, which is also what makes the caller's
-        // "a failed commit means nothing happened" true.
-        if (const auto after = server_in_transaction(); after.has_value() && *after) {
-            try {
-                do_rollback();
-            } catch (...) {
-                // The refused COMMIT is the failure worth reporting.
-            }
+        const auto after = server_in_transaction();
+        if (!roll_back_if_still_open(after) && !after.has_value() &&
+            dialect() != Dialect::sqlite) {
+            // The status could not be read afterwards, so whether the COMMIT
+            // reached the server is exactly as unknown as above.
+            loss_ = TransactionLoss::outcome_unknown;
         }
         throw;
     }

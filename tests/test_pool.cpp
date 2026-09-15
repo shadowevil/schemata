@@ -39,7 +39,7 @@ public:
     explicit FakeConnection(Ledger& ledger) : ledger_(&ledger) { ++ledger_->opened; }
     ~FakeConnection() override { ++ledger_->closed; }
 
-    [[nodiscard]] Dialect     dialect() const noexcept override { return Dialect::sqlite; }
+    [[nodiscard]] Dialect     dialect() const noexcept override { return reported; }
     [[nodiscard]] std::string server_version() const override { return "fake"; }
 
     [[nodiscard]] std::unique_ptr<driver::Statement> prepare(std::string_view) override {
@@ -53,6 +53,9 @@ public:
     void do_commit() override {
         if (commit_fails) {
             throw query_error("fake: database is locked", Dialect::sqlite, 5);
+        }
+        if (commit_loses_connection) {
+            throw connection_error("fake: lost connection during query", reported, 2013);
         }
     }
     void do_rollback() override {
@@ -81,6 +84,12 @@ public:
     bool commit_fails   = false;
     bool rollback_fails = false;
     int  rollbacks      = 0;
+
+    /// Which engine this fake claims to be.
+    Dialect reported = Dialect::sqlite;
+
+    /// The COMMIT reaches the server and the connection dies before its reply.
+    bool commit_loses_connection = false;
 
 private:
     Ledger* ledger_;
@@ -498,6 +507,38 @@ TEST(core, a_commit_refused_with_the_transaction_still_open_rolls_it_back) {
     f.server_open = false;
     CHECK_THROWS_AS(f.commit(), schemata::query_build_error);
     CHECK_EQ(f.rollbacks, 1);
+}
+
+TEST(core, a_commit_that_loses_its_connection_has_an_unknown_outcome) {
+    // A server that ran the COMMIT and a connection that died before the
+    // reply look, from the client, exactly like a COMMIT that never arrived.
+    // It used to be reported as the second, so the work went back to pending
+    // and the retry wrote it again.
+    Ledger         ledger;
+    FakeConnection f(ledger);
+    f.reported = Dialect::mysql;
+
+    f.begin();
+    f.commit_loses_connection = true;  // and nothing is left to ask afterwards
+    try {
+        f.commit();
+        CHECK(false);
+    } catch (const connection_error& e) {
+        CHECK(std::string_view(e.what()).find("unknown") != std::string_view::npos);
+        CHECK_EQ(e.native_code(), 2013);
+    }
+    CHECK(!f.in_transaction());
+    CHECK(f.transaction_loss() == driver::Connection::TransactionLoss::outcome_unknown);
+    CHECK_EQ(f.rollbacks, 0);
+
+    // SQLite is a library, not a peer: its COMMIT has no reply to lose, and a
+    // COMMIT it refused did not happen. Met with the same silence as above --
+    // server_open unset -- so it is the dialect alone that decides.
+    FakeConnection lite(ledger);
+    lite.begin();
+    lite.commit_loses_connection = true;
+    CHECK_THROWS_AS(lite.commit(), schemata::connection_error);
+    CHECK(lite.transaction_loss() == driver::Connection::TransactionLoss::none);
 }
 
 TEST(core, transaction_control_is_refused_inside_a_transaction_before_it_is_sent) {

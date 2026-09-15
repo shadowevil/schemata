@@ -287,8 +287,18 @@ public:
     ///
     /// A `COMMIT` the server refuses while keeping the transaction open --
     /// SQLite's busy COMMIT in rollback-journal mode -- is rolled back before
-    /// the error goes on, so a failed commit always means nothing happened
-    /// and the connection is not left holding a write lock nobody can release.
+    /// the error goes on, so the connection is not left holding a write lock
+    /// nobody can release. On SQLite, where the commit happens in this
+    /// process, a failed commit therefore does mean nothing happened.
+    ///
+    /// On MySQL and MariaDB it does not. The COMMIT runs on the server, so one
+    /// that fails because the connection died may have been committed with the
+    /// reply lost, or rolled back as the session ended, and no question asked
+    /// from here distinguishes them -- reconnecting asks a different session.
+    /// Such a commit records `TransactionLoss::outcome_unknown`, says so in
+    /// the error it raises, and leaves any staged work as it stands for
+    /// `ChangeTracker::commit_within()` or `rollback_within()` to resolve once
+    /// the data has been checked.
     void commit();
 
     /// Roll back. Does nothing when nothing is open.
