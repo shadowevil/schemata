@@ -101,6 +101,16 @@ const std::set<std::string_view>& keywords() {
 /// included anything at all. The list is therefore what is known to collide
 /// in practice rather than a claim to be exhaustive.
 ///
+/// What it does claim, it covers: every object-like macro of the standard
+/// headers named below, because the generated header includes `<string>` and
+/// `<cstdint>` and those bring the rest in behind them. It used to stop at
+/// the handful one thinks of first -- `errno` and `EOF` but not `EDOM`,
+/// `SEEK_SET` but not `INT_MAX` -- and a column named after any of the others
+/// produced a header that compiled nowhere, with no consumer header involved.
+/// `tests/scaffold_compile` compiles a scaffold of every name here beside
+/// `<windows.h>`, so the next omission is a build break in this project
+/// rather than in somebody else's.
+///
 /// Only *object-like* macros are here. A function-like one expands only when
 /// the next token is `(`, so `std::string assert{};` is a perfectly good
 /// member and suffixing it would be noise.
@@ -113,23 +123,79 @@ const std::set<std::string_view>& keywords() {
 /// to check the result in.
 const std::set<std::string_view>& macros() {
     static const std::set<std::string_view> all{
-        // The C and C++ standard libraries.
-        "BUFSIZ",       "EOF",          "errno",        "EXIT_FAILURE",
-        "EXIT_SUCCESS", "HUGE_VAL",     "HUGE_VALF",    "HUGE_VALL",
-        "INFINITY",     "NAN",          "NDEBUG",       "NULL",
-        "RAND_MAX",     "SEEK_CUR",     "SEEK_END",     "SEEK_SET",
-        "stderr",       "stdin",        "stdout",
+        // <cstdio>, <cstdlib>, <cmath> and <ctime>.
+        "BUFSIZ",          "CLOCKS_PER_SEC",  "EOF",             "EXIT_FAILURE",
+        "EXIT_SUCCESS",    "FILENAME_MAX",    "FOPEN_MAX",       "HUGE_VAL",
+        "HUGE_VALF",       "HUGE_VALL",       "INFINITY",        "L_tmpnam",
+        "MB_CUR_MAX",      "NAN",             "NDEBUG",          "NULL",
+        "RAND_MAX",        "SEEK_CUR",        "SEEK_END",        "SEEK_SET",
+        "TMP_MAX",         "_IOFBF",          "_IOLBF",          "_IONBF",
+        "stderr",          "stdin",           "stdout",
+
+        // <climits>.
+        "CHAR_BIT",        "CHAR_MAX",        "CHAR_MIN",        "INT_MAX",
+        "INT_MIN",         "LLONG_MAX",       "LLONG_MIN",       "LONG_MAX",
+        "LONG_MIN",        "MB_LEN_MAX",      "SCHAR_MAX",       "SCHAR_MIN",
+        "SHRT_MAX",        "SHRT_MIN",        "UCHAR_MAX",       "UINT_MAX",
+        "ULLONG_MAX",      "ULONG_MAX",       "USHRT_MAX",
+
+        // <cstdint>, less the function-like INTn_C family.
+        "INT8_MAX",        "INT8_MIN",        "INT16_MAX",       "INT16_MIN",
+        "INT32_MAX",       "INT32_MIN",       "INT64_MAX",       "INT64_MIN",
+        "INT_FAST8_MAX",   "INT_FAST8_MIN",   "INT_FAST16_MAX",  "INT_FAST16_MIN",
+        "INT_FAST32_MAX",  "INT_FAST32_MIN",  "INT_FAST64_MAX",  "INT_FAST64_MIN",
+        "INT_LEAST8_MAX",  "INT_LEAST8_MIN",  "INT_LEAST16_MAX", "INT_LEAST16_MIN",
+        "INT_LEAST32_MAX", "INT_LEAST32_MIN", "INT_LEAST64_MAX", "INT_LEAST64_MIN",
+        "INTMAX_MAX",      "INTMAX_MIN",      "INTPTR_MAX",      "INTPTR_MIN",
+        "PTRDIFF_MAX",     "PTRDIFF_MIN",     "SIG_ATOMIC_MAX",  "SIG_ATOMIC_MIN",
+        "SIZE_MAX",        "UINT8_MAX",       "UINT16_MAX",      "UINT32_MAX",
+        "UINT64_MAX",      "UINT_FAST8_MAX",  "UINT_FAST16_MAX", "UINT_FAST32_MAX",
+        "UINT_FAST64_MAX", "UINT_LEAST8_MAX", "UINT_LEAST16_MAX", "UINT_LEAST32_MAX",
+        "UINT_LEAST64_MAX", "UINTMAX_MAX",    "UINTPTR_MAX",     "WCHAR_MAX",
+        "WCHAR_MIN",       "WINT_MAX",        "WINT_MIN",
+
+        // <cerrno>.
+        "E2BIG",           "EACCES",          "EADDRINUSE",      "EADDRNOTAVAIL",
+        "EAFNOSUPPORT",    "EAGAIN",          "EALREADY",        "EBADF",
+        "EBADMSG",         "EBUSY",           "ECANCELED",       "ECHILD",
+        "ECONNABORTED",    "ECONNREFUSED",    "ECONNRESET",      "EDEADLK",
+        "EDESTADDRREQ",    "EDOM",            "EEXIST",          "EFAULT",
+        "EFBIG",           "EHOSTUNREACH",    "EIDRM",           "EILSEQ",
+        "EINPROGRESS",     "EINTR",           "EINVAL",          "EIO",
+        "EISCONN",         "EISDIR",          "ELOOP",           "EMFILE",
+        "EMLINK",          "EMSGSIZE",        "ENAMETOOLONG",    "ENETDOWN",
+        "ENETRESET",       "ENETUNREACH",     "ENFILE",          "ENOBUFS",
+        "ENODATA",         "ENODEV",          "ENOENT",          "ENOEXEC",
+        "ENOLCK",          "ENOLINK",         "ENOMEM",          "ENOMSG",
+        "ENOPROTOOPT",     "ENOSPC",          "ENOSR",           "ENOSTR",
+        "ENOSYS",          "ENOTCONN",        "ENOTDIR",         "ENOTEMPTY",
+        "ENOTRECOVERABLE", "ENOTSOCK",        "ENOTSUP",         "ENOTTY",
+        "ENXIO",           "EOPNOTSUPP",      "EOVERFLOW",       "EOWNERDEAD",
+        "EPERM",           "EPIPE",           "EPROTO",          "EPROTONOSUPPORT",
+        "EPROTOTYPE",      "ERANGE",          "EROFS",           "ESPIPE",
+        "ESRCH",           "ETIME",           "ETIMEDOUT",       "ETXTBSY",
+        "EWOULDBLOCK",     "EXDEV",           "errno",
 
         // <windows.h>, which a great many Windows translation units include
-        // before anything of their own.
-        "CONST",        "DELETE",       "ERROR",        "FALSE",
-        "far",          "IN",           "interface",    "max",
-        "min",          "near",         "OPTIONAL",     "OUT",
-        "pascal",       "small",        "TRUE",         "VOID",
+        // before anything of their own -- and the floating-point error codes
+        // MSVC's <math.h> defines outside strict mode. Both cases of the
+        // calling-convention words, because <windef.h> defines both.
+        "ABSOLUTE",        "APIENTRY",        "APIPRIVATE",      "CALLBACK",
+        "CDECL",           "CONST",           "DELETE",          "DOMAIN",
+        "ERROR",           "FALSE",           "FAR",             "IGNORE",
+        "IN",              "INFINITE",        "MAX_PATH",        "NEAR",
+        "NO_ERROR",        "OPAQUE",          "OPTIONAL",        "OUT",
+        "OVERFLOW",        "PASCAL",          "PLOSS",           "RELATIVE",
+        "SING",            "STRICT",          "TLOSS",           "TRANSPARENT",
+        "TRUE",            "UNDERFLOW",       "VOID",            "WINAPI",
+        "WINAPIV",         "cdecl",           "far",             "hyper",
+        "interface",       "max",             "min",             "near",
+        "pascal",          "small",
 
-        // GCC and Clang define these unless asked for strict conformance,
-        // and CMake asks for the extensions by default.
-        "i386",         "linux",        "unix",
+        // What CMake defines on every MSVC target, and what GCC and Clang
+        // define unless asked for strict conformance -- which CMake does not
+        // ask for by default.
+        "WIN32",           "i386",            "linux",           "unix",
     };
     return all;
 }
@@ -456,6 +522,12 @@ void append_members(std::string& out, const SnapshotTable& table) {
 /// build is fixed by hand. The context's own name can collide with an entity
 /// the same way.
 ///
+/// "The same path" is the filesystem's judgement, not the string's.
+/// `OrderItem.h` and `Orderitem.h` are two names and one file on Windows and
+/// on macOS, which is where this runs, so paths are compared with their case
+/// folded. Two distinct C++ identifiers are no defence when the second file
+/// overwrites the first.
+///
 /// Refusing beats disambiguating. A generated `a_b_2` would compile and map
 /// the wrong column just as quietly as the collision did; a caller who is
 /// told which two names collided can rename one, and only they know which.
@@ -475,6 +547,22 @@ void check_name(std::vector<std::string>& problems, std::string_view what,
     if (const auto problem = identifier_problem(name, dialect)) {
         problems.push_back(std::format("{} '{}': {}", what, name, *problem));
     }
+}
+
+/// `name` with its ASCII letters folded to lower case, for comparing the
+/// file names the scaffold writes as a case-insensitive filesystem would.
+///
+/// ASCII alone is enough, and not an approximation: every generated file is
+/// named after an entity or the context, `entity_name` spells any code point
+/// above U+007F out in hex digits, and a context name that is not a plain
+/// ASCII identifier is refused before it is used.
+[[nodiscard]] std::string folded(std::string_view name) {
+    std::string out;
+    out.reserve(name.size());
+    for (const char c : name) {
+        out += lower(c);
+    }
+    return out;
 }
 
 /// Whether `text` is a plain C++ identifier that is free to use as one.
@@ -510,6 +598,15 @@ void check_name(std::vector<std::string>& problems, std::string_view what,
 /// context name is also the file name and the model factory's name, and a
 /// caller who asked for one thing and silently got another cannot include the
 /// result.
+///
+/// Being an identifier is not quite enough for a namespace segment. The
+/// generated struct headers name `std::int64_t` and `schemata::Blob` from
+/// inside the namespace they open, so a segment called `std` or `schemata`
+/// captures those lookups -- `app::std` made `std::int64_t` mean
+/// `app::std::int64_t`, and a bare `schemata` redeclared the library's own
+/// `Entity` -- and nothing generated compiled. Those two names are refused;
+/// qualifying every reference from the root instead would make each generated
+/// line longer to guard against a namespace nobody should want.
 void guard_option_names(const Options& options, std::vector<std::string>& problems) {
     if (!is_usable_identifier(options.context)) {
         problems.push_back(std::format(
@@ -527,8 +624,9 @@ void guard_option_names(const Options& options, std::vector<std::string>& proble
     // `a::b` is legitimate and already worked, so the rule is a list of
     // identifiers rather than a single one. A leading or trailing `::` would
     // produce `namespace ::a {`, which is not a namespace definition at all.
-    std::size_t at    = 0;
-    bool        valid = true;
+    std::size_t      at    = 0;
+    bool             valid = true;
+    std::string_view captures;  // the first segment named std or schemata
     while (at <= options.name_space.size()) {
         const auto end = options.name_space.find("::", at);
         const auto part =
@@ -537,6 +635,9 @@ void guard_option_names(const Options& options, std::vector<std::string>& proble
         if (!is_usable_identifier(part)) {
             valid = false;
             break;
+        }
+        if (captures.empty() && (part == "std" || part == "schemata")) {
+            captures = part;
         }
         if (end == std::string::npos) {
             break;
@@ -550,6 +651,13 @@ void guard_option_names(const Options& options, std::vector<std::string>& proble
             "several joined by '::', each a plain identifier that is not a keyword or a "
             "common macro. Leave it empty to generate at global scope",
             options.name_space));
+    } else if (!captures.empty()) {
+        problems.push_back(std::format(
+            "the namespace '{}' has a segment named '{}'. The generated headers name std:: "
+            "and schemata:: from inside the namespace they open, so a namespace of that "
+            "name would capture those names and nothing generated would compile. Choose "
+            "another name",
+            options.name_space, captures));
     }
 }
 
@@ -559,7 +667,9 @@ void guard_generatable(const SchemaSnapshot& snapshot, const Options& options) {
 
     guard_option_names(options, problems);
 
-    std::map<std::string, std::string> entities;  // entity name -> first table
+    // Folded entity name -> the first table to generate it, and its spelling.
+    std::map<std::string, std::pair<std::string, std::string>> entities;
+    const auto context_file = folded(options.context);
     for (const auto& table : snapshot.tables) {
         check_name(problems, "table", table.name, dialect);
         for (const auto& column : table.columns) {
@@ -573,6 +683,28 @@ void guard_generatable(const SchemaSnapshot& snapshot, const Options& options) {
         for (const auto& fk : table.foreign_keys) {
             if (!fk.name.empty()) {
                 check_name(problems, "foreign key", fk.name, dialect);
+            }
+        }
+
+        // A collation is read from the database and written into the
+        // generated source twice -- the entity's `.collation()` and the
+        // factory's `m.collation()` -- and `Collations::add` holds it to a
+        // rule of its own. It was the one such string nothing here checked, so
+        // `my-coll` scaffolded into a factory that throws the first time it is
+        // called. Only the collations that will actually be emitted: one on a
+        // column that is not text, or equal to its table's default, is
+        // dropped rather than written, and is not this scaffold's business.
+        //
+        // The bare-word rule is also what closes the literal: nothing that
+        // passes it can carry a quote, a backslash or a newline.
+        for (const auto& column : table.columns) {
+            const auto collation = deliberate_collation(table, column);
+            if (collation.empty()) {
+                continue;
+            }
+            if (const auto problem = collation_problem(collation)) {
+                problems.push_back(std::format("collation of column '{}.{}': {}", table.name,
+                                               column.name, *problem));
             }
         }
 
@@ -601,19 +733,36 @@ void guard_generatable(const SchemaSnapshot& snapshot, const Options& options) {
         }
 
         const auto name = entity_name(table.name);
+        const auto file = folded(name);
 
-        const auto [seen, fresh] = entities.emplace(name, table.name);
+        const auto [seen, fresh] = entities.emplace(file, std::pair{table.name, name});
         if (!fresh) {
-            problems.push_back(std::format(
-                "tables '{}' and '{}' both generate the entity '{}', so both would be "
-                "written to '{}.h' and only one would survive",
-                seen->second, table.name, name, name));
+            const auto& [first_table, first_name] = seen->second;
+            if (first_name == name) {
+                problems.push_back(std::format(
+                    "tables '{}' and '{}' both generate the entity '{}', so both would be "
+                    "written to '{}.h' and only one would survive",
+                    first_table, table.name, name, name));
+            } else {
+                problems.push_back(std::format(
+                    "tables '{}' and '{}' generate the entities '{}' and '{}', which differ "
+                    "only in case; '{}.h' and '{}.h' are one file on a case-insensitive "
+                    "filesystem -- Windows and macOS by default -- so only one would survive",
+                    first_table, table.name, first_name, name, first_name, name));
+            }
         }
         if (name == options.context) {
             problems.push_back(std::format(
                 "table '{}' generates the entity '{}', which is also the context name; "
                 "pass --context to name the context something else",
                 table.name, name));
+        } else if (file == context_file) {
+            problems.push_back(std::format(
+                "table '{}' generates the entity '{}' and the context is named '{}'; the two "
+                "differ only in case, so '{}.h' and '{}.h' are one file on a "
+                "case-insensitive filesystem. Pass --context to name the context something "
+                "else",
+                table.name, name, options.context, name, options.context));
         }
 
         std::map<std::string, std::string> members;  // member -> first column
@@ -907,9 +1056,13 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& snapshot, const Options& o
             "    // to use another engine.\n",
             to_string(snapshot.dialect));
 
+        // Escaped like every other string that came from the database, though
+        // guard_generatable has already refused any collation that would need
+        // it. That guard is a rule about collations; this is a rule about
+        // literals, and it should not take the other to keep the source whole.
         for (const auto& collation : collations) {
             ctx += std::format("    m.collation(\"{0}\", schemata::Dialect::{1}, \"{0}\");\n",
-                               collation, to_string(snapshot.dialect));
+                               cpp_literal(collation), to_string(snapshot.dialect));
         }
         for (const Dialect other : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
             if (other == snapshot.dialect) {
@@ -918,7 +1071,7 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& snapshot, const Options& o
             for (const auto& collation : collations) {
                 ctx += std::format(
                     "    // m.collation(\"{0}\", schemata::Dialect::{1}, \"?\");\n",
-                    collation, to_string(other));
+                    cpp_literal(collation), to_string(other));
             }
         }
     }

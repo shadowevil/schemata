@@ -438,6 +438,8 @@ SQLITE_QUERY_TEST(raw_sql_missing_a_mapped_column_is_refused)
 SQLITE_QUERY_TEST(raw_sql_reads_arbitrary_columns_as_the_types_named)
 SQLITE_QUERY_TEST(raw_sql_asking_for_more_columns_than_it_returns_is_refused)
 SQLITE_QUERY_TEST(execute_sql_binds_its_parameters)
+SQLITE_QUERY_TEST(a_non_finite_value_compares_but_is_never_stored)
+SQLITE_QUERY_TEST(find_refuses_an_unsigned_key_its_column_cannot_hold)
 
 // ---------------------------------------------------------------------------
 // Writing through the change tracker, run identically against every engine
@@ -469,55 +471,65 @@ SQLITE_TRACKER_TEST(an_unregistered_entity_is_refused)
 // Context and transactions, run identically against every engine
 // ---------------------------------------------------------------------------
 
-TEST(sqlite, a_non_finite_double_is_refused_rather_than_stored_as_null) {
-    // SQLite writes NaN as NULL and says nothing, so a nullable column cannot
-    // tell the value from one that was never written. On a NOT NULL column it
-    // does raise, but blames the constraint, which sends the caller looking
-    // for a column they definitely set.
+TEST(sqlite, a_nan_is_refused_at_bind_rather_than_bound_as_null) {
+    // SQLite binds NaN as NULL and says nothing, so a nullable column cannot
+    // tell the value from one that was never written, and a comparison with
+    // it matches nothing whatever its operator. On a NOT NULL column it does
+    // raise, but blames the constraint, which sends the caller looking for a
+    // column they definitely set.
     //
-    // MySQL and MariaDB refuse all three with 1264, so refusing here is also
-    // what makes the same code mean the same thing on every engine.
+    // Only NaN. This bind used to refuse the infinities too, and that reached
+    // every comparison as well as every write: `d < inf` threw here and ran
+    // on the MySQL family. Storing a non-finite value is refused by the
+    // library, on the paths that write and on every engine alike -- which the
+    // query round trip checks -- because a bind cannot see whether its
+    // statement writes.
     auto db = schemata::sqlite(":memory:");
     db->execute("CREATE TABLE m (id INTEGER PRIMARY KEY, v REAL NULL)");
+    db->execute("INSERT INTO m (v) VALUES (1.5)");
 
-    const auto bind_and_step = [&](double value) {
-        auto stmt = db->prepare("INSERT INTO m (v) VALUES (?)");
+    const auto count_where = [&](std::string_view sql, double value) {
+        auto stmt = db->prepare(sql);
         stmt->bind(0, value);
-        (void)stmt->step();
+        CHECK(stmt->step());
+        return stmt->get_int64(0);
     };
 
-    CHECK_THROWS_AS(bind_and_step(std::numeric_limits<double>::quiet_NaN()),
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+
+    CHECK_THROWS_AS(count_where("SELECT COUNT(*) FROM m WHERE v = ?", nan),
                     schemata::query_build_error);
-    CHECK_THROWS_AS(bind_and_step(std::numeric_limits<double>::infinity()),
-                    schemata::query_build_error);
-    CHECK_THROWS_AS(bind_and_step(-std::numeric_limits<double>::infinity()),
+    CHECK_THROWS_AS(count_where("SELECT COUNT(*) FROM m WHERE v <> ?", nan),
                     schemata::query_build_error);
 
-    // Nothing was written by any of them.
-    auto count = db->prepare("SELECT COUNT(*) FROM m");
-    CHECK(count->step());
-    CHECK_EQ(count->get_int64(0), std::int64_t{0});
+    // Infinity binds as itself, and compares as it should.
+    CHECK_EQ(count_where("SELECT COUNT(*) FROM m WHERE v < ?", inf), std::int64_t{1});
+    CHECK_EQ(count_where("SELECT COUNT(*) FROM m WHERE v > ?", -inf), std::int64_t{1});
+    CHECK_EQ(count_where("SELECT COUNT(*) FROM m WHERE v > ?", inf), std::int64_t{0});
 
-    // Everything finite still goes through, including the extremes and the
+    // Every finite value still goes through, including the extremes and the
     // negative zero SQLite cannot keep the sign of.
-    CHECK_NOTHROW(bind_and_step(0.0));
-    CHECK_NOTHROW(bind_and_step(-0.0));
-    CHECK_NOTHROW(bind_and_step(std::numeric_limits<double>::max()));
-    CHECK_NOTHROW(bind_and_step(std::numeric_limits<double>::lowest()));
-    CHECK_NOTHROW(bind_and_step(std::numeric_limits<double>::denorm_min()));
-
+    for (const double value : {0.0, -0.0, std::numeric_limits<double>::max(),
+                               std::numeric_limits<double>::lowest(),
+                               std::numeric_limits<double>::denorm_min()}) {
+        auto stmt = db->prepare("INSERT INTO m (v) VALUES (?)");
+        CHECK_NOTHROW(stmt->bind(0, value));
+        (void)stmt->step();
+    }
     auto after = db->prepare("SELECT COUNT(*) FROM m");
     CHECK(after->step());
-    CHECK_EQ(after->get_int64(0), std::int64_t{5});
+    CHECK_EQ(after->get_int64(0), std::int64_t{6});
 
-    // The message names the value rather than the column, so the reader is
-    // pointed at what they passed instead of at a constraint they did not
-    // violate.
+    // The message names the value rather than a column, and does not claim a
+    // storing that the statement may not be doing.
     try {
-        bind_and_step(std::numeric_limits<double>::quiet_NaN());
+        (void)count_where("SELECT COUNT(*) FROM m WHERE v = ?", nan);
         CHECK(false);
     } catch (const schemata::query_build_error& e) {
-        CHECK(std::string_view(e.what()).find("NaN") != std::string_view::npos);
+        const std::string_view said = e.what();
+        CHECK(said.find("NaN") != std::string_view::npos);
+        CHECK(said.find("REAL column") == std::string_view::npos);
     }
 }
 

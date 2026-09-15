@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -16,6 +17,16 @@ namespace schemata {
 
 std::int64_t execute_sql(driver::Connection& connection, std::string_view sql,
                          const std::vector<Value>& params) {
+    // The statement is the caller's and is not parsed, so nothing here can
+    // tell a parameter being written from one being compared. This is the
+    // path for statements that write -- reads have from_sql() and
+    // rows_from_sql() -- so every parameter is held to the storing rule, and
+    // a bound of infinity belongs in one of those instead.
+    for (const Value& param : params) {
+        detail::require_storable(param, "a parameter of execute_sql(), which cannot tell a "
+                                        "value being stored from one being compared,");
+    }
+
     auto stmt = connection.prepare(sql);
     bind_params(*stmt, params);
 
@@ -45,6 +56,18 @@ void bind_params(driver::Statement& stmt, const std::vector<Value>& params) {
                 stmt.bind(index, value.as_bool());
                 break;
             case ColumnType::real:
+                // Every path that builds a value refuses NaN already, with a
+                // message that knows whether it was being compared or stored.
+                // This catches the paths that build none -- a parameter handed
+                // to from_sql() or rows_from_sql() -- where SQLite would bind
+                // NULL in its place and the MySQL family the value itself.
+                if (std::isnan(value.as_real())) {
+                    throw query_build_error(
+                        "schemata: a NaN parameter cannot be bound. It is unequal to "
+                        "everything, itself included, and SQLite would bind NULL in its "
+                        "place, so the statement would not mean the same thing on every "
+                        "engine. Pass the condition the NaN stands for instead.");
+                }
                 stmt.bind(index, value.as_real());
                 break;
             case ColumnType::blob:
@@ -63,6 +86,19 @@ void bind_params(driver::Statement& stmt, const std::vector<Value>& params) {
                 // alternatives above; only int64 lands here.
                 stmt.bind(index, value.as_int64());
                 break;
+        }
+    }
+}
+
+void require_storable_assignments(const Table&                   table,
+                                  const std::vector<Assignment>& assignments) {
+    for (const Assignment& assignment : assignments) {
+        if (const Column* column = table.find_member(assignment.member)) {
+            detail::require_storable(assignment.value, table, *column);
+        } else {
+            // An unmapped member is update_sql()'s to refuse, and it does; a
+            // value is still not written just because the column is wrong.
+            detail::require_storable(assignment.value, "update()");
         }
     }
 }

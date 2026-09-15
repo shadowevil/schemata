@@ -47,6 +47,7 @@ MARIADB_TEST(enum_backslash_is_unescaped_when_read)
 MARIADB_TEST(rollback_discards)
 MARIADB_TEST(savepoints_nest)
 MARIADB_TEST(ddl_causes_implicit_commit)
+MARIADB_TEST(find_reaches_an_unsigned_key_above_the_signed_range)
 
 TEST(mariadb, reports_mariadb_dialect) {
     // The point of a separate archive: a MariaDB server must be recognised
@@ -151,6 +152,8 @@ MARIADB_QUERY_TEST(raw_sql_missing_a_mapped_column_is_refused)
 MARIADB_QUERY_TEST(raw_sql_reads_arbitrary_columns_as_the_types_named)
 MARIADB_QUERY_TEST(raw_sql_asking_for_more_columns_than_it_returns_is_refused)
 MARIADB_QUERY_TEST(execute_sql_binds_its_parameters)
+MARIADB_QUERY_TEST(a_non_finite_value_compares_but_is_never_stored)
+MARIADB_QUERY_TEST(find_refuses_an_unsigned_key_its_column_cannot_hold)
 
 // ---------------------------------------------------------------------------
 // Writing through the change tracker, run identically against every engine

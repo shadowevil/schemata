@@ -520,6 +520,108 @@ TEST(core, a_column_named_after_a_macro_does_not_become_one) {
     CHECK(all.find("\"NULL\"") != std::string::npos);
 }
 
+TEST(core, a_column_named_after_a_limits_or_errno_macro_does_not_become_one) {
+    // The list above claimed the standard libraries and held `errno`, `EOF`
+    // and `SEEK_SET` -- but not `EDOM`, `ERANGE`, `INT_MAX` or `CHAR_BIT`,
+    // which `<string>` and `<cstdint>` bring into every generated header. A
+    // column named after any of them produced `std::int64_t 33{};` and a
+    // header that did not compile anywhere, with no consumer header involved.
+    //
+    // The `<windows.h>` half was short too: the GDI and floating-point error
+    // codes, the calling-convention macros, and the upper-case `FAR`, `NEAR`
+    // and `PASCAL` beside the lower-case ones it already had. `FAR` expands to
+    // nothing, so `std::optional<std::int64_t> FAR{};` loses its name
+    // entirely.
+    for (const char* name :
+         {"EDOM",     "ERANGE",   "EILSEQ",     "EINVAL",      "INT_MAX",  "INT_MIN",
+          "UINT_MAX", "LONG_MAX", "LLONG_MIN",  "ULLONG_MAX",  "CHAR_BIT", "SCHAR_MIN",
+          "SIZE_MAX", "PTRDIFF_MIN", "INT8_MIN", "UINT64_MAX", "INTMAX_MAX", "WCHAR_MAX",
+          "WINT_MIN", "SIG_ATOMIC_MAX", "FILENAME_MAX", "FOPEN_MAX", "L_tmpnam", "TMP_MAX",
+          "MB_LEN_MAX", "MB_CUR_MAX", "CLOCKS_PER_SEC",
+          "ABSOLUTE", "RELATIVE", "TRANSPARENT", "OPAQUE",   "DOMAIN",   "SING",
+          "OVERFLOW", "UNDERFLOW", "TLOSS",     "PLOSS",       "CALLBACK", "WINAPI",
+          "APIENTRY", "FAR",      "NEAR",       "PASCAL",      "CDECL"}) {
+        CHECK_EQ(identifier(name), std::string(name) + "_");
+    }
+
+    // Case still matters: a lower-case spelling is not the macro, and the
+    // ordinary name a person would give such a column is left alone.
+    CHECK_EQ(identifier("domain"), std::string("domain"));
+    CHECK_EQ(identifier("overflow"), std::string("overflow"));
+    CHECK_EQ(identifier("int_max"), std::string("int_max"));
+}
+
+TEST(core, a_collation_is_held_to_the_rules_before_it_reaches_the_factory) {
+    // Every table, column, index and foreign-key name was checked before it
+    // was emitted, and the collation was not -- though it reaches the
+    // generated source twice. The entity's describe() escaped it; the model
+    // factory pasted it between quotes as it came.
+    //
+    // A collation name is an arbitrary string to SQLite, so three ordinary
+    // databases broke that three ways, all reported as success: `my-coll`
+    // scaffolded into a factory that throws the moment it is called, since
+    // Collations::add takes bare words only; a newline broke the string
+    // literal and the header did not compile; and a crafted name closed the
+    // literal and ran its own statement inside make_schema_model().
+    const auto refuse = [](std::string collation) {
+        SchemaSnapshot snapshot;
+        snapshot.dialect = Dialect::sqlite;
+
+        SnapshotTable t;
+        t.name  = "t";
+        auto id = column("id", ColumnType::int64);
+        id.primary_key = true;
+        t.columns.push_back(id);
+        auto name      = column("name", ColumnType::text);
+        name.collation = std::move(collation);
+        t.columns.push_back(name);
+        snapshot.tables.push_back(t);
+
+        try {
+            (void)emit(snapshot, {});
+        } catch (const schemata::schema_error& e) {
+            return std::string(e.what());
+        }
+        return std::string{};
+    };
+
+    {
+        const auto said = refuse("my-coll");
+        CHECK(!said.empty());
+        CHECK(said.find("collation") != std::string::npos);
+        CHECK(said.find("t.name") != std::string::npos);
+        CHECK(said.find("bare word") != std::string::npos);
+    }
+    CHECK(!refuse("nl" + std::string(1, NL) + "int injected = 2;").empty());
+    CHECK(!refuse("NOCASE" + std::string(1, DQ) +
+                  ", schemata::Dialect::sqlite, " + std::string(1, DQ) + "NOCASE" +
+                  std::string(1, DQ) + "); std::puts(" + std::string(1, DQ) + "INJECTED" +
+                  std::string(1, DQ) + "); //")
+               .empty());
+
+    // A collation the scaffolder does not emit is not its business. One on a
+    // column that is not text is dropped rather than written, so a name there
+    // that Collations::add would refuse must not refuse the schema.
+    {
+        SchemaSnapshot snapshot;
+        snapshot.dialect = Dialect::sqlite;
+        SnapshotTable t;
+        t.name  = "t";
+        auto id = column("id", ColumnType::int64);
+        id.primary_key = true;
+        id.collation   = "not-emitted";
+        t.columns.push_back(id);
+        snapshot.tables.push_back(t);
+        CHECK_NOTHROW((void)emit(snapshot, {}));
+    }
+
+    // And an ordinary collation still reaches both places.
+    const auto  files = emit(collated_snapshot());
+    const auto& ctx   = file(files, "Schema.h");
+    CHECK(has(ctx, ".collation(\"utf8mb4_bin\")"));
+    CHECK(has(ctx, "m.collation(\"utf8mb4_bin\", schemata::Dialect::mysql, \"utf8mb4_bin\");"));
+}
+
 TEST(core, a_schema_the_model_would_refuse_is_refused_when_it_is_read) {
     // The scaffolder applied its collision guard and nothing else, so it
     // reported success on databases whose model validate() immediately
@@ -788,6 +890,48 @@ TEST(core, the_names_that_come_from_the_command_line_are_checked_too) {
     }
 }
 
+TEST(core, a_namespace_that_would_capture_std_or_schemata_is_refused) {
+    // Every segment was checked for being an identifier, and `std` and
+    // `schemata` are identifiers. But the generated struct headers name
+    // `std::int64_t` and `schemata::Blob` from inside the namespace they open,
+    // so `app::std` bound `std::` to `app::std` and nothing compiled -- and a
+    // bare `schemata` redeclared the library's own Entity template. Exit 0 in
+    // each case.
+    SchemaSnapshot snapshot;
+    SnapshotTable  t;
+    t.name  = "t";
+    auto id = column("id", ColumnType::int64);
+    id.primary_key = true;
+    t.columns.push_back(id);
+    snapshot.tables.push_back(t);
+
+    const auto refuse = [&](const char* ns) {
+        Options options;
+        options.name_space = ns;
+        try {
+            (void)emit(snapshot, options);
+        } catch (const schemata::schema_error& e) {
+            return std::string(e.what());
+        }
+        return std::string{};
+    };
+
+    for (const char* ns : {"std", "app::std", "std::app", "schemata", "app::schemata",
+                           "a::schemata::b"}) {
+        const auto said = refuse(ns);
+        CHECK(!said.empty());
+        CHECK(said.find("namespace") != std::string::npos);
+    }
+    CHECK(refuse("app::std").find("'std'") != std::string::npos);
+    CHECK(refuse("app::schemata").find("'schemata'") != std::string::npos);
+
+    // Only the exact names. Something merely beginning with one is its own
+    // namespace and captures nothing.
+    for (const char* ns : {"standard", "app::stdx", "schemata_model", "my::schematas"}) {
+        CHECK(refuse(ns).empty());
+    }
+}
+
 TEST(core, a_schema_that_cannot_be_generated_is_refused) {
     // Three ways two things became one, all of them silent. Columns differing
     // only in characters an identifier cannot hold collapsed to the same
@@ -838,5 +982,71 @@ TEST(core, a_schema_that_cannot_be_generated_is_refused) {
         Options options;
         options.context = "Db";
         CHECK_NOTHROW(emit(snapshot, options));
+    }
+}
+
+TEST(core, names_that_differ_only_in_case_are_refused_as_one_file) {
+    // The collision guard compared names exactly, and `OrderItem` and
+    // `Orderitem` are two different C++ identifiers -- but `OrderItem.h` and
+    // `Orderitem.h` are one file on Windows and on macOS, which is where this
+    // runs. Writing both kept one, and the context header went on including,
+    // declaring and registering an entity whose struct was no longer there.
+    // Scaffolded with exit 0; did not compile.
+    const auto tables = [](std::initializer_list<const char*> names) {
+        SchemaSnapshot snapshot;
+        for (const char* name : names) {
+            SnapshotTable t;
+            t.name  = name;
+            auto id = column("id", ColumnType::int64);
+            id.primary_key = true;
+            t.columns.push_back(id);
+            snapshot.tables.push_back(t);
+        }
+        return snapshot;
+    };
+    const auto refuse = [](const SchemaSnapshot& snapshot, Options options = {}) {
+        try {
+            (void)emit(snapshot, options);
+        } catch (const schemata::schema_error& e) {
+            return std::string(e.what());
+        }
+        return std::string{};
+    };
+
+    // A plural and a run-together singular, which an ordinary schema holds.
+    {
+        const auto said = refuse(tables({"order_items", "orderitems"}));
+        CHECK(!said.empty());
+        // Both spellings, so the reader can see that they are not the same
+        // name and why they are still the same file.
+        CHECK(said.find("'OrderItem'") != std::string::npos);
+        CHECK(said.find("'Orderitem'") != std::string::npos);
+        CHECK(said.find("case") != std::string::npos);
+    }
+
+    // Punctuation dropped on the way to PascalCase: `AbC` and `Abc`.
+    CHECK(!refuse(tables({"ab_c", "abc"})).empty());
+
+    // A code point's escape beside a name that happens to spell the same
+    // escape in lower case: `U0000E9` and `U0000e9`.
+    CHECK(!refuse(tables({"\xC3\xA9", "u0000e9"})).empty());
+
+    // The context file collides the same way. `--context user` beside a
+    // `users` table wrote `User.h` over `user.h`.
+    {
+        Options options;
+        options.context = "user";
+        const auto said = refuse(tables({"users"}), options);
+        CHECK(!said.empty());
+        CHECK(said.find("'User'") != std::string::npos);
+        CHECK(said.find("'user'") != std::string::npos);
+    }
+
+    // Names that differ in more than case are still distinct files.
+    CHECK(refuse(tables({"order_items", "orders"})).empty());
+    {
+        Options options;
+        options.context = "Users";  // entity is User; files differ by an s
+        CHECK(refuse(tables({"users"}), options).empty());
     }
 }

@@ -415,6 +415,9 @@ private:
     /// the column is int32 or int64, just as `find<User>("bob")` must work
     /// for a char array. Going through `ValueConverter<V>` alone would
     /// require the caller to spell the exact C++ type the model declared.
+    ///
+    /// By shape, but never through a type that loses the value: the guard in
+    /// `key_predicate` can only judge what it is handed.
     template <typename V>
     [[nodiscard]] static Value to_key_value(V&& key) {
         using Bare = std::remove_cvref_t<V>;
@@ -422,6 +425,14 @@ private:
             return std::forward<V>(key);
         } else if constexpr (std::is_same_v<Bare, bool>) {
             return Value{key};
+        } else if constexpr (std::is_integral_v<Bare> && std::is_unsigned_v<Bare>) {
+            // Carried as what it is. Cast through int64, the top half of a
+            // uint64 wrapped to a negative number before the guard saw it: a
+            // key above 2^63 that a BIGINT UNSIGNED column really holds was
+            // refused as not fitting its own column, and the largest uint64
+            // against a signed key arrived as -1 and quietly matched nothing
+            // -- where where() refused it.
+            return Value{static_cast<std::uint64_t>(key)};
         } else if constexpr (std::is_integral_v<Bare>) {
             return Value{static_cast<std::int64_t>(key)};
         } else if constexpr (std::is_floating_point_v<Bare>) {

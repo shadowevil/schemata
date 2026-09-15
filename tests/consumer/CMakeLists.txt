@@ -85,6 +85,28 @@ find_program(SCHEMATA_SCAFFOLD
 if(SCHEMATA_SCAFFOLD)
     message(STATUS "consumer: found the scaffold CLI at ${SCHEMATA_SCAFFOLD}")
     add_test(NAME scaffold_is_installed COMMAND "${SCHEMATA_SCAFFOLD}" --version)
+
+    # And it starts on a machine with no database client at all. The CLI links
+    # every engine it was built with, and on Windows it used to import the
+    # MySQL client at load time -- so without libmysql.dll on PATH it died
+    # with 0xC0000135 and no message, even for --version or a SQLite file.
+    # The test above could not see that: it ran wherever the client happened
+    # to be on PATH already.
+    #
+    # Windows only, because that is where the dependency is resolved by PATH
+    # and where the tool delay-loads it. System32 alone still holds the C++
+    # runtime a Debug build needs.
+    if(WIN32)
+        set(_system_root "$ENV{SystemRoot}")
+        if(NOT _system_root)
+            set(_system_root "C:/Windows")
+        endif()
+        file(TO_NATIVE_PATH "${_system_root}/System32" _system32)
+        add_test(NAME scaffold_starts_without_a_database_client
+            COMMAND "${SCHEMATA_SCAFFOLD}" --version)
+        set_tests_properties(scaffold_starts_without_a_database_client PROPERTIES
+            ENVIRONMENT "PATH=${_system32}")
+    endif()
 else()
     message(FATAL_ERROR
         "consumer: the installed package has no scaffold CLI. It is built only when "

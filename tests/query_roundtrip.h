@@ -14,17 +14,41 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
 
+#include <schemata/context/context.h>
 #include <schemata/core/error.h>
 #include <schemata/driver/driver.h>
 #include <schemata/model/entity.h>
 #include <schemata/query/query.h>
 #include <schemata/schema/manage.h>
+
+namespace sch_test::query_roundtrip {
+
+/// A measurement, for the floating-point cases the sample model has no
+/// column for.
+struct Reading {
+    std::int64_t          id = 0;
+    double                d  = 0.0;
+    std::optional<double> maybe;
+};
+
+} // namespace sch_test::query_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::query_roundtrip::Reading> {
+    static void describe(schemata::EntityBuilder<sch_test::query_roundtrip::Reading>& e) {
+        e.table("readings");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, d);
+        SCH_PROP(e, maybe);
+    }
+};
 
 namespace sch_test::query_roundtrip {
 
@@ -787,6 +811,131 @@ inline void execute_sql_binds_its_parameters(const OpenFn& open) {
                  .where(schemata::col(&Post::title) == "Edited")
                  .count(),
              std::int64_t{2});
+}
+
+inline void a_non_finite_value_compares_but_is_never_stored(const OpenFn& open) {
+    // One rule, on every engine: infinity is a comparand like any other, NaN
+    // is not a comparand at all, and neither is ever written to a column.
+    //
+    // It used to be three different answers. SQLite refused every non-finite
+    // double at bind -- so `d < inf`, a plain "every finite value" filter,
+    // threw there with a message about storing a value into a SELECT -- while
+    // the MySQL family accepted the same query and ran it. And a write that
+    // SQLite refused with the library's message reached the servers and came
+    // back as their own error 1264.
+    using schemata::col;
+    using schemata::Value;
+
+    auto  db = open();
+    Model model;
+    model.add<Reading>();
+    schemata::ensure_schema(*db, model);
+    schemata::Context ctx(*db, model);
+
+    Reading seed_row;
+    seed_row.d = 1.5;
+    ctx.add(seed_row);
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+
+    // Infinity compares, through the builder and through raw SQL alike.
+    CHECK_EQ(ctx.query<Reading>().where(col(&Reading::d) < inf).count(), std::int64_t{1});
+    CHECK_EQ(ctx.query<Reading>().where(col(&Reading::d) > -inf).count(), std::int64_t{1});
+    CHECK_EQ(ctx.query<Reading>().where(col(&Reading::d) > inf).count(), std::int64_t{0});
+    const std::vector<Value> below{Value{-inf}};
+    CHECK_EQ(ctx.from_sql<Reading>("SELECT id, d, maybe FROM readings WHERE d > ?", below)
+                 .size(),
+             std::size_t{1});
+
+    // NaN does not, and says so before anything reaches the engine.
+    CHECK_THROWS_AS((void)(col(&Reading::d) == nan), schemata::query_build_error);
+    const std::vector<Value> not_a_number{Value{nan}};
+    CHECK_THROWS_AS(
+        (void)ctx.from_sql<Reading>("SELECT id, d, maybe FROM readings WHERE d = ?", not_a_number),
+        schemata::query_build_error);
+
+    // An insert of each non-finite value, into the plain column and into the
+    // nullable one, is refused by the library rather than by a server.
+    for (const double bad : {inf, -inf, nan}) {
+        Reading plain;
+        plain.d = bad;
+        ctx.add(plain);
+        CHECK_THROWS_AS((void)ctx.save_changes(), schemata::query_build_error);
+        ctx.forget(plain);
+
+        Reading nullable;
+        nullable.d     = 2.5;
+        nullable.maybe = bad;
+        ctx.add(nullable);
+        CHECK_THROWS_AS((void)ctx.save_changes(), schemata::query_build_error);
+        ctx.forget(nullable);
+    }
+
+    // The message names the column and talks about storing.
+    {
+        Reading plain;
+        plain.d = inf;
+        ctx.add(plain);
+        try {
+            (void)ctx.save_changes();
+            CHECK(false);
+        } catch (const schemata::query_build_error& e) {
+            const std::string_view said = e.what();
+            CHECK(said.find("readings.d") != std::string_view::npos);
+            CHECK(said.find("positive infinity") != std::string_view::npos);
+            CHECK(said.find("store") != std::string_view::npos);
+        }
+        ctx.forget(plain);
+    }
+
+    // A tracked update, the same.
+    seed_row.d = -inf;
+    CHECK_THROWS_AS((void)ctx.save_changes(), schemata::query_build_error);
+    seed_row.d = 1.5;
+
+    // A bulk update, whether the assignment came through set() or was built
+    // by hand around it.
+    CHECK_THROWS_AS((void)ctx.query<Reading>().update(schemata::set(&Reading::d, inf)),
+                    schemata::query_build_error);
+    const std::vector<schemata::Assignment> by_hand{
+        schemata::Assignment{schemata::member_key(&Reading::maybe), Value{nan}}};
+    CHECK_THROWS_AS((void)ctx.query<Reading>().update(by_hand), schemata::query_build_error);
+
+    // And raw SQL that writes, which cannot tell a stored parameter from a
+    // compared one and so holds every parameter to the storage rule.
+    const std::vector<Value> stored{Value{inf}};
+    CHECK_THROWS_AS((void)ctx.execute_sql("UPDATE readings SET d = ?", stored),
+                    schemata::query_build_error);
+
+    // Nothing got through any of them.
+    const auto values = ctx.rows_from_sql<double>("SELECT d FROM readings");
+    CHECK_EQ(values.size(), std::size_t{1});
+    if (!values.empty()) {
+        CHECK_EQ(values.front(), 1.5);
+    }
+}
+
+inline void find_refuses_an_unsigned_key_its_column_cannot_hold(const OpenFn& open) {
+    // where() and find() are two spellings of one lookup and must disagree
+    // about nothing. They did here: find() cast every integral key to int64
+    // before checking it, so the largest uint64 arrived at the guard as -1,
+    // which an int64 key column holds perfectly well. where() refused the
+    // same comparison; find() quietly answered that no such row exists.
+    auto       db    = open();
+    const auto model = users_model();
+    seed(*db);
+    schemata::Context ctx(*db, model);
+
+    const auto umax = std::numeric_limits<std::uint64_t>::max();
+    CHECK_THROWS_AS((void)(schemata::col(&User::id) == umax), schemata::query_build_error);
+    CHECK_THROWS_AS((void)ctx.find<User>(umax), schemata::query_build_error);
+
+    // An unsigned key that fits is an ordinary key.
+    CHECK(ctx.find<User>(std::uint64_t{2}).has_value());
+    CHECK(ctx.find<User>(2u).has_value());
+    CHECK(!ctx.find<User>(std::uint64_t{99}).has_value());
 }
 
 } // namespace sch_test::query_roundtrip

@@ -29,6 +29,35 @@ target_compile_definitions(sch_tests PRIVATE _CRT_SECURE_NO_WARNINGS)
 schemata_configure_target(sch_tests)
 set_target_properties(sch_tests PROPERTIES FOLDER "Schemata/tests")
 
+# A scaffold, compiled.
+#
+# The scaffold suite checks the text the emitter writes, and text cannot show
+# a member name that came out exactly as intended and is a macro wherever the
+# header is included. sch_scaffold_probe emits a schema of macro-named columns
+# while this builds, and compile_check.cpp compiles the result into the core
+# suite beside <windows.h> -- so a macro missing from the escaper's list breaks
+# this build rather than a consumer's.
+add_executable(sch_scaffold_probe scaffold_compile/generate.cpp)
+target_link_libraries(sch_scaffold_probe PRIVATE sch_core)
+schemata_configure_target(sch_scaffold_probe)
+set_target_properties(sch_scaffold_probe PROPERTIES FOLDER "Schemata/tests")
+
+set(_scaffold_probe_dir "${CMAKE_CURRENT_BINARY_DIR}/scaffold_probe")
+set(_scaffold_probe_headers
+    "${_scaffold_probe_dir}/Macros.h"
+    "${_scaffold_probe_dir}/MacroName.h"
+    "${_scaffold_probe_dir}/CallingWord.h")
+add_custom_command(
+    OUTPUT ${_scaffold_probe_headers}
+    COMMAND sch_scaffold_probe "${_scaffold_probe_dir}"
+    DEPENDS sch_scaffold_probe
+    COMMENT "Scaffolding a schema of macro-named columns"
+    VERBATIM)
+
+target_sources(sch_tests PRIVATE scaffold_compile/compile_check.cpp ${_scaffold_probe_headers})
+set_source_files_properties(scaffold_compile/compile_check.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${_scaffold_probe_dir}")
+
 # One entry per suite. A suite with no entry here is compiled, linked and
 # never run -- which is how the expr suite sat unexecuted by CTest -- so the
 # harness now fails a filter that matches nothing, and a new suite announces

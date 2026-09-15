@@ -61,6 +61,15 @@ template <typename Row, std::size_t... I>
 /// Bind a fragment's parameters to a prepared statement, in order.
 void bind_params(driver::Statement& stmt, const std::vector<Value>& params);
 
+/// Refuse an assignment whose value no engine stores alike.
+///
+/// `set()` already refuses one, but an `Assignment` is a plain aggregate, and
+/// one built by hand reaches `Query::update()` without ever passing through
+/// it. Declared here rather than left to the plan so the check sits on the
+/// path that executes, beside the binding.
+void require_storable_assignments(const Table&                   table,
+                                  const std::vector<Assignment>& assignments);
+
 /// Fill the navigations named by `includes` on already-materialised entities.
 ///
 /// Not a template: it works entirely through the type-erased accessors the
@@ -457,6 +466,7 @@ public:
 
     /// The same, for a list built programmatically.
     std::int64_t update(const std::vector<Assignment>& assignments) {
+        require_storable_assignments(plan_.table(), assignments);
         const auto fragment = plan_.update_sql(assignments);
         auto       stmt     = connection_->prepare(fragment.text);
         bind_params(*stmt, fragment.params);

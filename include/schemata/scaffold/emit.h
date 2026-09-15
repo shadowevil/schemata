@@ -77,10 +77,11 @@ struct GeneratedFile {
 /// member ends up spelled.
 ///
 /// The macro half cannot be complete -- a macro is whatever the consumer
-/// defined -- so it covers the standard libraries, `<windows.h>` and the
-/// compilers' non-strict predefines, which is where the collisions that
-/// actually happen come from. Identical on every platform, so the generated
-/// header is the same file wherever it was produced.
+/// defined -- so it covers every object-like macro of `<cerrno>`,
+/// `<climits>`, `<cstdint>`, `<cstdio>` and `<cstdlib>`, the common ones of
+/// `<windows.h>`, and the compilers' non-strict predefines, which is where the
+/// collisions that actually happen come from. Identical on every platform, so
+/// the generated header is the same file wherever it was produced.
 [[nodiscard]] std::string identifier(std::string_view name);
 
 /// The C++ type for a column, including `std::optional` when nullable.

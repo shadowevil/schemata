@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cmath>
 #include <concepts>
+#include <format>
 #include <functional>
 #include <initializer_list>
 #include <limits>
@@ -370,8 +371,9 @@ void require_representable(const Given& value) {
         // column and is left alone, or a REAL column could not be queried at
         // all.
         //
-        // NaN is not refused here. It narrows to NaN, matches nothing either
-        // way, and means the same thing before and after.
+        // NaN is not refused here. It narrows to NaN and means the same
+        // thing before and after, so narrowing is not what is wrong with it;
+        // `require_comparable` refuses it for what is.
         if (!std::isnan(value)) {
             const Wanted narrowed = static_cast<Wanted>(value);
 
@@ -392,6 +394,74 @@ void require_representable(const Given& value) {
                     "represent.");
             }
         }
+    }
+}
+
+/// Refuse NaN as something to compare a column against.
+///
+/// Not a question of range, which is why it is not part of the check above:
+/// NaN survives every conversion unchanged. What it does not survive is the
+/// comparison. It is unequal to everything, itself included, and the engines
+/// do not even agree about that much -- SQLite has no representation for it
+/// and binds NULL instead, so `x != NaN`, which the written predicate says is
+/// every row, matches none there.
+///
+/// Infinity is deliberately let through. `x < inf` is an ordinary "every
+/// finite value" bound that all three engines answer alike, and refusing it
+/// on one of them is exactly what made the same query throw on SQLite and run
+/// on the MySQL family. Whether a value may be *stored* is a different rule,
+/// and `require_storable` below is where it lives.
+template <typename Given>
+void require_comparable(const Given& value) {
+    if constexpr (std::floating_point<Given>) {
+        if (std::isnan(value)) {
+            throw query_build_error(
+                "schemata: NaN cannot be compared against a column. It is unequal to "
+                "everything, itself included, and the engines disagree even about that: "
+                "SQLite binds it as NULL, so every comparison with it matches no row there "
+                "whatever the operator says. Compare against the condition the NaN stands "
+                "for instead -- is_null(), or a range.");
+        }
+    }
+}
+
+/// Refuse a value on its way into a column that no engine stores alike.
+///
+/// The writing half of the rule `require_comparable` states for reading, and
+/// stricter, because here infinity is refused too. MySQL and MariaDB reject
+/// all three non-finite values with error 1264; SQLite keeps an infinity and
+/// writes NaN as NULL without a word, which in a nullable column is a value
+/// nobody can tell from one never written. Asked here, on the paths that
+/// write, the caller gets the same answer on every engine -- rather than the
+/// library's message on one and a server error on the other two.
+///
+/// `subject` says what was being written, for the message: the column, where
+/// the caller knows it.
+inline void require_storable(double value, std::string_view subject) {
+    if (std::isfinite(value)) {
+        return;
+    }
+    const bool nan = std::isnan(value);
+    throw query_build_error(std::format(
+        "schemata: {} would store {}, and no engine stores it the same way: MySQL and "
+        "MariaDB refuse it, and SQLite would {}. Store a sentinel the column can hold, or "
+        "leave the column null deliberately.",
+        subject, nan ? "NaN" : (value > 0 ? "positive infinity" : "negative infinity"),
+        nan ? "write NULL in its place without a word" : "keep it"));
+}
+
+/// The same, for a value already converted. Only a real can be non-finite.
+inline void require_storable(const Value& value, std::string_view subject) {
+    if (std::holds_alternative<double>(value.storage())) {
+        require_storable(value.as_real(), subject);
+    }
+}
+
+/// The same, naming the column. Formats nothing unless it refuses, because
+/// the write paths call it for every column of every row.
+inline void require_storable(const Value& value, const Table& table, const Column& column) {
+    if (std::holds_alternative<double>(value.storage()) && !std::isfinite(value.as_real())) {
+        require_storable(value.as_real(), std::format("'{}.{}'", table.name, column.name));
     }
 }
 
@@ -459,6 +529,7 @@ inline void require_key_matches(const Value& key, ColumnType type) {
         require_key_representable(type, key.as_uint64());
     } else if (std::holds_alternative<double>(key.storage())) {
         require_key_representable(type, key.as_real());
+        require_comparable(key.as_real());
     } else if (numeric_column && std::holds_alternative<std::string>(key.storage())) {
         throw query_build_error(
             "schemata: this column holds numbers and the key is text, so the comparison "
@@ -480,7 +551,11 @@ template <typename Wanted, typename Given>
         return ValueConverter<timestamp>::to_value(
             std::chrono::time_point_cast<std::chrono::microseconds>(value));
     } else {
+        // Range first, so a NaN against an integral column is told it has no
+        // conversion -- the more specific complaint -- before being told it
+        // cannot be compared.
         require_representable<Wanted>(value);
+        require_comparable(value);
         return ValueConverter<Wanted>::to_value(static_cast<Wanted>(value));
     }
 }
@@ -783,9 +858,17 @@ struct Assignment {
 /// Typed through the same `Comparand` rule the comparison operators use, so
 /// `set(&User::active, 5)` does not compile for the same reason
 /// `col(&User::active) == 5` does not.
+///
+/// The value rule is the stricter, storing one: infinity compares but does not
+/// store, so `set(&Reading::d, inf)` is refused where `col(&Reading::d) < inf`
+/// is not. Checked first, so a NaN is told it cannot be stored rather than
+/// that it cannot be compared.
 template <typename C, typename M, typename V>
     requires Storable<query_operand_t<M>> && Comparand<V, query_operand_t<M>>
 [[nodiscard]] Assignment set(M C::*ptr, const V& value) {
+    if constexpr (std::floating_point<V>) {
+        detail::require_storable(static_cast<double>(value), "this assignment");
+    }
     return Assignment{member_key(ptr), detail::operand_value<query_operand_t<M>>(value)};
 }
 

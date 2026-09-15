@@ -35,6 +35,15 @@ struct Narrow {
     std::uint8_t utiny = 0;
 };
 
+/// Floating columns of each width, one of them nullable. Predicates and
+/// assignments are built without a model, so nothing here is registered.
+struct Measured {
+    std::int64_t          id    = 0;
+    double                d     = 0.0;
+    float                 f32   = 0.0f;
+    std::optional<double> maybe;
+};
+
 
 const Model& model() {
     static const Model instance = [] {
@@ -378,6 +387,80 @@ TEST(expr, a_floating_value_the_column_cannot_hold_is_refused) {
     CHECK_THROWS_AS(col(&Post::view_count) == 3000000000LL, schemata::query_build_error);
     CHECK_NOTHROW(detail::require_representable<double>(1.0e300));
     CHECK_NOTHROW(detail::require_representable<double>(nan));
+}
+
+TEST(expr, nan_is_refused_as_a_comparand_and_infinity_is_not) {
+    // NaN compares unequal to everything, itself included, and the engines do
+    // not even agree about that: SQLite binds it as NULL, so `d == NaN` and
+    // `d != NaN` both match nothing there, while the MySQL family answers the
+    // second with every row. No predicate over NaN means one thing everywhere.
+    //
+    // Infinity is the opposite case. `d < inf` is an ordinary "every finite
+    // value" filter that all three engines answer alike -- and it was refused
+    // on SQLite alone, because the driver's storage refusal fired on every
+    // bind, comparisons included.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+
+    CHECK_THROWS_AS(col(&Measured::d) == nan, schemata::query_build_error);
+    CHECK_THROWS_AS(col(&Measured::d) != nan, schemata::query_build_error);
+    CHECK_THROWS_AS(col(&Measured::f32) < nan, schemata::query_build_error);
+    CHECK_THROWS_AS(col(&Measured::maybe) >= nan, schemata::query_build_error);
+    const std::vector<double> with_nan{1.0, nan};
+    CHECK_THROWS_AS(in(col(&Measured::d), with_nan), schemata::query_build_error);
+
+    // find() takes the same rule through the runtime twin of the guard.
+    CHECK_THROWS_AS(detail::require_key_matches(Value{nan}, ColumnType::real),
+                    schemata::query_build_error);
+
+    CHECK_NOTHROW(col(&Measured::d) < inf);
+    CHECK_NOTHROW(col(&Measured::d) > -inf);
+    CHECK_NOTHROW(col(&Measured::f32) <= inf);
+    CHECK_NOTHROW(col(&Measured::maybe) != -inf);
+    CHECK_NOTHROW(detail::require_key_matches(Value{inf}, ColumnType::real));
+
+    // The message is about comparing. Nothing is being stored, and saying so
+    // sent the reader to a column they were not writing to.
+    try {
+        (void)(col(&Measured::d) == nan);
+        CHECK(false);
+    } catch (const schemata::query_build_error& e) {
+        const std::string_view said = e.what();
+        CHECK(said.find("NaN") != std::string_view::npos);
+        CHECK(said.find("compar") != std::string_view::npos);
+        CHECK(said.find("store") == std::string_view::npos);
+    }
+}
+
+TEST(expr, a_non_finite_value_is_refused_as_an_assignment) {
+    // set() writes, so it takes the storage rule rather than the comparison
+    // one. MySQL and MariaDB refuse all three non-finite values with 1264 and
+    // SQLite would write NaN as NULL, so none of them stores the same way
+    // everywhere -- and a value that stores on one engine and not another is
+    // what this library exists to stop.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+
+    CHECK_THROWS_AS(set(&Measured::d, inf), schemata::query_build_error);
+    CHECK_THROWS_AS(set(&Measured::d, -inf), schemata::query_build_error);
+    CHECK_THROWS_AS(set(&Measured::d, nan), schemata::query_build_error);
+    CHECK_THROWS_AS(set(&Measured::f32, std::numeric_limits<float>::infinity()),
+                    schemata::query_build_error);
+    CHECK_THROWS_AS(set(&Measured::maybe, nan), schemata::query_build_error);
+
+    CHECK_NOTHROW(set(&Measured::d, 1.5));
+    CHECK_NOTHROW(set(&Measured::d, std::numeric_limits<double>::max()));
+    CHECK_NOTHROW(set(&Measured::d, std::numeric_limits<double>::lowest()));
+    CHECK_NOTHROW(set(&Measured::maybe, -0.0));
+
+    try {
+        (void)set(&Measured::d, -inf);
+        CHECK(false);
+    } catch (const schemata::query_build_error& e) {
+        const std::string_view said = e.what();
+        CHECK(said.find("negative infinity") != std::string_view::npos);
+        CHECK(said.find("store") != std::string_view::npos);
+    }
 }
 
 TEST(expr, a_fractional_value_against_a_whole_number_column_is_refused) {

@@ -28,6 +28,109 @@
 #include <schemata/mariadb.h>
 #endif
 
+/// Whether this build delay-loads a database client, which is what the
+/// Windows-only code below exists for. MSVC's linker is the one that does the
+/// delay-loading, so that is the condition rather than the platform alone.
+#if defined(_WIN32) && defined(_MSC_VER) &&                                                  \
+    (defined(SCAFFOLD_HAS_SCH_MYSQL) || defined(SCAFFOLD_HAS_SCH_MARIADB))
+#define SCAFFOLD_DELAY_LOADS_CLIENT 1
+#endif
+
+#if defined(SCAFFOLD_DELAY_LOADS_CLIENT)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+
+#include <delayimp.h>
+
+namespace {
+
+/// Every DLL this executable delay-loads, read from its own image.
+///
+/// Read rather than named, because the names are the linker's decision. Both
+/// client import libraries export the same `mysql_*` functions, and each call
+/// binds to whichever library the linker met first -- so a build with both
+/// engines may import only one of the two DLLs, and a check for the other
+/// would refuse to connect over a file the tool never loads.
+[[nodiscard]] std::vector<std::string> delay_loaded_libraries() {
+    std::vector<std::string> names;
+
+    const auto* base = static_cast<const void*>(GetModuleHandleW(nullptr));
+    const auto* dos  = static_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt   = static_cast<const IMAGE_NT_HEADERS*>(
+        static_cast<const void*>(static_cast<const char*>(base) + dos->e_lfanew));
+
+    const auto& directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT];
+    if (directory.VirtualAddress == 0) {
+        return names;
+    }
+
+    const auto* descriptor = static_cast<const IMAGE_DELAYLOAD_DESCRIPTOR*>(
+        static_cast<const void*>(static_cast<const char*>(base) + directory.VirtualAddress));
+    for (; descriptor->DllNameRVA != 0; ++descriptor) {
+        names.emplace_back(static_cast<const char*>(base) + descriptor->DllNameRVA);
+    }
+    return names;
+}
+
+/// Load the database client before anything calls into it, or say which
+/// library is missing.
+///
+/// The tool used to import the client at load time, so without libmysql.dll
+/// on PATH it could not start at all -- no `--version`, no SQLite scaffold,
+/// just 0xC0000135 and no output. It is delay-loaded now, which lets
+/// everything that does not connect to a server run without it; this turns
+/// the one case that does need it into a message rather than an unhandled
+/// structured exception from inside the first client call.
+[[nodiscard]] bool client_library_loads(const char* engine) {
+    for (const auto& name : delay_loaded_libraries()) {
+        if (LoadLibraryA(name.c_str()) == nullptr) {
+            const unsigned long code = GetLastError();
+            std::fprintf(stderr,
+                         "schemata: connecting to %s needs the database client library '%s', "
+                         "which could not be loaded (Windows error %lu). Put the directory "
+                         "that holds it on PATH -- the client's lib or bin directory -- or copy "
+                         "it beside schemata.exe.\n",
+                         engine, name.c_str(), code);
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The backstop for what the check above cannot see.
+///
+/// A library can load and still not be the client this tool was built
+/// against -- a different client's DLL under the expected name -- and then a
+/// function is missing rather than the file. Without a hook that surfaces as
+/// an unhandled 0xC06D007F from somewhere inside the driver, with no message
+/// at all. There is no sensible way to carry on from inside a call that has
+/// no function to call, so this reports and exits.
+FARPROC WINAPI delay_load_failed(unsigned reason, PDelayLoadInfo info) {
+    if (reason == dliFailLoadLib) {
+        std::fprintf(stderr,
+                     "schemata: the database client library '%s' could not be loaded "
+                     "(Windows error %lu). Put the directory that holds it on PATH, or copy it "
+                     "beside schemata.exe.\n",
+                     info->szDll, info->dwLastError);
+    } else if (reason == dliFailGetProc) {
+        std::fprintf(stderr,
+                     "schemata: the database client library '%s' was loaded but does not "
+                     "provide '%s'; it is not the client this tool was built against.\n",
+                     info->szDll,
+                     info->dlp.fImportByName ? info->dlp.szProcName : "a function it needs");
+    } else {
+        return nullptr;
+    }
+    std::exit(1);
+}
+
+} // namespace
+
+// Global and unmangled: the delay-load helper looks for exactly this name.
+const PfnDliHook __pfnDliFailureHook2 = delay_load_failed;
+#endif
+
 namespace {
 
 /// The marker every generated file carries.
@@ -150,6 +253,13 @@ struct ServerTarget {
         }
 
         const bool maria = std::string_view(prefix).starts_with("mariadb");
+
+#if defined(SCAFFOLD_DELAY_LOADS_CLIENT)
+        if (!client_library_loads(maria ? "MariaDB" : "MySQL")) {
+            return nullptr;
+        }
+#endif
+
         if (maria) {
 #if defined(SCAFFOLD_HAS_SCH_MARIADB)
             schemata::MariaDbOptions options;

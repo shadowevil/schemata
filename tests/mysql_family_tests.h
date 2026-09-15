@@ -16,14 +16,37 @@
 
 #include "sample_model.h"
 
+#include <schemata/context/context.h>
+
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <limits>
 #include <span>
 #include <thread>
 #include <vector>
 #include <string>
 #include <vector>
+
+namespace sch_test::mysql_family {
+
+/// A table keyed by `BIGINT UNSIGNED`, the one integer key whose top half
+/// has no int64 spelling.
+struct UnsignedKeyed {
+    std::uint64_t id = 0;
+    std::string   label;
+};
+
+} // namespace sch_test::mysql_family
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::UnsignedKeyed> {
+    static void describe(schemata::EntityBuilder<sch_test::mysql_family::UnsignedKeyed>& e) {
+        e.table("unsigned_keyed");
+        SCH_KEY(e, id);
+        SCH_PROP(e, label).max_length(32);
+    }
+};
 
 namespace sch_test::mysql_family {
 
@@ -754,6 +777,45 @@ inline void concurrent_ensure_schema_does_not_collide(std::string_view p, std::u
     // And the end state is the one the model asked for, once.
     auto& db = s.db();
     CHECK(schemata::verify_schema(db, model).empty());
+}
+
+inline void find_reaches_an_unsigned_key_above_the_signed_range(std::string_view p,
+                                                                std::uint16_t    port,
+                                                                const ConnectFn& c) {
+    // find() converted every integral key through int64 before its guard saw
+    // it, so 2^63 + 5 -- a perfectly good BIGINT UNSIGNED, and a row that was
+    // really there -- was judged as the negative number it wrapped to and
+    // refused as not fitting its own column. where() kept the type, and found
+    // the row. A uint64 key in the top half of its range could not be fetched
+    // by find() at all.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    schemata::Model model;
+    model.add<UnsignedKeyed>();
+    schemata::ensure_schema(db, model);
+    schemata::Context ctx(db, model);
+
+    const std::uint64_t big = (std::uint64_t{1} << 63) + 5;
+    UnsignedKeyed       row;
+    row.id    = big;
+    row.label = "big-row";
+    ctx.add(row);
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+    const auto by_where =
+        ctx.query<UnsignedKeyed>().where(schemata::col(&UnsignedKeyed::id) == big).first();
+    CHECK(by_where.has_value());
+
+    const auto by_find = ctx.find<UnsignedKeyed>(big);
+    CHECK(by_find.has_value());
+    if (by_find.has_value()) {
+        CHECK_EQ(by_find->id, big);
+        CHECK_EQ(by_find->label, std::string("big-row"));
+    }
+
+    // The top of the range is a valid key too, and simply not there.
+    CHECK(!ctx.find<UnsignedKeyed>(std::numeric_limits<std::uint64_t>::max()).has_value());
 }
 
 } // namespace sch_test::mysql_family

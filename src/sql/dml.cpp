@@ -94,7 +94,14 @@ SqlFragment insert_statement(const Table& table, const void* entity, Dialect dia
         }
         columns += quote_identifier(column.name, dialect);
         placeholders += "?";
-        out.params.push_back(value_of(column, entity));
+
+        // Refused before the statement exists, so every engine gives the
+        // same answer: without this SQLite and the servers each refused a
+        // non-finite double in their own words, and SQLite would have kept
+        // an infinity the servers reject.
+        Value value = value_of(column, entity);
+        detail::require_storable(value, table, column);
+        out.params.push_back(std::move(value));
     }
 
     if (columns.empty()) {
@@ -144,6 +151,10 @@ std::optional<SqlFragment> update_statement(const Table& table, const void* enti
         if (!assignments.empty()) {
             assignments += ", ";
         }
+        // Only a column that changed is checked, and only it is written: a
+        // row read back holding a value some other writer stored is not this
+        // update's to refuse.
+        detail::require_storable(now, table, column);
         assignments += quote_identifier(column.name, dialect);
         assignments += " = ?";
         out.params.push_back(now);

@@ -49,6 +49,7 @@ MYSQL_TEST(enum_backslash_is_unescaped_when_read)
 MYSQL_TEST(rollback_discards)
 MYSQL_TEST(savepoints_nest)
 MYSQL_TEST(ddl_causes_implicit_commit)
+MYSQL_TEST(find_reaches_an_unsigned_key_above_the_signed_range)
 
 TEST(mysql, reports_mysql_dialect) {
     sch_test::mysql_family::reports_expected_dialect(
@@ -135,6 +136,8 @@ MYSQL_QUERY_TEST(raw_sql_missing_a_mapped_column_is_refused)
 MYSQL_QUERY_TEST(raw_sql_reads_arbitrary_columns_as_the_types_named)
 MYSQL_QUERY_TEST(raw_sql_asking_for_more_columns_than_it_returns_is_refused)
 MYSQL_QUERY_TEST(execute_sql_binds_its_parameters)
+MYSQL_QUERY_TEST(a_non_finite_value_compares_but_is_never_stored)
+MYSQL_QUERY_TEST(find_refuses_an_unsigned_key_its_column_cannot_hold)
 
 // ---------------------------------------------------------------------------
 // Writing through the change tracker, run identically against every engine

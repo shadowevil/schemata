@@ -127,26 +127,26 @@ public:
     }
 
     void bind(int index, double value) override {
-        // SQLite has no representation for NaN and stores one as NULL, with
-        // no error. In a nullable column that is silent data loss: the row
-        // reads back as "not measured" and nothing downstream can tell it
-        // from a value that was never written. In a NOT NULL column it does
-        // raise, but blames the constraint -- "NOT NULL constraint failed" --
-        // which sends the caller looking for a column they definitely set.
+        // SQLite has no representation for NaN and binds NULL in its place,
+        // with no error. Written to a nullable column that is silent data
+        // loss: the row reads back as "not measured" and nothing downstream
+        // can tell it from a value that was never written. Compared against,
+        // it turns every operator into a comparison with NULL that matches
+        // nothing, whatever the operator says.
         //
-        // The infinities are refused alongside it for the same reason the
-        // uint64 bind above refuses what it cannot hold: MySQL and MariaDB
-        // reject all three with 1264, and a value that stores on one engine
-        // and not another is the divergence this library exists to remove.
-        if (!std::isfinite(value)) {
-            throw query_build_error(std::format(
-                "schemata: {} cannot be stored in a SQLite REAL column. SQLite has no "
-                "representation for it and would write NULL instead, silently, so a "
-                "nullable column could not tell the value from one that was never "
-                "written -- and MySQL and MariaDB refuse it outright. Store a sentinel "
-                "the column can hold, or leave it null deliberately.",
-                std::isnan(value) ? "NaN" : (value > 0 ? "positive infinity"
-                                                       : "negative infinity")));
+        // Only NaN, because it is the one double this engine cannot bind at
+        // all. Infinity binds as itself and compares correctly, and refusing
+        // it here took `x < inf` down on SQLite while the same query ran on
+        // the MySQL family. Whether a value may be *stored* is not a question
+        // a bind can answer -- it cannot see whether the statement writes --
+        // so the library asks it on the paths that do, identically on every
+        // engine, and this is the floor beneath them.
+        if (std::isnan(value)) {
+            throw query_build_error(
+                "schemata: NaN cannot be bound to a SQLite statement. SQLite has no "
+                "representation for it and would bind NULL in its place without a word, so "
+                "a comparison with it would match no row and a write would put a null in "
+                "the column that nobody wrote.");
         }
         check(sqlite3_bind_double(stmt_, index + 1, value), "bind double");
     }
