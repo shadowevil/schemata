@@ -955,6 +955,41 @@ inline void a_lock_wait_timeout_caught_inside_a_scope_can_be_retried(std::string
     CHECK_EQ(ctx.save_changes(), std::size_t{0});
 }
 
+inline void a_lock_wait_timeout_is_a_lock_timeout(std::string_view p,
+                                                  std::uint16_t    port,
+                                                  const ConnectFn& c) {
+    // A lock wait that gave up is the one failure retrying can cure, and it
+    // arrived as a plain query_error that only its native code told apart
+    // from a syntax error. The type says why the statement failed and changes
+    // nothing about the transaction around it, which under the default
+    // innodb_rollback_on_timeout=0 is still open.
+    auto  s     = scratch(p, port, c);
+    auto& db    = s.db();
+    auto  other = s.connect();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+    db.execute("INSERT INTO t (id, v) VALUES (1, 0)");
+    db.execute("SET SESSION innodb_lock_wait_timeout = 1");
+
+    other->begin();
+    other->execute("UPDATE t SET v = 1 WHERE id = 1");
+
+    db.begin();
+    CHECK_THROWS_AS(db.execute("UPDATE t SET v = 2 WHERE id = 1"), schemata::lock_timeout);
+    CHECK(db.in_transaction());
+    CHECK(db.transaction_loss() == schemata::driver::Connection::TransactionLoss::none);
+
+    // Still a query_error, for a handler written before it had a name.
+    CHECK_THROWS_AS(db.execute("UPDATE t SET v = 2 WHERE id = 1"), schemata::query_error);
+
+    other->rollback();
+    db.execute("UPDATE t SET v = 2 WHERE id = 1");
+    db.commit();
+
+    auto stmt = other->prepare("SELECT v FROM t WHERE id = 1");
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->get_int64(0), std::int64_t{2});
+}
+
 inline void a_deadlock_victim_does_not_carry_on_outside_its_transaction(std::string_view p,
                                                                         std::uint16_t    port,
                                                                         const ConnectFn& c) {

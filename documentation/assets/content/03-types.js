@@ -346,8 +346,9 @@ date        parse_date(std::string_view text);</div>
     <code>parse_timestamp</code> accepts a <code>T</code> separator as well as a space, and a
     fractional part of any length or none, because that is the range of what the three
     engines actually hand back. <code>parse_date</code> ignores any time part that follows.</p>
-    <p>Both throw <code>std::invalid_argument</code> on text that is not a
-    timestamp or date. <span class="pill pill-throws">throws</span></p>
+    <p>Both throw <a href="#/errors">conversion_error</a> on text that is not a
+    timestamp or date, so a value stored by other code that cannot be read back is caught by
+    any handler for <code>schemata::error</code>. <span class="pill pill-throws">throws</span></p>
   </div>
 </div>
 

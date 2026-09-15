@@ -72,6 +72,13 @@ the two can never disagree. Every comparand is a bound parameter -- there is
 no literal node in the expression tree at all -- and comparing a column
 against the wrong kind of value does not compile.
 
+**Schemata's inserts write every mapped column**, bar a generated key, so a
+`default_sql()` never applies to a row Schemata inserts: an empty
+`std::optional` is written as `NULL` and a plain member as whatever it holds.
+The default fills rows other code inserts, and the rows already there when the
+column is added. That is why `active` above is initialised to `true` as well as
+given `default_sql("1")`.
+
 Writing goes through a change tracker, which snapshots what it is given and
 sends only the columns that actually changed:
 

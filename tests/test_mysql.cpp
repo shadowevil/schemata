@@ -138,6 +138,7 @@ MYSQL_QUERY_TEST(aggregates_agree_with_the_rows)
 MYSQL_QUERY_TEST(an_aggregate_respects_the_filter)
 MYSQL_QUERY_TEST(an_aggregate_over_no_rows_is_null_and_not_zero)
 MYSQL_QUERY_TEST(an_average_reads_the_same_under_a_comma_decimal_locale)
+MYSQL_QUERY_TEST(an_average_of_whole_numbers_reads_the_same_on_every_engine)
 MYSQL_QUERY_TEST(a_projection_returns_only_what_it_names)
 MYSQL_QUERY_TEST(a_grouped_query_returns_one_row_per_group)
 MYSQL_QUERY_TEST(having_narrows_the_groups_and_not_the_rows)
@@ -159,6 +160,7 @@ MYSQL_QUERY_TEST(raw_sql_asking_for_more_columns_than_it_returns_is_refused)
 MYSQL_QUERY_TEST(execute_sql_binds_its_parameters)
 MYSQL_QUERY_TEST(a_non_finite_value_compares_but_is_never_stored)
 MYSQL_QUERY_TEST(find_refuses_an_unsigned_key_its_column_cannot_hold)
+MYSQL_QUERY_TEST(a_total_past_the_int64_range_raises_on_every_engine)
 
 // ---------------------------------------------------------------------------
 // Writing through the change tracker, run identically against every engine
@@ -199,6 +201,7 @@ MYSQL_TRACKER_TEST(a_keyed_write_that_reaches_more_than_one_row_is_rolled_back)
 
 MYSQL_CONTEXT_TEST(a_context_builds_and_queries)
 MYSQL_CONTEXT_TEST(find_loads_a_row_by_key)
+MYSQL_CONTEXT_TEST(a_found_row_is_saved_only_once_it_is_tracked)
 MYSQL_CONTEXT_TEST(a_key_that_cannot_be_the_key_is_refused)
 MYSQL_CONTEXT_TEST(a_write_that_matches_no_row_is_not_an_error)
 MYSQL_CONTEXT_TEST(a_committed_transaction_keeps_its_work)
@@ -232,11 +235,13 @@ MYSQL_CONTEXT_TEST(a_forgotten_entity_is_not_written_by_a_rollback)
 MYSQL_CONTEXT_TEST(a_withdrawn_key_is_only_refused_where_it_would_be_written)
 MYSQL_CONTEXT_TEST(clear_lets_go_of_withdrawn_keys)
 MYSQL_CONTEXT_TEST(a_commit_issued_as_raw_sql_inside_a_scope_is_reported)
+MYSQL_CONTEXT_TEST(a_default_applies_only_to_rows_other_code_inserts)
 
 // Where the server and the connection's count can disagree. MySQL family only:
 // the lock wait, the deadlock and the implicit commit are all InnoDB's.
 MYSQL_TEST(a_lock_wait_timeout_does_not_abandon_the_transaction)
 MYSQL_TEST(a_lock_wait_timeout_caught_inside_a_scope_can_be_retried)
+MYSQL_TEST(a_lock_wait_timeout_is_a_lock_timeout)
 MYSQL_TEST(a_deadlock_victim_does_not_carry_on_outside_its_transaction)
 MYSQL_TEST(ddl_through_execute_sql_inside_a_scope_is_reported)
 
@@ -328,6 +333,8 @@ MYSQL_TYPES_TEST(an_updated_row_gets_a_new_timestamp)
 MYSQL_TYPES_TEST(an_explicitly_set_timestamp_is_left_alone)
 MYSQL_TYPES_TEST(an_update_that_changes_nothing_moves_the_timestamp_only_on_sqlite)
 MYSQL_TYPES_TEST(an_enumeration_value_holding_a_parenthesis_reads_back_whole)
+MYSQL_TYPES_TEST(a_date_no_engine_can_read_back_is_refused_before_it_is_stored)
+MYSQL_TYPES_TEST(a_stored_date_that_is_not_a_date_is_reported_by_column)
 
 #define MYSQL_COLLATION_TEST(name) TEST(mysql, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MYSQL_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::collation_roundtrip::name([&scratch] { return scratch.connect(); }); }
 

@@ -58,7 +58,10 @@ std::unique_ptr&lt;driver::Connection&gt; sqlite(std::string path);   <span clas
           writer, which is what a connection pool needs to be useful at all.</li>
       <li><strong><code>busy_timeout</code></strong> &mdash; how long a blocked statement
           waits for a competing writer. Without one, contention surfaces as an immediate
-          error rather than a short wait.</li>
+          error rather than a short wait. It is a wait, not a queue: beside another process
+          that writes continuously a writer can lose every try until it runs out, and then
+          raises <a href="#/errors">lock_timeout</a>, which the caller should be ready to
+          retry.</li>
       <li><strong><code>foreign_keys</code></strong> &mdash; on by default. SQLite leaves
           these <em>off</em> for backwards compatibility, which silently turns every declared
           relationship into documentation.</li>
@@ -393,9 +396,11 @@ template &lt;typename T, typename V&gt;
 [[nodiscard]] std::optional&lt;T&gt; find(V&amp;&amp; key) const;</div>
   <div class="api-body">
     <p><code>query&lt;T&gt;()</code> starts a <a href="#/queries">query</a> over one entity.</p>
-    <p><code>find&lt;T&gt;(key)</code> loads a row by primary key. It returns
-    <code>std::optional</code> rather than throwing, because a row that is not there is an
-    ordinary outcome.</p>
+    <p><code>find&lt;T&gt;(key)</code> loads a row by primary key, as an <strong>untracked
+    copy</strong>. It returns <code>std::optional</code> rather than throwing, because a row
+    that is not there is an ordinary outcome.</p>
+    <p>Nothing tracks what it returns: change it and <code>save_changes()</code> saves nothing.
+    To save changes to it, pass the object to <code>track()</code> before changing it.</p>
     <p>The key is converted <em>by shape</em> rather than by exact type, so
     <code>find&lt;User&gt;(7)</code> works whether the column is <code>int32</code> or
     <code>int64</code>, and <code>find&lt;User&gt;("bob")</code> works for a character
@@ -585,7 +590,9 @@ class Context::Scope {
   <code>tracker().commit_within()</code> or <code>tracker().rollback_within()</code>.</p>
   <p>A lock-wait timeout (error 1205) is not one of these under the default
   <code>innodb_rollback_on_timeout=0</code>: only the statement is rolled back, the transaction
-  stays open, and catching the error and retrying inside it is fine.</p>
+  stays open, and catching the error and retrying inside it is fine. It raises
+  <code>lock_timeout</code>, a <code>query_error</code>, as SQLite's <code>SQLITE_BUSY</code>
+  does once the busy timeout has run out.</p>
 </div>
 
 <h2 id="schema">Schema, from the Context</h2>

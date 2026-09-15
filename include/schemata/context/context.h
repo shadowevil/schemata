@@ -146,12 +146,15 @@ public:
         return Query<T>(*connection_, *model_);
     }
 
-    /// Load a row by primary key, tracking it so changes to it are saved.
+    /// Load a row by primary key, as an untracked copy.
     ///
     /// Returns `std::optional` rather than throwing, because a row that is
-    /// not there is an ordinary outcome (D11). Note that the returned entity
-    /// is a copy the caller owns -- tracking it means tracking *their* copy,
-    /// so it must outlive the Context or be released with `forget()`.
+    /// not there is an ordinary outcome (D11). The entity comes back by value
+    /// and nothing tracks it, since the object the caller keeps does not
+    /// exist until this has returned: change it and `save_changes()` saves
+    /// nothing. To save changes to it, pass that object to `track()` before
+    /// changing it. Tracking holds on to *that* object, so it must outlive
+    /// the Context or be released with `forget()`.
     template <typename T, typename V>
     [[nodiscard]] std::optional<T> find(V&& key) const {
         const Table* table = model_->find<T>();

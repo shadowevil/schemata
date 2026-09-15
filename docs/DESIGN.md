@@ -118,6 +118,14 @@ checked against each other before any SQL is emitted, on every engine
 equally, and a query the two families would answer differently is refused on
 both.
 
+**An average is a double everywhere.** Left to itself the MySQL family
+averages whole numbers as `DECIMAL`, rounded to the four places
+`div_precision_increment` allows, so 1, 1 and 2 average to 1.3333 there and to
+1.3333333333333333 on SQLite. `avg()` is emitted there as `AVG(column * 1E0)`,
+which makes the argument DOUBLE and the result a double that agrees with
+SQLite's to within its precision. Multiplied rather than cast, because
+`CAST(... AS DOUBLE)` needs MySQL 8.0.17 and the supported floor is 8.0.
+
 ### D4 -- One differ, three front doors
 
     ensure_schema()   build and heal: apply the diff now
@@ -285,6 +293,17 @@ Everything else is a standard type.
 Enums and user types go through `ValueConverter<T>` rather than becoming
 library types.
 
+**An insert writes every mapped column**, bar a generated key, so a column's
+`default_sql()` never applies to a row Schemata inserts. An empty
+`std::optional` is written as NULL and a plain member as whatever it holds;
+the default fills rows other code inserts, and the rows already there when the
+column is added. The obvious alternative, leaving an empty optional out of the
+INSERT so that the default applies, was turned down: it would leave no way to
+insert NULL into a nullable column that has a default, and `std::nullopt` would
+mean "NULL" on an UPDATE and "whatever the schema says" on an INSERT. A member
+that should carry the default on a Schemata insert is initialised to it, which
+is what the scaffolder does with a literal default.
+
 ### D8 -- Identifiers are the injection surface
 
 SQL cannot parameterise a table or column name. Identifiers are therefore
@@ -311,6 +330,26 @@ connection a statement runs on, not where threads come from.
   hot path.
 - SQLite gets WAL and a busy timeout enabled on connect. Without WAL, any
   concurrency at all fails with `SQLITE_BUSY`.
+- The busy timeout is a wait, not a queue. SQLite's busy handler sleeps and
+  tries again rather than taking a place in any line, so beside a co-tenant
+  that writes continuously -- another process on the same file -- a writer can
+  lose every try until its timeout runs out. A trial measured it: beside an
+  application committing about 600 times a second, the 5 s default ran out
+  five times in one 330 s run and twice in another, and 20 s not at all. Code
+  that writes beside another process has to be prepared to retry, and
+  `lock_timeout` is what to catch. It covers `SQLITE_BUSY` and `SQLITE_LOCKED` in
+  every extended form, and 1205 on the MySQL family, which is the same
+  condition there. It is a `query_error`, so a handler written before it
+  still catches it, and it says nothing about the transaction:
+  `Connection::transaction_loss()` still says whether a 1205 took that with it.
+- Some `SQLITE_BUSY` is not contention a timeout waits out. SQLite documents
+  three cases in WAL mode: another connection holding the file in exclusive
+  locking mode; the last connection closing, which takes an exclusive lock
+  while it removes the WAL and shared-memory files; and recovery, when the
+  first connection after one that crashed rebuilds the shared-memory index
+  under an exclusive lock. A trial killing writers mid-commit saw one
+  `BEGIN IMMEDIATE` refused despite a 10 s timeout. Recovery is the likely
+  cause there, though it was not traced.
 
 ### D10 -- C++20
 
@@ -338,20 +377,30 @@ inspecting message strings or native codes:
       database_error          carries dialect, native code, SQLSTATE
         connection_error
         query_error
+          lock_timeout        waited for a lock and gave up; the one worth retrying
         constraint_violation
           unique_violation
           foreign_key_violation
           not_null_violation
           check_violation
       query_build_error       refused before anything reached the server
+      conversion_error        a stored value the mapped C++ type cannot hold
       schema_error            a schema or migration history that cannot be changed as asked
       migration_error         migrate() called inside the caller's transaction
 
 `query_build_error` is the one most code meets first. It is Schemata refusing
 a statement, where `query_error` is the server refusing one: a predicate over
 a member the model does not map, a grouped query the engines would answer
-differently, a comparand that does not fit its column, a transaction that is
-not open. It carries no native code because no engine was involved.
+differently, a comparand that does not fit its column, a date no engine could
+read back, a transaction that is not open. It carries no native code because
+no engine was involved.
+
+`conversion_error` is the reading half of that last kind: a value already
+stored that cannot be read as its column's type, such as a `0000-00-00` left
+in a date column by another writer. It names the column. It is not a
+`query_build_error`, because the query did reach the server. The date parsers
+used to raise `std::invalid_argument` for it, so one such row escaped every
+handler for `error` and took a whole-table read down with it.
 
 `constraint_violation` and its subtypes are **normalised across engines**:
 the same logical violation raises the same C++ type from SQLite, MySQL and
@@ -604,6 +653,29 @@ the path to that file has a limit, so a table name of 64 accented letters --
 `validate()` cannot refuse it, because the limit depends on the host and on
 where its data directory sits rather than on the name. A model that has to
 deploy to MySQL on Windows is safest with short or ASCII table names.
+### -0.0 keeps its sign only on MySQL
+
+Written to a `double` column, -0.0 reads back as -0.0 on MySQL and as 0.0 on
+SQLite and MariaDB. SQLite writes a REAL with no fractional part to disk as an
+integer, which has no negative zero, and MariaDB hands back an unsigned zero as
+well. The two compare equal on every engine and in C++, so only code that asks
+`std::signbit` can tell them apart. No reader can restore a sign the engine did
+not keep, and refusing -0.0 on the way in would refuse a value every engine
+stores as zero without complaint, so it is left as the engines have it.
+
+### Invalid UTF-8 in text is stored only by SQLite
+
+SQLite keeps the bytes of a `std::string` as they are, valid UTF-8 or not, and
+hands them back unchanged. MySQL and MariaDB check text against the column's
+`utf8mb4` character set and refuse a malformed sequence with error 1366,
+"Incorrect string value". The same write therefore succeeds on one engine and
+raises `query_error` on the other two.
+
+Not guarded, though identifiers are. An identifier is syntax and is checked
+once, when the model is; a value is data, a check would scan every string
+written, and bytes that are not UTF-8 have no one right reading to convert
+them to. Text that may not be UTF-8 belongs in a `schemata::Blob`, which every
+engine stores as given.
 
 ## Settled, for now
 
