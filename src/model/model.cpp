@@ -41,8 +41,9 @@ constexpr int innodb_max_key_bytes = 3072;
     return false;
 }
 
-/// What one column costs inside an index entry, at utf8mb4's four bytes a
-/// character. Absent when the column cannot be indexed whole at all.
+/// What one column costs inside an index entry: text at utf8mb4's four bytes
+/// a character, binary at one a byte. Absent when the column cannot be
+/// indexed whole at all.
 [[nodiscard]] std::optional<int> index_key_bytes(const Column& column) {
     if (!column.allowed.empty()) {
         // An enumeration is stored as its position, not its text: one byte up
@@ -71,7 +72,13 @@ constexpr int innodb_max_key_bytes = 3072;
             return column.max_length ? std::optional<int>{*column.max_length * 4}
                                      : std::nullopt;
         case ColumnType::blob:
-            return std::nullopt;
+            // `BINARY(n)` and `VARBINARY(n)` index like any other column, at n
+            // bytes -- a UUID key is sixteen. Only past the cut-over, where the
+            // column renders as a BLOB variant, does it stop being indexable
+            // whole. This used to answer "never" for every blob, which refused
+            // a BINARY(16) key both servers build without a murmur.
+            return !renders_as_lob(column) ? std::optional<int>{*column.max_length}
+                                           : std::nullopt;
         default:
             return std::nullopt;
     }
@@ -318,7 +325,19 @@ Model& Model::collation(std::string_view alias, Dialect dialect, std::string_vie
 std::vector<std::string> Model::validate(Dialect dialect) const {
     std::vector<std::string> problems;
 
-    std::set<std::string> seen_tables;
+    // Folded, like columns. SQLite compares table names without regard to
+    // case, and so do MySQL and MariaDB wherever lower_case_table_names folds
+    // them -- the default on Windows and macOS. A model declaring `ord_dup`
+    // and `ORD_DUP` is one table declared twice there, and the second CREATE
+    // TABLE fails; a model that only works on a Linux server is not one this
+    // should pass. Folded name to the spelling that claimed it.
+    std::map<std::string, std::string> seen_tables;
+
+    // SQLite scopes a trigger name to the database, and the one standing in
+    // for on_update_now is `trg_<table>_<column>_on_update` -- joined with an
+    // underscore either part may contain, so two different columns can
+    // generate one name. Folded name to the column that generated it.
+    std::map<std::string, std::string> trigger_owners;
 
     // SQLite keeps indexes in a database-wide namespace, so two tables
     // cannot share an index name there even though MySQL allows it. The
@@ -336,8 +355,19 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
         if (const auto bad = identifier_problem(table.name, dialect)) {
             problems.push_back(std::format("table '{}': {}", table.name, *bad));
         }
-        if (!seen_tables.insert(table.name).second) {
-            problems.push_back(std::format("table '{}' is mapped more than once", table.name));
+        if (const auto [claimed, fresh] = seen_tables.emplace(folded(table.name), table.name);
+            !fresh) {
+            if (claimed->second == table.name) {
+                problems.push_back(
+                    std::format("table '{}' is mapped more than once", table.name));
+            } else {
+                problems.push_back(std::format(
+                    "tables '{}' and '{}' differ only in case. SQLite compares table names "
+                    "without regard to case, and so do MySQL and MariaDB wherever "
+                    "lower_case_table_names folds them, so these are one table declared "
+                    "twice and the second CREATE TABLE fails",
+                    claimed->second, table.name));
+            }
         }
 
         if (table.columns.empty()) {
@@ -449,7 +479,8 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                         table.name, c.name, to_string(c.type)));
                 }
 
-                std::set<std::string> seen;
+                std::set<std::string>              seen;
+                std::map<std::string, std::string> seen_folded;
                 for (const auto& value : c.allowed) {
                     if (!seen.insert(value).second) {
                         problems.push_back(std::format(
@@ -457,6 +488,34 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                             "enumeration by position, so a repeated value is two "
                             "different stored values that read back the same",
                             table.name, c.name, value));
+                    } else if (const auto [twin, fresh] =
+                                   seen_folded.emplace(folded(value), value);
+                               !fresh && is_mysql_family(dialect)) {
+                        // The servers compare ENUM members under the column's
+                        // collation, and refuse the column (1291) when two are
+                        // equal under it. SQLite's CHECK compares bytes and takes
+                        // both. ASCII case is the part of every collation's
+                        // equality that can be judged without the collation.
+                        problems.push_back(std::format(
+                            "{}.{}: one_of() lists '{}' and '{}', which MySQL and MariaDB "
+                            "compare as one value; they refuse an enumeration holding "
+                            "both",
+                            table.name, c.name, twin->second, value));
+                    }
+                    if (value.find('\0') != std::string::npos) {
+                        // SQLite cuts the CREATE TABLE text at the NUL and fails;
+                        // the MySQL family happens to store it. One rule for all
+                        // three -- and the message spells the NUL out, where
+                        // printing the value would cut the message short too.
+                        std::string shown;
+                        for (const char ch : value) {
+                            shown += ch == '\0' ? std::string("\\0") : std::string(1, ch);
+                        }
+                        problems.push_back(std::format(
+                            "{}.{}: one_of() value '{}' contains a NUL character, which "
+                            "SQLite cannot keep in a table's definition",
+                            table.name, c.name, shown));
+                        continue;
                     }
                     if (is_mysql_family(dialect) &&
                         std::any_of(value.begin(), value.end(), [](unsigned char byte) {
@@ -492,6 +551,27 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                     "{}.{}: on_update_now() sets the column to the current time, but "
                     "the type is {}",
                     table.name, c.name, to_string(c.type)));
+            }
+
+            if (c.on_update_now && dialect == Dialect::sqlite) {
+                // Refused rather than renamed. The reader recognises the
+                // library's triggers by this name, so a new scheme would orphan
+                // every trigger already in every database. What the collision
+                // did instead was worse: a fresh build failed on "already
+                // exists" for ever, and an existing one had the name reclaimed
+                // back and forth between the two tables on every run, each time
+                // leaving one of the columns no longer updating itself.
+                const auto name  = on_update_trigger_name(table.name, c.name);
+                const auto owner = std::format("{}.{}", table.name, c.name);
+                if (const auto [holder, fresh] = trigger_owners.emplace(folded(name), owner);
+                    !fresh) {
+                    problems.push_back(std::format(
+                        "{} and {} both declare on_update_now(), and on SQLite each is "
+                        "kept by a trigger named '{}'. Trigger names are unique across a "
+                        "SQLite database, so only one of the two could exist; rename one "
+                        "of the columns or tables",
+                        holder->second, owner, name));
+                }
             }
 
             if (!c.collation.empty()) {
@@ -572,17 +652,17 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                     "is no length to pad to. Add max_length, or drop fixed_length",
                     table.name, c.name));
             }
-            if (c.fixed_length && c.max_length &&
-                *c.max_length > (c.type == ColumnType::blob ? max_varbinary_length
-                                                            : max_varchar_length)) {
-                // Above the cut-over the column renders as a TEXT or BLOB
-                // variant, which has no fixed form at all. Silently dropping
-                // the padding would be a column that is not what it says.
+            if (c.fixed_length && c.max_length && *c.max_length > max_fixed_length) {
+                // CHAR(n) and BINARY(n) stop at 255 on both servers, whatever a
+                // varying column could hold. The bound used to be the VARCHAR
+                // cut-over, so CHAR(16383) and BINARY(65532) passed here and
+                // were refused at CREATE TABLE (1074). Silently dropping the
+                // padding instead would be a column that is not what it says.
                 problems.push_back(std::format(
-                    "{}.{} asks for a fixed length of {}, which is longer than a "
-                    "CHAR or BINARY column can be; at that length the column renders "
-                    "as a TEXT or BLOB variant, which is never padded",
-                    table.name, c.name, *c.max_length));
+                    "{}.{} asks for a fixed length of {}, and a CHAR or BINARY column "
+                    "can be at most {}. Drop fixed_length to have a varying column of "
+                    "that length, or shorten it",
+                    table.name, c.name, *c.max_length, max_fixed_length));
             }
         }
 
@@ -638,13 +718,27 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                 }
                 const auto bytes = index_key_bytes(*c);
                 if (!bytes) {
+                    // Said as it is. A blob declaring a length past the
+                    // VARBINARY cut-over has one; it renders as a BLOB variant
+                    // anyway, and telling the caller to declare a length they
+                    // already declared sends them looking in the wrong place.
+                    const auto what =
+                        c->type == ColumnType::blob && c->max_length
+                            ? std::format("a blob of up to {} bytes, which renders as a "
+                                          "BLOB variant rather than VARBINARY",
+                                          *c->max_length)
+                            : std::format("{} with no declared length",
+                                          c->type == ColumnType::blob ? "a blob"
+                                                                      : "unbounded text");
+                    const auto fix =
+                        c->type == ColumnType::blob
+                            ? std::format("a max_length of at most {}", max_varbinary_length)
+                            : std::string("a max_length");
                     problems.push_back(std::format(
-                        "index '{}' covers '{}.{}', which is {} with no declared "
-                        "length; MySQL refuses to index one at all and MariaDB "
-                        "silently indexes something else. Give the column a "
-                        "max_length, or leave it out of the index",
-                        index_name, table.name, c->name,
-                        c->type == ColumnType::blob ? "a blob" : "unbounded text"));
+                        "index '{}' covers '{}.{}', which is {}; MySQL refuses to index "
+                        "one at all and MariaDB silently indexes something else. Give "
+                        "the column {}, or leave it out of the index",
+                        index_name, table.name, c->name, what, fix));
                     return;
                 }
                 total += *bytes;
@@ -652,10 +746,10 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
 
             if (total > innodb_max_key_bytes) {
                 problems.push_back(std::format(
-                    "index '{}' on '{}' needs {} bytes an entry at four bytes a "
-                    "character, over InnoDB's {}-byte limit; MySQL refuses it and "
-                    "MariaDB silently indexes something else. Shorten the columns or "
-                    "index fewer of them",
+                    "index '{}' on '{}' needs {} bytes an entry (four a character for "
+                    "text, one a byte for binary), over InnoDB's {}-byte limit; MySQL "
+                    "refuses it and MariaDB silently indexes something else. Shorten "
+                    "the columns or index fewer of them",
                     index_name, table.name, total, innodb_max_key_bytes));
             }
         };

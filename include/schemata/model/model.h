@@ -97,10 +97,12 @@ struct Column {
     /// type name. Empty means the column is not an enumeration.
     std::vector<std::string> allowed;
 
-    /// Set to the current time on every UPDATE that changes the row.
+    /// Set to the current time when the row is updated.
     ///
-    /// `ON UPDATE CURRENT_TIMESTAMP` on the MySQL family, an `AFTER UPDATE`
-    /// trigger on SQLite.
+    /// `ON UPDATE CURRENT_TIMESTAMP` on the MySQL family, which moves it only
+    /// when the UPDATE changes a value; an `AFTER UPDATE` trigger on SQLite,
+    /// which moves it on any UPDATE that does not set the column itself. See
+    /// `ColumnBuilder::on_update_now()` for why the two are left different.
     bool on_update_now = false;
 
     /// The collation this column asks for, as an alias the model declares.

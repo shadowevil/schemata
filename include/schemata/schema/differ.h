@@ -63,6 +63,18 @@ struct SchemaOperation {
 
     /// Why this operation is proposed, in a form fit for a drift report.
     std::string description;
+
+    /// True when SQLite has to stop enforcing foreign keys while this runs.
+    ///
+    /// A table rebuild drops and recreates a table, and a table caught in a
+    /// reference cycle with others being dropped cannot go first under live
+    /// enforcement whichever one is chosen. Neither can be fixed by ordering,
+    /// and `PRAGMA foreign_keys` is a no-op inside a transaction, so whoever
+    /// applies the diff has to turn enforcement off before it begins. Said here
+    /// rather than inferred from the operation's kind, so that the applier
+    /// does not have to know which kinds need it. Always false on the MySQL
+    /// family, which drops the constraints instead.
+    bool suspends_foreign_keys = false;
 };
 
 struct SchemaDiff {

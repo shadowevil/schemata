@@ -375,11 +375,10 @@ TEST(diff_order, a_table_that_references_itself_is_still_dropped) {
     CHECK_EQ(diff.operations[0].table, std::string("node"));
 }
 
-TEST(diff_order, a_cycle_between_extra_tables_still_proposes_every_drop) {
-    // Nothing orders a cycle, and refusing to emit the drops would be worse
-    // than emitting them: the caller would be told the database matches.
+/// Two extra tables that reference each other, so neither can go first.
+SchemaSnapshot a_reference_cycle(Dialect dialect) {
     SchemaSnapshot snapshot;
-    snapshot.dialect = Dialect::mysql;
+    snapshot.dialect = dialect;
 
     for (const std::string& name : {std::string("x"), std::string("y")}) {
         SnapshotTable t;
@@ -394,9 +393,89 @@ TEST(diff_order, a_cycle_between_extra_tables_still_proposes_every_drop) {
         t.foreign_keys.push_back(fk);
         snapshot.tables.push_back(std::move(t));
     }
+    return snapshot;
+}
 
-    const auto diff = diff_schema(Model{}, snapshot, Dialect::mysql, dropping_extras());
+TEST(diff_order, a_cycle_between_extra_tables_is_broken_before_it_is_dropped) {
+    // No order of two DROP TABLEs gets past a cycle: MySQL refuses the first
+    // with 3730, and MariaDB and SQLite refuse it as soon as a row on the
+    // other side references it. Emitting the drops as they stood and letting
+    // the server object was a wedge, not an answer -- the same refusal on
+    // every run, for tables the caller had asked to be rid of.
+    //
+    // The snapshot holds every constraint of both tables, so the MySQL family
+    // takes the keys between them off first, and then the order stops
+    // mattering.
+    for (const Dialect dialect : {Dialect::mysql, Dialect::mariadb}) {
+        const auto diff =
+            diff_schema(Model{}, a_reference_cycle(dialect), dialect, dropping_extras());
+
+        CHECK_EQ(diff.operations.size(), std::size_t{4});
+
+        int last_key   = -1;
+        int first_drop = static_cast<int>(diff.operations.size());
+        int keys       = 0;
+        for (std::size_t i = 0; i < diff.operations.size(); ++i) {
+            const auto& op = diff.operations[i];
+            if (op.kind == OperationKind::drop_foreign_key) {
+                ++keys;
+                last_key = static_cast<int>(i);
+                CHECK(op.severity == Severity::destructive);
+            } else if (op.kind == OperationKind::drop_table) {
+                first_drop = std::min(first_drop, static_cast<int>(i));
+                CHECK(!op.suspends_foreign_keys);
+            }
+        }
+        CHECK_EQ(keys, 2);
+        CHECK(position_of_table(diff, "x") >= 0);
+        CHECK(position_of_table(diff, "y") >= 0);
+        CHECK(last_key < first_drop);
+    }
+
+    // SQLite cannot drop a constraint at all. It drops the tables with
+    // enforcement off instead, which is what a rebuild already does, and the
+    // operations say so because only the applier can act on it.
+    const auto diff =
+        diff_schema(Model{}, a_reference_cycle(Dialect::sqlite), Dialect::sqlite,
+                    dropping_extras());
     CHECK_EQ(diff.operations.size(), std::size_t{2});
+    for (const auto& op : diff.operations) {
+        CHECK(op.kind == OperationKind::drop_table);
+        CHECK(op.suspends_foreign_keys);
+    }
+}
+
+TEST(diff_order, extra_tables_outside_a_cycle_do_not_suspend_anything) {
+    // The half that keeps the fix narrow: an ordinary chain orders itself,
+    // so it neither loses its constraints nor asks for enforcement off.
+    for (const Dialect dialect : {Dialect::sqlite, Dialect::mysql}) {
+        SchemaSnapshot snapshot;
+        snapshot.dialect = dialect;
+
+        SnapshotTable parent;
+        parent.name = "parent";
+        parent.columns.push_back(snap_key());
+        snapshot.tables.push_back(parent);
+
+        SnapshotTable child;
+        child.name = "child";
+        child.columns.push_back(snap_key());
+        child.columns.push_back(snap_column("parent_id", ColumnType::int64));
+        SnapshotForeignKey fk;
+        fk.name               = "FK_child";
+        fk.columns            = {"parent_id"};
+        fk.referenced_table   = "parent";
+        fk.referenced_columns = {"id"};
+        child.foreign_keys.push_back(fk);
+        snapshot.tables.push_back(child);
+
+        const auto diff = diff_schema(Model{}, snapshot, dialect, dropping_extras());
+        CHECK_EQ(diff.operations.size(), std::size_t{2});
+        for (const auto& op : diff.operations) {
+            CHECK(op.kind == OperationKind::drop_table);
+            CHECK(!op.suspends_foreign_keys);
+        }
+    }
 }
 
 TEST(diff_order, a_table_that_is_staying_does_not_hold_up_a_drop) {
@@ -535,6 +614,558 @@ TEST(diff_order, a_table_holding_its_own_trigger_is_left_alone) {
     const auto diff = diff_schema(stamped_model(), snapshot, Dialect::sqlite, options);
 
     CHECK(diff.empty());
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Recreates, and the teardown hidden inside them
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// `pair` after its index has been narrowed to one column under the same name.
+struct Narrowed {
+    std::int64_t id{};
+    std::string  a;
+};
+
+/// `owner`, which `owned` references.
+struct Owner {
+    std::int64_t id{};
+    std::string  name;
+};
+
+/// `owned` after its key has moved from `p1` to `p2`, keeping its name.
+struct Owned {
+    std::int64_t                id{};
+    std::optional<std::int64_t> p2;
+};
+
+/// `fkp` and `fkc`: a child whose key column is not indexed in the model.
+struct FkParent {
+    std::int64_t id{};
+};
+
+struct FkChild {
+    std::int64_t id{};
+    std::int64_t p1{};
+};
+
+/// The same child, still declaring a wider index that leads with the key.
+struct FkChildWide {
+    std::int64_t id{};
+    std::int64_t p1{};
+};
+
+/// `cp` after its `code` column has gone.
+struct CodeParent {
+    std::int64_t id{};
+};
+
+/// `OrderHead` and `OrderLine`, named the way a folding server will not store them.
+struct MixedHead {
+    std::int64_t id{};
+    std::string  v;
+};
+
+struct MixedLine {
+    std::int64_t id{};
+    std::int64_t head_id{};
+};
+
+/// `renamed`, with its column spelled `Name` where the database says `name`.
+struct CaseRenamed {
+    std::int64_t id{};
+    std::string  name;
+};
+
+} // namespace
+
+template <>
+struct schemata::Entity<Narrowed> {
+    static void describe(EntityBuilder<Narrowed>& e) {
+        e.table("pair");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, a).max_length(40);
+        e.index({"a"}, false, "IX_pair");
+    }
+};
+
+template <>
+struct schemata::Entity<Owner> {
+    static void describe(EntityBuilder<Owner>& e) {
+        e.table("owner");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, name).max_length(20);
+    }
+};
+
+template <>
+struct schemata::Entity<Owned> {
+    static void describe(EntityBuilder<Owned>& e) {
+        e.table("owned");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, p2);
+        e.belongs_to<Owner>(&Owned::p2).constraint_name("FK_owned_owner");
+    }
+};
+
+template <>
+struct schemata::Entity<FkParent> {
+    static void describe(EntityBuilder<FkParent>& e) {
+        e.table("fkp");
+        SCH_KEY(e, id).identity();
+    }
+};
+
+template <>
+struct schemata::Entity<FkChild> {
+    static void describe(EntityBuilder<FkChild>& e) {
+        e.table("fkc");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, p1);
+        e.belongs_to<FkParent>(&FkChild::p1);
+    }
+};
+
+template <>
+struct schemata::Entity<FkChildWide> {
+    static void describe(EntityBuilder<FkChildWide>& e) {
+        e.table("fkc");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, p1);
+        e.index({"p1", "id"}, false, "IX_fkc_wide");
+        e.belongs_to<FkParent>(&FkChildWide::p1);
+    }
+};
+
+template <>
+struct schemata::Entity<CodeParent> {
+    static void describe(EntityBuilder<CodeParent>& e) {
+        e.table("cp");
+        SCH_KEY(e, id).identity();
+    }
+};
+
+template <>
+struct schemata::Entity<MixedHead> {
+    static void describe(EntityBuilder<MixedHead>& e) {
+        e.table("OrderHead");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, v).max_length(10);
+    }
+};
+
+template <>
+struct schemata::Entity<MixedLine> {
+    static void describe(EntityBuilder<MixedLine>& e) {
+        e.table("OrderLine");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, head_id);
+        e.belongs_to<MixedHead>(&MixedLine::head_id);
+    }
+};
+
+template <>
+struct schemata::Entity<CaseRenamed> {
+    static void describe(EntityBuilder<CaseRenamed>& e) {
+        e.table("renamed");
+        SCH_KEY(e, id).identity();
+        e.prop("Name", &CaseRenamed::name).max_length(40).indexed();
+    }
+};
+
+namespace {
+
+/// A bounded, required text column, as the reader reports one.
+SnapshotColumn snap_text(std::string name, int length) {
+    SnapshotColumn c = snap_column(std::move(name), ColumnType::text, false);
+    c.max_length     = length;
+    return c;
+}
+
+[[nodiscard]] int position_of(const SchemaDiff& diff, OperationKind kind,
+                              std::string_view object) {
+    for (std::size_t i = 0; i < diff.operations.size(); ++i) {
+        if (diff.operations[i].kind == kind && diff.operations[i].object == object) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+TEST(diff_order, an_index_recreated_under_its_own_name_comes_off_before_its_column) {
+    // The natural edit when a column leaves a composite index: drop the
+    // column, keep the index name, narrow its column list. The recreate used
+    // to travel as one build-up operation carrying its own DROP INDEX, so the
+    // drop ran after the column's -- and SQLite refuses to drop a column an
+    // index still names, on every run, for ever.
+    for (const Dialect dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        SnapshotTable live;
+        live.name = "pair";
+        live.columns.push_back(snap_key());
+        live.columns.push_back(snap_text("a", 40));
+        live.columns.push_back(snap_text("b", 40));
+        SnapshotIndex ix;
+        ix.name    = "IX_pair";
+        ix.columns = {"a", "b"};
+        live.indexes.push_back(ix);
+
+        Model m;
+        m.add<Narrowed>();
+        const auto diff = diff_schema(m, snapshot_of(live, dialect), dialect, DiffOptions{});
+
+        const int dropped = position_of(diff, OperationKind::drop_index, "IX_pair");
+        const int column  = position_of(diff, OperationKind::drop_column, "b");
+        const int created = position_of(diff, OperationKind::create_index, "IX_pair");
+        CHECK(dropped >= 0);
+        CHECK(column >= 0);
+        CHECK(created >= 0);
+        CHECK(dropped < column);
+        CHECK(column < created);
+
+        // Nothing in the build-up half tears anything down any more.
+        for (const auto& op : diff.operations) {
+            if (op.kind != OperationKind::create_index) {
+                continue;
+            }
+            for (const auto& statement : op.statements) {
+                CHECK(statement.find("DROP") == std::string::npos);
+            }
+        }
+
+        // The split is not a new refusal: a non-unique index recreated
+        // without the opt-in still is, and both halves still say what they
+        // are part of.
+        if (dropped >= 0 && created >= 0) {
+            const auto& drop   = diff.operations[static_cast<std::size_t>(dropped)];
+            const auto& create = diff.operations[static_cast<std::size_t>(created)];
+            CHECK(drop.severity == Severity::additive);
+            CHECK(create.severity == Severity::additive);
+            CHECK(drop.description.find("recreate index 'IX_pair'") != std::string::npos);
+            CHECK(create.description.find("recreate index 'IX_pair'") != std::string::npos);
+        }
+    }
+}
+
+TEST(diff_order, a_foreign_key_recreated_under_its_own_name_comes_off_before_its_column) {
+    // The same shape one layer out. A key that keeps its constraint_name()
+    // while moving to a new column is matched by name on the MySQL family,
+    // so the old definition never got a teardown operation of its own: its
+    // DROP FOREIGN KEY rode inside the add, after the old column's drop, and
+    // InnoDB refused that drop on every run ("needed in a foreign key
+    // constraint").
+    for (const Dialect dialect : {Dialect::mysql, Dialect::mariadb}) {
+        SchemaSnapshot snapshot;
+        snapshot.dialect = dialect;
+
+        SnapshotTable owner;
+        owner.name = "owner";
+        owner.columns.push_back(snap_key());
+        owner.columns.push_back(snap_text("name", 20));
+        snapshot.tables.push_back(owner);
+
+        SnapshotTable owned;
+        owned.name = "owned";
+        owned.columns.push_back(snap_key());
+        owned.columns.push_back(snap_column("p1", ColumnType::int64, false));
+        SnapshotForeignKey fk;
+        fk.name               = "FK_owned_owner";
+        fk.columns            = {"p1"};
+        fk.referenced_table   = "owner";
+        fk.referenced_columns = {"id"};
+        owned.foreign_keys.push_back(fk);
+        snapshot.tables.push_back(owned);
+
+        Model m;
+        m.add<Owner>().add<Owned>();
+        const auto diff = diff_schema(m, snapshot, dialect, DiffOptions{});
+
+        const int dropped = position_of(diff, OperationKind::drop_foreign_key, "FK_owned_owner");
+        const int column  = position_of(diff, OperationKind::drop_column, "p1");
+        const int added   = position_of(diff, OperationKind::add_foreign_key, "FK_owned_owner");
+        CHECK(dropped >= 0);
+        CHECK(column >= 0);
+        CHECK(added >= 0);
+        CHECK(dropped < column);
+        CHECK(column < added);
+
+        for (const auto& op : diff.operations) {
+            if (op.kind != OperationKind::add_foreign_key) {
+                continue;
+            }
+            for (const auto& statement : op.statements) {
+                CHECK(statement.find("DROP") == std::string::npos);
+            }
+        }
+
+        if (dropped >= 0) {
+            const auto& drop = diff.operations[static_cast<std::size_t>(dropped)];
+            CHECK(drop.severity == Severity::destructive);
+            CHECK(drop.description.find("recreate foreign key 'FK_owned_owner'") !=
+                  std::string::npos);
+        }
+    }
+}
+
+/// `fkc` as InnoDB leaves it when the model had `indexed()` on the key column:
+/// the explicit index backs the constraint and InnoDB created none of its own.
+SchemaSnapshot a_key_resting_on_an_explicit_index(Dialect dialect) {
+    SchemaSnapshot snapshot;
+    snapshot.dialect = dialect;
+
+    SnapshotTable parent;
+    parent.name = "fkp";
+    parent.columns.push_back(snap_key());
+    snapshot.tables.push_back(parent);
+
+    SnapshotTable child;
+    child.name = "fkc";
+    child.columns.push_back(snap_key());
+    child.columns.push_back(snap_column("p1", ColumnType::int64, false));
+    SnapshotIndex ix;
+    ix.name    = "IX_fkc_p1";
+    ix.columns = {"p1"};
+    child.indexes.push_back(ix);
+    SnapshotForeignKey fk;
+    fk.name               = "FK_fkc_fkp_p1";
+    fk.columns            = {"p1"};
+    fk.referenced_table   = "fkp";
+    fk.referenced_columns = {"id"};
+    child.foreign_keys.push_back(fk);
+    snapshot.tables.push_back(child);
+    return snapshot;
+}
+
+TEST(diff_order, an_index_a_foreign_key_rests_on_is_replaced_in_the_same_statement) {
+    // InnoDB uses an index the user declared to back a foreign key over the
+    // same columns, and creates none of its own. Take indexed() away and no
+    // ordering of DROP INDEX passes: the server refuses it (1553) while the
+    // key stands, and the key is staying. One ALTER that drops the index and
+    // adds one named after the constraint never leaves the key uncovered --
+    // and the reader already recognises that name as the constraint's own.
+    for (const Dialect dialect : {Dialect::mysql, Dialect::mariadb}) {
+        Model m;
+        m.add<FkParent>().add<FkChild>();
+        const auto diff =
+            diff_schema(m, a_key_resting_on_an_explicit_index(dialect), dialect, DiffOptions{});
+
+        CHECK_EQ(diff.operations.size(), std::size_t{1});
+        if (diff.operations.size() != 1) {
+            continue;
+        }
+        const auto& op = diff.operations.front();
+        CHECK(op.kind == OperationKind::drop_index);
+        CHECK_EQ(op.statements.size(), std::size_t{1});
+        CHECK_EQ(op.statements.front(),
+                 std::string("ALTER TABLE `fkc` DROP INDEX `IX_fkc_p1`, "
+                             "ADD INDEX `FK_fkc_fkp_p1` (`p1`)"));
+        CHECK(op.description.find("FK_fkc_fkp_p1") != std::string::npos);
+    }
+
+    // SQLite keeps no index for a foreign key and needs none: a plain drop.
+    Model m;
+    m.add<FkParent>().add<FkChild>();
+    const auto diff = diff_schema(m, a_key_resting_on_an_explicit_index(Dialect::sqlite),
+                                  Dialect::sqlite, DiffOptions{});
+    CHECK_EQ(diff.operations.size(), std::size_t{1});
+    if (!diff.operations.empty()) {
+        CHECK_EQ(diff.operations.front().statements.front(),
+                 std::string("DROP INDEX \"IX_fkc_p1\""));
+    }
+}
+
+TEST(diff_order, an_index_is_dropped_plainly_when_another_still_covers_the_key) {
+    // The replacement is for the one index a key rests on, not every index
+    // that happens to lead with its columns. An index the model keeps is
+    // still there to back the key, so the drop is an ordinary drop.
+    Model kept;
+    kept.add<FkParent>().add<FkChildWide>();
+
+    auto snapshot = a_key_resting_on_an_explicit_index(Dialect::mysql);
+    SnapshotIndex wide;
+    wide.name    = "IX_fkc_wide";
+    wide.columns = {"p1", "id"};
+    snapshot.tables[1].indexes.push_back(wide);
+
+    const auto diff = diff_schema(kept, snapshot, Dialect::mysql, DiffOptions{});
+    CHECK_EQ(diff.operations.size(), std::size_t{1});
+    if (!diff.operations.empty()) {
+        CHECK_EQ(diff.operations.front().statements.front(),
+                 std::string("DROP INDEX `IX_fkc_p1` ON `fkc`"));
+    }
+
+    // Two unmodelled indexes that both cover the key: the first is replaced,
+    // and the second then has the replacement to lean on. Replacing both
+    // would add the constraint's name twice.
+    Model bare;
+    bare.add<FkParent>().add<FkChild>();
+    auto doubled = a_key_resting_on_an_explicit_index(Dialect::mysql);
+    SnapshotIndex second;
+    second.name    = "IX_fkc_p1_again";
+    second.columns = {"p1"};
+    doubled.tables[1].indexes.push_back(second);
+
+    const auto both = diff_schema(bare, doubled, Dialect::mysql, DiffOptions{});
+    CHECK_EQ(both.operations.size(), std::size_t{2});
+    int replaced = 0;
+    for (const auto& op : both.operations) {
+        for (const auto& statement : op.statements) {
+            if (statement.find("ADD INDEX") != std::string::npos) {
+                ++replaced;
+            }
+        }
+    }
+    CHECK_EQ(replaced, 1);
+}
+
+TEST(diff_order, an_extra_table_goes_before_the_teardown_it_holds_up) {
+    // A leftover table references a column the model drops, and the run is
+    // asked to drop leftovers. Every drop_table used to be appended after all
+    // the kept tables' work, so InnoDB refused the kept table's DROP INDEX
+    // (1553) because the one thing in its way was the table scheduled last.
+    //
+    // Dropping a child is always safe, so the leftovers go after the kept
+    // tables' own teardown and before their column work.
+    for (const Dialect dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        SchemaSnapshot snapshot;
+        snapshot.dialect = dialect;
+
+        SnapshotTable cp;
+        cp.name = "cp";
+        cp.columns.push_back(snap_key());
+        cp.columns.push_back(snap_text("code", 20));
+        SnapshotIndex ux;
+        ux.name    = "UX_cp_code";
+        ux.columns = {"code"};
+        ux.unique  = true;
+        cp.indexes.push_back(ux);
+        snapshot.tables.push_back(cp);
+
+        SnapshotTable legacy;
+        legacy.name = "legacy_child";
+        legacy.columns.push_back(snap_key());
+        legacy.columns.push_back(snap_column("code", ColumnType::text));
+        SnapshotForeignKey fk;
+        fk.name               = "fk_legacy_code";
+        fk.columns            = {"code"};
+        fk.referenced_table   = "cp";
+        fk.referenced_columns = {"code"};
+        legacy.foreign_keys.push_back(fk);
+        snapshot.tables.push_back(legacy);
+
+        Model m;
+        m.add<CodeParent>();
+        const auto diff = diff_schema(m, snapshot, dialect, dropping_extras());
+
+        const int table  = position_of_table(diff, "legacy_child");
+        const int index  = position_of(diff, OperationKind::drop_index, "UX_cp_code");
+        const int column = position_of(diff, OperationKind::drop_column, "code");
+        CHECK(table >= 0);
+        CHECK(index >= 0);
+        CHECK(column >= 0);
+        CHECK(table < index);
+        CHECK(table < column);
+    }
+}
+
+TEST(diff_order, a_kept_tables_own_key_onto_an_extra_table_still_comes_off_first) {
+    // The ordering the previous test depends on, from the other side: a kept
+    // table's key onto a leftover is teardown of the kept table, so it runs
+    // before the leftover is dropped rather than being overtaken by it.
+    SchemaSnapshot snapshot;
+    snapshot.dialect = Dialect::mysql;
+
+    SnapshotTable doc = doc_with_tag();
+    doc.columns.pop_back();
+    SnapshotForeignKey fk;
+    fk.name               = "FK_doc_legacy";
+    fk.columns            = {"id"};
+    fk.referenced_table   = "legacy";
+    fk.referenced_columns = {"id"};
+    doc.foreign_keys.push_back(fk);
+    snapshot.tables.push_back(std::move(doc));
+
+    SnapshotTable legacy;
+    legacy.name = "legacy";
+    legacy.columns.push_back(snap_key());
+    snapshot.tables.push_back(std::move(legacy));
+
+    const auto diff =
+        diff_schema(one_column_model(), snapshot, Dialect::mysql, dropping_extras());
+    const int key   = position_of(diff, OperationKind::drop_foreign_key);
+    const int table = position_of_table(diff, "legacy");
+    CHECK(key >= 0);
+    CHECK(table >= 0);
+    CHECK(key < table);
+}
+
+TEST(diff_order, a_foreign_key_to_a_table_the_server_stored_folded_does_not_drift) {
+    // A folding server reports REFERENCED_TABLE_NAME lower-cased, and the key
+    // was compared to the model's `OrderHead` byte for byte -- a destructive
+    // recreate on every run, on a database the call had just built. The
+    // table itself was already matched through the fold; its reference was
+    // not.
+    for (const Dialect dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        SchemaSnapshot snapshot;
+        snapshot.dialect           = dialect;
+        snapshot.folds_table_names = true;
+
+        SnapshotTable head;
+        head.name = "orderhead";
+        head.columns.push_back(snap_key());
+        head.columns.push_back(snap_text("v", 10));
+        snapshot.tables.push_back(head);
+
+        SnapshotTable line;
+        line.name = "orderline";
+        line.columns.push_back(snap_key());
+        line.columns.push_back(snap_column("head_id", ColumnType::int64, false));
+        SnapshotForeignKey fk;
+        fk.name               = "FK_OrderLine_OrderHead_head_id";
+        fk.columns            = {"head_id"};
+        fk.referenced_table   = "orderhead";
+        fk.referenced_columns = {"id"};
+        line.foreign_keys.push_back(fk);
+        snapshot.tables.push_back(line);
+
+        Model m;
+        m.add<MixedHead>().add<MixedLine>();
+
+        DiffOptions options;
+        options.drop_extra_tables = true;
+        const auto diff = diff_schema(m, snapshot, dialect, options);
+        CHECK(diff.empty());
+        for (const auto& op : diff.operations) {
+            CHECK_EQ(op.description, std::string("<no drift expected>"));
+        }
+    }
+}
+
+TEST(diff_order, a_column_renamed_by_case_only_is_no_difference) {
+    // Column and index names are case-insensitive on every engine here, and
+    // validate() says so -- but the differ matched them byte for byte, so
+    // `name` becoming `Name` was an ADD COLUMN the engine refused as a
+    // duplicate, on every run. And a "drop column" that loses nothing.
+    for (const Dialect dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        SnapshotTable live;
+        live.name = "renamed";
+        live.columns.push_back(snap_key());
+        live.columns.push_back(snap_text("name", 40));
+        SnapshotIndex ix;
+        ix.name    = "IX_renamed_name";
+        ix.columns = {"name"};
+        live.indexes.push_back(ix);
+
+        Model m;
+        m.add<CaseRenamed>();
+        const auto diff = diff_schema(m, snapshot_of(live, dialect), dialect, DiffOptions{});
+        CHECK(diff.empty());
+        for (const auto& op : diff.operations) {
+            CHECK_EQ(op.description, std::string("<no drift expected>"));
+        }
+    }
 }
 
 } // namespace

@@ -1,10 +1,13 @@
 #include <schemata/schema/differ.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <format>
 #include <iterator>
 #include <map>
+#include <numeric>
 #include <set>
+#include <utility>
 
 #include <schemata/core/error.h>
 #include <schemata/core/identifier.h>
@@ -39,6 +42,15 @@ namespace {
 /// `one_of()` renders as `ENUM` whatever length it asked for. Folding the
 /// model the same way the reader folds the server is what keeps a column that
 /// was rendered exactly right from being reported as drift.
+///
+/// Past the `VARCHAR`/`VARBINARY` cut-over the server keeps a size variant,
+/// not the length that chose it, and the reader has exactly three answers:
+/// no length for `TEXT` and `BLOB`, `max_mediumtext_length` for the medium
+/// variants and `max_declarable_length` for the long ones. Both types fold
+/// onto those three the same way. Covering only some of the ranges -- as this
+/// once did, for a medium blob alone -- left every other length comparing a
+/// number the reader can never report, and proposing a destructive `MODIFY`
+/// to the type the column already had on every run.
 [[nodiscard]] std::optional<int> comparable_length(const Column& column) {
     if (!column.allowed.empty()) {
         // An enumeration is its values: on the engines where a length is
@@ -51,31 +63,35 @@ namespace {
     if (!column.max_length) {
         return std::nullopt;
     }
-    if (column.type == ColumnType::text && *column.max_length > max_varchar_length &&
-        *column.max_length <= max_text_length) {
-        return std::nullopt;  // renders as TEXT, which declares no length
+
+    const bool text = column.type == ColumnType::text;
+    const bool blob = column.type == ColumnType::blob;
+    if (!text && !blob) {
+        return column.max_length;
     }
-    if (column.type == ColumnType::blob && *column.max_length > max_varbinary_length &&
-        *column.max_length <= max_text_length) {
-        return std::nullopt;  // renders as BLOB, which declares no length either
+
+    const int length = *column.max_length;
+    if (length <= (text ? max_varchar_length : max_varbinary_length)) {
+        return length;  // VARCHAR(n) or VARBINARY(n), which report n
     }
-    if (column.type == ColumnType::blob && *column.max_length > max_text_length &&
-        *column.max_length <= max_mediumtext_length) {
-        return max_mediumtext_length;  // renders as MEDIUMBLOB
+    if (length <= max_text_length) {
+        return std::nullopt;  // TEXT or BLOB, which declare no length
     }
-    return column.max_length;
+    if (length <= max_mediumtext_length) {
+        return max_mediumtext_length;  // MEDIUMTEXT or MEDIUMBLOB
+    }
+    return max_declarable_length;  // LONGTEXT or LONGBLOB
 }
 
 /// Whether a rendered column pads its values, as the snapshot would say.
 ///
-/// Only meaningful where a length is actually declared: a `TEXT` column is
-/// not a padded anything, so a `fixed_length` left set on a column too long
-/// for `CHAR(n)` must not be compared against a server that has no way to
-/// report it.
+/// Only `CHAR(n)` and `BINARY(n)` pad, and neither goes past
+/// `max_fixed_length`; above it the renderer declares the varying type, which
+/// reads back unpadded. The bound used to be the `VARCHAR` cut-over instead,
+/// which compared a padding the server could never have made.
 [[nodiscard]] bool comparable_fixed(const Column& column) {
-    return column.fixed_length && comparable_length(column).has_value() &&
-           *comparable_length(column) <=
-               (column.type == ColumnType::blob ? max_varbinary_length : max_varchar_length);
+    const auto length = comparable_length(column);
+    return column.fixed_length && length.has_value() && *length <= max_fixed_length;
 }
 
 /// The collation any statement rewriting this column must carry.
@@ -291,19 +307,63 @@ namespace {
     return Severity::destructive;
 }
 
-[[nodiscard]] bool index_matches(const Index& wanted, const SnapshotIndex& actual) {
-    return wanted.unique == actual.unique && wanted.columns == actual.columns;
+/// A column, index or trigger name folded the way the engines compare them.
+///
+/// All three compare those names without regard to ASCII case, and
+/// `Model::validate` already refuses two that differ only in case for exactly
+/// that reason. Matching them byte for byte here as well turned `name`
+/// becoming `Name` into an `ADD COLUMN` every engine refuses as a duplicate,
+/// beside a drop that loses nothing -- on every run. ASCII only, as
+/// `validate` does it: that is the fold the engines agree on.
+[[nodiscard]] std::string ascii_lower(std::string_view name) {
+    std::string out(name);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return out;
 }
 
+[[nodiscard]] bool same_name(std::string_view a, std::string_view b) {
+    return a.size() == b.size() && ascii_lower(a) == ascii_lower(b);
+}
+
+[[nodiscard]] bool same_names(const std::vector<std::string>& a,
+                              const std::vector<std::string>& b) {
+    return a.size() == b.size() &&
+           std::equal(a.begin(), a.end(), b.begin(),
+                      [](const std::string& x, const std::string& y) { return same_name(x, y); });
+}
+
+/// The model's column of this name, under the same fold.
+[[nodiscard]] const Column* model_column(const Table& table, std::string_view name) {
+    const auto it = std::find_if(table.columns.begin(), table.columns.end(),
+                                 [&](const Column& c) { return same_name(c.name, name); });
+    return it == table.columns.end() ? nullptr : &*it;
+}
+
+[[nodiscard]] bool index_matches(const Index& wanted, const SnapshotIndex& actual) {
+    return wanted.unique == actual.unique && same_names(wanted.columns, actual.columns);
+}
+
+/// Whether a declared key is the live one, as the server would judge it.
+///
+/// The referenced table goes through the snapshot's own name fold. A folding
+/// server reports `REFERENCED_TABLE_NAME` lower-cased, so a key onto
+/// `OrderHead` compared byte for byte read as a different key on a database
+/// the call had just built: drift for ever, and a healing run refused whole
+/// because the phantom recreate was destructive.
 [[nodiscard]] bool foreign_key_matches(const ForeignKey&         wanted,
                                        const SnapshotForeignKey& actual,
+                                       const SchemaSnapshot&     snapshot,
                                        Dialect                   dialect) {
     // Both sides go through comparable_action, never just the one read back:
     // folding the snapshot alone would trade MariaDB's phantom drift for a
     // permanent one on any model that declares RESTRICT explicitly.
-    return wanted.columns == actual.columns &&
-           wanted.referenced_table == actual.referenced_table &&
-           wanted.referenced_columns == actual.referenced_columns &&
+    return same_names(wanted.columns, actual.columns) &&
+           snapshot.same_table_name(wanted.referenced_table, actual.referenced_table) &&
+           same_names(wanted.referenced_columns, actual.referenced_columns) &&
            comparable_action(wanted.on_delete, dialect) ==
                comparable_action(actual.on_delete, dialect) &&
            comparable_action(wanted.on_update, dialect) ==
@@ -435,7 +495,7 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
     }
 
     for (const auto& live : actual.columns) {
-        if (wanted.find_column(live.name) != nullptr) {
+        if (model_column(wanted, live.name) != nullptr) {
             continue;
         }
         // Always reported so verify_schema() shows the drift; whether it is
@@ -462,21 +522,44 @@ void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
             continue;
         }
 
-        SchemaOperation op;
-        op.kind     = OperationKind::create_index;
-        op.severity = index.unique ? Severity::destructive  // may fail on duplicate rows
-                                   : Severity::additive;
-        op.table    = wanted.name;
-        op.object   = index.name;
+        // A unique index may fail on duplicate rows.
+        const Severity severity = index.unique ? Severity::destructive : Severity::additive;
 
         if (live != nullptr) {
-            // Shape changed: the old one has to go first.
-            op.statements.push_back(drop_index_sql(wanted.name, index.name, dialect));
+            // Shape changed, so the old definition has to go -- and it goes as
+            // teardown in its own right. Carried inside the create, the DROP
+            // ran in the build-up phase, after the table's column work, and
+            // SQLite refuses to drop a column an index still names: narrowing
+            // an index under its own name while dropping one of its columns
+            // failed on every run.
+            //
+            // Both halves keep the recreate's severity and both say what they
+            // are part of. Splitting it changes the order and nothing else, so
+            // a recreate that applied without the destructive opt-in still
+            // does.
+            SchemaOperation drop;
+            drop.kind     = OperationKind::drop_index;
+            drop.severity = severity;
+            drop.table    = wanted.name;
+            drop.object   = live->name;
+            drop.statements.push_back(drop_index_sql(wanted.name, live->name, dialect));
+            drop.description = std::format(
+                "recreate index '{}' on '{}': drop the old definition", index.name,
+                wanted.name);
+            diff.operations.push_back(std::move(drop));
         }
+
+        SchemaOperation op;
+        op.kind     = OperationKind::create_index;
+        op.severity = severity;
+        op.table    = wanted.name;
+        op.object   = index.name;
         op.statements.push_back(create_index_sql(wanted.name, index, dialect));
-        op.description = std::format("{} index '{}' on '{}'",
-                                     live != nullptr ? "recreate" : "create", index.name,
-                                     wanted.name);
+        op.description =
+            live != nullptr
+                ? std::format("recreate index '{}' on '{}': create the new definition",
+                              index.name, wanted.name)
+                : std::format("create index '{}' on '{}'", index.name, wanted.name);
         diff.operations.push_back(std::move(op));
     }
 
@@ -488,8 +571,9 @@ void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
         if (live.primary || live.constraint_backed) {
             continue;
         }
-        const bool in_model = std::any_of(indexes.begin(), indexes.end(),
-                                          [&](const Index& i) { return i.name == live.name; });
+        const bool in_model =
+            std::any_of(indexes.begin(), indexes.end(),
+                        [&](const Index& i) { return same_name(i.name, live.name); });
         if (in_model) {
             continue;
         }
@@ -503,6 +587,125 @@ void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
         op.description =
             std::format("drop index '{}' on '{}' (not in the model)", live.name, wanted.name);
         diff.operations.push_back(std::move(op));
+    }
+}
+
+/// Keep a foreign key covered while the index it stands on is dropped.
+///
+/// InnoDB backs a foreign key with any index that leads with the key's
+/// columns, and creates one of its own -- named after the constraint -- only
+/// when there is none. So an index the user declared over a key column is the
+/// one InnoDB is using, and removing `indexed()` or `unique()` from that
+/// column is a `DROP INDEX` the server refuses (1553) for as long as the key
+/// stands. The key is staying, so no ordering of the diff gets past it.
+///
+/// One statement does: `DROP INDEX x, ADD INDEX <constraint name> (...)` in a
+/// single ALTER never leaves the key uncovered, and what it leaves behind is
+/// exactly the index InnoDB would have made for itself -- which the reader
+/// already recognises by that name as the constraint's own, not as drift.
+///
+/// Only where nothing else still covers the key. An index that merely leads
+/// with the same columns is dropped plainly when another index stays behind to
+/// do the job, and a key that is itself coming off needs nothing at all.
+void rest_foreign_keys_on_replacements(SchemaDiff& table_diff, const SnapshotTable& live,
+                                       Dialect dialect) {
+    if (!is_mysql_family(dialect)) {
+        return;  // SQLite needs no index behind a foreign key
+    }
+
+    std::set<std::string> dropped_indexes;
+    std::set<std::string> dropped_keys;
+    for (const auto& op : table_diff.operations) {
+        if (op.kind == OperationKind::drop_index) {
+            dropped_indexes.insert(ascii_lower(op.object));
+        } else if (op.kind == OperationKind::drop_foreign_key) {
+            dropped_keys.insert(ascii_lower(op.object));
+        }
+    }
+    if (dropped_indexes.empty()) {
+        return;
+    }
+
+    // Column lists of every index still there once the drops have run, the
+    // primary key and InnoDB's own included.
+    std::vector<std::vector<std::string>> standing;
+    for (const auto& index : live.indexes) {
+        if (!dropped_indexes.contains(ascii_lower(index.name))) {
+            standing.push_back(index.columns);
+        }
+    }
+
+    const auto leads_with = [](const std::vector<std::string>& columns,
+                               const std::vector<std::string>& key) {
+        if (key.empty() || key.size() > columns.size()) {
+            return false;
+        }
+        return std::equal(key.begin(), key.end(), columns.begin(),
+                          [](const std::string& a, const std::string& b) {
+                              return same_name(a, b);
+                          });
+    };
+    const auto covered = [&](const std::vector<std::string>& key) {
+        return std::any_of(standing.begin(), standing.end(),
+                           [&](const std::vector<std::string>& columns) {
+                               return leads_with(columns, key);
+                           });
+    };
+
+    for (auto& op : table_diff.operations) {
+        if (op.kind != OperationKind::drop_index) {
+            continue;
+        }
+        const SnapshotIndex* index = live.find_index(op.object);
+        if (index == nullptr) {
+            continue;
+        }
+
+        std::vector<const SnapshotForeignKey*> resting;
+        for (const auto& fk : live.foreign_keys) {
+            if (dropped_keys.contains(ascii_lower(fk.name))) {
+                continue;
+            }
+            if (leads_with(index->columns, fk.columns) && !covered(fk.columns)) {
+                resting.push_back(&fk);
+            }
+        }
+        if (resting.empty()) {
+            continue;
+        }
+
+        // Widest first, so that when one replacement also covers a narrower
+        // key it is the only one made.
+        std::stable_sort(resting.begin(), resting.end(),
+                         [](const SnapshotForeignKey* a, const SnapshotForeignKey* b) {
+                             return a->columns.size() > b->columns.size();
+                         });
+
+        std::string additions;
+        std::string names;
+        for (const SnapshotForeignKey* fk : resting) {
+            if (covered(fk->columns)) {
+                continue;
+            }
+            std::string columns;
+            for (const auto& column : fk->columns) {
+                columns += columns.empty() ? "" : ", ";
+                columns += quote_identifier(column, dialect);
+            }
+            additions += std::format(", ADD INDEX {} ({})", quote_identifier(fk->name, dialect),
+                                     columns);
+            names += names.empty() ? "" : "', '";
+            names += fk->name;
+            standing.push_back(fk->columns);
+        }
+
+        op.statements = {std::format("ALTER TABLE {} DROP INDEX {}{}",
+                                     quote_identifier(op.table, dialect),
+                                     quote_identifier(index->name, dialect), additions)};
+        op.description += std::format(
+            " -- replaced in the same statement by an index named after foreign key '{}', "
+            "which InnoDB needs in order to go on enforcing it",
+            names);
     }
 }
 
@@ -525,9 +728,11 @@ void diff_triggers(SchemaDiff& diff, const Table& wanted, const SnapshotTable& a
         return;  // said in the column definition, and compared there
     }
 
+    // Trigger names are compared as SQLite compares them, without regard to
+    // ASCII case.
     const auto live_trigger = [&](std::string_view name) -> const SnapshotTrigger* {
         for (const auto& trigger : actual.triggers) {
-            if (trigger.name == name) {
+            if (same_name(trigger.name, name)) {
                 return &trigger;
             }
         }
@@ -545,6 +750,7 @@ void diff_triggers(SchemaDiff& diff, const Table& wanted, const SnapshotTable& a
         diff.operations.push_back(std::move(op));
     };
 
+    // Folded names the model asks for.
     std::set<std::string> declared;
 
     for (const auto& column : wanted.columns) {
@@ -552,10 +758,21 @@ void diff_triggers(SchemaDiff& diff, const Table& wanted, const SnapshotTable& a
             continue;
         }
 
-        const auto name = on_update_trigger_name(wanted.name, column.name);
-        declared.insert(name);
-
         const SnapshotColumn* live = actual.find_column(column.name);
+
+        // Named, and written, after the table and column as the database has
+        // them rather than as the model spells them. The two can differ in
+        // case and still be the same objects, and the reader recognises the
+        // trigger by the name and body generated from the live names -- so a
+        // trigger generated from the model's spelling would read back as
+        // somebody else's on the very next run.
+        Column current = column;
+        if (live != nullptr) {
+            current.name = live->name;
+        }
+
+        const auto name = on_update_trigger_name(actual.name, current.name);
+        declared.insert(ascii_lower(name));
 
         // A column being added in this very run has no live counterpart --
         // and no trigger either, which is exactly the state a declared clause
@@ -599,8 +816,8 @@ void diff_triggers(SchemaDiff& diff, const Table& wanted, const SnapshotTable& a
                               wanted.name, column.name);
 
         Table one;
-        one.name = wanted.name;
-        one.columns.push_back(column);
+        one.name = actual.name;
+        one.columns.push_back(std::move(current));
         for (auto& statement : table_trigger_statements(one, dialect)) {
             op.statements.push_back(std::move(statement));
         }
@@ -625,27 +842,39 @@ void diff_triggers(SchemaDiff& diff, const Table& wanted, const SnapshotTable& a
     // library's namespace must go even where no live column claims it, which
     // is exactly the hijacked case -- the reader reports no clause there, so
     // there is no column to find it by.
-    std::set<std::string> unwanted;
+    //
+    // A fourth arrives by body rather than by name: the library's trigger
+    // carried across an out-of-band RENAME TO or RENAME COLUMN. SQLite
+    // rewrites the body for the new names and keeps the old trigger name, so
+    // the reader marks it modelled by what it does -- and it goes here,
+    // whether or not the model still declares the clause, because the name it
+    // wears is not the one the model generates. Left alone, it was a second
+    // trigger doing the declared one's job, or the only trigger doing a job
+    // the model no longer asks for, and either way verify_schema() read clean.
+    //
+    // Folded name to the spelling to drop it by.
+    std::map<std::string, std::string> unwanted;
 
     for (const auto& live : actual.columns) {
         if (!live.on_update_now) {
             continue;
         }
-        const auto* column = wanted.find_column(live.name);
+        const auto* column = model_column(wanted, live.name);
         if (column != nullptr && column->on_update_now) {
             continue;
         }
-        unwanted.insert(on_update_trigger_name(wanted.name, live.name));
+        const auto name = on_update_trigger_name(actual.name, live.name);
+        unwanted.emplace(ascii_lower(name), name);
     }
 
     for (const auto& trigger : actual.triggers) {
         if (trigger.modelled) {
-            unwanted.insert(trigger.name);
+            unwanted.emplace(ascii_lower(trigger.name), trigger.name);
         }
     }
 
-    for (const auto& name : unwanted) {
-        if (declared.contains(name)) {
+    for (const auto& [folded, name] : unwanted) {
+        if (declared.contains(folded)) {
             continue;
         }
         drop(name, std::format("drop trigger '{}' on '{}' (not in the model)", name,
@@ -661,15 +890,19 @@ void diff_triggers(SchemaDiff& diff, const Table& wanted, const SnapshotTable& a
 /// then never match, and the diff would ask for a table rebuild on every
 /// run. Matching on what SQLite does report -- the columns and the target --
 /// is the only form of identity that actually exists there.
-[[nodiscard]] const SnapshotForeignKey* find_live_foreign_key(const ForeignKey&   fk,
-                                                              const SnapshotTable& actual,
-                                                              Dialect              dialect) {
+[[nodiscard]] const SnapshotForeignKey* find_live_foreign_key(const ForeignKey&     fk,
+                                                              const SnapshotTable&  actual,
+                                                              const SchemaSnapshot& snapshot,
+                                                              Dialect               dialect) {
     if (is_mysql_family(dialect)) {
         return actual.find_foreign_key(fk.name);
     }
+    // The target through the snapshot's fold, for the same reason as in
+    // foreign_key_matches: SQLite compares table names without regard to case.
     for (const auto& live : actual.foreign_keys) {
-        if (live.columns == fk.columns && live.referenced_table == fk.referenced_table &&
-            live.referenced_columns == fk.referenced_columns) {
+        if (same_names(live.columns, fk.columns) &&
+            snapshot.same_table_name(live.referenced_table, fk.referenced_table) &&
+            same_names(live.referenced_columns, fk.referenced_columns)) {
             return &live;
         }
     }
@@ -677,13 +910,14 @@ void diff_triggers(SchemaDiff& diff, const Table& wanted, const SnapshotTable& a
 }
 
 void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
-                       Dialect dialect, std::vector<RebuildReason>* rebuild) {
+                       const SchemaSnapshot& snapshot, Dialect dialect,
+                       std::vector<RebuildReason>* rebuild) {
     for (const auto& fk : wanted.foreign_keys) {
         if (fk.referenced_table.empty()) {
             continue;  // unresolved; Model::validate reports it
         }
-        const SnapshotForeignKey* live = find_live_foreign_key(fk, actual, dialect);
-        if (live != nullptr && foreign_key_matches(fk, *live, dialect)) {
+        const SnapshotForeignKey* live = find_live_foreign_key(fk, actual, snapshot, dialect);
+        if (live != nullptr && foreign_key_matches(fk, *live, snapshot, dialect)) {
             continue;
         }
         if (rebuild != nullptr) {
@@ -695,18 +929,36 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
             continue;
         }
 
+        if (live != nullptr) {
+            // The old definition comes off as teardown of its own, for the
+            // same reason an index's does. Carried inside the add, the DROP
+            // FOREIGN KEY ran after the table's column work -- so a key that
+            // kept its constraint_name() while moving to a new column had its
+            // old column dropped first, and InnoDB refuses that drop while the
+            // key stands ("needed in a foreign key constraint"), on every run.
+            SchemaOperation drop;
+            drop.kind     = OperationKind::drop_foreign_key;
+            drop.severity = Severity::destructive;  // the recreate's own severity
+            drop.table    = wanted.name;
+            drop.object   = live->name;
+            drop.statements.push_back(drop_foreign_key_sql(wanted.name, live->name, dialect));
+            drop.description = std::format(
+                "recreate foreign key '{}' on '{}': drop the old definition", fk.name,
+                wanted.name);
+            diff.operations.push_back(std::move(drop));
+        }
+
         SchemaOperation op;
         op.kind     = OperationKind::add_foreign_key;
         op.severity = Severity::destructive;  // can fail on existing orphan rows
         op.table    = wanted.name;
         op.object   = fk.name;
-        if (live != nullptr) {
-            op.statements.push_back(drop_foreign_key_sql(wanted.name, fk.name, dialect));
-        }
         op.statements.push_back(add_foreign_key_sql(wanted.name, fk, dialect));
-        op.description = std::format("{} foreign key '{}' on '{}'",
-                                     live != nullptr ? "recreate" : "add", fk.name,
-                                     wanted.name);
+        op.description =
+            live != nullptr
+                ? std::format("recreate foreign key '{}' on '{}': add the new definition",
+                              fk.name, wanted.name)
+                : std::format("add foreign key '{}' on '{}'", fk.name, wanted.name);
         diff.operations.push_back(std::move(op));
     }
 
@@ -738,7 +990,7 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
             if (claimed[i]) {
                 continue;
             }
-            if (find_live_foreign_key(fk, actual, dialect) == &actual.foreign_keys[i] ||
+            if (find_live_foreign_key(fk, actual, snapshot, dialect) == &actual.foreign_keys[i] ||
                 (is_mysql_family(dialect) && actual.foreign_keys[i].name == fk.name)) {
                 claimed[i] = true;
                 break;
@@ -791,6 +1043,10 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
     op.kind     = OperationKind::rebuild_table;
     op.table    = wanted.name;
     op.severity = Severity::additive;
+
+    // The table is dropped and recreated, which live enforcement would either
+    // refuse or answer by cascading the rows away.
+    op.suspends_foreign_keys = true;
 
     std::string detail;
     for (const auto& reason : reasons) {
@@ -1063,6 +1319,9 @@ std::vector<const Table*> creation_order(const Model&              model,
 /// still mentions, and InnoDB refuses to drop one a foreign key needs. On
 /// SQLite that is unrecoverable, because the same diff is proposed again on
 /// every run and fails the same way.
+///
+/// The phases are ordered across the whole diff, not just within a table: see
+/// `diff_rank`, which is what actually places each operation.
 [[nodiscard]] int operation_phase(OperationKind kind) noexcept {
     switch (kind) {
         // Teardown, outermost first: a foreign key can rest on an index, so
@@ -1096,18 +1355,57 @@ std::vector<const Table*> creation_order(const Model&              model,
     return 3;
 }
 
-/// The order extra tables can actually be dropped in.
+/// Where an operation sits in the whole diff.
 ///
-/// A parent cannot go while a child still references it, so this is the
-/// reverse of the order they would be created in. `creation_order()` does the
-/// same sort over the model; this one has only the snapshot to go on, which
-/// is the whole point -- these tables are not in the model at all.
+/// One order for every table at once, because the dependencies cross tables.
+/// A leftover table holding a foreign key onto a column the model drops
+/// blocks that column's teardown, and while every drop_table was appended
+/// after all the kept tables' work, InnoDB refused the kept table's DROP INDEX
+/// (1553) because of the one table scheduled last.
 ///
-/// Only references between tables that are *both* going are considered. A
-/// table that is staying keeps existing and so constrains nothing; a table
-/// that is staying and references one that is going is a different matter,
-/// and the engine will refuse that with a message naming the constraint,
-/// which is the right outcome and one no ordering could avoid.
+/// So, from first to last:
+///
+///   - a trigger name another table is holding, which blocks a CREATE;
+///   - the kept tables' triggers and foreign keys, including their keys onto
+///     leftover tables, which would otherwise hold those tables up;
+///   - the leftover tables, and first the keys that tie some of them into a
+///     reference cycle. Dropping a table never needs anything else gone
+///     first, and it frees the names and the references it held;
+///   - the kept tables' indexes, which a leftover's key might have needed;
+///   - new tables, before anything on an existing table can reference them;
+///   - the kept tables' column work, then everything built back up.
+[[nodiscard]] int diff_rank_for_existing(OperationKind kind) noexcept {
+    const int phase = operation_phase(kind);
+    if (phase < 2) {
+        return 10 + phase;  // 10 triggers, 11 foreign keys
+    }
+    if (phase == 2) {
+        return 30;  // indexes
+    }
+    return 50 + phase;  // 53 columns and rebuilds, 54 indexes, 55 keys, 56 triggers
+}
+
+inline constexpr int reclaim_rank         = 0;
+inline constexpr int extra_key_rank       = 20;
+inline constexpr int extra_table_rank     = 21;
+inline constexpr int create_table_rank    = 40;
+
+namespace {
+
+/// The leftover tables, in an order they can be dropped in.
+struct ExtraTables {
+    std::vector<const SnapshotTable*> tables;
+
+    /// Tables no order can drop, because each is referenced by another.
+    std::set<const SnapshotTable*> cyclic;
+
+    /// The keys between those tables, which have to come off before any of
+    /// them can go.
+    std::vector<std::pair<const SnapshotTable*, const SnapshotForeignKey*>> cycle_keys;
+};
+
+} // namespace
+
 /// Whether the model declares this live table.
 ///
 /// The mirror of `SchemaSnapshot::find`, and it has to fold the same way.
@@ -1127,8 +1425,26 @@ std::vector<const Table*> creation_order(const Model&              model,
     return false;
 }
 
-[[nodiscard]] std::vector<const SnapshotTable*> drop_order(const SchemaSnapshot& actual,
-                                                           const Model&          desired) {
+/// The order extra tables can actually be dropped in.
+///
+/// A parent cannot go while a child still references it, so this is the
+/// reverse of the order they would be created in. `creation_order()` does the
+/// same sort over the model; this one has only the snapshot to go on, which
+/// is the whole point -- these tables are not in the model at all.
+///
+/// Only references between tables that are *both* going are considered. A
+/// table that is staying and references one that is going has that key taken
+/// off as its own teardown, which runs first.
+///
+/// A cycle among them has no order: MySQL refuses the first DROP outright
+/// and MariaDB and SQLite refuse it as soon as a row on the other side points
+/// at it. That used to be emitted as it stood, for the server to refuse on
+/// every run -- a wedge for tables the caller had asked to be rid of, when the
+/// snapshot holds every constraint that makes the cycle. So the cycle is
+/// reported, and the caller breaks it: the MySQL family drops those keys
+/// first, and SQLite, which cannot drop a constraint, drops the tables with
+/// enforcement off.
+[[nodiscard]] ExtraTables drop_order(const SchemaSnapshot& actual, const Model& desired) {
     std::vector<const SnapshotTable*> remaining;
     for (const auto& live : actual.tables) {
         if (!model_declares(desired, actual, live.name)) {
@@ -1136,8 +1452,18 @@ std::vector<const Table*> creation_order(const Model&              model,
         }
     }
 
-    std::vector<const SnapshotTable*> ordered;
-    ordered.reserve(remaining.size());
+    ExtraTables out;
+    out.tables.reserve(remaining.size());
+
+    // Whether `from` holds a key onto `to`. A self-reference goes with the
+    // table, so it holds nothing up.
+    const auto references = [&](const SnapshotTable* from, const SnapshotTable* to) {
+        return from != to &&
+               std::any_of(from->foreign_keys.begin(), from->foreign_keys.end(),
+                           [&](const SnapshotForeignKey& fk) {
+                               return actual.same_table_name(fk.referenced_table, to->name);
+                           });
+    };
 
     // A table is ready to go once nothing still going references it, so this
     // emits children first and works outwards to the parents.
@@ -1146,35 +1472,37 @@ std::vector<const Table*> creation_order(const Model&              model,
         for (const SnapshotTable* table : remaining) {
             const bool referenced =
                 std::any_of(remaining.begin(), remaining.end(),
-                            [&](const SnapshotTable* other) {
-                                if (other == table) {
-                                    return false;  // a self-reference goes with the table
-                                }
-                                return std::any_of(
-                                    other->foreign_keys.begin(), other->foreign_keys.end(),
-                                    [&](const SnapshotForeignKey& fk) {
-                                        return fk.referenced_table == table->name;
-                                    });
-                            });
+                            [&](const SnapshotTable* other) { return references(other, table); });
             if (referenced) {
                 held.push_back(table);
             } else {
-                ordered.push_back(table);
+                out.tables.push_back(table);
             }
         }
 
         if (held.size() == remaining.size()) {
-            // A cycle: every one of them is held by another. No order helps,
-            // so emit what is left as it stands and let the server say what
-            // it cannot do -- a clear engine error beats a silent reordering
-            // that could not have worked either.
-            ordered.insert(ordered.end(), held.begin(), held.end());
+            // Every one of them is held by another. The keys between them are
+            // what has to give; once those are gone the order stops mattering.
+            for (const SnapshotTable* table : held) {
+                out.cyclic.insert(table);
+                for (const auto& fk : table->foreign_keys) {
+                    const bool within =
+                        std::any_of(held.begin(), held.end(), [&](const SnapshotTable* other) {
+                            return other != table &&
+                                   actual.same_table_name(fk.referenced_table, other->name);
+                        });
+                    if (within) {
+                        out.cycle_keys.emplace_back(table, &fk);
+                    }
+                }
+            }
+            out.tables.insert(out.tables.end(), held.begin(), held.end());
             break;
         }
         remaining = std::move(held);
     }
 
-    return ordered;
+    return out;
 }
 
 /// Trigger names the model needs that a different table is already holding.
@@ -1210,11 +1538,11 @@ std::vector<const Table*> creation_order(const Model&              model,
             }
             const auto wanted = on_update_trigger_name(table.name, column.name);
             for (const auto& live : actual.tables) {
-                if (live.name == table.name) {
+                if (actual.same_table_name(live.name, table.name)) {
                     continue;  // its own, and compared as its own
                 }
                 for (const auto& trigger : live.triggers) {
-                    if (trigger.name == wanted) {
+                    if (same_name(trigger.name, wanted)) {
                         held.emplace(wanted, live.name);
                     }
                 }
@@ -1227,6 +1555,12 @@ std::vector<const Table*> creation_order(const Model&              model,
 SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Dialect dialect,
                        const DiffOptions& options) {
     SchemaDiff diff;
+
+    // Each operation's place in the final order, parallel to diff.operations.
+    // Operations are gathered in discovery order and ranked as they arrive;
+    // one stable sort at the end puts the whole diff in order.
+    std::vector<int> ranks;
+    const auto rank_new = [&](int rank) { ranks.resize(diff.operations.size(), rank); };
 
     // Before anything else. A trigger name held by another table blocks the
     // CREATE TABLE that carries the trigger as well as the trigger itself, so
@@ -1248,6 +1582,7 @@ SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Diale
         op.statements.push_back(drop_trigger_sql(name, dialect));
         diff.operations.push_back(std::move(op));
     }
+    rank_new(reclaim_rank);
 
     std::vector<std::string> cyclic;
     const auto               ordered = creation_order(desired, &cyclic);
@@ -1267,6 +1602,7 @@ SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Diale
             std::find(cyclic.begin(), cyclic.end(), table->name) != cyclic.end();
         add_create_table(diff, *table, dialect, desired.collations(), !defer_keys);
     }
+    rank_new(create_table_rank);
 
     // Tables in a cycle were created bare; attach their keys now. Only the
     // MySQL family defers them, so only it has anything to do here.
@@ -1294,6 +1630,8 @@ SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Diale
             diff.operations.push_back(std::move(op));
         }
     }
+    // With the other keys, once every table they could name exists.
+    rank_new(diff_rank_for_existing(OperationKind::add_foreign_key));
 
     // Existing tables.
     for (const auto& table : desired.tables()) {
@@ -1311,20 +1649,24 @@ SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Diale
         diff_columns(table_diff, table, *live, dialect, desired.collations(), rebuild);
         diff_indexes(table_diff, table, *live, dialect);
         diff_triggers(table_diff, table, *live, dialect);
-        diff_foreign_keys(table_diff, table, *live, dialect, rebuild);
+        diff_foreign_keys(table_diff, table, *live, actual, dialect, rebuild);
 
         // Stable, so operations within a phase keep the order they were
         // discovered in -- which is the model's own column order, and the
-        // order a drift report reads best in.
+        // order a drift report reads best in. The final order is decided
+        // across the whole diff below; this is what a rebuild's description
+        // lists the absorbed work in.
         std::stable_sort(table_diff.operations.begin(), table_diff.operations.end(),
                          [](const SchemaOperation& a, const SchemaOperation& b) {
                              return operation_phase(a.kind) < operation_phase(b.kind);
                          });
 
         if (reasons.empty()) {
-            diff.operations.insert(diff.operations.end(),
-                                   std::make_move_iterator(table_diff.operations.begin()),
-                                   std::make_move_iterator(table_diff.operations.end()));
+            rest_foreign_keys_on_replacements(table_diff, *live, dialect);
+            for (auto& op : table_diff.operations) {
+                ranks.push_back(diff_rank_for_existing(op.kind));
+                diff.operations.push_back(std::move(op));
+            }
             continue;
         }
 
@@ -1333,22 +1675,60 @@ SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Diale
         diff.operations.push_back(
             rebuild_operation(table, *live, dialect, desired.collations(), reasons,
                               table_diff, reclaimed));
+        ranks.push_back(diff_rank_for_existing(OperationKind::rebuild_table));
     }
 
     // Tables the database has and the model does not.
     if (options.drop_extra_tables) {
-        for (const SnapshotTable* live : drop_order(actual, desired)) {
+        const auto extras = drop_order(actual, desired);
+
+        if (is_mysql_family(dialect)) {
+            for (const auto& [holder, fk] : extras.cycle_keys) {
+                SchemaOperation op;
+                op.kind     = OperationKind::drop_foreign_key;
+                op.severity = Severity::destructive;
+                op.table    = holder->name;
+                op.object   = fk->name;
+                op.statements.push_back(drop_foreign_key_sql(holder->name, fk->name, dialect));
+                op.description = std::format(
+                    "drop foreign key '{}' on '{}' (not in the model), which ties it into a "
+                    "reference cycle with another table being dropped",
+                    fk->name, holder->name);
+                diff.operations.push_back(std::move(op));
+            }
+            rank_new(extra_key_rank);
+        }
+
+        for (const SnapshotTable* live : extras.tables) {
             SchemaOperation op;
             op.kind     = OperationKind::drop_table;
             op.severity = Severity::destructive;
             op.table    = live->name;
             op.statements.push_back(drop_table_sql(live->name, dialect));
             op.description = std::format("drop table '{}' (not in the model)", live->name);
+
+            if (!is_mysql_family(dialect) && extras.cyclic.contains(live)) {
+                op.suspends_foreign_keys = true;
+                op.description += ", with foreign key enforcement off: it is in a reference "
+                                  "cycle with another table being dropped, and SQLite cannot "
+                                  "drop the constraint on its own";
+            }
             diff.operations.push_back(std::move(op));
         }
+        rank_new(extra_table_rank);
     }
 
-    return diff;
+    std::vector<std::size_t> order(diff.operations.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::stable_sort(order.begin(), order.end(),
+                     [&](std::size_t a, std::size_t b) { return ranks[a] < ranks[b]; });
+
+    SchemaDiff sorted;
+    sorted.operations.reserve(diff.operations.size());
+    for (const std::size_t i : order) {
+        sorted.operations.push_back(std::move(diff.operations[i]));
+    }
+    return sorted;
 }
 
 } // namespace schemata

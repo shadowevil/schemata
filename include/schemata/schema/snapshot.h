@@ -147,6 +147,8 @@ struct SnapshotTable {
     /// on another -- which has to be visible before it can be dealt with.
     std::vector<SnapshotTrigger> triggers;
 
+    /// Find a column or an index by name, without regard to ASCII case -- the
+    /// way every engine here compares those names.
     [[nodiscard]] const SnapshotColumn*     find_column(std::string_view wanted) const;
     [[nodiscard]] const SnapshotIndex*      find_index(std::string_view wanted) const;
     [[nodiscard]] const SnapshotForeignKey* find_foreign_key(std::string_view wanted) const;
@@ -169,9 +171,13 @@ struct SchemaSnapshot {
     /// "table 'orderline' already exists".
     ///
     /// Table names only. Both servers store column and index names with the
-    /// case they were declared in, whatever this is set to.
+    /// case they were declared in, whatever this is set to -- and compare them
+    /// without regard to it, which is why `SnapshotTable::find_column` and
+    /// `find_index` fold ASCII case on every engine.
     ///
-    /// Always false on SQLite, which preserves case and compares it.
+    /// Always true on SQLite, which keeps a table name's case and compares it
+    /// without regard to ASCII case, so `ord_case` and `Ord_Case` are one table
+    /// there on every host.
     bool folds_table_names = false;
 
     /// Find a table, under whatever name-folding this server does.

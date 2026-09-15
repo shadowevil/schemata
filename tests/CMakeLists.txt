@@ -32,6 +32,14 @@ target_link_libraries(sch_tests PRIVATE sch_core)
 # test code portable, which matters more here than appeasing one CRT.
 target_compile_definitions(sch_tests PRIVATE _CRT_SECURE_NO_WARNINGS)
 
+# Each engine's suite file instantiates every shared test header, and each
+# entity those headers describe brings its own template instantiations. That
+# passes COFF's default limit of 65,279 sections per object file, so MSVC
+# needs the extended format. Other toolchains have no such limit.
+if(MSVC)
+    target_compile_options(sch_tests PRIVATE /bigobj)
+endif()
+
 schemata_configure_target(sch_tests)
 set_target_properties(sch_tests PROPERTIES FOLDER "Schemata/tests")
 
@@ -97,6 +105,9 @@ if(TARGET sch_mariadb)
     target_include_directories(sch_tests_mariadb SYSTEM PRIVATE "${MariaDBClient_INCLUDE_DIR}")
     target_compile_definitions(sch_tests_mariadb PRIVATE
         _CRT_SECURE_NO_WARNINGS SCH_TEST_CLIENT_MARIADB)
+    if(MSVC)
+        target_compile_options(sch_tests_mariadb PRIVATE /bigobj)  # as sch_tests, above
+    endif()
     schemata_configure_target(sch_tests_mariadb)
     set_target_properties(sch_tests_mariadb PROPERTIES FOLDER "Schemata/tests")
     add_test(NAME mariadb COMMAND sch_tests_mariadb mariadb)

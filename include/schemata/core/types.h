@@ -90,6 +90,15 @@ inline constexpr int max_varchar_length = 16383;
 /// `VARBINARY(65532)` fits only in a table holding nothing else.
 inline constexpr int max_varbinary_length = 65532;
 
+/// The longest `CHAR(n)` or `BINARY(n)` the MySQL family will make.
+///
+/// A padded column is a different type from a varying one, with its own and
+/// much lower ceiling: both servers refuse `CHAR(256)` and `BINARY(256)` with
+/// "Column length too big for column (max = 255)". It is not tied to the row
+/// size the way `max_varchar_length` is, so a fixed length between 256 and
+/// that cut-over is not a longer column -- it is one no server will create.
+inline constexpr int max_fixed_length = 255;
+
 /// Storage ceilings for the TEXT and BLOB families, in bytes.
 ///
 /// A declared length above `max_varchar_length` picks the narrowest of these

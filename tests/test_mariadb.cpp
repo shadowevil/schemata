@@ -48,6 +48,10 @@ MARIADB_TEST(rollback_discards)
 MARIADB_TEST(savepoints_nest)
 MARIADB_TEST(ddl_causes_implicit_commit)
 MARIADB_TEST(find_reaches_an_unsigned_key_above_the_signed_range)
+MARIADB_TEST(a_table_name_the_server_folds_past_ascii_is_refused)
+MARIADB_TEST(every_long_text_and_blob_length_converges)
+MARIADB_TEST(an_index_over_a_fixed_binary_column_is_built)
+MARIADB_TEST(a_history_table_from_before_bytewise_ids_is_upgraded)
 
 TEST(mariadb, reports_mariadb_dialect) {
     // The point of a separate archive: a MariaDB server must be recognised
@@ -106,6 +110,15 @@ MARIADB_SCHEMA_TEST(a_self_referencing_table_gets_its_foreign_key)
 MARIADB_SCHEMA_TEST(a_live_schema_scaffolds_back_into_entities)
 MARIADB_SCHEMA_TEST(an_invalid_model_is_refused_before_touching_the_database)
 MARIADB_SCHEMA_TEST(verify_and_ensure_agree_about_an_invalid_model)
+MARIADB_SCHEMA_TEST(an_index_narrowed_under_its_own_name_survives_its_column_going)
+MARIADB_SCHEMA_TEST(a_named_foreign_key_can_move_to_another_column)
+MARIADB_SCHEMA_TEST(removing_indexed_from_a_foreign_key_column_converges)
+MARIADB_SCHEMA_TEST(removing_unique_from_a_foreign_key_column_converges)
+MARIADB_SCHEMA_TEST(an_extra_table_referencing_a_dropped_column_goes_first)
+MARIADB_SCHEMA_TEST(extra_tables_in_a_reference_cycle_are_dropped)
+MARIADB_SCHEMA_TEST(a_foreign_key_to_a_mixed_case_table_does_not_drift)
+MARIADB_SCHEMA_TEST(a_column_renamed_by_case_only_is_no_change)
+MARIADB_SCHEMA_TEST(a_table_renamed_by_case_only_is_no_change)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine
@@ -292,6 +305,8 @@ MARIADB_MIGRATION_TEST(a_migration_sorting_before_an_applied_one_is_refused)
 MARIADB_MIGRATION_TEST(the_history_table_is_invisible_to_the_differ)
 MARIADB_MIGRATION_TEST(an_empty_list_is_a_no_op)
 MARIADB_MIGRATION_TEST(a_migration_with_no_statements_still_counts_as_run)
+MARIADB_MIGRATION_TEST(a_migration_renamed_by_case_after_it_ran_is_refused)
+MARIADB_MIGRATION_TEST(ids_a_server_collation_would_equate_are_separate_migrations)
 
 #define MARIADB_TYPES_TEST(name) TEST(mariadb, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MARIADB_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::types_roundtrip::name([&scratch] { return scratch.connect(); }); }
 #define MARIADB_TYPES_TEST_ARG(name, arg) TEST(mariadb, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MARIADB_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::types_roundtrip::name([&scratch] { return scratch.connect(); }, arg); }
@@ -318,6 +333,8 @@ MARIADB_TYPES_TEST(an_enumerated_value_survives_the_round_trip)
 MARIADB_TYPES_TEST(an_enum_with_a_length_converges)
 MARIADB_TYPES_TEST(an_updated_row_gets_a_new_timestamp)
 MARIADB_TYPES_TEST(an_explicitly_set_timestamp_is_left_alone)
+MARIADB_TYPES_TEST(an_update_that_changes_nothing_moves_the_timestamp_only_on_sqlite)
+MARIADB_TYPES_TEST(an_enumeration_value_holding_a_parenthesis_reads_back_whole)
 
 #define MARIADB_COLLATION_TEST(name) TEST(mariadb, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MARIADB_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::collation_roundtrip::name([&scratch] { return scratch.connect(); }); }
 

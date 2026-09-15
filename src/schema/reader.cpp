@@ -226,6 +226,8 @@ namespace {
 /// is the safe direction. The cost is that a hand-written schema does not get
 /// its CHECK recognised; the alternative is parsing arbitrary SQL to decide
 /// whether an expression happens to mean the same thing.
+[[nodiscard]] std::string blank_quoted(std::string_view text);
+
 [[nodiscard]] std::vector<std::string> sqlite_allowed_values(std::string_view ddl,
                                                              std::string_view column) {
     const auto needle = std::format("CHECK (\"{}\" IN (", column);
@@ -234,8 +236,12 @@ namespace {
         return {};
     }
 
+    // The list ends at the first `)` outside a quoted value. A value may hold
+    // one -- `'q)'` is a perfectly good enumeration member -- and ending the
+    // list at the first `)` anywhere read back part of the values, with a
+    // table rebuild to "heal" it on every run.
     const auto from  = at + needle.size();
-    const auto close = ddl.find(')', from);
+    const auto close = blank_quoted(ddl).find(')', from);
     if (close == std::string_view::npos) {
         return {};
     }
@@ -829,6 +835,42 @@ void read_sqlite_sequence(driver::Connection& c, SnapshotTable& table) {
     return squeeze(a) == squeeze(b);
 }
 
+/// Two identifiers SQLite would call the same: without regard to ASCII case.
+[[nodiscard]] bool same_identifier(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const auto fold = [](char c) {
+            return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+        };
+        if (fold(a[i]) != fold(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Two `CREATE TRIGGER` statements that are the same apart from the name.
+///
+/// Cut at the text that follows the name in the generated statement, so the
+/// name -- however it is quoted, and whatever it is -- takes no part. A name
+/// that itself contains that text cuts in the wrong place and compares as
+/// different, which is the safe direction: the trigger stays the user's.
+[[nodiscard]] bool same_trigger_body(std::string_view generated, std::string_view stored) {
+    constexpr std::string_view head       = "CREATE TRIGGER ";
+    constexpr std::string_view after_name = " AFTER UPDATE ON ";
+    if (!generated.starts_with(head) || !stored.starts_with(head)) {
+        return false;
+    }
+    const auto a = generated.find(after_name);
+    const auto b = stored.find(after_name);
+    if (a == std::string_view::npos || b == std::string_view::npos) {
+        return false;
+    }
+    return same_statement(generated.substr(a), stored.substr(b));
+}
+
 /// The CREATE TRIGGER text of every trigger on a table Schemata does not
 /// model, and `on_update_now` for the one it does.
 ///
@@ -849,9 +891,19 @@ void read_sqlite_sequence(driver::Connection& c, SnapshotTable& table) {
 /// Comparing the body is safe here in a way it would not be for a hand-written
 /// object, because this one is generated: SQLite stores the `CREATE TRIGGER`
 /// text exactly as it was given, so the comparison is against a string this
-/// library wrote. The one thing that rewrites it is `ALTER TABLE ... RENAME`,
-/// and a trigger that has moved to a renamed table is not this table's trigger
-/// any more -- which the differ deals with separately.
+/// library wrote.
+///
+/// The one thing that rewrites it is `ALTER TABLE ... RENAME`. Renaming the
+/// table or the column rewrites the body for the new name and keeps the old
+/// trigger name, so the name alone stopped recognising the library's trigger
+/// the moment the model followed an out-of-band rename: it read as the
+/// user's, the model got a second trigger doing the same job, and removing
+/// the clause removed only that one -- while verify_schema() read clean. So a
+/// trigger whose body is the generated one for a column of this table, apart
+/// from its name, is the library's whatever it is called. It is marked
+/// modelled, and the differ drops the stray name and creates the trigger under
+/// the right one if the column still declares the clause. Only the right name
+/// *and* the right body say the clause is present.
 ///
 /// Every trigger is recorded either way. The unmodelled ones are read so the
 /// rebuild can put them back -- DROP TABLE takes its triggers with it and
@@ -859,22 +911,35 @@ void read_sqlite_sequence(driver::Connection& c, SnapshotTable& table) {
 /// database-scoped: another table holding that name is the one thing that
 /// stops `CREATE TRIGGER` from ever succeeding.
 void read_sqlite_triggers(driver::Connection& c, SnapshotTable& table) {
+    // The statement the library would generate for each column, under the
+    // names the database has now.
+    std::vector<std::string> generated;
+    generated.reserve(table.columns.size());
+    for (const auto& live : table.columns) {
+        Table  one;
+        one.name = table.name;
+        Column column;
+        column.name          = live.name;
+        column.on_update_now = true;
+        one.columns.push_back(std::move(column));
+
+        auto statements = table_trigger_statements(one, Dialect::sqlite);
+        generated.push_back(statements.empty() ? std::string{} : std::move(statements.front()));
+    }
+
     auto stmt = c.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
                           "AND tbl_name = ? AND sql IS NOT NULL");
     stmt->bind(0, std::string_view{table.name});
     while (stmt->step()) {
-        const auto name = stmt->get_string(0);
-
-        const auto owned = std::find_if(
-            table.columns.begin(), table.columns.end(), [&](const SnapshotColumn& column) {
-                return name == on_update_trigger_name(table.name, column.name);
-            });
-
         SnapshotTrigger trigger;
-        trigger.name = name;
+        trigger.name = stmt->get_string(0);
         trigger.sql  = stmt->get_string(1);
 
-        if (owned != table.columns.end()) {
+        for (std::size_t i = 0; i < table.columns.size(); ++i) {
+            auto& column = table.columns[i];
+            if (!same_identifier(trigger.name, on_update_trigger_name(table.name, column.name))) {
+                continue;
+            }
             // In Schemata's own namespace, so the model owns the name: a
             // rebuild regenerates it rather than replaying whatever is there.
             trigger.modelled = true;
@@ -882,17 +947,18 @@ void read_sqlite_triggers(driver::Connection& c, SnapshotTable& table) {
             // But the clause is only present if the trigger actually does
             // what the clause means. A body that is not the generated one is
             // reported as no clause at all, and the differ replaces it.
-            Table  one;
-            one.name = table.name;
-            Column column;
-            column.name          = owned->name;
-            column.on_update_now = true;
-            one.columns.push_back(std::move(column));
-
-            const auto wanted = table_trigger_statements(one, Dialect::sqlite);
-            owned->on_update_now =
-                wanted.size() == 1 && same_statement(wanted.front(), trigger.sql);
+            column.on_update_now = same_statement(generated[i], trigger.sql);
+            break;
         }
+
+        if (!trigger.modelled) {
+            // Not the name, but perhaps the body: carried here by a rename.
+            trigger.modelled =
+                std::any_of(generated.begin(), generated.end(), [&](const std::string& body) {
+                    return same_trigger_body(body, trigger.sql);
+                });
+        }
+
         table.triggers.push_back(std::move(trigger));
     }
 }
@@ -900,6 +966,13 @@ void read_sqlite_triggers(driver::Connection& c, SnapshotTable& table) {
 [[nodiscard]] SchemaSnapshot read_sqlite(driver::Connection& c) {
     SchemaSnapshot snapshot;
     snapshot.dialect = Dialect::sqlite;
+
+    // SQLite keeps a table name's case and compares it without: `ord_case`
+    // and `Ord_Case` are one table. Saying otherwise made a model renaming a
+    // table by case alone propose a CREATE TABLE refused as "already exists"
+    // on every run. Its fold is ASCII, which is exactly what same_table_name
+    // does.
+    snapshot.folds_table_names = true;
 
     for (const auto& name : sqlite_table_names(c)) {
         SnapshotTable table;
@@ -1253,15 +1326,22 @@ void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
 
 // ---------------------------------------------------------------------------
 
+// Columns and indexes are found without regard to ASCII case, which is how
+// all three engines compare their names. Matched byte for byte, a model
+// spelling `name` as `Name` found no column, and the diff proposed adding one
+// the engine refused as a duplicate on every run.
+
 const SnapshotColumn* SnapshotTable::find_column(std::string_view wanted) const {
-    const auto it = std::find_if(columns.begin(), columns.end(),
-                                 [&](const SnapshotColumn& c) { return c.name == wanted; });
+    const auto it =
+        std::find_if(columns.begin(), columns.end(),
+                     [&](const SnapshotColumn& c) { return same_identifier(c.name, wanted); });
     return it == columns.end() ? nullptr : &*it;
 }
 
 const SnapshotIndex* SnapshotTable::find_index(std::string_view wanted) const {
-    const auto it = std::find_if(indexes.begin(), indexes.end(),
-                                 [&](const SnapshotIndex& i) { return i.name == wanted; });
+    const auto it =
+        std::find_if(indexes.begin(), indexes.end(),
+                     [&](const SnapshotIndex& i) { return same_identifier(i.name, wanted); });
     return it == indexes.end() ? nullptr : &*it;
 }
 

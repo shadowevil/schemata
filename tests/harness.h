@@ -54,7 +54,67 @@ inline void fail(const char* file, int line, const std::string& detail) {
     throw Failure{std::string(file) + ":" + std::to_string(line) + ": " + detail};
 }
 
+/// A body a test runs in a separate process of this same executable.
+///
+/// Some faults only exist between processes -- two of them racing for one
+/// database file is the one that needed this -- and threads in one process
+/// share enough state to hide them. Rather than build a second executable,
+/// a test re-runs this one with `--child <name>` and whatever arguments it
+/// wants, and the process exits with the body's return code.
+struct ChildBody {
+    std::string_view name;
+    int (*fn)(int argc, char** argv);
+};
+
+inline std::vector<ChildBody>& child_bodies() {
+    static std::vector<ChildBody> bodies;
+    return bodies;
+}
+
+struct ChildRegistrar {
+    ChildRegistrar(std::string_view name, int (*fn)(int argc, char** argv)) {
+        child_bodies().push_back({name, fn});
+    }
+};
+
+/// The path this executable was started by, for re-running it.
+inline std::string& executable_path() {
+    static std::string path;
+    return path;
+}
+
+/// Run a registered child body in a new process and wait for it.
+///
+/// \returns zero when the child succeeded. Anything else is a failure, and
+///          what it means beyond that is up to the body.
+inline int run_child(std::string_view name, const std::vector<std::string>& arguments) {
+    std::string command = "\"" + executable_path() + "\" --child " + std::string(name);
+    for (const auto& argument : arguments) {
+        command += " \"" + argument + "\"";
+    }
+#ifdef _WIN32
+    // cmd.exe strips the first and last quote of a command that holds more
+    // than two, so the whole line is wrapped once more to survive that.
+    command = "\"" + command + "\"";
+#endif
+    std::fflush(stdout);
+    return std::system(command.c_str());
+}
+
 inline int run(int argc, char** argv) {
+    if (argc > 0 && argv[0] != nullptr) {
+        executable_path() = argv[0];
+    }
+    if (argc > 2 && std::string_view(argv[1]) == "--child") {
+        for (const auto& body : child_bodies()) {
+            if (body.name == argv[2]) {
+                return body.fn(argc - 3, argv + 3);
+            }
+        }
+        std::printf("no child body named '%s'\n", argv[2]);
+        return 2;
+    }
+
     const std::string_view filter = argc > 1 ? argv[1] : std::string_view{};
 
     int passed = 0;

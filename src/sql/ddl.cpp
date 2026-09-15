@@ -164,9 +164,15 @@ struct CurrentTimeDefault {
         return "TEXT";
     }
 
+    // CHAR(n) stops at `max_fixed_length`. validate() refuses a longer fixed
+    // length; a diff reached without it gets the varying type rather than a
+    // statement the server refuses, and compares it as one.
     const int length = *column.max_length;
     if (length <= max_varchar_length) {
-        return std::format("{}({})", column.fixed_length ? "CHAR" : "VARCHAR", length);
+        return std::format("{}({})",
+                           column.fixed_length && length <= max_fixed_length ? "CHAR"
+                                                                             : "VARCHAR",
+                           length);
     }
     if (length <= max_text_length) {
         return "TEXT";
@@ -199,9 +205,13 @@ struct CurrentTimeDefault {
         return "BLOB";
     }
 
+    // BINARY(n) stops at `max_fixed_length`, as CHAR(n) does.
     const int length = *column.max_length;
     if (length <= max_varbinary_length) {
-        return std::format("{}({})", column.fixed_length ? "BINARY" : "VARBINARY", length);
+        return std::format("{}({})",
+                           column.fixed_length && length <= max_fixed_length ? "BINARY"
+                                                                             : "VARBINARY",
+                           length);
     }
     if (length <= max_text_length) {
         return "BLOB";
@@ -313,7 +323,12 @@ std::string column_type_sql(const Column& column, Dialect dialect) {
             if (*column.max_length > max_varchar_length) {
                 return "TEXT";  // the variant names mean nothing here
             }
-            return std::format("{}({})", column.fixed_length ? "CHAR" : "VARCHAR",
+            // The same CHAR bound as the MySQL family, so the one model
+            // declares one column on both.
+            return std::format("{}({})",
+                               column.fixed_length && *column.max_length <= max_fixed_length
+                                   ? "CHAR"
+                                   : "VARCHAR",
                                *column.max_length);
     }
     return "TEXT";

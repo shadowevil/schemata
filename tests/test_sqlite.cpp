@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -392,6 +393,15 @@ SQLITE_SCHEMA_TEST(a_self_referencing_table_gets_its_foreign_key)
 SQLITE_SCHEMA_TEST(a_live_schema_scaffolds_back_into_entities)
 SQLITE_SCHEMA_TEST(an_invalid_model_is_refused_before_touching_the_database)
 SQLITE_SCHEMA_TEST(verify_and_ensure_agree_about_an_invalid_model)
+SQLITE_SCHEMA_TEST(an_index_narrowed_under_its_own_name_survives_its_column_going)
+SQLITE_SCHEMA_TEST(a_named_foreign_key_can_move_to_another_column)
+SQLITE_SCHEMA_TEST(removing_indexed_from_a_foreign_key_column_converges)
+SQLITE_SCHEMA_TEST(removing_unique_from_a_foreign_key_column_converges)
+SQLITE_SCHEMA_TEST(an_extra_table_referencing_a_dropped_column_goes_first)
+SQLITE_SCHEMA_TEST(extra_tables_in_a_reference_cycle_are_dropped)
+SQLITE_SCHEMA_TEST(a_foreign_key_to_a_mixed_case_table_does_not_drift)
+SQLITE_SCHEMA_TEST(a_column_renamed_by_case_only_is_no_change)
+SQLITE_SCHEMA_TEST(a_table_renamed_by_case_only_is_no_change)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine
@@ -1201,6 +1211,385 @@ TEST(sqlite, a_trigger_name_left_on_a_renamed_table_does_not_wedge_the_schema) {
     CHECK(schemata::ensure_schema(*db, m, heal).diff.empty());
 }
 
+namespace on_update {
+
+/// `rows` after an out-of-band `RENAME TO rows_new`, with the model following.
+struct RenamedTable {
+    std::int64_t        id = 0;
+    std::string         body;
+    schemata::timestamp touched;
+};
+
+/// The renamed table, the clause removed.
+struct RenamedTableBare {
+    std::int64_t        id = 0;
+    std::string         body;
+    schemata::timestamp touched;
+};
+
+/// The renamed table, the column gone.
+struct RenamedTableTrimmed {
+    std::int64_t id = 0;
+    std::string  body;
+};
+
+/// `rows` after an out-of-band `RENAME COLUMN touched TO modified`.
+struct RenamedColumn {
+    std::int64_t        id = 0;
+    std::string         body;
+    schemata::timestamp modified;
+};
+
+} // namespace on_update
+
+template <>
+struct schemata::Entity<on_update::RenamedTable> {
+    static void describe(schemata::EntityBuilder<on_update::RenamedTable>& e) {
+        e.table("rows_new");
+        e.key("id", &on_update::RenamedTable::id).identity();
+        e.prop("body", &on_update::RenamedTable::body).max_length(64);
+        e.prop("touched", &on_update::RenamedTable::touched).on_update_now();
+    }
+};
+
+template <>
+struct schemata::Entity<on_update::RenamedTableBare> {
+    static void describe(schemata::EntityBuilder<on_update::RenamedTableBare>& e) {
+        e.table("rows_new");
+        e.key("id", &on_update::RenamedTableBare::id).identity();
+        e.prop("body", &on_update::RenamedTableBare::body).max_length(64);
+        e.prop("touched", &on_update::RenamedTableBare::touched);
+    }
+};
+
+template <>
+struct schemata::Entity<on_update::RenamedTableTrimmed> {
+    static void describe(schemata::EntityBuilder<on_update::RenamedTableTrimmed>& e) {
+        e.table("rows_new");
+        e.key("id", &on_update::RenamedTableTrimmed::id).identity();
+        e.prop("body", &on_update::RenamedTableTrimmed::body).max_length(64);
+    }
+};
+
+template <>
+struct schemata::Entity<on_update::RenamedColumn> {
+    static void describe(schemata::EntityBuilder<on_update::RenamedColumn>& e) {
+        e.table("rows");
+        e.key("id", &on_update::RenamedColumn::id).identity();
+        e.prop("body", &on_update::RenamedColumn::body).max_length(64);
+        e.prop("modified", &on_update::RenamedColumn::modified).on_update_now();
+    }
+};
+
+namespace {
+
+std::int64_t count_of(driver::Connection& db, std::string_view sql) {
+    auto stmt = db.prepare(sql);
+    return stmt->step() ? stmt->get_int64(0) : -1;
+}
+
+/// Whether an UPDATE that does not name `column` still moves it.
+bool maintains_itself(driver::Connection& db, std::string_view table, std::string_view column) {
+    db.execute(std::format("DELETE FROM {}", table));
+    db.execute(std::format("INSERT INTO {} (id, body, {}) VALUES "
+                           "(1, 'a', '2000-01-01 00:00:00.000000')",
+                           table, column));
+    db.execute(std::format("UPDATE {} SET body = 'b' WHERE id = 1", table));
+    return count_of(db, std::format("SELECT COUNT(*) FROM {} WHERE {} = "
+                                    "'2000-01-01 00:00:00.000000'",
+                                    table, column)) == 0;
+}
+
+} // namespace
+
+TEST(sqlite, a_trigger_carried_across_a_table_rename_is_recognised_by_its_body) {
+    // SQLite carries a trigger across RENAME TO, rewriting its body for the
+    // new table and keeping its old name. The reader knew the library's
+    // trigger by name alone, so the carried one read as the user's: the
+    // model following the rename got a second trigger doing the same job,
+    // verify_schema() said clean, and removing the clause dropped only the
+    // new one -- leaving the column rewriting itself under a model that said
+    // it did not, and a column nobody could drop.
+    auto db = memory_db();
+
+    Model original;
+    original.add<on_update::Row>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, original));
+
+    db->execute("ALTER TABLE rows RENAME TO rows_new");
+
+    DiffOptions heal;
+    heal.ignore_fingerprint = true;
+    heal.allow_destructive  = true;
+
+    Model renamed;
+    renamed.add<on_update::RenamedTable>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, renamed, heal));
+
+    // One trigger doing the job, under the name the model generates.
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' "
+                           "AND tbl_name = 'rows_new'"),
+             std::int64_t{1});
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' "
+                           "AND name = 'trg_rows_new_touched_on_update'"),
+             std::int64_t{1});
+    CHECK(schemata::verify_schema(*db, renamed).empty());
+    CHECK(schemata::ensure_schema(*db, renamed, heal).diff.empty());
+    CHECK(maintains_itself(*db, "rows_new", "touched"));
+
+    // The clause removed: nothing is left maintaining the column.
+    Model bare;
+    bare.add<on_update::RenamedTableBare>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, bare, heal));
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' "
+                           "AND tbl_name = 'rows_new'"),
+             std::int64_t{0});
+    CHECK(!maintains_itself(*db, "rows_new", "touched"));
+    CHECK(schemata::verify_schema(*db, bare).empty());
+
+    // And the column can go.
+    Model trimmed;
+    trimmed.add<on_update::RenamedTableTrimmed>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, trimmed, heal));
+    CHECK(schemata::verify_schema(*db, trimmed).empty());
+    CHECK(schemata::ensure_schema(*db, trimmed, heal).diff.empty());
+}
+
+TEST(sqlite, a_trigger_carried_across_a_table_rename_is_reported_when_nothing_declares_it) {
+    // The same rename, followed by a model that never declares the clause.
+    // The carried trigger read as the user's, so verify_schema() attested a
+    // column that updates itself against a model that says it does not.
+    auto db = memory_db();
+
+    Model original;
+    original.add<on_update::Row>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, original));
+
+    db->execute("ALTER TABLE rows RENAME TO rows_new");
+
+    Model bare;
+    bare.add<on_update::RenamedTableBare>();
+
+    const auto drift = schemata::verify_schema(*db, bare);
+    CHECK(!drift.empty());
+    CHECK(drift.has_destructive());
+
+    DiffOptions heal;
+    heal.ignore_fingerprint = true;
+    heal.allow_destructive  = true;
+    CHECK_NOTHROW(schemata::ensure_schema(*db, bare, heal));
+
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'"),
+             std::int64_t{0});
+    CHECK(!maintains_itself(*db, "rows_new", "touched"));
+    CHECK(schemata::verify_schema(*db, bare).empty());
+    CHECK(schemata::ensure_schema(*db, bare, heal).diff.empty());
+}
+
+TEST(sqlite, a_trigger_carried_across_a_column_rename_is_recognised_by_its_body) {
+    // RENAME COLUMN does to the trigger what RENAME TO does: the body follows
+    // the column, the name stays behind. The same second trigger, the same
+    // clean verify -- and dropping the column afterwards failed on every run
+    // with "error in trigger ... no such column".
+    auto db = memory_db();
+
+    Model original;
+    original.add<on_update::Row>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, original));
+
+    db->execute("ALTER TABLE rows RENAME COLUMN touched TO modified");
+
+    DiffOptions heal;
+    heal.ignore_fingerprint = true;
+    heal.allow_destructive  = true;
+
+    Model renamed;
+    renamed.add<on_update::RenamedColumn>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, renamed, heal));
+
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'"),
+             std::int64_t{1});
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' "
+                           "AND name = 'trg_rows_modified_on_update'"),
+             std::int64_t{1});
+    CHECK(schemata::verify_schema(*db, renamed).empty());
+    CHECK(schemata::ensure_schema(*db, renamed, heal).diff.empty());
+    CHECK(maintains_itself(*db, "rows", "modified"));
+
+    // The column can be dropped now that nothing stale names it.
+    Model trimmed;
+    trimmed.add<on_update::Bare>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, trimmed, heal));
+    CHECK(schemata::verify_schema(*db, trimmed).empty());
+    CHECK(schemata::ensure_schema(*db, trimmed, heal).diff.empty());
+}
+
+// ---------------------------------------------------------------------------
+// Processes racing to build one file
+// ---------------------------------------------------------------------------
+
+#define SCH_CONCURRENT_TABLE(N)                                                         \
+    struct ConcurrentTable##N {                                                         \
+        std::int64_t                id = 0;                                             \
+        std::string                 name;                                               \
+        std::optional<std::int64_t> ref;                                                \
+    };                                                                                  \
+    template <>                                                                         \
+    struct schemata::Entity<ConcurrentTable##N> {                                       \
+        static void describe(schemata::EntityBuilder<ConcurrentTable##N>& e) {          \
+            e.table("conc_" #N);                                                        \
+            e.key("id", &ConcurrentTable##N::id).identity();                            \
+            e.prop("name", &ConcurrentTable##N::name).max_length(40).indexed();         \
+            e.prop("ref", &ConcurrentTable##N::ref);                                    \
+        }                                                                               \
+    };
+
+SCH_CONCURRENT_TABLE(0)
+SCH_CONCURRENT_TABLE(1)
+SCH_CONCURRENT_TABLE(2)
+SCH_CONCURRENT_TABLE(3)
+SCH_CONCURRENT_TABLE(4)
+SCH_CONCURRENT_TABLE(5)
+SCH_CONCURRENT_TABLE(6)
+SCH_CONCURRENT_TABLE(7)
+
+#undef SCH_CONCURRENT_TABLE
+
+namespace {
+
+Model concurrent_model() {
+    Model m;
+    m.add<ConcurrentTable0>().add<ConcurrentTable1>().add<ConcurrentTable2>();
+    m.add<ConcurrentTable3>().add<ConcurrentTable4>().add<ConcurrentTable5>();
+    m.add<ConcurrentTable6>().add<ConcurrentTable7>();
+    return m;
+}
+
+/// One process of the race: `<database> <go file> <ready file>`.
+///
+/// It connects, says it is ready, and waits for the starting gun, so every
+/// process reaches ensure_schema at once rather than in launch order. The
+/// connection is opened first, as a replica's pool would have it: opening is
+/// where the journal mode is set, and a switch that serialises the processes
+/// would hide the race this is here to provoke.
+int ensure_one_file_child(int argc, char** argv) {
+    if (argc < 3) {
+        return 3;
+    }
+
+    const auto report = [](const std::exception& e) {
+        std::string said = e.what();
+        for (auto& ch : said) {
+            if (static_cast<unsigned char>(ch) >= 0x80) {
+                ch = '?';
+            }
+        }
+        std::printf("child: %s\n", said.c_str());
+    };
+
+    std::unique_ptr<driver::Connection> db;
+    try {
+        db = sqlite(std::string(argv[0]));
+    } catch (const std::exception& e) {
+        report(e);
+        return 5;
+    }
+
+    { std::ofstream(argv[2]) << "ready"; }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (!std::filesystem::exists(argv[1])) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            std::printf("child: no starting signal\n");
+            return 4;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    try {
+        (void)schemata::ensure_schema(*db, concurrent_model());
+        return 0;
+    } catch (const std::exception& e) {
+        report(e);
+        return 1;
+    }
+}
+
+const sch_test::ChildRegistrar ensure_one_file_registrar{"ensure_one_file",
+                                                         &ensure_one_file_child};
+
+} // namespace
+
+TEST(sqlite, processes_building_one_new_file_together_do_not_collide) {
+    // ensure_schema read the schema and computed its diff before BEGIN
+    // IMMEDIATE, and SchemaLock does nothing on SQLite on the grounds that
+    // the write lock is enough. It is enough for the apply; the diff it
+    // applied came from a read taken before the lock, so every process that
+    // read the empty file went on to CREATE TABLE after the first had
+    // committed, and died on "table already exists". Threads in one process
+    // hid it; replicas starting together are separate processes.
+    const auto dir = std::filesystem::temp_directory_path() /
+                     std::format("schemata_concurrent_{}",
+                                 std::chrono::steady_clock::now().time_since_epoch().count());
+    std::filesystem::create_directories(dir);
+
+    constexpr int kChildren = 8;
+    constexpr int kRounds   = 3;
+    int           failures  = 0;
+
+    for (int round = 0; round < kRounds; ++round) {
+        const auto database = dir / std::format("round_{}.db", round);
+        const auto go       = dir / std::format("round_{}.go", round);
+
+        // An empty database that already exists, in WAL mode: a new
+        // deployment's file, not a path nobody has opened.
+        { auto created = sqlite(database.string()); }
+
+        std::vector<std::filesystem::path> ready;
+        std::vector<int>                   codes(kChildren, -1);
+        std::vector<std::thread>           launchers;
+        for (int i = 0; i < kChildren; ++i) {
+            ready.push_back(dir / std::format("round_{}_ready_{}", round, i));
+        }
+        for (int i = 0; i < kChildren; ++i) {
+            launchers.emplace_back([&, i] {
+                codes[static_cast<std::size_t>(i)] = sch_test::run_child(
+                    "ensure_one_file",
+                    {database.string(), go.string(), ready[static_cast<std::size_t>(i)].string()});
+            });
+        }
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        for (;;) {
+            int present = 0;
+            for (const auto& file : ready) {
+                present += std::filesystem::exists(file) ? 1 : 0;
+            }
+            if (present == kChildren || std::chrono::steady_clock::now() > deadline) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        { std::ofstream(go) << "go"; }
+
+        for (auto& launcher : launchers) {
+            launcher.join();
+        }
+        for (const int code : codes) {
+            failures += code == 0 ? 0 : 1;
+        }
+
+        // Whoever won, the file ends as the model describes it.
+        auto db = sqlite(database.string());
+        CHECK(schemata::verify_schema(*db, concurrent_model()).empty());
+    }
+
+    CHECK_EQ(failures, 0);
+
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+}
+
 TEST(sqlite, a_read_only_file_opens_even_though_wal_is_on_by_default) {
     // Setting the journal mode is itself a write, so `PRAGMA journal_mode=WAL`
     // on a read-only file fails with SQLITE_READONLY -- and that was raised
@@ -1350,6 +1739,8 @@ SQLITE_MIGRATION_TEST(a_migration_sorting_before_an_applied_one_is_refused)
 SQLITE_MIGRATION_TEST(the_history_table_is_invisible_to_the_differ)
 SQLITE_MIGRATION_TEST(an_empty_list_is_a_no_op)
 SQLITE_MIGRATION_TEST(a_migration_with_no_statements_still_counts_as_run)
+SQLITE_MIGRATION_TEST(a_migration_renamed_by_case_after_it_ran_is_refused)
+SQLITE_MIGRATION_TEST(ids_a_server_collation_would_equate_are_separate_migrations)
 
 #define SQLITE_TYPES_TEST(name) TEST(sqlite, name) { sch_test::types_roundtrip::name([] { return schemata::sqlite(":memory:"); }); }
 
@@ -1378,6 +1769,8 @@ SQLITE_TYPES_TEST(an_enumerated_value_survives_the_round_trip)
 SQLITE_TYPES_TEST(an_enum_with_a_length_converges)
 SQLITE_TYPES_TEST(an_updated_row_gets_a_new_timestamp)
 SQLITE_TYPES_TEST(an_explicitly_set_timestamp_is_left_alone)
+SQLITE_TYPES_TEST(an_update_that_changes_nothing_moves_the_timestamp_only_on_sqlite)
+SQLITE_TYPES_TEST(an_enumeration_value_holding_a_parenthesis_reads_back_whole)
 
 #define SQLITE_COLLATION_TEST(name) TEST(sqlite, name) { sch_test::collation_roundtrip::name([] { return schemata::sqlite(":memory:"); }); }
 

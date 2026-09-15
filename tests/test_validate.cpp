@@ -811,3 +811,289 @@ TEST(core, an_enumeration_value_the_server_cannot_describe_is_refused) {
     CHECK(m.validate(Dialect::sqlite).empty());
 }
 
+// ---------------------------------------------------------------------------
+// Round 3: what the engines refuse that validate() let through
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// `order_item.updated_at` and `order.item_updated_at`: two different columns
+/// whose generated trigger names are the same string.
+struct CollidingStampA {
+    std::int64_t        id = 0;
+    schemata::timestamp updated_at;
+};
+
+struct CollidingStampB {
+    std::int64_t        id = 0;
+    schemata::timestamp item_updated_at;
+};
+
+/// Two tables whose names differ only in case.
+struct DupLower {
+    std::int64_t id = 0;
+};
+
+struct DupUpper {
+    std::int64_t id = 0;
+};
+
+/// Fixed lengths either side of what CHAR(n) and BINARY(n) can declare.
+struct FixedTooLong {
+    std::int64_t   id = 0;
+    std::string    code;
+    schemata::Blob digest;
+};
+
+struct FixedLongest {
+    std::int64_t   id = 0;
+    std::string    code;
+    schemata::Blob digest;
+};
+
+/// A UUID key, and a UUID behind a unique index: BINARY(16) either way.
+struct BinaryKey {
+    schemata::Blob id;
+    std::string    v;
+};
+
+struct BinaryUnique {
+    std::int64_t   id = 0;
+    schemata::Blob uuid;
+};
+
+/// A blob long enough to render as BLOB, behind an index.
+struct IndexedLongBlob {
+    std::int64_t   id = 0;
+    schemata::Blob data;
+};
+
+/// Enumerations the engines refuse: members equal under the servers'
+/// collation, and a member holding a NUL.
+struct EnumCaseTwins {
+    std::int64_t id = 0;
+    std::string  v;
+};
+
+struct EnumNul {
+    std::int64_t id = 0;
+    std::string  v;
+};
+
+} // namespace
+
+template <>
+struct schemata::Entity<CollidingStampA> {
+    static void describe(schemata::EntityBuilder<CollidingStampA>& e) {
+        e.table("order_item");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, updated_at).on_update_now();
+    }
+};
+
+template <>
+struct schemata::Entity<CollidingStampB> {
+    static void describe(schemata::EntityBuilder<CollidingStampB>& e) {
+        e.table("order");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, item_updated_at).on_update_now();
+    }
+};
+
+template <>
+struct schemata::Entity<DupLower> {
+    static void describe(schemata::EntityBuilder<DupLower>& e) {
+        e.table("ord_dup");
+        SCH_KEY(e, id).identity();
+    }
+};
+
+template <>
+struct schemata::Entity<DupUpper> {
+    static void describe(schemata::EntityBuilder<DupUpper>& e) {
+        e.table("ORD_DUP");
+        SCH_KEY(e, id).identity();
+    }
+};
+
+template <>
+struct schemata::Entity<FixedTooLong> {
+    static void describe(schemata::EntityBuilder<FixedTooLong>& e) {
+        e.table("fixed_too_long");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, code).max_length(256).fixed_length();
+        SCH_PROP(e, digest).max_length(256).fixed_length();
+    }
+};
+
+template <>
+struct schemata::Entity<FixedLongest> {
+    static void describe(schemata::EntityBuilder<FixedLongest>& e) {
+        e.table("fixed_longest");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, code).max_length(255).fixed_length();
+        SCH_PROP(e, digest).max_length(255).fixed_length();
+    }
+};
+
+template <>
+struct schemata::Entity<BinaryKey> {
+    static void describe(schemata::EntityBuilder<BinaryKey>& e) {
+        e.table("binary_key");
+        SCH_KEY(e, id).max_length(16).fixed_length();
+        SCH_PROP(e, v).max_length(20);
+    }
+};
+
+template <>
+struct schemata::Entity<BinaryUnique> {
+    static void describe(schemata::EntityBuilder<BinaryUnique>& e) {
+        e.table("binary_unique");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, uuid).max_length(16).fixed_length().unique();
+    }
+};
+
+template <>
+struct schemata::Entity<IndexedLongBlob> {
+    static void describe(schemata::EntityBuilder<IndexedLongBlob>& e) {
+        e.table("indexed_long_blob");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, data).max_length(70000).indexed();
+    }
+};
+
+template <>
+struct schemata::Entity<EnumCaseTwins> {
+    static void describe(schemata::EntityBuilder<EnumCaseTwins>& e) {
+        e.table("enum_case_twins");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, v).one_of({"A", "a"});
+    }
+};
+
+template <>
+struct schemata::Entity<EnumNul> {
+    static void describe(schemata::EntityBuilder<EnumNul>& e) {
+        e.table("enum_nul");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, v).one_of({std::string("nul\0byte", 8), "z"});
+    }
+};
+
+TEST(core, two_on_update_triggers_with_one_generated_name_are_refused_on_sqlite) {
+    // `trg_<table>_<column>_on_update` joins with an underscore that either
+    // part may contain, so `order_item.updated_at` and `order.item_updated_at`
+    // both produce `trg_order_item_updated_at_on_update`. SQLite scopes the
+    // name to the database: a fresh build failed on "already exists" for
+    // ever, and an existing one had the reclaim hand the name back and forth
+    // between the tables on every run, each time leaving one column that no
+    // longer updated itself.
+    //
+    // Refused rather than renamed. The reader recognises the library's
+    // triggers by name, so a new naming scheme would orphan every trigger
+    // already in every database.
+    Model m;
+    m.add<CollidingStampA>().add<CollidingStampB>();
+
+    const auto problems = m.validate(Dialect::sqlite);
+    CHECK(reports(problems, "trg_order_item_updated_at_on_update"));
+    CHECK(reports(problems, "order_item.updated_at"));
+    CHECK(reports(problems, "order.item_updated_at"));
+
+    // The clause is part of the column definition on the MySQL family, so
+    // there is no trigger and no name to share.
+    CHECK(m.validate(Dialect::mysql).empty());
+    CHECK(m.validate(Dialect::mariadb).empty());
+
+    // Either table on its own is ordinary.
+    Model alone;
+    alone.add<CollidingStampA>();
+    CHECK(alone.validate(Dialect::sqlite).empty());
+}
+
+TEST(core, two_tables_whose_names_differ_only_in_case_are_refused) {
+    // Every engine here compares table names without regard to case -- SQLite
+    // always, the MySQL family on the hosts that fold -- so `ord_dup` and
+    // `ORD_DUP` are one table declared twice, and every engine failed the
+    // second CREATE TABLE. Columns were already checked this way.
+    Model m;
+    m.add<DupLower>().add<DupUpper>();
+
+    for (const auto dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        const auto problems = m.validate(dialect);
+        CHECK(reports(problems, "ORD_DUP"));
+        CHECK(reports(problems, "ord_dup"));
+    }
+}
+
+TEST(core, a_fixed_length_past_what_char_can_declare_is_refused) {
+    // CHAR(n) and BINARY(n) stop at 255 on both servers, whatever a varying
+    // column could hold. The bound here was the VARCHAR/VARBINARY cut-over, so
+    // CHAR(16383) and BINARY(65532) passed and were refused at CREATE TABLE
+    // with 1074.
+    Model m;
+    m.add<FixedTooLong>();
+    for (const auto dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        const auto problems = m.validate(dialect);
+        CHECK(reports(problems, "fixed_too_long.code"));
+        CHECK(reports(problems, "fixed_too_long.digest"));
+    }
+
+    // 255 is a column both servers make.
+    Model fits;
+    fits.add<FixedLongest>();
+    for (const auto dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        CHECK(fits.validate(dialect).empty());
+    }
+}
+
+TEST(core, an_index_over_a_declared_binary_column_is_accepted) {
+    // A blob was costed as unindexable whatever its length, so a UUID key --
+    // BINARY(16), which both servers index happily -- was refused by
+    // validate(), by ensure_schema() and by verify_schema() on a schema the
+    // servers had built. The message said the column had no declared length
+    // when it declared sixteen.
+    for (const auto dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        Model key;
+        key.add<BinaryKey>();
+        CHECK(key.validate(dialect).empty());
+
+        Model unique;
+        unique.add<BinaryUnique>();
+        CHECK(unique.validate(dialect).empty());
+    }
+
+    // A blob long enough to render as BLOB still cannot be indexed whole, and
+    // the message no longer claims it has no length.
+    Model long_blob;
+    long_blob.add<IndexedLongBlob>();
+    const auto problems = long_blob.validate(Dialect::mysql);
+    CHECK(reports(problems, "indexed_long_blob.data"));
+    CHECK(!reports(problems, "no declared length"));
+}
+
+TEST(core, enumeration_members_the_servers_call_equal_are_refused_there) {
+    // MySQL and MariaDB compare ENUM members under the column's collation and
+    // refuse `ENUM('A','a')` with 1291. SQLite's CHECK compares bytes and
+    // takes both.
+    Model m;
+    m.add<EnumCaseTwins>();
+    CHECK(reports(m.validate(Dialect::mysql), "enum_case_twins.v"));
+    CHECK(reports(m.validate(Dialect::mariadb), "enum_case_twins.v"));
+    CHECK(m.validate(Dialect::sqlite).empty());
+}
+
+TEST(core, an_enumeration_member_holding_a_nul_is_refused_everywhere) {
+    // SQLite cuts the CREATE TABLE at the NUL and fails; the MySQL family
+    // happens to store it. One rule for all three, and the message spells
+    // the NUL out rather than being cut short by it.
+    Model m;
+    m.add<EnumNul>();
+    for (const auto dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        const auto problems = m.validate(dialect);
+        CHECK(reports(problems, "enum_nul.v"));
+        CHECK(reports(problems, "nul\\0byte"));
+    }
+}
+

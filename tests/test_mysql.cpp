@@ -50,6 +50,10 @@ MYSQL_TEST(rollback_discards)
 MYSQL_TEST(savepoints_nest)
 MYSQL_TEST(ddl_causes_implicit_commit)
 MYSQL_TEST(find_reaches_an_unsigned_key_above_the_signed_range)
+MYSQL_TEST(a_table_name_the_server_folds_past_ascii_is_refused)
+MYSQL_TEST(every_long_text_and_blob_length_converges)
+MYSQL_TEST(an_index_over_a_fixed_binary_column_is_built)
+MYSQL_TEST(a_history_table_from_before_bytewise_ids_is_upgraded)
 
 TEST(mysql, reports_mysql_dialect) {
     sch_test::mysql_family::reports_expected_dialect(
@@ -90,6 +94,15 @@ MYSQL_SCHEMA_TEST(a_self_referencing_table_gets_its_foreign_key)
 MYSQL_SCHEMA_TEST(a_live_schema_scaffolds_back_into_entities)
 MYSQL_SCHEMA_TEST(an_invalid_model_is_refused_before_touching_the_database)
 MYSQL_SCHEMA_TEST(verify_and_ensure_agree_about_an_invalid_model)
+MYSQL_SCHEMA_TEST(an_index_narrowed_under_its_own_name_survives_its_column_going)
+MYSQL_SCHEMA_TEST(a_named_foreign_key_can_move_to_another_column)
+MYSQL_SCHEMA_TEST(removing_indexed_from_a_foreign_key_column_converges)
+MYSQL_SCHEMA_TEST(removing_unique_from_a_foreign_key_column_converges)
+MYSQL_SCHEMA_TEST(an_extra_table_referencing_a_dropped_column_goes_first)
+MYSQL_SCHEMA_TEST(extra_tables_in_a_reference_cycle_are_dropped)
+MYSQL_SCHEMA_TEST(a_foreign_key_to_a_mixed_case_table_does_not_drift)
+MYSQL_SCHEMA_TEST(a_column_renamed_by_case_only_is_no_change)
+MYSQL_SCHEMA_TEST(a_table_renamed_by_case_only_is_no_change)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine
@@ -276,6 +289,8 @@ MYSQL_MIGRATION_TEST(a_migration_sorting_before_an_applied_one_is_refused)
 MYSQL_MIGRATION_TEST(the_history_table_is_invisible_to_the_differ)
 MYSQL_MIGRATION_TEST(an_empty_list_is_a_no_op)
 MYSQL_MIGRATION_TEST(a_migration_with_no_statements_still_counts_as_run)
+MYSQL_MIGRATION_TEST(a_migration_renamed_by_case_after_it_ran_is_refused)
+MYSQL_MIGRATION_TEST(ids_a_server_collation_would_equate_are_separate_migrations)
 
 #define MYSQL_TYPES_TEST(name) TEST(mysql, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MYSQL_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::types_roundtrip::name([&scratch] { return scratch.connect(); }); }
 #define MYSQL_TYPES_TEST_ARG(name, arg) TEST(mysql, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MYSQL_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::types_roundtrip::name([&scratch] { return scratch.connect(); }, arg); }
@@ -302,6 +317,8 @@ MYSQL_TYPES_TEST(an_enumerated_value_survives_the_round_trip)
 MYSQL_TYPES_TEST(an_enum_with_a_length_converges)
 MYSQL_TYPES_TEST(an_updated_row_gets_a_new_timestamp)
 MYSQL_TYPES_TEST(an_explicitly_set_timestamp_is_left_alone)
+MYSQL_TYPES_TEST(an_update_that_changes_nothing_moves_the_timestamp_only_on_sqlite)
+MYSQL_TYPES_TEST(an_enumeration_value_holding_a_parenthesis_reads_back_whole)
 
 #define MYSQL_COLLATION_TEST(name) TEST(mysql, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MYSQL_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::collation_roundtrip::name([&scratch] { return scratch.connect(); }); }
 

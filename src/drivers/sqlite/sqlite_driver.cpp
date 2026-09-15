@@ -465,11 +465,18 @@ void enable_wal(sqlite3* db, std::chrono::milliseconds budget) {
         // in WAL mode opens fine, and one in rollback-journal mode works,
         // just with a reader or a writer at a time instead of both. Leaving
         // the mode alone is the honest answer to "I cannot write here".
-        if (rc == SQLITE_READONLY) {
+        //
+        // Compared on the primary code. Extended result codes are on for this
+        // connection, so a read-only file answers SQLITE_READONLY_DBMOVED or
+        // one of its siblings as often as the bare code, and a busy one can
+        // answer SQLITE_BUSY_SNAPSHOT; compared whole, each of those skipped
+        // the branch meant for it and failed the open.
+        const int primary = rc & 0xFF;
+        if (primary == SQLITE_READONLY) {
             return;
         }
 
-        if ((rc != SQLITE_BUSY && rc != SQLITE_LOCKED) ||
+        if ((primary != SQLITE_BUSY && primary != SQLITE_LOCKED) ||
             std::chrono::steady_clock::now() >= deadline) {
             raise(db, sqlite3_extended_errcode(db),
                   "executing 'PRAGMA journal_mode=WAL'");

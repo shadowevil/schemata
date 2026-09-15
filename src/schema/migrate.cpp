@@ -18,6 +18,12 @@
 namespace schemata {
 namespace {
 
+/// The history key's column type on the MySQL family.
+///
+/// Four bytes for every character the key used to hold, so a table made by an
+/// earlier release converts without truncating anything it recorded.
+constexpr std::string_view history_key_type = "VARBINARY(760)";
+
 /// Create the history table if it is not there.
 ///
 /// Named columns rather than a blob: the point of this table is that a
@@ -33,13 +39,15 @@ void create_history_table(driver::Connection& c) {
     const auto complete = quote_identifier("complete", d);
 
     if (is_mysql_family(d)) {
+        // The id is binary so the server compares it as bytes, as the library
+        // does. See `max_migration_id_length` for what a collated key did.
         c.execute(std::format(
             "CREATE TABLE IF NOT EXISTS {} ("
-            "{} VARCHAR(190) NOT NULL, {} VARCHAR(32) NOT NULL, "
+            "{} {} NOT NULL, {} VARCHAR(32) NOT NULL, "
             "{} VARCHAR(32) NOT NULL, {} INT NOT NULL, {} TINYINT(1) NOT NULL, "
             "PRIMARY KEY ({})"
             ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
-            table, id, applied, checksum, steps, complete, id));
+            table, id, history_key_type, applied, checksum, steps, complete, id));
         return;
     }
 
@@ -48,6 +56,45 @@ void create_history_table(driver::Connection& c) {
         "{} TEXT NOT NULL PRIMARY KEY, {} TEXT NOT NULL, {} TEXT NOT NULL, "
         "{} INTEGER NOT NULL, {} INTEGER NOT NULL)",
         table, id, applied, checksum, steps, complete));
+}
+
+/// Bring a history table made by an earlier release up to a bytewise key.
+///
+/// Earlier releases keyed it on `VARCHAR(190)`, which compares under the
+/// database's collation. Converting in place keeps every row: the bytes of a
+/// utf8mb4 value are what the binary column holds, and a key unique under a
+/// collation is certainly unique as bytes. Asked first rather than altered
+/// every time, so a table already converted costs one read.
+void upgrade_history_key(driver::Connection& c) {
+    const auto d = c.dialect();
+    if (!is_mysql_family(d)) {
+        return;  // TEXT on SQLite compares as bytes already
+    }
+
+    std::string type;
+    {
+        auto stmt = c.prepare("SELECT DATA_TYPE FROM information_schema.COLUMNS "
+                              "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? "
+                              "AND COLUMN_NAME = 'id'");
+        stmt->bind(0, std::string_view{migrations_table});
+        if (!stmt->step()) {
+            return;
+        }
+        type = stmt->get_string(0);
+    }
+
+    for (char& ch : type) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    if (type == "varbinary") {
+        return;
+    }
+
+    c.execute(std::format("ALTER TABLE {} MODIFY {} {} NOT NULL",
+                          quote_identifier(migrations_table, d), quote_identifier("id", d),
+                          history_key_type));
 }
 
 /// Lowercase the ASCII letters and nothing else.
@@ -295,12 +342,12 @@ void record_restart(driver::Connection& c, const std::string& id,
 void guard_list(const std::vector<Migration>& migrations,
                 const std::map<std::string, AppliedMigration>& records,
                 const MigrateOptions& options) {
-    // Folded, because the history table's primary key is compared under the
-    // server's collation. utf8mb4_0900_ai_ci -- MySQL 8's default -- ignores
-    // case and accents, so '0001_Users' and '0001_users' are two ids in C++
-    // and one row in the database. Left to the engine it surfaces as a
-    // duplicate-key error partway through the run, after the earlier
-    // migration's DDL has already committed.
+    // Folded, though the history key compares bytes on every engine now. Two
+    // ids that differ only in case are one migration mistyped or renamed far
+    // more often than two migrations, they sort in an order nobody reading
+    // the list expects, and a history table an earlier release made still
+    // compares them under a collation until migrate() next converts it. So
+    // the pair is refused as a portability rule rather than left to chance.
     std::map<std::string, std::string> seen;
     for (const auto& migration : migrations) {
         if (migration.id.empty()) {
@@ -325,9 +372,10 @@ void guard_list(const std::vector<Migration>& migrations,
                     migration.id));
             }
             throw schema_error(std::format(
-                "schemata: migrations '{}' and '{}' differ only in case. The history "
-                "table compares ids under the server's collation, which on MySQL "
-                "ignores case, so these are two migrations here and one row there.",
+                "schemata: migrations '{}' and '{}' differ only in case. Ids that close "
+                "are one migration mistyped far more often than two, and a history "
+                "table made by an earlier release compares them as one row; give them "
+                "ids that differ in more than case.",
                 claimed.first->second, migration.id));
         }
 
@@ -341,6 +389,36 @@ void guard_list(const std::vector<Migration>& migrations,
                     "what it says.",
                     migration.id));
             }
+        }
+    }
+
+    // A migration with no history row whose id is a recorded one in another
+    // case. Looked up byte for byte, it read as never run: SQLite ran it a
+    // second time -- only a CREATE TABLE that already existed stopped it, and
+    // a data migration would have gone through twice -- and the MySQL family
+    // failed on a raw duplicate key. It is almost always the recorded one
+    // renamed in source, and running it again is never what that means.
+    // Checked on every engine, and before the out-of-order rule, which would
+    // otherwise report it as something else or not at all.
+    {
+        std::map<std::string, std::string> recorded;
+        for (const auto& [id, record] : records) {
+            recorded.emplace(lower(id), id);
+        }
+        for (const auto& migration : migrations) {
+            if (records.contains(migration.id)) {
+                continue;
+            }
+            const auto twin = recorded.find(lower(migration.id));
+            if (twin == recorded.end()) {
+                continue;
+            }
+            throw schema_error(std::format(
+                "schemata: migration '{}' has never run, but '{}' has, and the two ids "
+                "differ only in case. That is almost always the migration that ran, "
+                "renamed since -- running it would apply it a second time. Put the id "
+                "back to '{}'.",
+                migration.id, twin->second, twin->second));
         }
     }
 
@@ -527,6 +605,7 @@ MigrateResult migrate_locked(driver::Connection& c, const std::vector<Migration>
     MigrateResult result;
 
     create_history_table(c);
+    upgrade_history_key(c);
 
     // Read after the lock is held, never before. History read outside the
     // lock is a description of what some other process was partway through

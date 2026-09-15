@@ -10,7 +10,9 @@
 #include "db_config.h"
 #include "harness.h"
 
-#include <schemata/context/context.h>
+#include <schemata/core/error.h>
+#include <schemata/model/entity.h>
+#include <schemata/schema/migrate.h>
 #include <schemata/schema/snapshot.h>
 #include <schemata/schema/manage.h>
 #include <schemata/model/model.h>
@@ -22,6 +24,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <span>
 #include <thread>
@@ -1051,6 +1054,292 @@ inline void ddl_through_execute_sql_inside_a_scope_is_reported(std::string_view 
         CHECK_NOTHROW(ctx.execute_sql("CREATE TEMPORARY TABLE scratch_tmp (v INT)"));
         scope.rollback();
     }
+}
+
+} // namespace sch_test::mysql_family
+
+// ---------------------------------------------------------------------------
+// Round 3: what the servers fold, pad and cap that the library did not
+// ---------------------------------------------------------------------------
+
+namespace sch_test::mysql_family {
+
+/// A table named with a non-ASCII capital, which a folding server stores
+/// lower-cased by a rule the library does not implement.
+struct FoldedUpper {
+    std::int64_t id = 0;
+};
+
+/// Non-ASCII, but only lower-case: the server's fold leaves it as it is.
+struct FoldedLower {
+    std::int64_t id = 0;
+};
+
+/// An ASCII capital beside a non-ASCII small letter: the ASCII fold is the
+/// whole of what the server does to it.
+struct FoldedMixed {
+    std::int64_t id = 0;
+};
+
+/// A text and a blob column either side of every size-variant boundary.
+struct LongLengths {
+    std::int64_t   id = 0;
+    std::string    t16384;
+    std::string    t65535;
+    std::string    t65536;
+    std::string    t70000;
+    std::string    t16777215;
+    std::string    t16777216;
+    std::string    tmax;
+    schemata::Blob b65533;
+    schemata::Blob b65535;
+    schemata::Blob b65536;
+    schemata::Blob b16777215;
+    schemata::Blob b16777216;
+    schemata::Blob bmax;
+};
+
+/// A UUID as a unique `BINARY(16)`, and one as the primary key.
+struct BinaryUuid {
+    std::int64_t   id = 0;
+    schemata::Blob uuid;
+};
+
+struct BinaryKey {
+    schemata::Blob id;
+    std::string    v;
+};
+
+} // namespace sch_test::mysql_family
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::FoldedUpper> {
+    static void describe(EntityBuilder<sch_test::mysql_family::FoldedUpper>& e) {
+        e.table("\xC3\x84rger");
+        SCH_KEY(e, id).identity();
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::FoldedLower> {
+    static void describe(EntityBuilder<sch_test::mysql_family::FoldedLower>& e) {
+        e.table("\xC3\xA4rger");
+        SCH_KEY(e, id).identity();
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::FoldedMixed> {
+    static void describe(EntityBuilder<sch_test::mysql_family::FoldedMixed>& e) {
+        e.table("Br\xC3\xBC" "cke");
+        SCH_KEY(e, id).identity();
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::LongLengths> {
+    static void describe(EntityBuilder<sch_test::mysql_family::LongLengths>& e) {
+        e.table("long_lengths");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, t16384).max_length(16384);
+        SCH_PROP(e, t65535).max_length(65535);
+        SCH_PROP(e, t65536).max_length(65536);
+        SCH_PROP(e, t70000).max_length(70000);
+        SCH_PROP(e, t16777215).max_length(16777215);
+        SCH_PROP(e, t16777216).max_length(16777216);
+        SCH_PROP(e, tmax).max_length(schemata::max_declarable_length);
+        SCH_PROP(e, b65533).max_length(65533);
+        SCH_PROP(e, b65535).max_length(65535);
+        SCH_PROP(e, b65536).max_length(65536);
+        SCH_PROP(e, b16777215).max_length(16777215);
+        SCH_PROP(e, b16777216).max_length(16777216);
+        SCH_PROP(e, bmax).max_length(schemata::max_declarable_length);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::BinaryUuid> {
+    static void describe(EntityBuilder<sch_test::mysql_family::BinaryUuid>& e) {
+        e.table("bin_uuid");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, uuid).max_length(16).fixed_length().unique();
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::BinaryKey> {
+    static void describe(EntityBuilder<sch_test::mysql_family::BinaryKey>& e) {
+        e.table("bin_key");
+        SCH_KEY(e, id).max_length(16).fixed_length();
+        SCH_PROP(e, v).max_length(20);
+    }
+};
+
+namespace sch_test::mysql_family {
+
+inline void a_table_name_the_server_folds_past_ascii_is_refused(std::string_view p,
+                                                               std::uint16_t    port,
+                                                               const ConnectFn& c) {
+    // A folding server stored `Ärger` as `ärger`, and the snapshot folded
+    // A-Z only, so the table it had just built read as missing: drift on the
+    // first verify, and a CREATE TABLE refused as "already exists" on every
+    // run after. The server's fold is the only authority on its fold, so the
+    // name is put to it before anything is built -- and refused, naming the
+    // table, when the server would store it under a name the library cannot
+    // find again.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    std::int64_t folds = 0;
+    {
+        auto stmt = db.prepare("SELECT @@lower_case_table_names");
+        CHECK(stmt->step());
+        folds = stmt->get_int64(0);
+    }
+    if (folds == 0) {
+        SKIP("this server keeps table names as written, so nothing is folded");
+    }
+
+    schemata::Model upper;
+    upper.add<FoldedUpper>();
+
+    std::string said;
+    try {
+        (void)schemata::verify_schema(db, upper);
+    } catch (const schemata::schema_error& e) {
+        said = e.what();
+    }
+    CHECK(said.find("\xC3\x84rger") != std::string::npos);
+    CHECK_THROWS_AS(schemata::ensure_schema(db, upper), schemata::schema_error);
+
+    // Refused before anything was built.
+    CHECK(schemata::read_schema(db).tables.empty());
+
+    // A non-ASCII name the server leaves alone, and one it folds only in its
+    // ASCII letters, are the library's to find, and converge.
+    schemata::Model fine;
+    fine.add<FoldedLower>().add<FoldedMixed>();
+    CHECK_NOTHROW(schemata::ensure_schema(db, fine));
+    CHECK(schemata::verify_schema(db, fine).empty());
+
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK(schemata::ensure_schema(db, fine, again).diff.empty());
+}
+
+inline void every_long_text_and_blob_length_converges(std::string_view p,
+                                                      std::uint16_t    port,
+                                                      const ConnectFn& c) {
+    // The server keeps a size variant, not the length that chose it, and the
+    // reader reports MEDIUMTEXT and LONGTEXT at those variants' ceilings.
+    // Above 65535 only a text length of exactly 16777215 compared equal, and
+    // no blob length past 16777215 did -- the rest proposed a destructive
+    // MODIFY to the type the column already had, on every run.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    schemata::Model m;
+    m.add<LongLengths>();
+
+    CHECK_NOTHROW(schemata::ensure_schema(db, m));
+
+    const auto drift = schemata::verify_schema(db, m);
+    if (!drift.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__,
+                         "expected every length to converge, got:\n" + drift.report());
+    }
+
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK(schemata::ensure_schema(db, m, again).diff.empty());
+}
+
+inline void an_index_over_a_fixed_binary_column_is_built(std::string_view p,
+                                                         std::uint16_t    port,
+                                                         const ConnectFn& c) {
+    // A UUID stored as BINARY(16), unique or as the key. Both servers index
+    // it without a murmur; validate() refused both, saying the column had no
+    // declared length when it declared sixteen bytes.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    schemata::Model m;
+    m.add<BinaryUuid>().add<BinaryKey>();
+    CHECK(m.validate(db.dialect()).empty());
+
+    CHECK_NOTHROW(schemata::ensure_schema(db, m));
+    CHECK(schemata::verify_schema(db, m).empty());
+
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK(schemata::ensure_schema(db, m, again).diff.empty());
+
+    // And the indexes do their jobs.
+    {
+        auto ins = db.prepare("INSERT INTO bin_uuid (uuid) VALUES (?)");
+        ins->bind(0, schemata::Blob(16, std::byte{0x01}));
+        CHECK_NOTHROW((void)ins->step());
+    }
+    {
+        auto ins = db.prepare("INSERT INTO bin_uuid (uuid) VALUES (?)");
+        ins->bind(0, schemata::Blob(16, std::byte{0x01}));
+        CHECK_THROWS_AS((void)ins->step(), schemata::constraint_violation);
+    }
+    {
+        auto ins = db.prepare("INSERT INTO bin_key (id, v) VALUES (?, 'k')");
+        ins->bind(0, schemata::Blob(16, std::byte{0x02}));
+        CHECK_NOTHROW((void)ins->step());
+    }
+}
+
+inline void a_history_table_from_before_bytewise_ids_is_upgraded(std::string_view p,
+                                                                std::uint16_t    port,
+                                                                const ConnectFn& c) {
+    // The history key took the database collation, so ids the collation
+    // equates -- an accent on MySQL, a trailing space on MariaDB -- were one
+    // row, and the second insert failed with 1062 after its DDL committed.
+    // New tables key on bytes; one an earlier release made has to be brought
+    // up to that, without losing what it already records.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    CHECK_NOTHROW(schemata::migrate(
+        db, {schemata::Migration{"0001_cafe", "", {"CREATE TABLE m_plain (id INT PRIMARY KEY)"}}}));
+
+    // Put the key back the way earlier releases made it.
+    db.execute("ALTER TABLE __schemata_migrations MODIFY id VARCHAR(190) NOT NULL");
+
+    const std::vector<schemata::Migration> list{
+        schemata::Migration{"0001_cafe", "", {"CREATE TABLE m_plain (id INT PRIMARY KEY)"}},
+        schemata::Migration{"0001_caf\xC3\xA9", "",
+                            {"CREATE TABLE m_accented (id INT PRIMARY KEY)"}},
+        schemata::Migration{"0003_x", "", {"CREATE TABLE m_x1 (id INT PRIMARY KEY)"}},
+        schemata::Migration{"0003_x ", "", {"CREATE TABLE m_x2 (id INT PRIMARY KEY)"}}};
+
+    schemata::MigrateResult result;
+    CHECK_NOTHROW(result = schemata::migrate(db, list));
+    CHECK_EQ(result.applied.size(), std::size_t{3});
+
+    {
+        auto stmt = db.prepare("SELECT DATA_TYPE FROM information_schema.COLUMNS "
+                               "WHERE TABLE_SCHEMA = DATABASE() "
+                               "AND TABLE_NAME = '__schemata_migrations' "
+                               "AND COLUMN_NAME = 'id'");
+        CHECK(stmt->step());
+        CHECK_EQ(stmt->get_string(0), std::string("varbinary"));
+    }
+
+    // What was recorded before the upgrade is still read, and still counts.
+    const auto history = schemata::applied_migrations(db);
+    CHECK_EQ(history.size(), std::size_t{4});
+    bool kept = false;
+    for (const auto& record : history) {
+        kept = kept || record.id == "0001_cafe";
+    }
+    CHECK(kept);
+
+    // A second run finds nothing, and upgrades nothing a second time.
+    CHECK(schemata::migrate(db, list).applied.empty());
 }
 
 } // namespace sch_test::mysql_family

@@ -12,9 +12,12 @@
 #include "harness.h"
 #include "sample_model.h"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 
 #include <schemata/core/error.h>
 #include <schemata/driver/driver.h>
@@ -603,6 +606,571 @@ inline void verify_and_ensure_agree_about_an_invalid_model(const OpenFn& open) {
 
     CHECK_THROWS_AS(schemata::verify_schema(*db, bad), schemata::schema_error);
     CHECK_THROWS_AS(schemata::ensure_schema(*db, bad), schemata::schema_error);
+}
+
+} // namespace sch_test::schema_roundtrip
+
+// ---------------------------------------------------------------------------
+// Round 3: shapes the dependency sort could not reach, and names compared
+// more strictly than the engines compare them
+// ---------------------------------------------------------------------------
+
+namespace sch_test::schema_roundtrip {
+
+/// `narrow`, with a composite index...
+struct NarrowWide {
+    std::int64_t id = 0;
+    std::string  a;
+    std::string  b;
+};
+
+/// ...and after `b` has gone, the index narrowed under the same name.
+struct NarrowSlim {
+    std::int64_t id = 0;
+    std::string  a;
+};
+
+/// `owner`, and `owned` before and after its named key moves column.
+struct Owner {
+    std::int64_t id = 0;
+    std::string  name;
+};
+
+struct OwnedBefore {
+    std::int64_t id = 0;
+    std::int64_t p1 = 0;
+};
+
+struct OwnedAfter {
+    std::int64_t                id = 0;
+    std::optional<std::int64_t> p2;
+};
+
+/// `fk_child`, whose key column is indexed, unique, or neither.
+struct FkParent {
+    std::int64_t id = 0;
+};
+
+struct FkChildIndexed {
+    std::int64_t id = 0;
+    std::int64_t p1 = 0;
+};
+
+struct FkChildUnique {
+    std::int64_t id = 0;
+    std::int64_t p1 = 0;
+};
+
+struct FkChildBare {
+    std::int64_t id = 0;
+    std::int64_t p1 = 0;
+};
+
+/// `code_parent`, before and after its unique `code` column goes.
+struct CodeParentWith {
+    std::int64_t id = 0;
+    std::string  code;
+};
+
+struct CodeParentWithout {
+    std::int64_t id = 0;
+};
+
+/// A reference between two tables whose declared names a folding server
+/// stores lower-cased.
+struct MixedHead {
+    std::int64_t id = 0;
+    std::string  v;
+};
+
+struct MixedLine {
+    std::int64_t id      = 0;
+    std::int64_t head_id = 0;
+};
+
+/// `case_col`, with its indexed column spelled `name` and then `Name`.
+struct CaseColumnBefore {
+    std::int64_t id = 0;
+    std::string  name;
+};
+
+struct CaseColumnAfter {
+    std::int64_t id = 0;
+    std::string  name;
+};
+
+/// `ord_case`, then `Ord_Case`, with a column that maintains itself -- which
+/// on SQLite is a trigger whose name carries the table's.
+struct CaseTableBefore {
+    std::int64_t        id = 0;
+    std::string         v;
+    schemata::timestamp touched;
+};
+
+struct CaseTableAfter {
+    std::int64_t        id = 0;
+    std::string         v;
+    schemata::timestamp touched;
+};
+
+} // namespace sch_test::schema_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::NarrowWide> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::NarrowWide>& e) {
+        e.table("narrow");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, a).max_length(40);
+        SCH_PROP(e, b).max_length(40);
+        e.index({"a", "b"}, false, "IX_narrow_pair");
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::NarrowSlim> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::NarrowSlim>& e) {
+        e.table("narrow");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, a).max_length(40);
+        e.index({"a"}, false, "IX_narrow_pair");
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::Owner> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::Owner>& e) {
+        e.table("owner");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, name).max_length(20);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::OwnedBefore> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::OwnedBefore>& e) {
+        using O = sch_test::schema_roundtrip::OwnedBefore;
+        e.table("owned");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, p1);
+        e.belongs_to<sch_test::schema_roundtrip::Owner>(&O::p1).constraint_name("FK_owned_owner");
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::OwnedAfter> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::OwnedAfter>& e) {
+        using O = sch_test::schema_roundtrip::OwnedAfter;
+        e.table("owned");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, p2);
+        e.belongs_to<sch_test::schema_roundtrip::Owner>(&O::p2).constraint_name("FK_owned_owner");
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::FkParent> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::FkParent>& e) {
+        e.table("fk_parent");
+        SCH_KEY(e, id).identity();
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::FkChildIndexed> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::FkChildIndexed>& e) {
+        using C = sch_test::schema_roundtrip::FkChildIndexed;
+        e.table("fk_child");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, p1).indexed();
+        e.belongs_to<sch_test::schema_roundtrip::FkParent>(&C::p1);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::FkChildUnique> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::FkChildUnique>& e) {
+        using C = sch_test::schema_roundtrip::FkChildUnique;
+        e.table("fk_child");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, p1).unique();
+        e.belongs_to<sch_test::schema_roundtrip::FkParent>(&C::p1);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::FkChildBare> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::FkChildBare>& e) {
+        using C = sch_test::schema_roundtrip::FkChildBare;
+        e.table("fk_child");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, p1);
+        e.belongs_to<sch_test::schema_roundtrip::FkParent>(&C::p1);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::CodeParentWith> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::CodeParentWith>& e) {
+        e.table("code_parent");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, code).max_length(20).unique();
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::CodeParentWithout> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::CodeParentWithout>& e) {
+        e.table("code_parent");
+        SCH_KEY(e, id).identity();
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::MixedHead> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::MixedHead>& e) {
+        e.table("OrderHead");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, v).max_length(10);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::MixedLine> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::MixedLine>& e) {
+        using L = sch_test::schema_roundtrip::MixedLine;
+        e.table("OrderLine");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, head_id);
+        e.belongs_to<sch_test::schema_roundtrip::MixedHead>(&L::head_id);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::CaseColumnBefore> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::CaseColumnBefore>& e) {
+        using C = sch_test::schema_roundtrip::CaseColumnBefore;
+        e.table("case_col");
+        SCH_KEY(e, id).identity();
+        e.prop("name", &C::name).max_length(40).indexed();
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::CaseColumnAfter> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::CaseColumnAfter>& e) {
+        using C = sch_test::schema_roundtrip::CaseColumnAfter;
+        e.table("case_col");
+        SCH_KEY(e, id).identity();
+        e.prop("Name", &C::name).max_length(40).indexed();
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::CaseTableBefore> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::CaseTableBefore>& e) {
+        e.table("ord_case");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, v).max_length(10);
+        SCH_PROP(e, touched).on_update_now();
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::CaseTableAfter> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::CaseTableAfter>& e) {
+        e.table("Ord_Case");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, v).max_length(10);
+        SCH_PROP(e, touched).on_update_now();
+    }
+};
+
+namespace sch_test::schema_roundtrip {
+
+/// The model reached in one run, and a second run that finds nothing to do.
+///
+/// A wedge fails on the second run as surely as on the first -- the same
+/// diff comes back and is refused the same way -- so proving the first went
+/// through is half of proving the schema can move forward.
+inline void settles_in_one_run(schemata::driver::Connection& db, const Model& model) {
+    applied_and_settled(db, model);
+
+    schemata::DiffOptions again;
+    again.allow_destructive  = true;
+    again.ignore_fingerprint = true;
+    const auto second = schemata::ensure_schema(db, model, again);
+    if (!second.diff.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__,
+                         "expected nothing left for a second run, got:\n" + second.diff.report());
+    }
+}
+
+inline std::int64_t count_rows(schemata::driver::Connection& db, std::string_view sql) {
+    auto stmt = db.prepare(sql);
+    return stmt->step() ? stmt->get_int64(0) : -1;
+}
+
+inline void an_index_narrowed_under_its_own_name_survives_its_column_going(const OpenFn& open) {
+    // A recreate travelled as one build-up operation carrying its own DROP
+    // INDEX, so the drop ran after the column's. SQLite refuses to drop a
+    // column an index still names ("error in index ... after drop column"),
+    // and did so on every run.
+    auto db = open();
+
+    Model wide;
+    wide.add<NarrowWide>();
+    schemata::ensure_schema(*db, wide);
+    db->execute("INSERT INTO narrow (a, b) VALUES ('x', 'y')");
+
+    Model slim;
+    slim.add<NarrowSlim>();
+    settles_in_one_run(*db, slim);
+
+    const auto  after = schemata::read_schema(*db);
+    const auto* live  = after.find("narrow");
+    CHECK(live != nullptr);
+    if (live != nullptr) {
+        CHECK(live->find_column("b") == nullptr);
+        const auto* index = live->find_index("IX_narrow_pair");
+        CHECK(index != nullptr);
+        if (index != nullptr) {
+            CHECK_EQ(index->columns.size(), std::size_t{1});
+        }
+    }
+    CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM narrow"), std::int64_t{1});
+}
+
+inline void a_named_foreign_key_can_move_to_another_column(const OpenFn& open) {
+    // A key that keeps its constraint_name() while moving to a new column is
+    // matched by name on the MySQL family, so its DROP FOREIGN KEY rode
+    // inside the add, after the old column's drop -- and InnoDB refused that
+    // drop on every run, with the new column already committed. SQLite
+    // rebuilds the table and runs here to prove its road arrives too.
+    auto db = open();
+
+    Model before;
+    before.add<Owner>().add<OwnedBefore>();
+    schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO owner (name) VALUES ('p')");
+    db->execute("INSERT INTO owned (p1) VALUES (1)");
+
+    Model after;
+    after.add<Owner>().add<OwnedAfter>();
+    settles_in_one_run(*db, after);
+
+    const auto  snapshot = schemata::read_schema(*db);
+    const auto* owned    = snapshot.find("owned");
+    CHECK(owned != nullptr);
+    if (owned != nullptr) {
+        CHECK(owned->find_column("p1") == nullptr);
+        CHECK_EQ(owned->foreign_keys.size(), std::size_t{1});
+        if (!owned->foreign_keys.empty()) {
+            CHECK_EQ(owned->foreign_keys.front().columns.front(), std::string("p2"));
+        }
+    }
+    CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM owned"), std::int64_t{1});
+}
+
+/// Take the declared index away from a key column that InnoDB was using it
+/// to back.
+inline void removing_the_index_under_a_foreign_key(const OpenFn& open, const Model& declared) {
+    auto db = open();
+    schemata::ensure_schema(*db, declared);
+    db->execute("INSERT INTO fk_parent (id) VALUES (1)");
+    db->execute("INSERT INTO fk_child (p1) VALUES (1)");
+
+    Model bare;
+    bare.add<FkParent>().add<FkChildBare>();
+    settles_in_one_run(*db, bare);
+
+    // The key is still there and still enforced.
+    const auto  snapshot = schemata::read_schema(*db);
+    const auto* child    = snapshot.find("fk_child");
+    CHECK(child != nullptr);
+    if (child != nullptr) {
+        CHECK_EQ(child->foreign_keys.size(), std::size_t{1});
+        CHECK(child->find_index("IX_fk_child_p1") == nullptr);
+        CHECK(child->find_index("UX_fk_child_p1") == nullptr);
+    }
+    CHECK_THROWS_AS(db->execute("INSERT INTO fk_child (p1) VALUES (999)"),
+                    schemata::constraint_violation);
+}
+
+inline void removing_indexed_from_a_foreign_key_column_converges(const OpenFn& open) {
+    // InnoDB backs a key with an index the user declared over the same column
+    // and creates none of its own. Remove indexed() and DROP INDEX is refused
+    // (1553) while the key stands -- no ordering of the operations the diff
+    // had could get past it, on any run.
+    Model declared;
+    declared.add<FkParent>().add<FkChildIndexed>();
+    removing_the_index_under_a_foreign_key(open, declared);
+}
+
+inline void removing_unique_from_a_foreign_key_column_converges(const OpenFn& open) {
+    Model declared;
+    declared.add<FkParent>().add<FkChildUnique>();
+    removing_the_index_under_a_foreign_key(open, declared);
+}
+
+inline void an_extra_table_referencing_a_dropped_column_goes_first(const OpenFn& open) {
+    // The leftover references a column the model drops, and the run is asked
+    // to drop leftovers. Every drop_table was appended after all the kept
+    // tables' work, so InnoDB refused the kept table's DROP INDEX (1553):
+    // the one thing in its way was the table scheduled last.
+    auto db = open();
+
+    Model with;
+    with.add<CodeParentWith>();
+    schemata::ensure_schema(*db, with);
+
+    const bool sqlite = db->dialect() == schemata::Dialect::sqlite;
+    db->execute(sqlite ? "CREATE TABLE legacy_child (id INTEGER PRIMARY KEY, "
+                         "code TEXT REFERENCES code_parent(code))"
+                       : "CREATE TABLE `legacy_child` (`id` INT PRIMARY KEY, "
+                         "`code` VARCHAR(20), CONSTRAINT `fk_legacy_code` FOREIGN KEY "
+                         "(`code`) REFERENCES `code_parent` (`code`)) "
+                         "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    db->execute("INSERT INTO code_parent (code) VALUES ('x')");
+    db->execute("INSERT INTO legacy_child (id, code) VALUES (1, 'x')");
+
+    Model without;
+    without.add<CodeParentWithout>();
+
+    schemata::DiffOptions options;
+    options.allow_destructive  = true;
+    options.drop_extra_tables  = true;
+    options.ignore_fingerprint = true;
+    CHECK_NOTHROW(schemata::ensure_schema(*db, without, options));
+
+    const auto after = schemata::read_schema(*db);
+    CHECK(after.find("legacy_child") == nullptr);
+    CHECK(after.find("code_parent") != nullptr);
+    if (const auto* parent = after.find("code_parent")) {
+        CHECK(parent->find_column("code") == nullptr);
+    }
+
+    CHECK(schemata::ensure_schema(*db, without, options).diff.empty());
+}
+
+inline void extra_tables_in_a_reference_cycle_are_dropped(const OpenFn& open) {
+    // Two leftovers referencing each other, a row each. No order of two DROP
+    // TABLEs gets past that -- MySQL refuses the first outright, MariaDB and
+    // SQLite refuse it for the row -- and the diff emitted them as they stood
+    // and let the server say so, on every run. The snapshot holds both
+    // constraints, so there was always a way through.
+    auto db = open();
+    schemata::ensure_schema(*db, two_table_model());
+
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        db->execute("CREATE TABLE cyc_a (id INTEGER PRIMARY KEY, "
+                    "b_id INTEGER REFERENCES cyc_b(id))");
+        db->execute("CREATE TABLE cyc_b (id INTEGER PRIMARY KEY, "
+                    "a_id INTEGER REFERENCES cyc_a(id))");
+    } else {
+        db->execute("CREATE TABLE cyc_a (id INT PRIMARY KEY, b_id INT) ENGINE=InnoDB");
+        db->execute("CREATE TABLE cyc_b (id INT PRIMARY KEY, a_id INT, CONSTRAINT fk_b_a "
+                    "FOREIGN KEY (a_id) REFERENCES cyc_a(id)) ENGINE=InnoDB");
+        db->execute("ALTER TABLE cyc_a ADD CONSTRAINT fk_a_b FOREIGN KEY (b_id) "
+                    "REFERENCES cyc_b(id)");
+    }
+    db->execute("INSERT INTO cyc_a (id, b_id) VALUES (1, NULL)");
+    db->execute("INSERT INTO cyc_b (id, a_id) VALUES (1, 1)");
+    db->execute("UPDATE cyc_a SET b_id = 1");
+
+    schemata::DiffOptions options;
+    options.allow_destructive  = true;
+    options.drop_extra_tables  = true;
+    options.ignore_fingerprint = true;
+    CHECK_NOTHROW(schemata::ensure_schema(*db, two_table_model(), options));
+
+    const auto after = schemata::read_schema(*db);
+    CHECK(after.find("cyc_a") == nullptr);
+    CHECK(after.find("cyc_b") == nullptr);
+    CHECK(after.find("users") != nullptr);
+    CHECK(schemata::ensure_schema(*db, two_table_model(), options).diff.empty());
+
+    // Enforcement, suspended for the drops on SQLite, is back afterwards.
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        CHECK_EQ(count_rows(*db, "PRAGMA foreign_keys"), std::int64_t{1});
+    }
+}
+
+inline void a_foreign_key_to_a_mixed_case_table_does_not_drift(const OpenFn& open) {
+    // A folding server reports REFERENCED_TABLE_NAME lower-cased, and the key
+    // was compared byte for byte against the model's `OrderHead`: drift on a
+    // database the call had just built, and a healing run refused whole
+    // because the phantom was destructive.
+    auto       db = open();
+    Model      m;
+    m.add<MixedHead>().add<MixedLine>();
+
+    schemata::ensure_schema(*db, m);
+    const auto drift = schemata::verify_schema(*db, m);
+    if (!drift.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__,
+                         "expected no drift for a mixed-case reference, got:\n" +
+                             drift.report());
+    }
+
+    schemata::DiffOptions heal;
+    heal.ignore_fingerprint = true;
+    CHECK_NOTHROW(schemata::ensure_schema(*db, m, heal));
+    CHECK(schemata::ensure_schema(*db, m, heal).diff.empty());
+}
+
+inline void a_column_renamed_by_case_only_is_no_change(const OpenFn& open) {
+    // Column and index names are case-insensitive on all three engines, and
+    // validate() says as much -- but the differ matched them byte for byte.
+    // `name` becoming `Name` was an ADD COLUMN every engine refused as a
+    // duplicate, on every run, beside a "drop column" that loses nothing.
+    auto db = open();
+
+    Model before;
+    before.add<CaseColumnBefore>();
+    schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO case_col (name) VALUES ('kept')");
+
+    Model after;
+    after.add<CaseColumnAfter>();
+
+    schemata::EnsureResult result;
+    CHECK_NOTHROW(result = schemata::ensure_schema(*db, after));
+    CHECK(result.diff.empty());
+    CHECK(schemata::verify_schema(*db, after).empty());
+    CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM case_col WHERE name = 'kept'"),
+             std::int64_t{1});
+}
+
+inline void a_table_renamed_by_case_only_is_no_change(const OpenFn& open) {
+    // SQLite preserves a table name's case and compares it without, and the
+    // snapshot said otherwise: `ord_case` becoming `Ord_Case` was a CREATE
+    // TABLE refused as "already exists" on every run. The MySQL family
+    // already folded where the server does; this holds it to that as well.
+    auto db = open();
+
+    Model before;
+    before.add<CaseTableBefore>();
+    schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO ord_case (v, touched) VALUES ('row', '2000-01-01 00:00:00.000000')");
+
+    Model after;
+    after.add<CaseTableAfter>();
+
+    CHECK_NOTHROW(schemata::ensure_schema(*db, after));
+    CHECK(schemata::verify_schema(*db, after).empty());
+
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK(schemata::ensure_schema(*db, after, again).diff.empty());
+
+    CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM ord_case"), std::int64_t{1});
+
+    // And the column still maintains itself, which on SQLite means the
+    // trigger kept the name it was recognised by.
+    db->execute("UPDATE ord_case SET v = 'moved'");
+    CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM ord_case "
+                             "WHERE touched = '2000-01-01 00:00:00.000000'"),
+             std::int64_t{0});
 }
 
 } // namespace sch_test::schema_roundtrip

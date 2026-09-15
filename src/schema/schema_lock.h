@@ -27,9 +27,14 @@ namespace schemata::detail {
 /// documentation recommends leaving on in production, which is precisely the
 /// configuration that runs it on every replica at once.
 ///
-/// The MySQL family gets `GET_LOCK`. SQLite needs nothing: the database has a
-/// single write lock, taken at BEGIN IMMEDIATE, and how long a second process
-/// waits for it is that connection's busy timeout.
+/// The MySQL family gets `GET_LOCK`. SQLite needs nothing here: the database
+/// has a single write lock, taken at BEGIN IMMEDIATE, and how long a second
+/// process waits for it is that connection's busy timeout. That lock only
+/// protects what runs after it, though, so on SQLite the transaction has to
+/// begin *before* the schema is read -- a diff computed from a read taken
+/// outside it describes a database another process may already have changed,
+/// and applying it failed with "table already exists" on every replica but
+/// the first. `ensure_schema()` and `migrate()` both read inside it.
 class SchemaLock {
 public:
     SchemaLock(driver::Connection& c, int timeout_seconds, std::string_view purpose) : c_(c) {

@@ -2,6 +2,8 @@
 
 #include "schema_lock.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <format>
 #include <set>
 #include <vector>
@@ -156,6 +158,94 @@ void guard_server(driver::Connection& c, const Model& model,
     throw schema_error(detail);
 }
 
+/// Refuse a table name this server would store under a name the library could
+/// not find again.
+///
+/// A server with `lower_case_table_names` set lower-cases a table's name on
+/// the way in, and the snapshot folds A-Z to match. That is all it can do,
+/// because the server's fold is not ASCII: it lower-cases by its own
+/// character set, so `Ärger` is stored as `ärger`. The table the call had just
+/// built then read as missing -- drift on the first verify, and a CREATE TABLE
+/// refused as "already exists" on every run after.
+///
+/// The server is the only authority on its own fold, so the name is put to
+/// it: `LOWER` under the utf8mb3 general collation, which is how both servers
+/// fold a file name. Only a name holding a byte outside ASCII is asked about,
+/// because that is the only kind the ASCII fold can get wrong, and a model
+/// without one costs nothing. Refused rather than followed, naming the table:
+/// converging on the server's spelling would put every lookup through the
+/// server, for a spelling the model can simply declare.
+void guard_folded_table_names(driver::Connection& c, const Model& model) {
+    if (!is_mysql_family(c.dialect())) {
+        return;  // SQLite folds ASCII case and nothing more
+    }
+
+    std::vector<const Table*> suspect;
+    for (const auto& table : model.tables()) {
+        if (std::any_of(table.name.begin(), table.name.end(),
+                        [](unsigned char byte) { return byte >= 0x80; })) {
+            suspect.push_back(&table);
+        }
+    }
+    if (suspect.empty()) {
+        return;
+    }
+
+    std::int64_t folds = 0;
+    {
+        auto stmt = c.prepare("SELECT @@lower_case_table_names");
+        if (stmt->step() && !stmt->is_null(0)) {
+            folds = stmt->get_int64(0);
+        }
+    }
+    if (folds == 0) {
+        return;  // stored as written and compared as written
+    }
+
+    std::vector<std::string> problems;
+    for (const Table* table : suspect) {
+        std::string stored;
+        {
+            auto stmt =
+                c.prepare("SELECT LOWER(CONVERT(? USING utf8mb3) COLLATE utf8mb3_general_ci)");
+            stmt->bind(0, std::string_view{table->name});
+            if (stmt->step() && !stmt->is_null(0)) {
+                stored = stmt->get_string(0);
+            }
+        }
+
+        std::string ascii = table->name;
+        for (char& ch : ascii) {
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<char>(ch - 'A' + 'a');
+            }
+        }
+        if (stored == ascii) {
+            continue;
+        }
+
+        problems.push_back(std::format(
+            "table '{}' would be stored as '{}'. This server folds table names "
+            "(lower_case_table_names = {}) by its own character set, which lower-cases "
+            "more than the ASCII letters Schemata can follow, so the table could never be "
+            "found again under the name the model gives it. Declare the name the way the "
+            "server stores it",
+            table->name, stored, folds));
+    }
+
+    if (problems.empty()) {
+        return;
+    }
+
+    std::string detail = std::format("schemata: the model names {} table(s) this server "
+                                     "cannot keep under that name:\n",
+                                     problems.size());
+    for (const auto& p : problems) {
+        detail += std::format("  - {}\n", p);
+    }
+    throw schema_error(detail);
+}
+
 void guard_model(const Model& model, Dialect dialect) {
     const auto problems = model.validate(dialect);
     if (problems.empty()) {
@@ -200,6 +290,12 @@ std::size_t apply(driver::Connection& c, const SchemaDiff& diff) {
         }
     }
     return tables;
+}
+
+/// Whether any operation needs SQLite to stop enforcing foreign keys.
+[[nodiscard]] bool suspends_foreign_keys(const SchemaDiff& diff) {
+    return std::any_of(diff.operations.begin(), diff.operations.end(),
+                       [](const SchemaOperation& op) { return op.suspends_foreign_keys; });
 }
 
 /// Whether SQLite is currently enforcing foreign keys on this connection.
@@ -274,6 +370,167 @@ void refuse_inside_a_transaction(const driver::Connection& connection,
         what));
 }
 
+/// Whether the database was last brought in line with exactly this model.
+[[nodiscard]] bool fingerprint_matches(driver::Connection& c, const std::string& wanted,
+                                       const DiffOptions& options) {
+    return !options.ignore_fingerprint && !wanted.empty() &&
+           recorded_fingerprint(c) == wanted;
+}
+
+/// The MySQL family: under the advisory lock, one statement at a time.
+EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& model,
+                                 const DiffOptions& options, const std::string& wanted) {
+    EnsureResult result;
+
+    // Held for the read and everything that follows from it. Without it two
+    // replicas starting together both read the same schema, both compute the
+    // same work, and both do it -- and the losers surface a raw engine error
+    // from a call the documentation recommends leaving on in production,
+    // which is exactly the configuration that runs it on every replica at
+    // once. migrate() has always taken this; ensure_schema took nothing.
+    const detail::SchemaLock lock(connection, options.lock_timeout_seconds,
+                                  "building the schema of");
+
+    const auto snapshot = read_schema(connection);
+    result.diff         = diff_schema(model, snapshot, connection.dialect(), options);
+
+    // After the diff, so it judges what this run would actually change. An
+    // old server is a reason to refuse the column it cannot store, not a
+    // reason to refuse every schema change anywhere in the model -- including
+    // the ones that emit nothing at all.
+    guard_server(connection, model, result.diff.operations);
+
+    guard_destructive(result.diff, options);
+
+    // DDL causes an implicit commit here, so a transaction would be a lie.
+    // Statements land one at a time; the fingerprint is written only after
+    // all of them succeed, so a failure partway leaves the next run to
+    // re-read the schema and finish.
+    result.applied = apply(connection, result.diff);
+    create_meta_table(connection);
+    record_fingerprint(connection, wanted);
+    return result;
+}
+
+/// SQLite: the read, the diff and the apply all inside one BEGIN IMMEDIATE.
+///
+/// SQLite has a single write lock and BEGIN IMMEDIATE takes it, which is why
+/// it needs no advisory lock. But that lock only covers what runs after it.
+/// The read used to happen first, so two processes starting on one new file
+/// both read it empty, both computed CREATE TABLE for everything, and the one
+/// that got the lock second died on "table already exists" -- from a call the
+/// documentation recommends leaving on in production. So the transaction
+/// begins before anything is read, and the fingerprint is checked again
+/// inside it: whoever held the lock before may have just applied this very
+/// model, and then there is nothing left to do.
+///
+/// Some operations need foreign key enforcement off -- a rebuild, which drops
+/// and recreates a table, and dropping tables caught in a reference cycle --
+/// and `PRAGMA foreign_keys` is a no-op inside a transaction. Whether it is
+/// needed is only known once the diff exists, so when it is, the transaction
+/// is rolled back, the pragmas set, and the whole read done again under a
+/// fresh lock. The schema may have changed while no lock was held, and a diff
+/// computed before that is not one to apply.
+///
+/// Both pragmas are connection state rather than schema, so neither belongs
+/// in an operation's statement list: a pragma left behind by a statement that
+/// threw is not undone by a rollback, and a connection handed back to the pool
+/// would carry it into unrelated work. They are put back whichever way this
+/// returns.
+///
+/// legacy_alter_table is set with foreign_keys because from 3.25 onwards
+/// SQLite rewrites references to a renamed table inside views and triggers,
+/// and errors outright on a view left pointing at the table just dropped. The
+/// rename in a rebuild has to be a rename and nothing else.
+EnsureResult ensure_sqlite(driver::Connection& connection, const Model& model,
+                           const DiffOptions& options, const std::string& wanted) {
+    EnsureResult result;
+
+    bool suspended  = false;
+    bool restore_fk = false;
+
+    const auto restore_pragmas = [&] {
+        if (!suspended) {
+            return;
+        }
+        try {
+            connection.execute("PRAGMA legacy_alter_table=OFF");
+        } catch (...) {
+            // The original failure, if there is one, is what matters.
+        }
+        if (restore_fk) {
+            try {
+                connection.execute("PRAGMA foreign_keys=ON");
+            } catch (...) {
+                // Likewise.
+            }
+        }
+    };
+
+    try {
+        for (;;) {
+            connection.begin();
+            bool open = true;
+            try {
+                if (fingerprint_matches(connection, wanted, options)) {
+                    open = false;
+                    connection.rollback();
+                    result                        = EnsureResult{};
+                    result.skipped_by_fingerprint = true;
+                    break;
+                }
+
+                const auto snapshot = read_schema(connection);
+                result.diff         = diff_schema(model, snapshot, Dialect::sqlite, options);
+                guard_destructive(result.diff, options);
+
+                if (!suspended && suspends_foreign_keys(result.diff)) {
+                    open = false;
+                    connection.rollback();
+
+                    // Marked before the pragmas are set, so a failure setting
+                    // them still puts back whatever did get set.
+                    suspended  = true;
+                    restore_fk = foreign_keys_enabled(connection);
+                    if (restore_fk) {
+                        connection.execute("PRAGMA foreign_keys=OFF");
+                    }
+                    connection.execute("PRAGMA legacy_alter_table=ON");
+                    continue;
+                }
+
+                result.applied = apply(connection, result.diff);
+
+                const auto rebuilt = rebuilt_tables(result.diff);
+                if (!rebuilt.empty()) {
+                    check_foreign_keys(connection, rebuilt);
+                }
+
+                create_meta_table(connection);
+                record_fingerprint(connection, wanted);
+                open = false;
+                connection.commit();
+                break;
+            } catch (...) {
+                if (open) {
+                    try {
+                        connection.rollback();
+                    } catch (...) {
+                        // The original failure is the one worth reporting.
+                    }
+                }
+                throw;
+            }
+        }
+    } catch (...) {
+        restore_pragmas();
+        throw;
+    }
+
+    restore_pragmas();
+    return result;
+}
+
 } // namespace
 
 std::string recorded_fingerprint(driver::Connection& c) {
@@ -305,12 +562,13 @@ std::string recorded_fingerprint(driver::Connection& c) {
 }
 
 SchemaDiff verify_schema(driver::Connection& connection, const Model& model) {
-    // The same gate ensure_schema applies, and for the same reason. Without
-    // it the two disagreed about whether a model was usable at all: a schema
+    // The same gates ensure_schema applies, and for the same reason. Without
+    // them the two disagreed about whether a model was usable at all: a schema
     // could be read, scaffolded correctly, attested here as a perfect match,
     // and then refused outright by ensure_schema. A deploy gate that passes
     // what the deploy will reject is worse than one that fails.
     guard_model(model, connection.dialect());
+    guard_folded_table_names(connection, model);
 
     const auto snapshot = read_schema(connection);
     return diff_schema(model, snapshot, connection.dialect());
@@ -323,121 +581,25 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
     const auto dialect = connection.dialect();
     guard_model(model, dialect);
 
-    EnsureResult result;
+    // Before the fingerprint. A model naming such a table could have been
+    // applied once, fingerprint and all, before this was checked -- and the
+    // fast path would then go on attesting a schema the next real read calls
+    // drift.
+    guard_folded_table_names(connection, model);
 
     const auto wanted = model.fingerprint();
-    if (!options.ignore_fingerprint && !wanted.empty() &&
-        recorded_fingerprint(connection) == wanted) {
+    if (fingerprint_matches(connection, wanted, options)) {
         // The schema was last brought in line with this exact model, so there
         // is nothing to read and nothing to do.
+        EnsureResult result;
         result.skipped_by_fingerprint = true;
         return result;
     }
 
-    // Held for the read and everything that follows from it. Without it two
-    // replicas starting together both read the same schema, both compute the
-    // same work, and both do it -- and the losers surface a raw engine error
-    // from a call the documentation recommends leaving on in production,
-    // which is exactly the configuration that runs it on every replica at
-    // once. migrate() has always taken this; ensure_schema took nothing.
-    const detail::SchemaLock lock(connection, options.lock_timeout_seconds,
-                                  "building the schema of");
-
-    const auto snapshot = read_schema(connection);
-    result.diff         = diff_schema(model, snapshot, dialect, options);
-
-    // After the diff, so it judges what this run would actually change. An
-    // old server is a reason to refuse the column it cannot store, not a
-    // reason to refuse every schema change anywhere in the model -- including
-    // the ones that emit nothing at all.
-    guard_server(connection, model, result.diff.operations);
-
-    guard_destructive(result.diff, options);
-
     if (is_mysql_family(dialect)) {
-        // DDL causes an implicit commit here, so a transaction would be a
-        // lie. Statements land one at a time; the fingerprint is written only
-        // after all of them succeed, so a failure partway leaves the next run
-        // to re-read the schema and finish.
-        result.applied = apply(connection, result.diff);
-        create_meta_table(connection);
-        record_fingerprint(connection, wanted);
-        return result;
+        return ensure_mysql_family(connection, model, options, wanted);
     }
-
-    // SQLite runs DDL inside a transaction, so the whole diff is atomic.
-    //
-    // A rebuild needs more than that. It drops and recreates a table, which
-    // under live enforcement would either fail or cascade the rows away, so
-    // foreign keys go off for the duration and a foreign_key_check proves
-    // afterwards that nothing was orphaned. Both pragmas sit outside the
-    // transaction, because foreign_keys is a no-op inside one.
-    const auto rebuilding = rebuilt_tables(result.diff);
-    const bool restore_fk  = !rebuilding.empty() && foreign_keys_enabled(connection);
-
-    if (!rebuilding.empty()) {
-        // Both of these are connection state rather than schema, so neither
-        // belongs in an operation's statement list: a pragma left behind by a
-        // statement that threw is not undone by a rollback, and a connection
-        // handed back to the pool would carry it into unrelated work.
-        //
-        // foreign_keys, because a rebuild drops and recreates a table and
-        // live enforcement would either refuse it or cascade the rows away.
-        // It sits outside the transaction, being a no-op inside one.
-        //
-        // legacy_alter_table, because from 3.25 onwards SQLite rewrites
-        // references to a renamed table inside views and triggers, and errors
-        // outright on a view left pointing at the table just dropped. The
-        // rename in a rebuild has to be a rename and nothing else.
-        if (restore_fk) {
-            connection.execute("PRAGMA foreign_keys=OFF");
-        }
-        connection.execute("PRAGMA legacy_alter_table=ON");
-    }
-
-    const auto restore_pragmas = [&] {
-        if (rebuilding.empty()) {
-            return;
-        }
-        try {
-            connection.execute("PRAGMA legacy_alter_table=OFF");
-        } catch (...) {
-            // The original failure, if there is one, is what matters.
-        }
-        if (restore_fk) {
-            try {
-                connection.execute("PRAGMA foreign_keys=ON");
-            } catch (...) {
-                // Likewise.
-            }
-        }
-    };
-
-    try {
-        connection.begin();
-        try {
-            result.applied = apply(connection, result.diff);
-            if (!rebuilding.empty()) {
-                check_foreign_keys(connection, rebuilding);
-            }
-            create_meta_table(connection);
-            record_fingerprint(connection, wanted);
-            connection.commit();
-        } catch (...) {
-            try {
-                connection.rollback();
-            } catch (...) {
-                // The original failure is the one worth reporting.
-            }
-            throw;
-        }
-    } catch (...) {
-        restore_pragmas();
-        throw;
-    }
-
-    restore_pragmas();
-    return result;
+    return ensure_sqlite(connection, model, options, wanted);
 }
 
 } // namespace schemata

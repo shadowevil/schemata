@@ -787,4 +787,84 @@ inline void an_explicitly_set_timestamp_is_left_alone(const OpenFn& open) {
              std::int64_t{1});
 }
 
+inline void an_update_that_changes_nothing_moves_the_timestamp_only_on_sqlite(
+    const OpenFn& open) {
+    // The documented divergence, pinned so the doc cannot drift from it. The
+    // MySQL family moves the column only when some value in the row actually
+    // changes; the SQLite trigger fires on any UPDATE that does not set the
+    // column itself, including one that rewrites a value with itself.
+    //
+    // Not closed, deliberately: a WHEN clause testing every other column
+    // changes the generated trigger text, and the reader compares that text
+    // to decide the trigger is the library's -- every existing one would read
+    // as hijacked and be replaced.
+    auto db = open();
+    schemata::ensure_schema(*db, post_model());
+
+    exec(*db, "INSERT INTO posts (id, status, severity, title, created_at, updated_at) "
+              "VALUES (1, 'draft', 'log', 'same', '2020-01-01 00:00:00.000000', "
+              "'2020-01-01 00:00:00.000000')");
+    exec(*db, "UPDATE posts SET title = 'same' WHERE id = 1");
+
+    const auto untouched = scalar(
+        *db, "SELECT COUNT(*) FROM posts WHERE updated_at = '2020-01-01 00:00:00.000000'");
+    CHECK_EQ(untouched, db->dialect() == schemata::Dialect::sqlite ? std::int64_t{0}
+                                                                   : std::int64_t{1});
+}
+
+} // namespace sch_test::types_roundtrip
+
+namespace sch_test::types_roundtrip {
+
+/// An enumeration whose values carry the punctuation of the list around them.
+struct Parens {
+    std::int32_t id = 0;
+    std::string  v;
+};
+
+} // namespace sch_test::types_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::types_roundtrip::Parens> {
+    static void describe(schemata::EntityBuilder<sch_test::types_roundtrip::Parens>& e) {
+        using P = sch_test::types_roundtrip::Parens;
+        e.table("parens");
+        e.key("id", &P::id);
+        e.prop("v", &P::v).one_of({"x,y", "(p)", "q)", "r("});
+    }
+};
+
+namespace sch_test::types_roundtrip {
+
+inline void an_enumeration_value_holding_a_parenthesis_reads_back_whole(const OpenFn& open) {
+    // SQLite keeps an enumeration in a CHECK, and the reader ended the value
+    // list at the first `)` anywhere -- including one inside a quoted value.
+    // It read back {'x,y', '(p'} for four values, and the rebuild that
+    // "healed" it was classified widening, so every healing run copied the
+    // table again.
+    auto db = open();
+
+    Model m;
+    m.add<Parens>();
+    schemata::ensure_schema(*db, m);
+
+    const auto  snapshot = schemata::read_schema(*db);
+    const auto* table    = snapshot.find("parens");
+    CHECK(table != nullptr);
+    if (table != nullptr) {
+        const auto* v = table->find_column("v");
+        CHECK(v != nullptr);
+        if (v != nullptr) {
+            const std::vector<std::string> expected{"x,y", "(p)", "q)", "r("};
+            CHECK(v->allowed == expected);
+        }
+    }
+
+    CHECK(schemata::verify_schema(*db, m).empty());
+
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK(schemata::ensure_schema(*db, m, again).diff.empty());
+}
+
 } // namespace sch_test::types_roundtrip

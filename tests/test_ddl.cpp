@@ -8,6 +8,7 @@
 
 #include <string>
 #include <optional>
+#include <utility>
 
 using namespace schemata;
 using sample::Post;
@@ -350,6 +351,167 @@ TEST(core, a_promoted_blob_reports_no_length_so_it_does_not_drift) {
             CHECK_EQ(op.description, std::string("<no drift expected>"));
         }
     }
+}
+
+namespace {
+
+/// Every length either side of the TEXT and BLOB size variants.
+struct LongLengths {
+    std::int64_t   id{};
+    std::string    t16384;
+    std::string    t65535;
+    std::string    t65536;
+    std::string    t70000;
+    std::string    t16777215;
+    std::string    t16777216;
+    std::string    tmax;
+    schemata::Blob b65533;
+    schemata::Blob b65535;
+    schemata::Blob b65536;
+    schemata::Blob b16777215;
+    schemata::Blob b16777216;
+    schemata::Blob bmax;
+};
+
+/// Fixed lengths a server can pad, and one it cannot.
+struct FixedEdge {
+    std::int64_t   id{};
+    std::string    code;
+    schemata::Blob digest;
+};
+
+} // namespace
+
+template <>
+struct schemata::Entity<LongLengths> {
+    static void describe(EntityBuilder<LongLengths>& e) {
+        e.table("long_lengths");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, t16384).max_length(16384);
+        SCH_PROP(e, t65535).max_length(65535);
+        SCH_PROP(e, t65536).max_length(65536);
+        SCH_PROP(e, t70000).max_length(70000);
+        SCH_PROP(e, t16777215).max_length(16777215);
+        SCH_PROP(e, t16777216).max_length(16777216);
+        SCH_PROP(e, tmax).max_length(max_declarable_length);
+        SCH_PROP(e, b65533).max_length(65533);
+        SCH_PROP(e, b65535).max_length(65535);
+        SCH_PROP(e, b65536).max_length(65536);
+        SCH_PROP(e, b16777215).max_length(16777215);
+        SCH_PROP(e, b16777216).max_length(16777216);
+        SCH_PROP(e, bmax).max_length(max_declarable_length);
+    }
+};
+
+template <>
+struct schemata::Entity<FixedEdge> {
+    static void describe(EntityBuilder<FixedEdge>& e) {
+        e.table("fixed_edge");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, code).max_length(256).fixed_length();
+        SCH_PROP(e, digest).max_length(256).fixed_length();
+    }
+};
+
+TEST(core, every_text_and_blob_size_variant_compares_as_the_reader_reports_it) {
+    // The reader reports MEDIUMTEXT and MEDIUMBLOB as max_mediumtext_length
+    // and the LONG variants as max_declarable_length, because that is the
+    // length that renders back as the same type. The model was folded to
+    // match for a medium blob only: every text length past 65535 but one,
+    // and every long blob, compared its own number against the ceiling and
+    // proposed a destructive MODIFY on every run that changed nothing.
+    Model m;
+    m.add<LongLengths>();
+
+    SnapshotTable live;
+    live.name = "long_lengths";
+    {
+        SnapshotColumn id;
+        id.name        = "id";
+        id.type        = ColumnType::int64;
+        id.primary_key = true;
+        id.identity    = true;
+        live.columns.push_back(id);
+    }
+
+    const auto column = [&](std::string name, ColumnType type, std::optional<int> length) {
+        SnapshotColumn c;
+        c.name       = std::move(name);
+        c.type       = type;
+        c.max_length = length;
+        live.columns.push_back(std::move(c));
+    };
+
+    // Exactly what `mysql_text_shape` hands back for the type each renders as.
+    column("t16384", ColumnType::text, std::nullopt);                       // TEXT
+    column("t65535", ColumnType::text, std::nullopt);                       // TEXT
+    column("t65536", ColumnType::text, max_mediumtext_length);              // MEDIUMTEXT
+    column("t70000", ColumnType::text, max_mediumtext_length);              // MEDIUMTEXT
+    column("t16777215", ColumnType::text, max_mediumtext_length);           // MEDIUMTEXT
+    column("t16777216", ColumnType::text, max_declarable_length);           // LONGTEXT
+    column("tmax", ColumnType::text, max_declarable_length);                // LONGTEXT
+    column("b65533", ColumnType::blob, std::nullopt);                       // BLOB
+    column("b65535", ColumnType::blob, std::nullopt);                       // BLOB
+    column("b65536", ColumnType::blob, max_mediumtext_length);              // MEDIUMBLOB
+    column("b16777215", ColumnType::blob, max_mediumtext_length);           // MEDIUMBLOB
+    column("b16777216", ColumnType::blob, max_declarable_length);           // LONGBLOB
+    column("bmax", ColumnType::blob, max_declarable_length);                // LONGBLOB
+
+    for (const auto dialect : {Dialect::mysql, Dialect::mariadb}) {
+        SchemaSnapshot snapshot;
+        snapshot.dialect = dialect;
+        snapshot.tables  = {live};
+
+        const auto diff = diff_schema(m, snapshot, dialect);
+        CHECK(diff.empty());
+        for (const auto& op : diff.operations) {
+            CHECK_EQ(op.description, std::string("<no drift expected>"));
+        }
+    }
+}
+
+TEST(core, a_fixed_length_is_rendered_only_where_a_padded_type_exists) {
+    // CHAR(n) and BINARY(n) stop at 255. Past that validate() refuses the
+    // model, and a diff reached without it renders the varying type and
+    // compares it as one -- never a CHAR(256) the server refuses, and never a
+    // padded column the reader cannot report.
+    const auto render = [](ColumnType type, int length) {
+        Column c       = make_column("c", type);
+        c.max_length   = length;
+        c.fixed_length = true;
+        return column_type_sql(c, Dialect::mysql);
+    };
+
+    CHECK_EQ(render(ColumnType::text, max_fixed_length), std::string("CHAR(255)"));
+    CHECK_EQ(render(ColumnType::text, max_fixed_length + 1), std::string("VARCHAR(256)"));
+    CHECK_EQ(render(ColumnType::blob, max_fixed_length), std::string("BINARY(255)"));
+    CHECK_EQ(render(ColumnType::blob, max_fixed_length + 1), std::string("VARBINARY(256)"));
+
+    Model m;
+    m.add<FixedEdge>();
+
+    SnapshotTable live;
+    live.name = "fixed_edge";
+    SnapshotColumn id;
+    id.name        = "id";
+    id.type        = ColumnType::int64;
+    id.primary_key = true;
+    id.identity    = true;
+    live.columns.push_back(id);
+    for (const auto& [name, type] :
+         {std::pair{"code", ColumnType::text}, std::pair{"digest", ColumnType::blob}}) {
+        SnapshotColumn c;
+        c.name         = name;
+        c.type         = type;
+        c.max_length   = 256;
+        c.fixed_length = false;  // what VARCHAR(256) and VARBINARY(256) read back as
+        live.columns.push_back(c);
+    }
+
+    SchemaSnapshot snapshot;
+    snapshot.dialect = Dialect::mysql;
+    snapshot.tables  = {live};
+    CHECK(diff_schema(m, snapshot, Dialect::mysql).empty());
 }
 
 TEST(core, renders_sqlite_types) {

@@ -106,12 +106,20 @@ struct MigrateResult {
     std::size_t statements = 0;
 };
 
-/// The longest id the history table can hold.
+/// The longest id the history table can hold, in bytes.
 ///
-/// The key column is `VARCHAR(190)`: 190 characters of utf8mb4 is 760 bytes,
-/// well inside InnoDB's 3072-byte index key limit. A longer id is accepted by
-/// SQLite and rejected outright by the MySQL family, which is a divergence
-/// worth catching before anything has run.
+/// Ids are compared as bytes on every engine. On the MySQL family the key
+/// column is `VARBINARY(760)`: a text column would take the database's
+/// collation, under which `0001_cafe` and `0001_café` -- or, on MariaDB,
+/// `0003_x` and `0003_x ` -- are one row, so the second of two migrations
+/// failed with a duplicate key after the first one's DDL had committed. A
+/// history table made by an earlier release, keyed on `VARCHAR(190)`, is
+/// converted the next time `migrate()` runs; 760 bytes is what that column
+/// could hold, so the conversion never truncates an id already recorded.
+///
+/// The limit itself is unchanged. A longer id is accepted by SQLite and
+/// rejected by the MySQL family, which is a divergence worth catching before
+/// anything has run.
 inline constexpr std::size_t max_migration_id_length = 190;
 
 /// The table recording which migrations have run.
@@ -178,9 +186,10 @@ inline constexpr std::string_view migrations_table = "__schemata_migrations";
 /// \throws schema_error when two migrations share an id, when a migration
 ///         has already run with different statements, when a new migration
 ///         sorts before one already applied, when an id is too long to
-///         record or differs from another only in case, when a statement
-///         string holds more than one statement, when another process holds
-///         the lock, or when a history row vanishes while its migration runs.
+///         record or differs from another only in case, when a pending id
+///         matches a recorded one except in case, when a statement string
+///         holds more than one statement, when another process holds the lock,
+///         or when a history row vanishes while its migration runs.
 /// \throws query_error (a `database_error`) when a statement fails, carrying
 ///         the engine's own code and message. Progress up to that statement
 ///         is kept on the MySQL family and rolled back on SQLite.

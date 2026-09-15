@@ -517,4 +517,65 @@ inline void a_migration_with_no_statements_still_counts_as_run(const OpenFn& ope
     CHECK(schemata::pending_migrations(*db, empty).empty());
 }
 
+inline void a_migration_renamed_by_case_after_it_ran_is_refused(const OpenFn& open) {
+    // `0001_Init` has run; the source now says `0001_init`. The lookup against
+    // history was a byte match, so the renamed id read as never run: MySQL
+    // and MariaDB then hit their case-insensitive key with a raw 1062, and
+    // SQLite ran the migration a second time -- only a CREATE TABLE that
+    // already existed stopped it, and a data migration would have gone
+    // through twice.
+    auto db = open();
+
+    const std::string create_init = "CREATE TABLE m_init (id INTEGER NOT NULL PRIMARY KEY)";
+    CHECK_NOTHROW(schemata::migrate(*db, {Migration{"0001_Init", "", {create_init}}}));
+
+    const std::vector<Migration> renamed{
+        Migration{"0001_init", "", {create_init}},
+        Migration{"0002_next", "", {"CREATE TABLE m_next (id INTEGER NOT NULL PRIMARY KEY)"}}};
+
+    std::string said;
+    try {
+        (void)schemata::migrate(*db, renamed);
+    } catch (const schemata::schema_error& e) {
+        said = e.what();
+    }
+    CHECK(!said.empty());
+    CHECK(said.find("0001_Init") != std::string::npos);
+    CHECK(said.find("0001_init") != std::string::npos);
+
+    // Refused before anything ran, and asking what would run says the same.
+    CHECK(!has_table(*db, "m_next"));
+    CHECK_EQ(schemata::applied_migrations(*db).size(), std::size_t{1});
+    CHECK_THROWS_AS(schemata::migrate(*db, renamed, schemata::MigrateOptions{.dry_run = true}),
+                    schemata::schema_error);
+}
+
+inline void ids_a_server_collation_would_equate_are_separate_migrations(const OpenFn& open) {
+    // Two ids are two migrations when their bytes differ. The history key on
+    // the MySQL family took the database's collation, which ignores accents
+    // on MySQL and pads trailing spaces on MariaDB, so these pairs were one
+    // row there and the second insert failed with 1062 -- after the first
+    // migration's DDL had committed.
+    auto db = open();
+
+    const std::vector<Migration> list{
+        Migration{"0001_cafe", "", {"CREATE TABLE m_plain (id INTEGER NOT NULL PRIMARY KEY)"}},
+        Migration{"0001_caf\xC3\xA9", "",
+                  {"CREATE TABLE m_accented (id INTEGER NOT NULL PRIMARY KEY)"}},
+        Migration{"0003_x", "", {"CREATE TABLE m_x1 (id INTEGER NOT NULL PRIMARY KEY)"}},
+        Migration{"0003_x ", "", {"CREATE TABLE m_x2 (id INTEGER NOT NULL PRIMARY KEY)"}}};
+
+    schemata::MigrateResult result;
+    CHECK_NOTHROW(result = schemata::migrate(*db, list));
+    CHECK_EQ(result.applied.size(), std::size_t{4});
+
+    for (const std::string_view table : {"m_plain", "m_accented", "m_x1", "m_x2"}) {
+        CHECK(has_table(*db, table));
+    }
+    CHECK_EQ(schemata::applied_migrations(*db).size(), std::size_t{4});
+
+    // Each is recorded under its own bytes, so the next run finds all four.
+    CHECK(schemata::migrate(*db, list).applied.empty());
+}
+
 } // namespace sch_test::migration_roundtrip

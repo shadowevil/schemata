@@ -177,9 +177,20 @@ public:
     /// Set this column to the current time whenever the row is updated.
     ///
     /// `ON UPDATE CURRENT_TIMESTAMP` on the MySQL family. SQLite has no such
-    /// clause, so it gets an `AFTER UPDATE` trigger that does the same thing
-    /// -- including leaving the column alone when the statement set it
-    /// explicitly, which is what the MySQL clause does too.
+    /// clause, so it gets an `AFTER UPDATE` trigger instead.
+    ///
+    /// The two agree where it matters most: a statement that sets the column
+    /// itself keeps the value it set. They differ on one case. MySQL and
+    /// MariaDB move the column only when the UPDATE actually changes a value
+    /// in the row; the trigger fires on any UPDATE that leaves this column as
+    /// it was, including one that writes every value back unchanged. So
+    /// `UPDATE t SET title = title` moves the timestamp on SQLite and leaves it
+    /// alone on the servers.
+    ///
+    /// That is left as it is on purpose. Closing it would mean a trigger that
+    /// compares every other column, and the reader recognises the library's
+    /// trigger by its text -- a new text would read every existing trigger in
+    /// every database as somebody else's and replace it.
     ColumnBuilder& on_update_now() {
         col().on_update_now = true;
         return *this;
