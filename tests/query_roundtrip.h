@@ -16,8 +16,10 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <locale>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -39,7 +41,38 @@ struct Reading {
     std::optional<double> maybe;
 };
 
+/// Whole numbers, for totals and averages over an integer column.
+struct Tally {
+    std::int64_t id     = 0;
+    std::int64_t amount = 0;
+};
+
+/// An exact column, for the answers a server sends as digits rather than as
+/// a float.
+struct Priced {
+    std::int64_t id     = 0;
+    double       amount = 0.0;
+};
+
 } // namespace sch_test::query_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::query_roundtrip::Tally> {
+    static void describe(schemata::EntityBuilder<sch_test::query_roundtrip::Tally>& e) {
+        e.table("tallies");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, amount);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::query_roundtrip::Priced> {
+    static void describe(schemata::EntityBuilder<sch_test::query_roundtrip::Priced>& e) {
+        e.table("prices");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, amount).decimal(10, 2);
+    }
+};
 
 template <>
 struct schemata::Entity<sch_test::query_roundtrip::Reading> {
@@ -434,11 +467,16 @@ inline void an_aggregate_over_no_rows_is_null_and_not_zero(const OpenFn& open) {
 }
 
 inline void an_average_reads_the_same_under_a_comma_decimal_locale(const OpenFn& open) {
-    // The MySQL family answers AVG with DECIMAL, which arrives as text. Read
+    // The MySQL family answered AVG with DECIMAL, which arrives as text. Read
     // with strtod under a locale whose decimal separator is a comma, "4.7500"
     // stops at the point and becomes 4 -- no error, only a smaller number.
     // The locale is the calling program's to set, never the library's, so the
     // answer must not depend on it.
+    //
+    // An average is taken over DOUBLE on the MySQL family now and comes back
+    // as a float, so the text reader is pinned by the decimal test below.
+    // This keeps its place for the number itself, which every engine agrees
+    // on whatever locale the program is in.
     auto       db    = open();
     const auto model = users_model();
     seed_blog(*db);
@@ -468,6 +506,101 @@ inline void an_average_reads_the_same_under_a_comma_decimal_locale(const OpenFn&
     const auto mean = schemata::from<Post>(*db, model).avg(&Post::view_count);
     CHECK(mean.has_value());
     CHECK_EQ(*mean, 4.75);
+}
+
+inline void a_decimal_reads_the_same_under_a_comma_decimal_locale(const OpenFn& open) {
+    // A DECIMAL is exact, so a server answers a total over one with digits
+    // rather than with a float and the driver reads those digits itself. A
+    // reader that follows the program's locale stops at the point under a
+    // comma decimal separator: "4.75" becomes 4, and a quarter goes missing
+    // with no error to say so. The locale belongs to the calling program,
+    // never to the library, so the answer must not depend on it.
+    auto  db = open();
+    Model model;
+    model.add<Priced>();
+    schemata::ensure_schema(*db, model);
+    schemata::Context ctx(*db, model);
+
+    std::vector<Priced> rows(2);
+    rows[0].amount = 4.75;
+    rows[1].amount = 0.50;
+    for (Priced& row : rows) {
+        ctx.add(row);
+    }
+    CHECK_EQ(ctx.save_changes(), std::size_t{2});
+
+    // Both locales, and put back however this leaves: the C one a strtod
+    // follows, and the C++ one a stream takes when nothing imbues it.
+    // locale::global sets the C locale too where the locale has a name.
+    struct Restore {
+        std::locale streams;
+        std::string c;
+        ~Restore() {
+            std::locale::global(streams);
+            std::setlocale(LC_ALL, c.c_str());
+        }
+    } restore{std::locale(), std::setlocale(LC_ALL, nullptr)};
+
+    bool comma = false;
+    for (const char* name : {"de_DE.UTF-8", "de_DE.utf8", "de_DE", "German_Germany.1252",
+                             "fr_FR.UTF-8", "fr_FR.utf8", "French_France.1252"}) {
+        try {
+            const std::locale candidate(name);
+            if (std::use_facet<std::numpunct<char>>(candidate).decimal_point() == ',') {
+                std::locale::global(candidate);
+                comma = true;
+                break;
+            }
+        } catch (const std::runtime_error&) {
+            // Not installed here. The next name may be.
+        }
+    }
+    if (!comma) {
+        SKIP("no locale with a comma decimal separator is installed");
+    }
+
+    // Asked for as a double, so the decimal comes back through the reader
+    // this is about. A total with a fraction, so a misread cannot land on the
+    // right number by rounding.
+    const auto total = schemata::rows_from_sql<double>(*db, "SELECT SUM(amount) FROM prices");
+    CHECK_EQ(total.size(), std::size_t{1});
+    if (!total.empty()) {
+        CHECK_EQ(total.front(), 5.25);
+    }
+
+    // And a single value, which no total could be covering for.
+    const auto largest = schemata::rows_from_sql<double>(*db, "SELECT MAX(amount) FROM prices");
+    CHECK_EQ(largest.size(), std::size_t{1});
+    if (!largest.empty()) {
+        CHECK_EQ(largest.front(), 4.75);
+    }
+}
+
+inline void an_average_of_whole_numbers_reads_the_same_on_every_engine(const OpenFn& open) {
+    // The MySQL family averaged whole numbers as DECIMAL, rounded to the four
+    // places div_precision_increment allows: 1, 1 and 2 came back as 1.3333
+    // there and as 1.3333333333333333 on SQLite. The same query gave a
+    // different number, with nothing to say it had been rounded.
+    auto  db = open();
+    Model model;
+    model.add<Tally>();
+    schemata::ensure_schema(*db, model);
+    schemata::Context ctx(*db, model);
+
+    std::vector<Tally> rows(3);
+    rows[0].amount = 1;
+    rows[1].amount = 1;
+    rows[2].amount = 2;
+    for (Tally& row : rows) {
+        ctx.add(row);
+    }
+    CHECK_EQ(ctx.save_changes(), std::size_t{3});
+
+    const auto mean = ctx.query<Tally>().avg(&Tally::amount);
+    CHECK(mean.has_value());
+    if (mean) {
+        CHECK_EQ(*mean, 4.0 / 3.0);
+    }
 }
 
 inline void a_projection_returns_only_what_it_names(const OpenFn& open) {
@@ -979,6 +1112,38 @@ inline void find_refuses_an_unsigned_key_its_column_cannot_hold(const OpenFn& op
     CHECK(ctx.find<User>(std::uint64_t{2}).has_value());
     CHECK(ctx.find<User>(2u).has_value());
     CHECK(!ctx.find<User>(std::uint64_t{99}).has_value());
+}
+
+inline void a_total_past_the_int64_range_raises_on_every_engine(const OpenFn& open) {
+    // SQLite refuses this total with "integer overflow". The MySQL family
+    // computes it as DECIMAL and holds it, and the driver read that text into
+    // an int64 without asking whether it fit -- so both servers answered 0,
+    // an ordinary-looking total for rows whose sum is eighteen quintillion.
+    auto  db = open();
+    Model model;
+    model.add<Tally>();
+    schemata::ensure_schema(*db, model);
+    schemata::Context ctx(*db, model);
+
+    std::vector<Tally> rows(2);
+    rows[0].amount = std::numeric_limits<std::int64_t>::max() - 1;
+    rows[1].amount = std::numeric_limits<std::int64_t>::max() - 2;
+    for (Tally& row : rows) {
+        ctx.add(row);
+    }
+    CHECK_EQ(ctx.save_changes(), std::size_t{2});
+
+    try {
+        const auto total = ctx.query<Tally>().sum(&Tally::amount);
+        CHECK(false);
+        (void)total;
+    } catch (const schemata::query_error& e) {
+        if (schemata::is_mysql_family(db->dialect())) {
+            // Named, so a log says what the server actually answered.
+            const std::string_view said = e.what();
+            CHECK(said.find("18446744073709551611") != std::string_view::npos);
+        }
+    }
 }
 
 } // namespace sch_test::query_roundtrip

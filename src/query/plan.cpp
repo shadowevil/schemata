@@ -501,9 +501,10 @@ std::vector<ColumnType> QueryPlan::projection_types() const {
                 break;
 
             case AggregateOp::avg:
-                // Always fractional, and read as a float rather than as text:
-                // SQLite hands back a real, where going through its text
-                // rendering would be the only lossy step in the path.
+                // Always fractional, and read as a float rather than as text.
+                // Every engine hands back a real -- the MySQL family too, now
+                // that the average is taken over DOUBLE there -- and going
+                // through a text rendering would be the only lossy step.
                 types.push_back(ColumnType::real);
                 break;
 

@@ -195,7 +195,14 @@ std::string Model::fingerprint() const {
             h.add(c.fixed_length ? "fixed" : "");
             h.add(c.precision ? std::to_string(*c.precision) : "");
             h.add(c.scale ? std::to_string(*c.scale) : "");
-            h.add(c.on_update_now ? "onupdate" : "");
+            // Not just "onupdate". The text of the SQLite trigger standing in
+            // for this clause changed -- keyed on the primary key rather than
+            // on rowid, and moving a column that holds NULL -- and a database
+            // an older release built carries the old one. Hashing the same
+            // string as that release did would have ensure_schema trust the
+            // recorded fingerprint, never read the schema, and never replace
+            // it. Changing it costs one read of the live schema, once.
+            h.add(c.on_update_now ? "onupdate-keyed" : "");
             h.add(c.collation);
             for (const auto& value : c.allowed) {
                 h.add("V");

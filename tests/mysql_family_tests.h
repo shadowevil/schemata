@@ -249,6 +249,48 @@ inline void a_null_number_reads_back_as_zero(std::string_view p,
     CHECK_EQ(sel->get_double(1), 0.0);
 }
 
+inline void a_double_no_int64_can_hold_is_refused(std::string_view p,
+                                                  std::uint16_t    port,
+                                                  const ConnectFn& c) {
+    // A DOUBLE arrives in the binary slot, and reading it as an integer cast
+    // it there and then without asking whether it fit. Outside the int64
+    // range that cast is undefined: 1e300 came back as an ordinary-looking
+    // whole number nobody stored. The text path was given the same check when
+    // a total past the range read as 0.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, d DOUBLE)");
+    db.execute("INSERT INTO t (id, d) VALUES (1, 1e300), (2, 2.75)");
+
+    auto sel = db.prepare("SELECT d AS measured FROM t WHERE id = 1");
+    CHECK(sel->step());
+    const auto as_an_integer = [&] { (void)sel->get_int64(0); };
+    CHECK_THROWS_AS(as_an_integer(), schemata::query_error);
+
+    // Named, so a log holds the column and what the server actually sent.
+    try {
+        as_an_integer();
+        CHECK(false);
+    } catch (const schemata::query_error& e) {
+        const std::string_view said = e.what();
+        CHECK(said.find("measured") != std::string_view::npos);
+        CHECK(said.find("1e+300") != std::string_view::npos);
+    }
+
+    // A double the range does hold still reads, truncating towards zero as it
+    // always has.
+    auto small = db.prepare("SELECT d FROM t WHERE id = 2");
+    CHECK(small->step());
+    CHECK_EQ(small->get_int64(0), std::int64_t{2});
+
+    // And the same through the reader a caller would write.
+    const auto through_a_query = [&] {
+        (void)schemata::rows_from_sql<std::int64_t>(db,
+                                                    "SELECT d AS measured FROM t WHERE id = 1");
+    };
+    CHECK_THROWS_AS(through_a_query(), schemata::query_error);
+}
+
 inline void round_trips_a_long_string(std::string_view p,
                                       std::uint16_t    port,
                                       const ConnectFn& c) {
@@ -955,6 +997,41 @@ inline void a_lock_wait_timeout_caught_inside_a_scope_can_be_retried(std::string
     CHECK_EQ(ctx.save_changes(), std::size_t{0});
 }
 
+inline void a_lock_wait_timeout_is_a_lock_timeout(std::string_view p,
+                                                  std::uint16_t    port,
+                                                  const ConnectFn& c) {
+    // A lock wait that gave up is the one failure retrying can cure, and it
+    // arrived as a plain query_error that only its native code told apart
+    // from a syntax error. The type says why the statement failed and changes
+    // nothing about the transaction around it, which under the default
+    // innodb_rollback_on_timeout=0 is still open.
+    auto  s     = scratch(p, port, c);
+    auto& db    = s.db();
+    auto  other = s.connect();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+    db.execute("INSERT INTO t (id, v) VALUES (1, 0)");
+    db.execute("SET SESSION innodb_lock_wait_timeout = 1");
+
+    other->begin();
+    other->execute("UPDATE t SET v = 1 WHERE id = 1");
+
+    db.begin();
+    CHECK_THROWS_AS(db.execute("UPDATE t SET v = 2 WHERE id = 1"), schemata::lock_timeout);
+    CHECK(db.in_transaction());
+    CHECK(db.transaction_loss() == schemata::driver::Connection::TransactionLoss::none);
+
+    // Still a query_error, for a handler written before it had a name.
+    CHECK_THROWS_AS(db.execute("UPDATE t SET v = 2 WHERE id = 1"), schemata::query_error);
+
+    other->rollback();
+    db.execute("UPDATE t SET v = 2 WHERE id = 1");
+    db.commit();
+
+    auto stmt = other->prepare("SELECT v FROM t WHERE id = 1");
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->get_int64(0), std::int64_t{2});
+}
+
 inline void a_deadlock_victim_does_not_carry_on_outside_its_transaction(std::string_view p,
                                                                         std::uint16_t    port,
                                                                         const ConnectFn& c) {
@@ -1351,6 +1428,43 @@ inline void a_history_table_from_before_bytewise_ids_is_upgraded(std::string_vie
 
     // A second run finds nothing, and upgrades nothing a second time.
     CHECK(schemata::migrate(db, list).applied.empty());
+}
+
+inline void an_index_the_model_cannot_express_is_left_out_of_the_diff(std::string_view p,
+                                                                     std::uint16_t    port,
+                                                                     const ConnectFn& c) {
+    // No model can declare a prefix index, or on MySQL one over an expression.
+    // Each read as an index the model had dropped -- destructive -- so every
+    // later change to the model, additive ones included, was refused until the
+    // application gave its index up.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    schemata::Model m;
+    m.add<UnsignedKeyed>();
+    CHECK_NOTHROW(schemata::ensure_schema(db, m));
+
+    db.execute("CREATE INDEX ix_label_prefix ON unsigned_keyed (label(4))");
+    const bool functional = db.dialect() == Dialect::mysql;
+    if (functional) {
+        db.execute("CREATE INDEX ix_label_lower ON unsigned_keyed ((lower(label)))");
+    }
+
+    const auto drift = schemata::verify_schema(db, m);
+    if (!drift.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__,
+                         "indexes no model can declare read as drift:\n" + drift.report());
+    }
+
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK(schemata::ensure_schema(db, m, again).diff.empty());
+
+    auto stmt = db.prepare("SELECT COUNT(DISTINCT INDEX_NAME) FROM information_schema.STATISTICS "
+                           "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'unsigned_keyed' "
+                           "AND INDEX_NAME LIKE 'ix_label_%'");
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->get_int64(0), functional ? std::int64_t{2} : std::int64_t{1});
 }
 
 /// `en_parent` and `en_child`, without the key and with it.

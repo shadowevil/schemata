@@ -24,6 +24,7 @@ MARIADB_TEST(rebinding_over_a_null_sends_the_new_value)
 MARIADB_TEST(an_unbound_parameter_is_null)
 MARIADB_TEST(booleans_round_trip_through_a_reused_statement)
 MARIADB_TEST(a_null_number_reads_back_as_zero)
+MARIADB_TEST(a_double_no_int64_can_hold_is_refused)
 MARIADB_TEST(round_trips_a_long_string)
 MARIADB_TEST(round_trips_utf8mb4)
 MARIADB_TEST(handles_binary_blob)
@@ -52,6 +53,7 @@ MARIADB_TEST(a_table_name_the_server_folds_past_ascii_is_refused)
 MARIADB_TEST(every_long_text_and_blob_length_converges)
 MARIADB_TEST(an_index_over_a_fixed_binary_column_is_built)
 MARIADB_TEST(a_history_table_from_before_bytewise_ids_is_upgraded)
+MARIADB_TEST(an_index_the_model_cannot_express_is_left_out_of_the_diff)
 MARIADB_TEST(a_foreign_key_on_a_table_that_cannot_enforce_one_is_refused)
 MARIADB_TEST(a_table_named_like_sqlites_own_is_read)
 
@@ -314,6 +316,8 @@ MARIADB_QUERY_TEST(aggregates_agree_with_the_rows)
 MARIADB_QUERY_TEST(an_aggregate_respects_the_filter)
 MARIADB_QUERY_TEST(an_aggregate_over_no_rows_is_null_and_not_zero)
 MARIADB_QUERY_TEST(an_average_reads_the_same_under_a_comma_decimal_locale)
+MARIADB_QUERY_TEST(a_decimal_reads_the_same_under_a_comma_decimal_locale)
+MARIADB_QUERY_TEST(an_average_of_whole_numbers_reads_the_same_on_every_engine)
 MARIADB_QUERY_TEST(a_projection_returns_only_what_it_names)
 MARIADB_QUERY_TEST(a_grouped_query_returns_one_row_per_group)
 MARIADB_QUERY_TEST(having_narrows_the_groups_and_not_the_rows)
@@ -335,6 +339,7 @@ MARIADB_QUERY_TEST(raw_sql_asking_for_more_columns_than_it_returns_is_refused)
 MARIADB_QUERY_TEST(execute_sql_binds_its_parameters)
 MARIADB_QUERY_TEST(a_non_finite_value_compares_but_is_never_stored)
 MARIADB_QUERY_TEST(find_refuses_an_unsigned_key_its_column_cannot_hold)
+MARIADB_QUERY_TEST(a_total_past_the_int64_range_raises_on_every_engine)
 
 // ---------------------------------------------------------------------------
 // Writing through the change tracker, run identically against every engine
@@ -375,6 +380,7 @@ MARIADB_TRACKER_TEST(a_keyed_write_that_reaches_more_than_one_row_is_rolled_back
 
 MARIADB_CONTEXT_TEST(a_context_builds_and_queries)
 MARIADB_CONTEXT_TEST(find_loads_a_row_by_key)
+MARIADB_CONTEXT_TEST(a_found_row_is_saved_only_once_it_is_tracked)
 MARIADB_CONTEXT_TEST(a_key_that_cannot_be_the_key_is_refused)
 MARIADB_CONTEXT_TEST(a_write_that_matches_no_row_is_not_an_error)
 MARIADB_CONTEXT_TEST(a_committed_transaction_keeps_its_work)
@@ -408,11 +414,13 @@ MARIADB_CONTEXT_TEST(a_forgotten_entity_is_not_written_by_a_rollback)
 MARIADB_CONTEXT_TEST(a_withdrawn_key_is_only_refused_where_it_would_be_written)
 MARIADB_CONTEXT_TEST(clear_lets_go_of_withdrawn_keys)
 MARIADB_CONTEXT_TEST(a_commit_issued_as_raw_sql_inside_a_scope_is_reported)
+MARIADB_CONTEXT_TEST(a_default_applies_only_to_rows_other_code_inserts)
 
 // Where the server and the connection's count can disagree. MySQL family only:
 // the lock wait, the deadlock and the implicit commit are all InnoDB's.
 MARIADB_TEST(a_lock_wait_timeout_does_not_abandon_the_transaction)
 MARIADB_TEST(a_lock_wait_timeout_caught_inside_a_scope_can_be_retried)
+MARIADB_TEST(a_lock_wait_timeout_is_a_lock_timeout)
 MARIADB_TEST(a_deadlock_victim_does_not_carry_on_outside_its_transaction)
 MARIADB_TEST(ddl_through_execute_sql_inside_a_scope_is_reported)
 
@@ -504,6 +512,12 @@ MARIADB_TYPES_TEST(an_updated_row_gets_a_new_timestamp)
 MARIADB_TYPES_TEST(an_explicitly_set_timestamp_is_left_alone)
 MARIADB_TYPES_TEST(an_update_that_changes_nothing_moves_the_timestamp_only_on_sqlite)
 MARIADB_TYPES_TEST(an_enumeration_value_holding_a_parenthesis_reads_back_whole)
+MARIADB_TYPES_TEST(an_enumeration_on_a_column_named_with_a_quote_settles)
+MARIADB_TYPES_TEST(a_default_that_reads_like_the_enumeration_check_settles)
+MARIADB_TYPES_TEST(a_timestamp_holding_null_moves_on_update)
+MARIADB_TYPES_TEST(an_update_assigning_the_timestamp_its_own_value_moves_it_only_on_sqlite)
+MARIADB_TYPES_TEST(a_date_no_engine_can_read_back_is_refused_before_it_is_stored)
+MARIADB_TYPES_TEST(a_stored_date_that_is_not_a_date_is_reported_by_column)
 
 #define MARIADB_COLLATION_TEST(name) TEST(mariadb, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MARIADB_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::collation_roundtrip::name([&scratch] { return scratch.connect(); }); }
 

@@ -206,6 +206,37 @@ inline void exercise_writes(schemata::driver::Connection& db, const std::string&
     }
 }
 
+/// Whether a diff is the `on_update_now` trigger heal and nothing else.
+///
+/// The one change this build is allowed to make to a database an older
+/// release built. SQLite has no ON UPDATE CURRENT_TIMESTAMP, so the clause is
+/// a trigger, and its text changed: it finds its row by primary key rather
+/// than by rowid -- which a WITHOUT ROWID table does not have and a column
+/// called `rowid` hides -- and it uses `IS`, so a column holding NULL is
+/// stamped like any other. Both were wrong in the old text, and the only way a
+/// database carrying it gets the fix is for this build to replace it.
+///
+/// So it is additive, it needs no opt-in, and it happens once: the model's
+/// fingerprint changed with the text, so the first run reads the live schema
+/// instead of trusting the record, heals, and records the new one.
+///
+/// Anything else here is this build changing a schema it should have agreed
+/// with, which is the whole point of these tests.
+inline bool only_the_on_update_trigger_heal(const schemata::SchemaDiff&   diff,
+                                            schemata::driver::Connection& db) {
+    if (db.dialect() != schemata::Dialect::sqlite || diff.empty()) {
+        return false;
+    }
+    for (const auto& op : diff.operations) {
+        const bool trigger = op.kind == schemata::OperationKind::drop_trigger ||
+                             op.kind == schemata::OperationKind::create_trigger;
+        if (!trigger || op.severity == schemata::Severity::destructive) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /// Everything this build is asked to do with a database the baseline built.
 inline void take_over(std::string_view baseline, const OpenFn& open) {
     const std::string at = std::format("baseline {}: ", baseline);
@@ -213,12 +244,17 @@ inline void take_over(std::string_view baseline, const OpenFn& open) {
 
     // The first ensure_schema this build ever runs there, whichever way it goes:
     // the fingerprint matches and nothing is read, or it does not and the live
-    // schema has to compare equal.
-    const auto first = schemata::ensure_schema(*db, model());
-    if (first.applied != 0 || !first.diff.empty()) {
+    // schema has to compare equal -- apart from the one heal above.
+    const auto first  = schemata::ensure_schema(*db, model());
+    const bool healed = only_the_on_update_trigger_heal(first.diff, *db);
+    if (!healed && (first.applied != 0 || !first.diff.empty())) {
         ::sch_test::fail(__FILE__, __LINE__,
                          at + "ensure_schema changed a database the baseline built:\n" +
                              first.diff.report());
+    }
+    if (healed) {
+        std::printf("        %s: healed the on_update_now trigger to this release's text\n",
+                    std::string(baseline).c_str());
     }
     std::printf("        %s: ensure_schema %s\n", std::string(baseline).c_str(),
                 first.skipped_by_fingerprint ? "trusted the baseline's fingerprint"

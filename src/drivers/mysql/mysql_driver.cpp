@@ -62,6 +62,7 @@ constexpr unsigned kCantConnect          = 2002;  // CR_CONNECTION_ERROR
 constexpr unsigned kCantConnectHost      = 2003;  // CR_CONN_HOST_ERROR
 constexpr unsigned kServerGone           = 2006;  // CR_SERVER_GONE_ERROR
 constexpr unsigned kServerLost           = 2013;  // CR_SERVER_LOST
+constexpr unsigned kLockWaitTimeout      = 1205;  // ER_LOCK_WAIT_TIMEOUT
 
 /// Raise the exception matching a server error.
 ///
@@ -110,6 +111,12 @@ constexpr unsigned kServerLost           = 2013;  // CR_SERVER_LOST
         case kServerGone:
         case kServerLost:
             throw connection_error(what, dialect, native, state);
+
+        case kLockWaitTimeout:
+            // Only why the statement failed. What became of the transaction
+            // is the connection's to read from the server, and is not decided
+            // here: see rolls_back_the_transaction.
+            throw lock_timeout(what, dialect, native, state);
 
         default:
             throw query_error(what, dialect, native, state);
@@ -221,15 +228,43 @@ struct Slot {
 /// with the classic locale is available everywhere and reads the same digits
 /// on every machine.
 ///
-/// Reached whenever the MySQL family answers with `DECIMAL`, which it does
-/// for `AVG` and for `SUM` over an integer column, so it is on the path of
-/// every aggregate a query can ask for.
-[[nodiscard]] double parse_double(std::string_view text) {
+/// Reached whenever the MySQL family answers with text and a double is asked
+/// for: a `DECIMAL` read by `rows_from_sql<double>`, most often.
+///
+/// Empty rather than zero when the text is not one number from end to end.
+/// A zero is a value, and passed off as one it answered a question the
+/// server never did.
+[[nodiscard]] std::optional<double> parse_double(std::string_view text) {
     std::istringstream stream{std::string(text)};
     stream.imbue(std::locale::classic());
     double value = 0.0;
     stream >> value;
-    return stream.fail() ? 0.0 : value;
+    if (stream.fail() || stream.peek() != std::char_traits<char>::eof()) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+/// The first double past the int64 range, which is 2^63 and so is exact in a
+/// double. A value belongs to the range when it is at least -kInt64Bound and
+/// below kInt64Bound; every comparison against a NaN is false, which puts one
+/// outside without a test of its own.
+constexpr double kInt64Bound = 9223372036854775808.0;
+
+/// Refuse a column whose text is not the number it is being read as.
+///
+/// A `query_error`, as SQLite's own "integer overflow" is for the same total,
+/// naming what the server sent so that a log holds the real answer. Native
+/// code 0, because the server reported no error: it answered with a number
+/// the type asked for cannot hold.
+[[noreturn]] void raise_unreadable_number(Dialect          dialect,
+                                          std::string_view column,
+                                          std::string_view text,
+                                          std::string_view wanted) {
+    throw query_error(std::format("schemata: reading column '{}': the server sent '{}', which "
+                                  "does not fit {}",
+                                  column, text, wanted),
+                      dialect, 0);
 }
 
 /// How a fetched column is held in its Slot.
@@ -434,12 +469,30 @@ public:
         }
         switch (storage_.at(i)) {
             case Storage::integer: return slot.integer;
-            case Storage::real:    return static_cast<std::int64_t>(slot.real);
-            case Storage::text:    break;
+            case Storage::real:
+                // A double outside the int64 range has no integer to be cast
+                // to: the conversion is undefined, and what came back was
+                // whatever the instruction happened to leave behind -- a
+                // whole-looking number nobody stored. 2^63 is exact in a
+                // double, so the bound is exact; a NaN fails it as well.
+                if (!(slot.real >= -kInt64Bound && slot.real < kInt64Bound)) {
+                    raise_unreadable_number(dialect_, column_names_.at(i),
+                                            std::format("{}", slot.real), "a 64-bit integer");
+                }
+                return static_cast<std::int64_t>(slot.real);
+            case Storage::text: break;
         }
-        std::int64_t value = 0;
-        const char*  first = slot.buffer.data();
-        std::from_chars(first, first + slot.buffer.size(), value);
+        const std::string_view text(slot.buffer.data(), slot.buffer.size());
+        const char* const      last   = text.data() + text.size();
+        std::int64_t           value  = 0;
+        const auto             result = std::from_chars(text.data(), last, value);
+        if (result.ec != std::errc{} || result.ptr != last) {
+            // The MySQL family answers SUM over an integer column with
+            // DECIMAL, which holds a total no int64 can. Unchecked, from_chars
+            // left the zero in place and a sum past the range read as 0 --
+            // where SQLite refuses the same total with "integer overflow".
+            raise_unreadable_number(dialect_, column_names_.at(i), text, "a 64-bit integer");
+        }
         return value;
     }
 
@@ -454,7 +507,12 @@ public:
             case Storage::integer: return static_cast<double>(slot.integer);
             case Storage::text:    break;
         }
-        return parse_double(std::string_view(slot.buffer.data(), slot.buffer.size()));
+        const std::string_view text(slot.buffer.data(), slot.buffer.size());
+        const auto             value = parse_double(text);
+        if (!value) {
+            raise_unreadable_number(dialect_, column_names_.at(i), text, "a double");
+        }
+        return *value;
     }
 
     [[nodiscard]] std::string get_string(int index) const override {

@@ -360,8 +360,19 @@ inline void a_column_is_dropped_even_when_a_trigger_names_it(const OpenFn& open)
     extra.on_update_now = true;
     db->execute(schemata::add_column_sql("users", extra, db->dialect(), ""));
 
+    // The trigger finds the row it stamps by primary key, so the table it is
+    // generated from has to carry the key column as well as the stamped one --
+    // in declaration order, which is the shape the reader regenerates to
+    // recognise the trigger as the library's own.
+    schemata::Column key;
+    key.name        = "id";
+    key.type        = schemata::ColumnType::int64;
+    key.primary_key = true;
+    key.identity    = true;
+
     schemata::Table one;
     one.name = "users";
+    one.columns.push_back(std::move(key));
     one.columns.push_back(extra);
     for (const auto& statement : schemata::table_trigger_statements(one, db->dialect())) {
         db->execute(statement);

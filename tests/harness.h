@@ -13,14 +13,28 @@
 //
 //     sch_tests            run everything
 //     sch_tests sqlite     run only the sqlite suite
+//
+// The cases run in a worker process the executable starts itself, so a test
+// that crashes costs only that test. `--in-process` runs them in this process
+// instead, which is what a debugger wants:
+//
+//     sch_tests --in-process sqlite
 
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <fstream>
+#include <ostream>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#if defined(_MSC_VER) && defined(_DEBUG)
+#include <crtdbg.h>
+#endif
 
 #ifndef _WIN32
 #include <spawn.h>
@@ -145,7 +159,181 @@ inline int run_child(std::string_view name, const std::vector<std::string>& argu
     return run_program(executable_path(), all);
 }
 
+/// Let a crash end the process instead of waiting on a dialog.
+///
+/// A debug build of the MSVC runtime answers a failed assertion -- including
+/// the standard library's own checks, such as `front()` on an empty vector --
+/// or `abort()` with a message box, and a run nobody is watching then waits
+/// on it for ever. Reported to stderr instead, the process ends, and the
+/// worker that was running it is replaced.
+inline void report_crashes_without_dialogs() {
+#ifdef _MSC_VER
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
+#if defined(_MSC_VER) && defined(_DEBUG)
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+    _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+#endif
+}
+
+/// Whether a case belongs to a run with this filter.
+///
+/// Suites named `harness_...` test the harness itself -- one of them crashes
+/// on purpose -- so they run only when asked for by name.
+inline bool selected(const Case& c, std::string_view filter) {
+    return filter.empty() ? !c.suite.starts_with("harness_") : c.suite == filter;
+}
+
+struct Tally {
+    int passed  = 0;
+    int failed  = 0;
+    int skipped = 0;
+    int matched = 0;
+};
+
+/// Run the selected cases, starting at registry index `first`.
+///
+/// `progress`, when given, gets a line as each case starts and another as it
+/// ends, flushed at once: a process that dies inside a case leaves behind a
+/// record of which case that was.
+inline Tally run_cases(std::string_view filter, std::size_t first, std::ostream* progress) {
+    Tally tally;
+    const auto& cases = registry();
+    for (std::size_t index = first; index < cases.size(); ++index) {
+        const Case& c = cases[index];
+        if (!selected(c, filter)) {
+            continue;
+        }
+        ++tally.matched;
+        std::string label;
+        label.append(c.suite).append(".").append(c.name);
+
+        // Announce before running and flush immediately: when a test crashes
+        // rather than fails, a block-buffered stdout would otherwise discard
+        // every line and leave no trace of which one it was.
+        std::printf("  ....  %s\r", label.c_str());
+        std::fflush(stdout);
+        if (progress != nullptr) {
+            *progress << "start " << index << '\n' << std::flush;
+        }
+
+        char outcome = 'p';
+        try {
+            c.fn();
+            ++tally.passed;
+            std::printf("  pass  %s\n", label.c_str());
+        } catch (const Skipped& s) {
+            outcome = 's';
+            ++tally.skipped;
+            std::printf("  skip  %s (%s)\n", label.c_str(), s.reason.c_str());
+        } catch (const Failure& f) {
+            outcome = 'f';
+            ++tally.failed;
+            std::printf("  FAIL  %s\n        %s\n", label.c_str(), f.message.c_str());
+        } catch (const std::exception& e) {
+            outcome = 'f';
+            ++tally.failed;
+            std::printf("  FAIL  %s\n        unexpected exception: %s\n",
+                        label.c_str(), e.what());
+        } catch (...) {
+            outcome = 'f';
+            ++tally.failed;
+            std::printf("  FAIL  %s\n        unexpected non-standard exception\n",
+                        label.c_str());
+        }
+        std::fflush(stdout);
+        if (progress != nullptr) {
+            *progress << outcome << ' ' << index << '\n' << std::flush;
+        }
+    }
+    if (progress != nullptr) {
+        *progress << "done\n" << std::flush;
+    }
+    return tally;
+}
+
+/// Run the selected cases in worker processes, replacing one that crashes.
+///
+/// A test that crashes rather than fails -- indexing an empty result is
+/// enough -- used to end the whole run, so one regression hid every later
+/// result in the suite. A worker records each case as it starts and ends;
+/// when it dies inside one, that case is reported as a crash and a new worker
+/// carries on from the case after it.
+inline Tally supervise(std::string_view filter) {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::string path =
+        (std::filesystem::temp_directory_path() / ("sch_test_" + std::to_string(stamp) + ".progress"))
+            .string();
+
+    Tally total;
+    std::size_t first = 0;
+    for (;;) {
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+        const int code = run_program(
+            executable_path(),
+            {"--worker", filter.empty() ? std::string("-") : std::string(filter),
+             std::to_string(first), path});
+
+        bool        done     = false;
+        bool        inside   = false;
+        std::size_t current  = 0;
+        std::ifstream in(path);
+        std::string   word;
+        while (in >> word) {
+            if (word == "done") {
+                done = true;
+                break;
+            }
+            std::size_t index = 0;
+            if (!(in >> index)) {
+                break;
+            }
+            if (word == "start") {
+                inside  = true;
+                current = index;
+                ++total.matched;
+                continue;
+            }
+            inside = false;
+            if (word == "p") {
+                ++total.passed;
+            } else if (word == "s") {
+                ++total.skipped;
+            } else {
+                ++total.failed;
+            }
+        }
+        in.close();
+
+        if (done) {
+            break;
+        }
+        ++total.failed;
+        if (!inside) {
+            // Nothing to skip past, so another worker would die the same way.
+            std::printf("  CRASH  the test process ended outside any test (exit code %d)\n",
+                        code);
+            break;
+        }
+        const Case& c = registry()[current];
+        std::printf("  CRASH  %.*s.%.*s\n        the test process ended inside this test "
+                    "(exit code %d); carrying on with the next\n",
+                    static_cast<int>(c.suite.size()), c.suite.data(),
+                    static_cast<int>(c.name.size()), c.name.data(), code);
+        std::fflush(stdout);
+        first = current + 1;
+    }
+
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    return total;
+}
+
 inline int run(int argc, char** argv) {
+    report_crashes_without_dialogs();
     if (argc > 0 && argv[0] != nullptr) {
         executable_path() = argv[0];
     }
@@ -158,48 +346,23 @@ inline int run(int argc, char** argv) {
         std::printf("no child body named '%s'\n", argv[2]);
         return 2;
     }
-
-    const std::string_view filter = argc > 1 ? argv[1] : std::string_view{};
-
-    int passed = 0;
-    int failed = 0;
-    int skipped = 0;
-    int matched = 0;
-
-    for (const auto& c : registry()) {
-        if (!filter.empty() && c.suite != filter) {
-            continue;
-        }
-        ++matched;
-        std::string label;
-        label.append(c.suite).append(".").append(c.name);
-
-        // Announce before running and flush immediately: when a test crashes
-        // rather than fails, a block-buffered stdout would otherwise discard
-        // every line and leave no trace of which one it was.
-        std::printf("  ....  %s\r", label.c_str());
-        std::fflush(stdout);
-
-        try {
-            c.fn();
-            ++passed;
-            std::printf("  pass  %s\n", label.c_str());
-        } catch (const Skipped& s) {
-            ++skipped;
-            std::printf("  skip  %s (%s)\n", label.c_str(), s.reason.c_str());
-        } catch (const Failure& f) {
-            ++failed;
-            std::printf("  FAIL  %s\n        %s\n", label.c_str(), f.message.c_str());
-        } catch (const std::exception& e) {
-            ++failed;
-            std::printf("  FAIL  %s\n        unexpected exception: %s\n",
-                        label.c_str(), e.what());
-        } catch (...) {
-            ++failed;
-            std::printf("  FAIL  %s\n        unexpected non-standard exception\n",
-                        label.c_str());
-        }
+    if (argc > 4 && std::string_view(argv[1]) == "--worker") {
+        const std::string_view filter =
+            std::string_view(argv[2]) == "-" ? std::string_view{} : std::string_view(argv[2]);
+        std::ofstream progress(argv[4]);
+        (void)run_cases(filter, std::stoull(argv[3]), &progress);
+        return 0;
     }
+
+    const bool in_process = argc > 1 && std::string_view(argv[1]) == "--in-process";
+    const int  filter_at  = in_process ? 2 : 1;
+    const std::string_view filter = argc > filter_at ? argv[filter_at] : std::string_view{};
+
+    const Tally tally = in_process ? run_cases(filter, 0, nullptr) : supervise(filter);
+    const int passed  = tally.passed;
+    const int failed  = tally.failed;
+    const int skipped = tally.skipped;
+    const int matched = tally.matched;
 
     std::printf("\n%d passed, %d failed, %d skipped\n", passed, failed, skipped);
 

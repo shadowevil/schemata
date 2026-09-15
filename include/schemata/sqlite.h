@@ -37,6 +37,11 @@ struct SqliteOptions {
     /// giving up. SQLite permits exactly one writer at a time; without a
     /// busy timeout, contention surfaces as an immediate error rather than
     /// as a short wait.
+    ///
+    /// A wait, not a queue. SQLite's busy handler sleeps and tries again, and
+    /// a writer that keeps taking the lock -- another process, most often --
+    /// can win every one of those tries until this runs out. What surfaces
+    /// then is a `lock_timeout`, which the caller has to be ready to retry.
     std::chrono::milliseconds busy_timeout{5000};
 
     /// Enforce foreign key constraints.

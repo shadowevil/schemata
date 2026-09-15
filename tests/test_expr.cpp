@@ -657,6 +657,19 @@ TEST(expr, an_aggregate_is_quoted_for_its_dialect) {
              std::string("SUM(`posts`.`view_count`)"));
 }
 
+TEST(expr, an_average_is_taken_over_doubles_on_the_mysql_family) {
+    // The MySQL family averages whole numbers as DECIMAL, rounded to four
+    // places by div_precision_increment, so 1, 1 and 2 averaged to 1.3333
+    // there and to 1.3333333333333333 on SQLite. Multiplying by a double
+    // literal makes the argument DOUBLE before it is averaged.
+    CHECK_EQ(sql_of_node(ExprNode{avg(&Post::view_count).term()}, Dialect::mysql),
+             std::string("AVG(`posts`.`view_count` * 1E0)"));
+    CHECK_EQ(sql_of_node(ExprNode{avg(&Post::view_count).term()}, Dialect::mariadb),
+             std::string("AVG(`posts`.`view_count` * 1E0)"));
+    CHECK_EQ(sql_of_node(ExprNode{avg(&Post::view_count).term()}, Dialect::sqlite),
+             std::string("AVG(\"posts\".\"view_count\")"));
+}
+
 TEST(expr, an_aggregate_compares_against_a_bound_value) {
     const auto fragment = lower(sum(&Post::view_count) > 100);
     CHECK_EQ(fragment.text, std::string("SUM(\"posts\".\"view_count\") > ?"));
