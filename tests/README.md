@@ -1,16 +1,25 @@
 # Tests
 
-Four suites, run through CTest:
+One executable, `sch_tests`, and six suites, each its own CTest entry:
 
-| Suite | Needs a server | Notes |
+| Suite | Needs a server | What it covers |
 |---|---|---|
-| `core` | no | Identifier quoting and validation, dialect invariants |
-| `sqlite` | no | In-memory databases |
-| `mysql` | yes | Scratch database per run |
-| `mariadb` | yes | Scratch database per run |
+| `core` | no | Everything that can be decided without an engine: identifiers and values, the model and `validate()`, DDL and DML rendering, query plans, the SQLite rebuild plan, the scaffolder and the connection pool |
+| `expr` | no | The expression tree and the SQL it emits |
+| `diff_order` | no | The order the differ emits operations in, which is what keeps a destructive change from wedging a schema |
+| `sqlite` | no | In-memory and temporary-file databases |
+| `mysql` | yes | A scratch database per test |
+| `mariadb` | yes | A scratch database per test |
+
+The live suites share most of their tests. The round-trip headers --
+`schema_roundtrip.h`, `query_roundtrip.h`, `tracker_roundtrip.h`,
+`context_roundtrip.h` and the rest -- are written once and registered from
+`test_sqlite.cpp`, `test_mysql.cpp` and `test_mariadb.cpp`, so the same
+behaviour is asserted on every engine. `mysql_family_tests.h` holds what only
+the two servers have.
 
 ```bash
-ctest --test-dir out/build/dev-vs -C Debug
+ctest --test-dir out/build/vs -C Debug
 ```
 
 Or run the binary directly, optionally filtered to one suite:
@@ -19,6 +28,10 @@ Or run the binary directly, optionally filtered to one suite:
 sch_tests           # everything
 sch_tests sqlite    # one suite
 ```
+
+A filter that matches no suite is a failure rather than an empty pass, so a
+suite that exists in source but is missing from `tests/CMakeLists.txt`
+announces itself the first time anyone runs it.
 
 ## Credentials
 
@@ -43,8 +56,8 @@ green run.
 
 ## Scratch databases
 
-Every live test creates its own database named `schemata_test_<timestamp>`
-and drops exactly that database in teardown.
+Every live test creates its own database named
+`schemata_test_<microseconds>` and drops exactly that database in teardown.
 
 The rules, ordered by how much damage breaking them would do:
 

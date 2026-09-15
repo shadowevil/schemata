@@ -182,7 +182,11 @@ window.SCHEMATA_DOCS.push({
 <ul>
   <li><strong>C++20.</strong> The floor is set by <code>&lt;format&gt;</code> and the
       <code>&lt;chrono&gt;</code> calendar types: MSVC 19.29, GCC 13, Clang 17.</li>
-  <li><strong>CMake 3.21 or newer.</strong></li>
+  <li><strong>CMake 3.23 or newer</strong>, for the header file sets the archives
+      install through.</li>
+  <li><strong>Visual Studio 2026 for the <code>vs</code> preset</strong>, whose generator is
+      <code>Visual Studio 18 2026</code>. An older MSVC that meets the compiler floor
+      builds through the Ninja presets instead.</li>
   <li><strong>A client library for each engine you want</strong>, supplied by you.
       Schemata vendors nothing.</li>
 </ul>
@@ -213,36 +217,63 @@ the same archive.</p>
 cmake --preset windows-debug  # Ninja, single-config, fast iteration
 cmake --build out/build/vs --config Debug</code></pre>
 
-<p>Two options control what gets built:</p>
+<p>What gets built, and where the vendor code comes from:</p>
 
 <div class="table-wrap">
 <table>
 <thead><tr><th>Option</th><th>Default</th><th>Effect</th></tr></thead>
 <tbody>
-<tr><td><code>SCHEMATA_BUILD_TESTS</code></td><td><code>ON</code></td><td>Build the test binary</td></tr>
-<tr><td><code>SCHEMATA_BUILD_SCAFFOLD</code></td><td><code>ON</code></td><td>Build the <code>schemata</code> CLI</td></tr>
+<tr><td><code>SCHEMATA_BUILD_SQLITE</code></td><td><code>ON</code></td><td>Build <code>sch_sqlite</code></td></tr>
+<tr><td><code>SCHEMATA_BUILD_MYSQL</code></td><td><code>ON</code></td><td>Build <code>sch_mysql</code></td></tr>
+<tr><td><code>SCHEMATA_BUILD_MARIADB</code></td><td><code>ON</code></td><td>Build <code>sch_mariadb</code></td></tr>
+<tr><td><code>SCHEMATA_BUILD_SCAFFOLD</code></td><td><code>ON</code> standalone, <code>OFF</code> under <code>add_subdirectory</code></td><td>Build the <code>schemata</code> CLI</td></tr>
+<tr><td><code>SCHEMATA_BUILD_TESTS</code></td><td><code>ON</code> standalone, <code>OFF</code> under <code>add_subdirectory</code></td><td>Build the test binary</td></tr>
+<tr><td><code>SCHEMATA_BUILD_EXAMPLES</code></td><td><code>OFF</code></td><td>Build <code>examples/hbw</code> and its <code>hbw_check</code> program</td></tr>
+<tr><td><code>SCHEMATA_WERROR</code></td><td><code>OFF</code></td><td>Treat compiler warnings as errors</td></tr>
+<tr><td><code>SCHEMATA_STATIC_RUNTIME</code></td><td><code>OFF</code></td><td>Link the MSVC static runtime (<code>/MT</code>)</td></tr>
+<tr><td><code>SCHEMATA_SQLITE_AMALGAMATION</code></td><td>empty</td><td>Directory holding <code>sqlite3.c</code> and <code>sqlite3.h</code>, compiled in place of a system SQLite</td></tr>
+<tr><td><code>MySQLClient_ROOT</code></td><td>empty</td><td>Install prefix of the Oracle MySQL client</td></tr>
+<tr><td><code>MariaDBClient_ROOT</code></td><td>empty</td><td>Install prefix of MariaDB Connector/C</td></tr>
 </tbody>
 </table>
 </div>
 
+<p>An engine whose client library cannot be found is skipped with a message rather than
+failing the configure, so a machine with only SQLite still builds.</p>
+
 <h2 id="consuming">Using it from your project</h2>
 
-<p>Link <code>sch_core</code> plus exactly the engine archives you use. You link the
-vendor client library yourself, because it is yours to choose and yours to
-licence.</p>
+<p>Install the package, then ask for it by component. Component names are the target
+names in lower case: <code>core</code>, <code>sqlite</code>, <code>mysql</code>,
+<code>mariadb</code>.</p>
+
+<pre><code data-lang="bash">cmake --install out/build/vs --config Debug --prefix &lt;prefix&gt;</code></pre>
 
 <pre><code data-lang="cmake">add_executable(app main.cpp)
 
-# SQLite only.
-target_link_libraries(app PRIVATE sch_core sch_sqlite)
+# SQLite only. Looks for no database client at all.
+find_package(Schemata CONFIG REQUIRED COMPONENTS sqlite)
+target_link_libraries(app PRIVATE Schemata::core Schemata::sqlite)
 
-# Or MySQL, with the client library you supply.
-find_package(MySQL REQUIRED)
-target_link_libraries(app PRIVATE sch_core sch_mysql MySQL::client)
+# Or MySQL. The package finds the client library you supplied when it was
+# built, through the find-module it installs beside itself.
+find_package(Schemata CONFIG REQUIRED COMPONENTS mysql)
+target_link_libraries(app PRIVATE Schemata::core Schemata::mysql)
 
 # Nothing stops you linking more than one. The dialect a connection
 # reports is decided by the server it reaches, not by the archive.
-target_link_libraries(app PRIVATE sch_core sch_sqlite sch_mysql)</code></pre>
+find_package(Schemata CONFIG REQUIRED COMPONENTS sqlite mysql)
+target_link_libraries(app PRIVATE Schemata::core Schemata::sqlite Schemata::mysql)</code></pre>
+
+<p><strong>Ask for what you link.</strong> A static archive keeps its private dependencies
+in its link interface, so <code>Schemata::mysql</code> names the MySQL client and the
+package has to find it before the target is usable. <code>find_package(Schemata)</code>
+with no components loads every archive the package was built with, and so looks for every
+client library among them &mdash; even in a program that only opens a SQLite file.</p>
+
+<p>Consuming the source tree through <code>add_subdirectory</code> works too; link the
+<code>sch_core</code>, <code>sch_sqlite</code>, <code>sch_mysql</code> and
+<code>sch_mariadb</code> targets directly.</p>
 
 <div class="warn">
   <span class="note-title">Licensing note</span>

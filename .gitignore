@@ -74,3 +74,11 @@ tests/local.env
 compile_commands.json
 .DS_Store
 Thumbs.db
+
+# ---------------------------------------------------------------------------
+# Tool worktrees
+#
+# Isolated checkouts that tooling creates for parallel work. Each is a git
+# worktree of this repository, not content of it.
+# ---------------------------------------------------------------------------
+.claude/worktrees/

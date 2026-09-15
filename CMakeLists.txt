@@ -1,4 +1,6 @@
-cmake_minimum_required(VERSION 3.21)
+# 3.23 for FILE_SET HEADERS, which the archives install their public headers
+# through; ENVIRONMENT_MODIFICATION in the tests needs 3.22 on its own.
+cmake_minimum_required(VERSION 3.23)
 
 project(Schemata
     VERSION      0.1.0

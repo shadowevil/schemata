@@ -124,8 +124,8 @@ both.
     verify_schema()   attest only: report drift, change nothing
     migrate()         apply ordered migrations, schema and data
 
-`ensure_schema()` and `verify_schema()` consume the same
-`Differ(desired: Model, actual: SchemaSnapshot)`. `migrate()` does not: it
+`ensure_schema()` and `verify_schema()` consume the same differ,
+`diff_schema(model, snapshot, dialect)`. `migrate()` does not: it
 carries hand-written SQL, run once each in a recorded order, because a pure
 differ can never distinguish a rename from a drop-plus-add and cannot see a
 backfill at all. Generating migration steps from the model would mean
@@ -178,18 +178,22 @@ Vendor files are never shipped or committed. The implementer supplies them;
 
 ### D7 -- Standard types only
 
-Two aliases, both for `chrono`, because the underlying spellings are
-unreasonable. Everything else is a standard type.
+Three aliases: two for `chrono`, because the underlying spellings are
+unreasonable, and `Blob` for `std::vector<std::byte>`, which is merely long.
+Everything else is a standard type.
 
 | C++ | MySQL / MariaDB | SQLite |
 |---|---|---|
 | `bool` | `TINYINT(1)` | `INTEGER` |
-| `int32_t` / `int64_t` | `INT` / `BIGINT` | `INTEGER` |
-| `double` | `DOUBLE` | `REAL` |
-| `std::string` | `VARCHAR(n)` / `TEXT` | `TEXT` |
-| `std::vector<std::byte>` | `BLOB` | `BLOB` |
+| `int8_t` / `int16_t` / `int32_t` / `int64_t` | `TINYINT` / `SMALLINT` / `INT` / `BIGINT` | `INTEGER` |
+| `uint8_t` ... `uint64_t` | the same, `UNSIGNED` | `INTEGER` with `CHECK (>= 0)`; a value above 2^63 is refused |
+| `float` / `double` | `FLOAT` / `DOUBLE` | `REAL` |
+| `double` with `.decimal(p, s)` | `DECIMAL(p,s)` | `DECIMAL(p,s)`, not enforced |
+| `std::string` | `VARCHAR(n)`, or `TEXT` / `MEDIUMTEXT` / `LONGTEXT` by length; `CHAR(n)` with `fixed_length()` | `VARCHAR(n)` or `TEXT` |
+| `std::string` with `one_of(...)` | `ENUM(...)` | `VARCHAR(n)` with `CHECK (... IN (...))` |
+| `schemata::Blob` | `VARBINARY(n)`, or `BLOB` / `MEDIUMBLOB` / `LONGBLOB` by length; `BINARY(n)` with `fixed_length()` | `BLOB` |
 | `std::optional<T>` | nullable `T` | nullable `T` |
-| `schemata::timestamp` | `DATETIME(6)` | `TEXT`, ISO-8601 UTC |
+| `schemata::timestamp` | `DATETIME(6)`, or `DATETIME(p)` with `precision(p)` | `TEXT`, ISO-8601 UTC |
 | `schemata::date` | `DATE` | `TEXT` |
 
 Enums and user types go through `ValueConverter<T>` rather than becoming
@@ -253,8 +257,15 @@ inspecting message strings or native codes:
           foreign_key_violation
           not_null_violation
           check_violation
+      query_build_error       refused before anything reached the server
       schema_error
       migration_error
+
+`query_build_error` is the one most code meets first. It is Schemata refusing
+a statement, where `query_error` is the server refusing one: a predicate over
+a member the model does not map, a grouped query the engines would answer
+differently, a comparand that does not fit its column, a transaction that is
+not open. It carries no native code because no engine was involved.
 
 `constraint_violation` and its subtypes are **normalised across engines**:
 the same logical violation raises the same C++ type from SQLite, MySQL and

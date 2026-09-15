@@ -548,14 +548,18 @@ class Context::Scope {
   <p>SQLite refuses a second <code>BEGIN</code>. MySQL's <code>START TRANSACTION</code>
   <em>silently commits whatever was in flight</em> &mdash; so a nested transaction would
   quietly end the outer one and leave half its work committed. Use
-  <code>Connection::savepoint()</code> for partial rollback.</p>
+  <code>Context::savepoint()</code> for partial rollback. It marks the change tracker's
+  staged work alongside the savepoint, so <code>rollback_to()</code> puts that work back to
+  pending; the connection's own <code>savepoint()</code> cannot, and work rolled back
+  through it is gone from the tracker with nothing raised.</p>
 </div>
 
 <div class="warn">
   <span class="note-title">DDL commits implicitly on the MySQL family</span>
-  <p>Schema changes cannot participate in a transaction there at all. That is why the
-  <a href="#/migrations">Migrator</a> records progress per statement rather than relying on
-  one.</p>
+  <p>Schema changes cannot participate in a transaction there at all. That is why
+  <a href="#/migrations"><code>migrate()</code></a> records progress per statement rather
+  than relying on one, and why <code>ensure_schema()</code> and <code>migrate()</code> refuse
+  to run inside a transaction you opened.</p>
 </div>
 
 <h2 id="schema">Schema, from the Context</h2>

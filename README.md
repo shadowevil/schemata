@@ -35,6 +35,7 @@ struct User {
     std::optional<std::string> display_name;   // optional means nullable
     bool                       active{true};
     schemata::timestamp        created_at{};
+    schemata::timestamp        last_seen{};
 };
 
 template <> struct schemata::Entity<User> {
@@ -45,21 +46,25 @@ template <> struct schemata::Entity<User> {
         SCH_PROP(e, display_name).max_length(120);
         SCH_PROP(e, active).default_sql("1");
         SCH_PROP(e, created_at);
+        SCH_PROP(e, last_seen);
     }
 };
 
-schemata::Model model;
-model.add<User>();
+int main() {
+    schemata::Model model;
+    model.add<User>();
 
-auto db = schemata::sqlite("app.db");
-schemata::ensure_schema(*db, model);
+    auto db = schemata::sqlite("app.db");
+    schemata::ensure_schema(*db, model);
 
-using schemata::col;
-auto recent = schemata::from<User>(*db, model)
-                  .where(col(&User::email) == address && col(&User::active) == true)
-                  .order_by(schemata::desc(&User::created_at))
-                  .take(20)
-                  .to_vector();
+    using schemata::col;
+    const std::string address = "bob@example.com";
+    auto recent = schemata::from<User>(*db, model)
+                      .where(col(&User::email) == address && col(&User::active) == true)
+                      .order_by(schemata::desc(&User::created_at))
+                      .take(20)
+                      .to_vector();
+}
 ```
 
 Nullability comes from `std::optional` rather than a separate declaration, so
@@ -88,10 +93,19 @@ The foreign key is the truth; a navigation is a plain value container that
 stays empty unless a query asks for it.
 
 ```cpp
+struct Post;                         // declared ahead of User, which holds a vector of them
+
+struct User {
+    // ... the columns above ...
+    std::vector<Post> posts;         // collection navigation
+};
+
 struct Post {
     std::int64_t        id{};
     std::int64_t        author_id{};
     std::string         title;
+    std::int64_t        view_count{};
+    schemata::timestamp created_at{};
     std::optional<User> author;      // reference navigation
 };
 
@@ -134,8 +148,9 @@ auto by_author = schemata::from<Post>(*db, model)
 
 For one number there is a scalar form: `q.sum(&Post::view_count)`, `.avg()`,
 `.minimum()`, `.maximum()`, `.count(&Post::view_count)`,
-`.count_distinct(...)`. Everything but `count` returns `std::optional`,
-because `SUM` of no rows is null and not zero. `minimum` and `maximum` are
+`.count_distinct(...)`. Everything but the two counts returns
+`std::optional`, because `SUM` of no rows is null and not zero, where a count
+of no rows is simply zero. `minimum` and `maximum` are
 spelled out because `<windows.h>` defines `min` and `max` as function-like
 macros.
 
@@ -240,7 +255,10 @@ says what each engine calls it:
 ```cpp
 model.collation("ci",  schemata::Dialect::mysql,   "utf8mb4_0900_ai_ci")
      .collation("ci",  schemata::Dialect::mariadb, "utf8mb4_uca1400_ai_ci")
-     .collation("ci",  schemata::Dialect::sqlite,  "NOCASE");
+     .collation("ci",  schemata::Dialect::sqlite,  "NOCASE")
+     .collation("bin", schemata::Dialect::mysql,   "utf8mb4_bin")
+     .collation("bin", schemata::Dialect::mariadb, "utf8mb4_bin")
+     .collation("bin", schemata::Dialect::sqlite,  "BINARY");
 
 // in describe()
 SCH_PROP(e, account_name).max_length(64).collation("ci");
@@ -375,8 +393,10 @@ failing the build.
 
 ## Building
 
-Requires CMake 3.21+ and a compiler with C++20 `<format>` and `<chrono>`
+Requires CMake 3.23+ and a compiler with C++20 `<format>` and `<chrono>`
 calendar support: **MSVC 19.29** (VS 2019 16.11), **GCC 13**, or **Clang 17**.
+The `vs` preset below generates for **Visual Studio 2026**; an older MSVC that
+meets the floor builds through the `windows-debug` Ninja preset instead.
 
 ```bash
 cmake --preset vs          # Visual Studio solution
