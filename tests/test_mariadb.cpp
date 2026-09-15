@@ -250,6 +250,10 @@ MARIADB_TEST(a_lock_wait_timeout_does_not_abandon_the_transaction)
 MARIADB_TEST(a_lock_wait_timeout_caught_inside_a_scope_can_be_retried)
 MARIADB_TEST(a_deadlock_victim_does_not_carry_on_outside_its_transaction)
 MARIADB_TEST(ddl_through_execute_sql_inside_a_scope_is_reported)
+MARIADB_TEST(a_procedure_that_ends_the_transaction_is_not_reported_as_ddl)
+
+// MariaDB's own: MySQL has no snapshot-isolation write conflict.
+MARIADB_TEST(a_write_conflict_under_snapshot_isolation_is_retried_by_the_transaction_loop)
 
 // ---------------------------------------------------------------------------
 // Loading navigations with include(), run identically against every engine

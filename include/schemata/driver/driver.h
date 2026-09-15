@@ -16,6 +16,61 @@ namespace schemata::driver {
 
 class Connection;
 
+/// What a statement is, as far as the transaction around it is concerned.
+///
+/// Read from the leading keyword, past whitespace and comments -- and *into* a
+/// MySQL executable comment (`/*!40101 SET autocommit=0 */`), which the server
+/// reads as code rather than skipping. Nothing here parses SQL. A kind is only
+/// ever used to decide what to tell the caller about a transaction, or to
+/// refuse a statement that would take one out of the library's hands.
+enum class StatementKind : unsigned char {
+    /// SELECT, INSERT, UPDATE, DELETE and the rest of the data statements.
+    /// None of them can commit, so where one ends a transaction, the engine
+    /// rolled it back.
+    rows,
+
+    /// DDL, and the rest of what the MySQL family commits implicitly before
+    /// running it: GRANT, LOCK TABLES, FLUSH, ANALYZE and their kin.
+    schema,
+
+    /// CALL, and MariaDB's `BEGIN NOT ATOMIC` block. What runs inside is out
+    /// of sight, and may commit, roll back, or start a transaction of its own.
+    routine,
+
+    /// COMMIT, ROLLBACK, BEGIN, START TRANSACTION, XA, and a SET of this
+    /// session's autocommit. `ROLLBACK TO SAVEPOINT` is not one of these: it
+    /// leaves the transaction open.
+    transaction_control,
+
+    /// Anything else, SAVEPOINT and every other SET among it.
+    other,
+};
+
+/// Classify `sql` by its leading keyword.
+[[nodiscard]] StatementKind statement_kind(std::string_view sql) noexcept;
+
+/// How a statement the engine refused left the transaction it ran in.
+///
+/// Asked only once the server has said the transaction is gone, so this says
+/// which way it went rather than whether it went.
+enum class TransactionEnding : unsigned char {
+    /// The engine rolled it back: a deadlock, a lock-wait timeout under
+    /// `innodb_rollback_on_timeout`, MariaDB's snapshot-isolation write
+    /// conflict, a trigger's `RAISE(ROLLBACK)`. Nothing in it survived, and
+    /// the work can be retried from the start.
+    rolled_back,
+
+    /// A DDL statement on the MySQL family committed it before it ran. What
+    /// the transaction held is committed, whether the statement then failed
+    /// or not.
+    implicit_commit,
+
+    /// Something out of the library's sight ended it -- a stored procedure's
+    /// own COMMIT, or a script whose earlier statements already ran. Which
+    /// way it went cannot be told from here.
+    unknown,
+};
+
 /// A prepared statement.
 ///
 /// Parameter and column indices are both **zero-based**. SQLite numbers its
@@ -88,7 +143,7 @@ protected:
     static void before_statement(Connection& connection);
     static void after_statement(Connection& connection, std::string_view sql);
     [[nodiscard]] static std::string_view after_failed_statement(Connection& connection,
-                                                                 bool engine_rolled_back) noexcept;
+                                                                 TransactionEnding ending) noexcept;
 };
 
 /// A live connection to one database.
@@ -338,15 +393,17 @@ protected:
     /// \throws query_error naming `sql`.
     void after_statement(std::string_view sql);
 
-    /// Record whether a statement the engine refused ended the transaction.
+    /// Record how a statement the engine refused ended the transaction.
     ///
-    /// \param engine_rolled_back whether an error of this kind rolls the
-    ///        transaction back, as a deadlock does, rather than ending it some
-    ///        other way -- a failed DDL statement on the MySQL family has
-    ///        already committed implicitly.
+    /// \param ending which way it went, decided by the driver from the error
+    ///        code and the kind of statement it sent. Only a statement that
+    ///        can commit leaves the outcome unknown -- DDL on the MySQL
+    ///        family, or a routine running statements of its own. A SELECT or
+    ///        a DML statement cannot, so one that ends a transaction ended it
+    ///        by rollback, and the work is the caller's to retry.
     /// \returns a sentence to append to the error, empty when the transaction
     ///          is unaffected.
-    [[nodiscard]] std::string_view after_failed_statement(bool engine_rolled_back) noexcept;
+    [[nodiscard]] std::string_view after_failed_statement(TransactionEnding ending) noexcept;
 
 private:
     friend class Statement;
@@ -365,8 +422,8 @@ inline void Statement::after_statement(Connection& connection, std::string_view 
 }
 
 inline std::string_view Statement::after_failed_statement(Connection& connection,
-                                                          bool engine_rolled_back) noexcept {
-    return connection.after_failed_statement(engine_rolled_back);
+                                                          TransactionEnding ending) noexcept {
+    return connection.after_failed_statement(ending);
 }
 
 } // namespace schemata::driver

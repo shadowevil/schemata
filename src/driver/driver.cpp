@@ -30,8 +30,8 @@ std::atomic<std::uint64_t> next_generation{0};
                "from the start.";
     }
     return "An earlier statement ended it: DDL on MySQL and MariaDB commits implicitly, and a "
-           "COMMIT or ROLLBACK sent as raw SQL goes around the connection's count. What it held "
-           "may already be committed, so check the data before retrying anything.";
+           "stored procedure can commit or roll back where nothing here can see it. What it "
+           "held may already be committed, so check the data before retrying anything.";
 }
 
 } // namespace
@@ -92,8 +92,8 @@ void Connection::commit() {
         }
         throw query_build_error(
             "schemata: the transaction this commit belongs to was already ended by a "
-            "statement inside it -- DDL on MySQL and MariaDB commits implicitly, and a COMMIT "
-            "or ROLLBACK sent as raw SQL goes around the connection's count. Whether the work "
+            "statement inside it -- DDL on MySQL and MariaDB commits implicitly, and a stored "
+            "procedure can commit or roll back out of sight. Whether the work "
             "before that statement was committed or discarded cannot be told from here, so "
             "this neither reports it as saved nor puts it back as pending. Check the data, "
             "then say which way it went with ChangeTracker::commit_within() or "
@@ -213,7 +213,7 @@ void Connection::after_statement(std::string_view sql) {
         std::format(
             "schemata: '{}' ended the transaction open on this connection. On MySQL and "
             "MariaDB DDL commits implicitly -- CREATE, ALTER, DROP, TRUNCATE and RENAME among "
-            "others -- and a COMMIT or ROLLBACK sent as raw SQL ends it outright. Either way "
+            "others -- and a stored procedure can commit or roll back inside itself. Either way "
             "the work before this statement is no longer the transaction's to roll back, and "
             "nothing more will be sent inside it. Finish the transaction, check what was "
             "committed, and resolve any staged work with ChangeTracker::commit_within() or "
@@ -222,7 +222,7 @@ void Connection::after_statement(std::string_view sql) {
         dialect(), 0);
 }
 
-std::string_view Connection::after_failed_statement(bool engine_rolled_back) noexcept {
+std::string_view Connection::after_failed_statement(TransactionEnding ending) noexcept {
     if (!in_transaction_ || loss_ != TransactionLoss::none) {
         return {};
     }
@@ -234,16 +234,23 @@ std::string_view Connection::after_failed_statement(bool engine_rolled_back) noe
     } catch (...) {
         return {};
     }
-    if (engine_rolled_back) {
+    if (ending == TransactionEnding::rolled_back) {
         loss_ = TransactionLoss::rolled_back;
         return " The engine rolled back the whole transaction along with this statement, so "
                "nothing in it survived and nothing more will be sent inside it: roll it back "
                "and retry the work from the start.";
     }
     loss_ = TransactionLoss::outcome_unknown;
-    return " The transaction open on this connection ended along with it -- on MySQL and "
-           "MariaDB a DDL statement commits implicitly before it can fail -- so nothing more "
-           "will be sent inside it, and what it held may already be committed.";
+    if (ending == TransactionEnding::implicit_commit) {
+        return " The transaction open on this connection ended along with it: on MySQL and "
+               "MariaDB a DDL statement commits implicitly before it runs, so the work before "
+               "it is committed whether the statement itself succeeded or not, and nothing "
+               "more will be sent inside it.";
+    }
+    return " The transaction open on this connection ended along with it, and what ended it "
+           "is not visible from here -- a stored procedure or a script can commit or roll back "
+           "statements of its own. What the transaction held may or may not have been "
+           "committed, so check the data; nothing more will be sent inside it.";
 }
 
 } // namespace schemata::driver

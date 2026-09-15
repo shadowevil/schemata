@@ -520,6 +520,36 @@ table's default is not making a claim and is scaffolded silently; a column
 that deviates from it was chosen on purpose and keeps its collation. On a
 real 114-table schema that is seven columns out of 279 text ones.
 
+### When a statement ends the transaction, which way it went
+
+Neither engine announces that a transaction has ended. The connection finds
+out by asking after each statement -- the MySQL family's status flags,
+SQLite's autocommit -- and the answer is only that it is gone. Which way it
+went is what the caller needs: a rollback is theirs to retry, a commit is not.
+So it is read from the statement that was running when it went.
+
+Nothing in a SELECT or a DML statement can commit. A transaction that ends
+under one was rolled back by the engine -- a deadlock, a lock-wait timeout
+under `innodb_rollback_on_timeout`, MariaDB's snapshot-isolation write
+conflict (1020), or a rollback already under way for some other reason -- and
+is reported as rolled back, which a retry loop can act on.
+
+DDL on MySQL and MariaDB commits implicitly *before* it runs, so the work in
+front of it is committed whether the DDL itself then succeeded or not.
+
+A `CALL` is the case where the outcome genuinely cannot be told. What the
+procedure did to the transaction -- committed it, rolled it back, or started
+another -- is not visible to the client, so that is recorded as unknown and
+left to the caller to resolve with `ChangeTracker::commit_within()` or
+`rollback_within()`. SQLite's `execute()` is treated the same way, because it
+takes a script and the statements before the failing one have already run.
+
+This used to be decided from the error code alone: 1213 and 1205 were a
+rollback, and everything else was taken for DDL's implicit commit. Every other
+way a transaction can be rolled back therefore came back to the caller as work
+that might have been committed -- the one answer no retry can be written
+against.
+
 ### `take()` and `skip()` do not apply to `remove()`
 
 MySQL accepts `DELETE ... ORDER BY ... LIMIT n`; a stock SQLite build does

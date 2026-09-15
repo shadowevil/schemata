@@ -12,6 +12,7 @@ add_library(sch_core STATIC
     core/value.cpp
     core/version.cpp
     driver/driver.cpp
+    driver/statement_kind.cpp
     model/model.cpp
     query/materialise.cpp
     query/plan.cpp

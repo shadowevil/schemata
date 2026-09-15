@@ -234,6 +234,7 @@ MYSQL_TEST(a_lock_wait_timeout_does_not_abandon_the_transaction)
 MYSQL_TEST(a_lock_wait_timeout_caught_inside_a_scope_can_be_retried)
 MYSQL_TEST(a_deadlock_victim_does_not_carry_on_outside_its_transaction)
 MYSQL_TEST(ddl_through_execute_sql_inside_a_scope_is_reported)
+MYSQL_TEST(a_procedure_that_ends_the_transaction_is_not_reported_as_ddl)
 
 // ---------------------------------------------------------------------------
 // Loading navigations with include(), run identically against every engine

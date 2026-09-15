@@ -213,7 +213,7 @@ public:
         // RAISE(ROLLBACK), or the disk-full, I/O and out-of-memory errors that
         // SQLite answers by abandoning the transaction.
         const int  code = sqlite3_extended_errcode(db_);
-        const auto note = after_failed_statement(*owner_, true);
+        const auto note = after_failed_statement(*owner_, driver::TransactionEnding::rolled_back);
         raise(db_, code, "step", note);
     }
 
@@ -364,7 +364,7 @@ public:
             // among them -- have already run, so which way the transaction
             // went cannot be told from here.
             const int  code = sqlite3_extended_errcode(handle_);
-            const auto note = after_failed_statement(false);
+            const auto note = after_failed_statement(driver::TransactionEnding::unknown);
             raise(handle_, code, std::format("executing '{}'", sql), note);
         }
 

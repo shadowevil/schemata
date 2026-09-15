@@ -1370,3 +1370,142 @@ inline void a_history_table_from_before_bytewise_ids_is_upgraded(std::string_vie
 }
 
 } // namespace sch_test::mysql_family
+
+// ---------------------------------------------------------------------------
+// Round 4: how a transaction ended, and what a session carries
+// ---------------------------------------------------------------------------
+
+#include <optional>
+
+namespace sch_test::mysql_family {
+
+inline std::int64_t scalar_of(schemata::driver::Connection& db, const std::string& sql) {
+    auto stmt = db.prepare(sql);
+    CHECK(stmt->step());
+    return stmt->get_int64(0);
+}
+
+inline void a_procedure_that_ends_the_transaction_is_not_reported_as_ddl(std::string_view p,
+                                                                        std::uint16_t    port,
+                                                                        const ConnectFn& c) {
+    // A handler that rolls back and re-raises ends the transaction with the
+    // error of whatever failed inside it. Only a deadlock or a lock-wait
+    // timeout was known to roll back; anything else ending a transaction was
+    // described as DDL committing implicitly, which a CALL is not. What a
+    // procedure did is not visible from outside it, so the outcome is still
+    // unknown -- but it is not called DDL.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    schemata::Model model;
+    model.add<sample::User>().add<sample::Post>();
+    schemata::Context ctx(db, model);
+    ctx.ensure_schema();
+
+    auto held = transaction_user("held@example.com");
+    ctx.add(held);
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+    db.execute("CREATE PROCEDURE insert_duplicate() BEGIN "
+               "DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END; "
+               "INSERT INTO users (email, display_name, active, created_at) "
+               "VALUES ('held@example.com', 'twice', 1, NOW()); END");
+
+    auto inside = transaction_user("inside@example.com");
+    {
+        auto scope = ctx.begin();
+        ctx.add(inside);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+        try {
+            (void)ctx.execute_sql("CALL insert_duplicate()");
+            CHECK(false);
+        } catch (const schemata::unique_violation& e) {
+            const std::string_view what = e.what();
+            CHECK(what.find("ended along with it") != std::string_view::npos);
+            CHECK(what.find("DDL") == std::string_view::npos);
+        }
+        CHECK(db.transaction_loss() ==
+              schemata::driver::Connection::TransactionLoss::outcome_unknown);
+        CHECK_THROWS_AS(scope.commit(), schemata::query_build_error);
+    }
+
+    // The handler rolled it back, which only the procedure knew.
+    CHECK_EQ(count_rows(db, "users"), std::int64_t{1});
+    CHECK_THROWS_AS(ctx.save_changes(), schemata::query_build_error);
+    ctx.tracker().rollback_within();
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+    CHECK_EQ(count_rows(db, "users"), std::int64_t{2});
+}
+
+inline void a_write_conflict_under_snapshot_isolation_is_retried_by_the_transaction_loop(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    // Under innodb_snapshot_isolation MariaDB refuses to write a row another
+    // session changed after this transaction read it, with 1020, and rolls the
+    // whole transaction back. That was taken for DDL's implicit commit: the
+    // Scope left the first save's staging unresolved, and the retry loop the
+    // documentation recommends was refused on its second attempt.
+    auto  s     = scratch(p, port, c);
+    auto& db    = s.db();
+    auto  other = s.connect();
+
+    schemata::Model model;
+    model.add<sample::User>().add<sample::Post>();
+    schemata::Context ctx(db, model);
+    ctx.ensure_schema();
+    try {
+        db.execute("SET SESSION innodb_snapshot_isolation = ON");
+    } catch (const schemata::query_error&) {
+        SKIP("this server has no innodb_snapshot_isolation");
+    }
+
+    auto account = transaction_user("account@example.com");
+    ctx.add(account);
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+    ctx.forget(account);
+
+    auto                        audit = transaction_user("audit@example.com");
+    std::optional<sample::User> copy;
+    int                         attempts  = 0;
+    bool                        committed = false;
+    while (!committed && attempts < 3) {
+        ++attempts;
+        try {
+            ctx.transaction([&] {
+                ctx.add(audit);
+                (void)ctx.save_changes();
+
+                // The read the snapshot is taken at, then somebody else's write.
+                copy = ctx.find<sample::User>(account.id);
+                if (!copy.has_value()) {
+                    throw std::logic_error("the account row is missing");
+                }
+                if (attempts == 1) {
+                    other->execute(std::format(
+                        "UPDATE users SET display_name = 'raced' WHERE id = {}", account.id));
+                }
+                ctx.track(*copy);
+                copy->display_name = "mine";
+                (void)ctx.save_changes();
+            });
+            committed = true;
+        } catch (const schemata::query_error& e) {
+            CHECK_EQ(e.native_code(), 1020);
+        }
+        if (copy.has_value()) {
+            ctx.forget(*copy);
+        }
+    }
+
+    CHECK(committed);
+    CHECK_EQ(attempts, 2);
+    CHECK(audit.id != 0);
+    auto reader = s.connect();
+    CHECK_EQ(count_rows(*reader, "users"), std::int64_t{2});
+    CHECK_EQ(scalar_of(*reader, std::format("SELECT COUNT(*) FROM users "
+                                            "WHERE id = {} AND display_name = 'mine'",
+                                            account.id)),
+             std::int64_t{1});
+}
+
+} // namespace sch_test::mysql_family

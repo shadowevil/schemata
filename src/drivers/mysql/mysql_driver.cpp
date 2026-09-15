@@ -130,15 +130,45 @@ constexpr unsigned kServerLost           = 2013;  // CR_SERVER_LOST
 /// before it applied -- and a connection that believed it gone sent no
 /// ROLLBACK, so the next START TRANSACTION committed the orphan.
 ///
-/// A deadlock always takes the transaction with it, and a timeout does under
-/// `innodb_rollback_on_timeout=1`; where the flag says one of those ended it,
-/// it was a rollback. Any other error that ends a transaction is a DDL
-/// statement failing after the implicit commit it performs first, which
-/// rolled nothing back.
+/// A deadlock always takes the transaction with it, a timeout does under
+/// `innodb_rollback_on_timeout=1`, and MariaDB's snapshot isolation aborts the
+/// transaction whose write lost the race; where the flag says one of those
+/// ended it, it was a rollback. Every other code is left to the statement it
+/// came from -- see `failure_ending` below.
 [[nodiscard]] bool rolls_back_the_transaction(unsigned int code) noexcept {
     constexpr unsigned int deadlock          = 1213;
     constexpr unsigned int lock_wait_timeout = 1205;
-    return code == deadlock || code == lock_wait_timeout;
+    constexpr unsigned int record_changed    = 1020;  // MariaDB, under innodb_snapshot_isolation
+    return code == deadlock || code == lock_wait_timeout || code == record_changed;
+}
+
+/// Which way a failed statement ended the transaction it ran in.
+///
+/// The code alone cannot say. The list above is the set of errors that roll a
+/// transaction back whatever ran into them, and treating everything else as
+/// DDL's implicit commit made every other rollback -- a foreign key failing
+/// inside a transaction InnoDB had already abandoned, a killed query, a
+/// statement refused while the server was rolling back around it -- look like
+/// work that might have been committed, which is not something a caller can
+/// retry.
+///
+/// So the statement decides. Nothing in a SELECT or a DML statement can
+/// commit, so when one of those ends a transaction the engine rolled it back.
+/// DDL commits implicitly before it runs. A routine runs statements nobody
+/// here saw, and only there is the outcome genuinely unknown.
+[[nodiscard]] driver::TransactionEnding failure_ending(unsigned int    code,
+                                                       std::string_view sql) noexcept {
+    if (rolls_back_the_transaction(code)) {
+        return driver::TransactionEnding::rolled_back;
+    }
+    switch (driver::statement_kind(sql)) {
+        case driver::StatementKind::rows:
+            return driver::TransactionEnding::rolled_back;
+        case driver::StatementKind::schema:
+            return driver::TransactionEnding::implicit_commit;
+        default:
+            return driver::TransactionEnding::unknown;
+    }
 }
 
 [[noreturn]] void raise_stmt(MYSQL_STMT* stmt, Dialect dialect, std::string_view context) {
@@ -550,7 +580,7 @@ private:
         const std::string message = mysql_stmt_error(stmt_);
 
         status_->note_error();
-        const auto note = after_failed_statement(*owner_, rolls_back_the_transaction(code));
+        const auto note = after_failed_statement(*owner_, failure_ending(code, sql_));
         raise(dialect_, code, state, message, context, note);
     }
 
@@ -746,7 +776,7 @@ public:
             const std::string message = mysql_error(handle_);
 
             status_.note_error();
-            const auto note = after_failed_statement(rolls_back_the_transaction(code));
+            const auto note = after_failed_statement(failure_ending(code, sql));
             raise(dialect_, code, state, message, std::format("executing '{}'", sql), note);
         }
 
