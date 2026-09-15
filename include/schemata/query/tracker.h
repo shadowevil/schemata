@@ -66,12 +66,26 @@ public:
     ///
     /// Call this after materialising a row you intend to modify. Anything
     /// changed on it afterwards becomes the UPDATE.
+    ///
+    /// Calling it again on an entity already tracked takes a fresh snapshot,
+    /// so reloading a row into the same object and tracking it again starts
+    /// from what the row holds now -- provided the object still holds the same
+    /// row. If its key differs from the one it was tracked under, that is
+    /// refused: see `remove()`.
     template <typename T>
     void track(T& entity) {
         enter(&entity, std::type_index(typeid(T)), EntityState::unchanged);
     }
 
     /// Register an existing entity to be deleted.
+    ///
+    /// The DELETE is addressed by the key the entity held when it was
+    /// tracked. If that key has changed since -- whether the key was edited
+    /// on a tracked entity or the object now holds a different row, which
+    /// cannot be told apart from here -- this refuses rather than guessing
+    /// which row was meant: one guess deletes the row the object used to
+    /// hold, the other deletes a row nobody asked about. `forget()` the
+    /// entity first if it now stands for a different row.
     template <typename T>
     void remove(T& entity) {
         enter(&entity, std::type_index(typeid(T)), EntityState::removed);
@@ -79,7 +93,10 @@ public:
 
     /// Stop tracking an entity, discarding any pending change to it.
     ///
-    /// The way to release an entity that is about to go out of scope.
+    /// The way to release an entity that is about to go out of scope. Work
+    /// staged for it inside a transaction is let go as well, so a rollback
+    /// afterwards neither writes a key back into the object nor puts it back
+    /// as pending -- it may be gone by then.
     template <typename T>
     void forget(T& entity) {
         release(&entity);
@@ -89,7 +106,11 @@ public:
     [[nodiscard]] std::size_t tracked() const noexcept { return entries_.size(); }
 
     /// Forget everything without applying it.
-    void clear() noexcept { entries_.clear(); }
+    ///
+    /// Everything means the staging and the withdrawn keys too: nothing is
+    /// left that a rollback could write into, and nothing is left that could
+    /// refuse a later save over a batch that has been abandoned.
+    void clear() noexcept;
 
     /// Apply every pending change, in one transaction.
     ///
@@ -135,9 +156,18 @@ public:
     /// in flight -- so a nested save would quietly end the caller's
     /// transaction and leave half its work committed.
     ///
-    /// On failure the entries are left untouched rather than re-baselined,
-    /// so the caller's rollback and a later retry still see the same pending
-    /// changes.
+    /// Each call is atomic inside the caller's transaction. It runs under a
+    /// savepoint of its own, so a failure partway takes back the statements
+    /// before it and leaves the entries pending exactly as they were -- a
+    /// caller who catches the error and carries on, skipping the row the
+    /// database refused, does not find the rows before it applied twice. The
+    /// savepoint is named `schemata_save_within`; do not take one of that
+    /// name yourself.
+    ///
+    /// Refuses a transaction the server has already ended -- a deadlock, a
+    /// trigger's `RAISE(ROLLBACK)`, DDL's implicit commit -- rather than
+    /// running each statement on its own, committed at once, as if it were
+    /// still part of one.
     ///
     /// Success is not the end of it either. The caller's transaction may
     /// still roll back after this returns, and then the rows are gone --
@@ -169,6 +199,9 @@ public:
     /// leaves the tracker believing they were saved -- so the commit that
     /// follows baselines them, `save_changes()` reports nothing to do, and
     /// the work is gone with nothing raised to say so.
+    ///
+    /// Restores the same way `rollback_within()` does, counting from the
+    /// mark instead of from the start of the transaction.
     void rollback_within_to(StageMark mark) noexcept;
 
     /// Whether a `save_within()` is still waiting to be resolved.
@@ -185,14 +218,18 @@ public:
 
     /// The transaction a `save_within()` joined has rolled back.
     ///
-    /// Puts the tracker back as it was before the save: inserts and deletes
-    /// become pending again, updated entities go back to their old snapshots,
-    /// and generated keys written into entities are undone -- those rows no
+    /// Puts each entity back as the row stood when the transaction began,
+    /// with the caller's latest word on what should become of it. An insert
+    /// becomes pending again, an update goes back to the old snapshot, and
+    /// generated keys written into entities are undone -- those rows no
     /// longer exist, and an entity still holding one would hand it to a child
-    /// on the retry.
+    /// on the retry. An entity removed by a later save in the same
+    /// transaction comes back removed, and one inserted and then removed
+    /// leaves nothing to do at all.
     ///
-    /// Entities the caller has tracked since the save are left alone, and so
-    /// is one it has since forgotten.
+    /// An entity the caller has registered again since the last save keeps
+    /// what it was registered as, measured against the row as it now is. One
+    /// it has forgotten is left alone.
     void rollback_within() noexcept;
 
 private:
@@ -210,9 +247,17 @@ private:
     /// hand it to a child on the retry and produce a foreign key violation
     /// against a row that was never there.
     struct WrittenKey {
+        /// Null once the caller has forgotten the entity, which may since
+        /// have been destroyed. Nothing is written through it then.
         void*         entity = nullptr;
         const Column* column = nullptr;
         Value         previous;
+
+        /// The key that was written, as the entity reads it back.
+        ///
+        /// Held here rather than read off the entity at undo time, so the
+        /// withdrawn key can still be remembered for an entity that is gone.
+        Value         written;
 
         /// Whose key it is, so a child pointing at it can be recognised.
         std::string   table;
@@ -237,10 +282,16 @@ private:
         Value       value;
     };
 
-    /// A save that has been applied but whose transaction has not resolved.
+    /// Saves that have been applied but whose transaction has not resolved.
     ///
-    /// `entries` holds each touched entity as it stood the first time a save
-    /// in this transaction touched it, which is what the rollback restores.
+    /// `entries` holds one record per entity per save: each entity a save
+    /// had work for, as it stood just before that save. Every save is
+    /// recorded, not only the first to touch an entity, because a savepoint
+    /// mark is a position in this list -- an entity saved on both sides of a
+    /// savepoint needs a record past the mark -- and because the rollback
+    /// needs the last thing a transaction did to an entity as well as the
+    /// first. A record whose entity has since been forgotten keeps its place,
+    /// with the entity cleared, so marks taken before stay true.
     struct Staged {
         std::vector<Entry>      entries;
         std::vector<WrittenKey> keys;
@@ -257,6 +308,7 @@ private:
     /// True when anything is actually pending: an insert, a delete, or a
     /// tracked entity whose columns differ from its snapshot.
     [[nodiscard]] bool has_work() const;
+    [[nodiscard]] static bool has_work(const Entry& entry);
 
     /// Run every pending statement, in order. No transaction of its own.
     ///
@@ -266,11 +318,10 @@ private:
     /// knows.
     std::size_t apply_all(driver::Connection& connection, std::vector<WrittenKey>& written_keys);
 
-    /// Put generated keys back the way they were before they were written.
     /// Put generated keys back, and remember what was taken away.
     ///
-    /// Not static any more: the keys it withdraws have to be recorded, so a
-    /// child still holding a copy of one can be caught before it is written.
+    /// Not static: the keys it withdraws have to be recorded, so a child
+    /// still holding a copy of one can be caught before it is written.
     void undo_written_keys(const std::vector<WrittenKey>& keys) noexcept;
 
     /// The updates and deletes, once the inserts have landed.
@@ -280,6 +331,12 @@ private:
 
     /// Mark what was applied as the new baseline and drop what was removed.
     void rebaseline();
+
+    /// Put back everything staged from these positions onward.
+    ///
+    /// The one restore both `rollback_within()` and `rollback_within_to()`
+    /// use, so the two cannot disagree about what a rollback means.
+    void restore_since(std::size_t entries, std::size_t keys) noexcept;
 
     void enter(void* entity, std::type_index type, EntityState state);
     void release(const void* entity) noexcept;

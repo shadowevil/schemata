@@ -354,15 +354,19 @@ inline void a_key_changed_on_its_own_is_refused_like_any_other(const OpenFn& ope
     CHECK_EQ(tracker.save_changes(*db), std::size_t{1});
 }
 
-inline void a_delete_follows_the_snapshot_taken_when_tracking_began(const OpenFn& open) {
+inline void a_key_changed_before_remove_is_refused_rather_than_guessed(const OpenFn& open) {
     // The same hazard in the order that actually defeated the guard. Mutating
     // the key *before* remove() rather than after meant the re-registration
     // re-captured the snapshot from the mutated entity, so the delete was
     // addressed by the new key -- deleting nothing if no such row existed, and
     // somebody else's row if one did.
     //
-    // `apply_rest` says it addresses the DELETE by the snapshot for exactly
-    // this reason. Re-capturing on re-registration quietly took that away.
+    // Round 2 answered that by keeping the first snapshot, which deleted the
+    // original row. That was right for this shape and wrong for the one next
+    // to it -- an object reused to hold a different row, where the original
+    // row is exactly the one that must survive -- and re-registration cannot
+    // tell the two apart. So it no longer guesses: a key that moved between
+    // tracking and remove() is refused, and the caller says which row it meant.
     auto db = open();
     schemata::ensure_schema(*db, blog_model());
 
@@ -381,11 +385,16 @@ inline void a_delete_follows_the_snapshot_taken_when_tracking_began(const OpenFn
     // Track it, change the key, then ask for it to go.
     tracker.track(doomed);
     doomed.id = bystander_id;
-    tracker.remove(doomed);
-    tracker.save_changes(*db);
+    CHECK_THROWS_AS(tracker.remove(doomed), schemata::query_build_error);
 
-    // The row that was asked for is gone; the one whose key was borrowed is
-    // untouched.
+    // Nothing was deleted, by either key.
+    CHECK_EQ(schemata::from<User>(*db, model).count(), std::int64_t{2});
+
+    // With the key it was tracked under, the delete goes where it always did.
+    doomed.id = doomed_id;
+    tracker.remove(doomed);
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{1});
+
     CHECK(!schemata::from<User>(*db, model)
                .where(schemata::col(&User::id) == doomed_id)
                .first()
@@ -395,6 +404,95 @@ inline void a_delete_follows_the_snapshot_taken_when_tracking_began(const OpenFn
               .first()
               .has_value());
     CHECK_EQ(schemata::from<User>(*db, model).count(), std::int64_t{1});
+}
+
+inline void an_object_reused_for_another_row_is_refused_rather_than_deleting_the_first(
+    const OpenFn& open) {
+    // Reassignment and a loop local at the same address both do this: one
+    // object is tracked holding one row, then made to hold another. Keeping
+    // the first snapshot on re-registration meant remove() then deleted the
+    // row the object used to hold -- while it was alive and in plain view,
+    // which is not the documented lifetime hazard -- and left the row that
+    // was asked for untouched.
+    auto db = open();
+    schemata::ensure_schema(*db, blog_model());
+
+    const auto    model = blog_model();
+    ChangeTracker seed(model);
+    User          one = make_user("one@example.com");
+    User          two = make_user("two@example.com");
+    seed.add(one);
+    seed.add(two);
+    seed.save_changes(*db);
+
+    const auto row = [&](std::int64_t id) {
+        return *schemata::from<User>(*db, model).where(schemata::col(&User::id) == id).first();
+    };
+
+    ChangeTracker tracker(model);
+    User          slot = row(one.id);
+    tracker.track(slot);
+    slot.display_name = "touched";
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{1});
+
+    // The same object, now holding the other row.
+    slot = row(two.id);
+    CHECK_THROWS_AS(tracker.remove(slot), schemata::query_build_error);
+    CHECK_EQ(schemata::from<User>(*db, model).count(), std::int64_t{2});
+
+    // The message says how to get what was meant.
+    try {
+        tracker.remove(slot);
+        CHECK(false);
+    } catch (const schemata::query_build_error& e) {
+        CHECK(std::string_view(e.what()).find("forget()") != std::string_view::npos);
+    }
+
+    tracker.forget(slot);
+    tracker.remove(slot);
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{1});
+
+    CHECK(schemata::from<User>(*db, model)
+              .where(schemata::col(&User::id) == one.id)
+              .first()
+              .has_value());
+    CHECK(!schemata::from<User>(*db, model)
+               .where(schemata::col(&User::id) == two.id)
+               .first()
+               .has_value());
+}
+
+inline void tracking_a_reloaded_row_again_takes_a_fresh_snapshot(const OpenFn& open) {
+    // track() says to call it after materialising a row. Doing exactly that
+    // -- reload after somebody else changed the row, track the reloaded
+    // object -- kept the snapshot from before the change, so setting the
+    // column back to its old value compared equal to that stale snapshot and
+    // was discarded with a count of zero.
+    auto db = open();
+    schemata::ensure_schema(*db, blog_model());
+
+    const auto    model = blog_model();
+    ChangeTracker tracker(model);
+
+    User u = make_user("reloaded@example.com");
+    tracker.add(u);
+    tracker.save_changes(*db);
+
+    // Another writer changes the row underneath the tracked entity.
+    (void)schemata::execute_sql(*db, "UPDATE users SET display_name = ? WHERE id = ?",
+                                {schemata::Value{std::string("bulk")}, schemata::Value{u.id}});
+
+    u = *schemata::from<User>(*db, model).where(schemata::col(&User::id) == u.id).first();
+    tracker.track(u);
+    CHECK_EQ(*u.display_name, std::string("bulk"));
+
+    u.display_name = "Someone";
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{1});
+
+    const auto stored =
+        schemata::from<User>(*db, model).where(schemata::col(&User::id) == u.id).first();
+    CHECK(stored.has_value());
+    CHECK_EQ(*stored->display_name, std::string("Someone"));
 }
 
 inline void a_delete_follows_the_snapshotted_key(const OpenFn& open) {

@@ -462,7 +462,9 @@ SQLITE_TRACKER_TEST(a_failed_save_leaves_nothing_behind)
 SQLITE_TRACKER_TEST(forget_discards_a_pending_change)
 SQLITE_TRACKER_TEST(re_registering_replaces_the_pending_state)
 SQLITE_TRACKER_TEST(a_delete_follows_the_snapshotted_key)
-SQLITE_TRACKER_TEST(a_delete_follows_the_snapshot_taken_when_tracking_began)
+SQLITE_TRACKER_TEST(a_key_changed_before_remove_is_refused_rather_than_guessed)
+SQLITE_TRACKER_TEST(an_object_reused_for_another_row_is_refused_rather_than_deleting_the_first)
+SQLITE_TRACKER_TEST(tracking_a_reloaded_row_again_takes_a_fresh_snapshot)
 SQLITE_TRACKER_TEST(a_key_changed_on_its_own_is_refused_like_any_other)
 SQLITE_TRACKER_TEST(a_save_with_nothing_pending_opens_no_transaction)
 SQLITE_TRACKER_TEST(an_unregistered_entity_is_refused)
@@ -563,6 +565,135 @@ SQLITE_CONTEXT_TEST(a_savepoint_rollback_takes_its_saves_back_with_it)
 SQLITE_CONTEXT_TEST(a_released_savepoint_keeps_its_work)
 SQLITE_CONTEXT_TEST(a_savepoint_outside_a_transaction_is_refused)
 SQLITE_CONTEXT_TEST(a_rolled_back_parent_key_is_not_written_into_a_child)
+SQLITE_CONTEXT_TEST(a_failed_save_caught_inside_a_scope_leaves_nothing_applied)
+SQLITE_CONTEXT_TEST(rollback_to_restores_an_entity_saved_on_both_sides_of_the_savepoint)
+SQLITE_CONTEXT_TEST(a_rolled_back_transaction_keeps_the_last_word_on_each_entity)
+SQLITE_CONTEXT_TEST(staging_from_another_connections_transaction_is_refused)
+SQLITE_CONTEXT_TEST(a_finished_scope_leaves_a_later_scopes_work_alone)
+SQLITE_CONTEXT_TEST(a_forgotten_entity_is_not_written_by_a_rollback)
+SQLITE_CONTEXT_TEST(a_withdrawn_key_is_only_refused_where_it_would_be_written)
+SQLITE_CONTEXT_TEST(clear_lets_go_of_withdrawn_keys)
+SQLITE_CONTEXT_TEST(a_commit_issued_as_raw_sql_inside_a_scope_is_reported)
+
+TEST(sqlite, a_transaction_the_engine_rolled_back_is_not_joined_afterwards) {
+    // RAISE(ROLLBACK) in a trigger rolls the whole transaction back as part of
+    // refusing the statement. The count on the connection still said open, so
+    // the batch that skipped the refused row and carried on routed every later
+    // save into a transaction that was not there: each statement committed on
+    // its own, the commit was refused, and the retry wrote them all again.
+    auto db = memory_db();
+
+    Model model;
+    model.add<sample::User>().add<sample::Post>();
+    Context ctx(*db, model);
+    ctx.ensure_schema();
+    db->execute("CREATE TRIGGER refuse_bad BEFORE INSERT ON users "
+                "WHEN NEW.email = 'bad@example.com' "
+                "BEGIN SELECT RAISE(ROLLBACK, 'refused'); END");
+
+    const auto user = [](std::string_view email) {
+        sample::User u;
+        u.email      = std::string(email);
+        u.created_at = schemata::timestamp{std::chrono::microseconds{1'700'000'000'000'000LL}};
+        return u;
+    };
+    const auto users = [&] {
+        auto stmt = db->prepare("SELECT COUNT(*) FROM users");
+        CHECK(stmt->step());
+        return stmt->get_int64(0);
+    };
+
+    auto first = user("first@example.com");
+    auto bad   = user("bad@example.com");
+    auto later = user("later@example.com");
+    {
+        auto scope = ctx.begin();
+        ctx.add(first);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+        ctx.add(bad);
+        CHECK_THROWS_AS(ctx.save_changes(), schemata::constraint_violation);
+        ctx.forget(bad);
+
+        // Nothing joins it, and nothing runs outside it pretending otherwise.
+        ctx.add(later);
+        CHECK_THROWS_AS(ctx.save_changes(), schemata::query_build_error);
+        CHECK_THROWS_AS(ctx.savepoint("after_bad"), schemata::query_build_error);
+        CHECK_THROWS_AS(db->execute("DELETE FROM users"), schemata::query_build_error);
+        CHECK_THROWS_AS(scope.commit(), schemata::query_build_error);
+    }
+    CHECK_EQ(users(), std::int64_t{0});
+
+    // The engine rolled it back, so the work is pending again and the retry
+    // writes each row once.
+    CHECK_EQ(first.id, std::int64_t{0});
+    CHECK_EQ(ctx.save_changes(), std::size_t{2});
+    CHECK_EQ(users(), std::int64_t{2});
+}
+
+TEST(sqlite, a_commit_refused_as_busy_does_not_leave_the_transaction_open) {
+    // In rollback-journal mode COMMIT returns SQLITE_BUSY while a reader holds
+    // a shared lock, and the transaction stays active. The connection cleared
+    // its count first, on the belief that a refused COMMIT had ended it, so
+    // nothing ever closed it: the writer could neither begin nor save, and
+    // every other connection on the file was locked out until it closed.
+    const auto path = std::filesystem::temp_directory_path() /
+                      std::format("schemata_busy_commit_{}.db", std::chrono::steady_clock::now()
+                                                                    .time_since_epoch()
+                                                                    .count());
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+
+    {
+        SqliteOptions options;
+        options.path         = path.string();
+        options.wal          = false;
+        options.busy_timeout = std::chrono::milliseconds{200};
+
+        auto writer = sqlite(options);
+        auto reader = sqlite(options);
+
+        Model model;
+        model.add<sample::User>().add<sample::Post>();
+        Context ctx(*writer, model);
+        ctx.ensure_schema();
+
+        sample::User seed;
+        seed.email      = "seed@example.com";
+        seed.created_at = schemata::timestamp{std::chrono::microseconds{1'700'000'000'000'000LL}};
+        ctx.add(seed);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+        auto held = reader->prepare("SELECT id FROM users");
+        CHECK(held->step());  // a shared lock, held until the statement is reset
+
+        sample::User busy = seed;
+        busy.id           = 0;
+        busy.email        = "busy@example.com";
+        ctx.forget(seed);
+        CHECK_THROWS_AS(ctx.transaction([&] {
+                            ctx.add(busy);
+                            CHECK_EQ(ctx.save_changes(), std::size_t{1});
+                        }),
+                        schemata::query_error);
+        CHECK(!writer->in_transaction());
+
+        held->reset();
+        held.reset();
+
+        // Neither the writer nor anybody else on the file is wedged, and the
+        // work is pending rather than lost.
+        CHECK_EQ(busy.id, std::int64_t{0});
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+        auto count = reader->prepare("SELECT COUNT(*) FROM users");
+        CHECK(count->step());
+        CHECK_EQ(count->get_int64(0), std::int64_t{2});
+    }
+
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(path.string() + "-journal", ec);
+}
 
 // ---------------------------------------------------------------------------
 // Loading navigations with include(), run identically against every engine

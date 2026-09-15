@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <locale>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <format>
@@ -62,16 +63,22 @@ constexpr unsigned kCantConnectHost      = 2003;  // CR_CONN_HOST_ERROR
 constexpr unsigned kServerGone           = 2006;  // CR_SERVER_GONE_ERROR
 constexpr unsigned kServerLost           = 2013;  // CR_SERVER_LOST
 
+/// Raise the exception matching a server error.
+///
+/// `note` is appended as it stands: the sentence a connection adds when the
+/// failure took the whole transaction with it.
 [[noreturn]] void raise(Dialect          dialect,
                         unsigned         code,
                         std::string_view sqlstate,
                         std::string_view message,
-                        std::string_view context) {
-    const auto what = std::format("schemata: {}: {} ({} {})",
+                        std::string_view context,
+                        std::string_view note = {}) {
+    const auto what = std::format("schemata: {}: {} ({} {}){}",
                                   context,
                                   message,
                                   to_string(dialect),
-                                  code);
+                                  code,
+                                  note);
     const std::string state(sqlstate);
     const int         native = static_cast<int>(code);
 
@@ -113,17 +120,22 @@ constexpr unsigned kServerLost           = 2013;  // CR_SERVER_LOST
     raise(dialect, mysql_errno(handle), mysql_sqlstate(handle), mysql_error(handle), context);
 }
 
-/// Whether this error ended the whole transaction, not just the statement.
+/// Whether an error that ended the transaction did so by rolling it back.
 ///
-/// InnoDB resolves a deadlock by rolling one session back entirely, and a
-/// lock-wait timeout does the same wherever innodb_rollback_on_timeout is
-/// set. The statement's own exception says what failed; this is what stops
-/// the connection believing its transaction is still there afterwards, and a
-/// later COMMIT succeeding having committed nothing.
+/// Asked only once the server's status flag has said the transaction is
+/// gone, so this classifies rather than decides. That ordering is the point:
+/// deciding from the code alone is how a lock-wait timeout came to be taken
+/// for a rollback. With the default `innodb_rollback_on_timeout=0` a timeout
+/// rolls back only the statement, the transaction stays open with everything
+/// before it applied -- and a connection that believed it gone sent no
+/// ROLLBACK, so the next START TRANSACTION committed the orphan.
 ///
-/// Read from the error code rather than the client's status flags, which the
-/// two client libraries do not expose the same way.
-[[nodiscard]] bool ends_the_transaction(unsigned int code) noexcept {
+/// A deadlock always takes the transaction with it, and a timeout does under
+/// `innodb_rollback_on_timeout=1`; where the flag says one of those ended it,
+/// it was a rollback. Any other error that ends a transaction is a DDL
+/// statement failing after the implicit commit it performs first, which
+/// rolled nothing back.
+[[nodiscard]] bool rolls_back_the_transaction(unsigned int code) noexcept {
     constexpr unsigned int deadlock          = 1213;
     constexpr unsigned int lock_wait_timeout = 1205;
     return code == deadlock || code == lock_wait_timeout;
@@ -150,6 +162,28 @@ constexpr unsigned kServerLost           = 2013;  // CR_SERVER_LOST
                ? Dialect::mariadb
                : Dialect::mysql;
 }
+
+/// How far the server's status flags can be trusted right now.
+///
+/// Every OK and EOF packet carries them, so after a statement succeeds they
+/// are exactly the server's word. An error packet carries none, which leaves
+/// the flags describing the statement *before* the failure -- and a failure
+/// is exactly when the transaction may have gone. Owned by the connection and
+/// shared with its statements, which are the ones that see the packets.
+struct StatusFreshness {
+    /// The last packet was an error, so the flags are from before it.
+    bool stale = false;
+
+    /// Refreshing them failed too: the connection is too far gone to ask.
+    bool unreadable = false;
+
+    void note_success() noexcept {
+        stale      = false;
+        unreadable = false;
+    }
+
+    void note_error() noexcept { stale = true; }
+};
 
 // ---------------------------------------------------------------------------
 // Bind storage
@@ -236,12 +270,18 @@ enum class Storage { integer, real, text };
 
 class MySqlStatement final : public driver::Statement {
 public:
-    MySqlStatement(MYSQL_STMT* stmt, Dialect dialect, std::int64_t* affected,
-                   bool* transaction_lost)
+    MySqlStatement(MYSQL_STMT*         stmt,
+                   Dialect             dialect,
+                   std::int64_t*       affected,
+                   driver::Connection& owner,
+                   StatusFreshness*    status,
+                   std::string         sql)
         : stmt_(stmt),
           dialect_(dialect),
           affected_(affected),
-          transaction_lost_(transaction_lost) {
+          owner_(&owner),
+          status_(status),
+          sql_(std::move(sql)) {
         const auto params = mysql_stmt_param_count(stmt_);
         param_slots_.resize(params);
         param_binds_.resize(params);
@@ -270,12 +310,6 @@ public:
     }
 
     ~MySqlStatement() override { mysql_stmt_close(stmt_); }
-
-    void note_if_transaction_lost(unsigned int code) noexcept {
-        if (transaction_lost_ != nullptr && ends_the_transaction(code)) {
-            *transaction_lost_ = true;
-        }
-    }
 
     // -- binding ---------------------------------------------------------
 
@@ -506,13 +540,28 @@ private:
         return v.at(static_cast<std::size_t>(index));
     }
 
+    /// Raise a failure of this statement, with whatever it did to the
+    /// transaction.
+    [[noreturn]] void raise_failure(std::string_view context) {
+        // Captured first: finding out what became of the transaction may cost
+        // a round trip on the connection.
+        const auto        code    = mysql_stmt_errno(stmt_);
+        const std::string state   = mysql_stmt_sqlstate(stmt_);
+        const std::string message = mysql_stmt_error(stmt_);
+
+        status_->note_error();
+        const auto note = after_failed_statement(*owner_, rolls_back_the_transaction(code));
+        raise(dialect_, code, state, message, context, note);
+    }
+
     void execute_once() {
+        before_statement(*owner_);
+
         if (!param_binds_.empty() && mysql_stmt_bind_param(stmt_, param_binds_.data()) != 0) {
             raise_stmt(stmt_, dialect_, "binding parameters");
         }
         if (mysql_stmt_execute(stmt_) != 0) {
-            note_if_transaction_lost(mysql_stmt_errno(stmt_));
-            raise_stmt(stmt_, dialect_, "executing statement");
+            raise_failure("executing statement");
         }
         executed_ = true;
 
@@ -525,6 +574,7 @@ private:
         }
 
         if (result_slots_.empty()) {
+            finished();
             return;
         }
 
@@ -570,8 +620,17 @@ private:
         // stays busy until the result is drained, and any other statement on
         // it fails with "commands out of sync".
         if (mysql_stmt_store_result(stmt_) != 0) {
-            raise_stmt(stmt_, dialect_, "storing result");
+            raise_failure("storing result");
         }
+        finished();
+    }
+
+    /// The statement ran to its last packet, so the status flags are the
+    /// server's word -- including on whether this statement ended the
+    /// transaction, which DDL's implicit commit shows right here.
+    void finished() {
+        status_->note_success();
+        after_statement(*owner_, sql_);
     }
 
     [[nodiscard]] bool fetch_row() {
@@ -620,11 +679,15 @@ private:
     Dialect       dialect_;
     std::int64_t* affected_;
 
-    /// The connection's flag, so a statement that lost the transaction can
-    /// say so where the commit will look. Owned by the connection, which
-    /// outlives every statement prepared on it.
-    bool*         transaction_lost_ = nullptr;
-    bool          executed_ = false;
+    /// The connection this was prepared on, and how far its status flags can
+    /// be trusted. Both outlive every statement prepared on the connection.
+    driver::Connection* owner_  = nullptr;
+    StatusFreshness*    status_ = nullptr;
+
+    /// The statement text, so one that ends the transaction can be named.
+    std::string sql_;
+
+    bool executed_ = false;
 
     std::vector<Slot>        param_slots_;
     std::vector<MYSQL_BIND>  param_binds_;
@@ -668,16 +731,23 @@ public:
             mysql_stmt_close(stmt);
             raise(dialect_, code, state, message, std::format("preparing '{}'", sql));
         }
-        return std::make_unique<MySqlStatement>(stmt, dialect_, &affected_,
-                                                &transaction_lost_);
+        return std::make_unique<MySqlStatement>(stmt, dialect_, &affected_, *this, &status_,
+                                                std::string(sql));
     }
 
     void execute(std::string_view sql) override {
+        before_statement();
+
         if (mysql_real_query(handle_, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
-            if (ends_the_transaction(mysql_errno(handle_))) {
-                transaction_lost_ = true;
-            }
-            raise_conn(handle_, dialect_, std::format("executing '{}'", sql));
+            // Captured first: finding out what became of the transaction may
+            // cost a round trip, which would overwrite them.
+            const auto        code    = mysql_errno(handle_);
+            const std::string state   = mysql_sqlstate(handle_);
+            const std::string message = mysql_error(handle_);
+
+            status_.note_error();
+            const auto note = after_failed_statement(rolls_back_the_transaction(code));
+            raise(dialect_, code, state, message, std::format("executing '{}'", sql), note);
         }
 
         // Even a statement expected to return nothing must have its results
@@ -692,6 +762,7 @@ public:
         if (MYSQL_RES* result = mysql_store_result(handle_)) {
             mysql_free_result(result);
         } else if (mysql_errno(handle_) != 0) {
+            status_.note_error();
             raise_conn(handle_, dialect_, std::format("reading the result of '{}'", sql));
         }
 
@@ -705,15 +776,20 @@ public:
 
         while (mysql_more_results(handle_) != 0) {
             if (mysql_next_result(handle_) > 0) {
+                status_.note_error();
                 raise_conn(handle_, dialect_,
                            std::format("reading the next result of '{}'", sql));
             }
             if (MYSQL_RES* result = mysql_store_result(handle_)) {
                 mysql_free_result(result);
             } else if (mysql_errno(handle_) != 0) {
+                status_.note_error();
                 raise_conn(handle_, dialect_, std::format("reading the result of '{}'", sql));
             }
         }
+
+        status_.note_success();
+        after_statement(sql);
     }
 
     [[nodiscard]] std::int64_t affected_rows() const override { return affected_; }
@@ -724,39 +800,47 @@ public:
 
     // -- transactions ----------------------------------------------------
 
-    void do_begin() override {
-        transaction_lost_ = false;
-        execute("START TRANSACTION");
-    }
+    void do_begin() override { execute("START TRANSACTION"); }
     void do_commit() override { execute("COMMIT"); }
     void do_rollback() override { execute("ROLLBACK"); }
 
-    /// Only ever answers "gone", and only when the server said so.
+    /// Read straight from the status flags the server sends with every OK
+    /// and EOF packet.
     ///
-    /// `std::nullopt` is the honest default: the state lives in the status
-    /// flags of every packet, but libmysqlclient exposes `MYSQL::server_status`
-    /// and MariaDB Connector/C does not, so one source file cannot read it on
-    /// both -- and reaching into a vendor struct laid out the way one of them
-    /// lays it out is how a library starts caring which client it was linked
-    /// against. What can be known portably is known: a statement that came
-    /// back with a deadlock or lock-wait timeout took the transaction with
-    /// it, and that is recorded here.
+    /// Both client libraries expose them, in different ways, and this file
+    /// is compiled once for each: libmysqlclient keeps them in
+    /// `MYSQL::server_status`, and MariaDB Connector/C hands them out through
+    /// `mariadb_get_infov(MARIADB_CONNECTION_SERVER_STATUS)`. Nothing is
+    /// inferred from error codes -- that is how a lock-wait timeout, which
+    /// leaves the transaction open under the default configuration, came to
+    /// be treated as having ended it -- and nothing is missed that the codes
+    /// could not show, such as the implicit commit DDL performs, which comes
+    /// back on the DDL's own OK packet.
+    ///
+    /// An error packet carries no flags, so after an error they still
+    /// describe the statement before it. The first question after one costs
+    /// a `DO 0` to get an OK packet that is current; a connection that cannot
+    /// manage even that has lost its transaction along with everything else,
+    /// and says it cannot tell.
     [[nodiscard]] std::optional<bool> server_in_transaction() const override {
-        return transaction_lost_ ? std::optional<bool>{false} : std::nullopt;
+        if (status_.stale) {
+            status_.stale      = false;
+            status_.unreadable = mysql_real_query(handle_, "DO 0", 4) != 0;
+            if (!status_.unreadable) {
+                if (MYSQL_RES* result = mysql_store_result(handle_)) {
+                    mysql_free_result(result);
+                }
+            }
+        }
+        if (status_.unreadable) {
+            return std::nullopt;
+        }
+        const auto status = server_status();
+        if (!status) {
+            return std::nullopt;
+        }
+        return (*status & SERVER_STATUS_IN_TRANS) != 0;
     }
-
-    // The rest of the story, for the reader who wonders why this is not a
-    // straight read of the connection's state. The state is in the
-    // status flags of every packet the server sends, but the two client
-    // libraries do not agree on how to read it: libmysqlclient exposes
-    // `MYSQL::server_status` and MariaDB Connector/C does not, so the same
-    // source file cannot reach it on both. Reaching into a vendor struct
-    // that happens to be laid out the way one of them lays it out is how a
-    // library starts caring which client it was linked against.
-    //
-    // The case that matters is covered instead where it happens: a statement
-    // the server rolls the transaction back for says so in its error code,
-    // and `note_transaction_ended_by` below records it.
 
     void savepoint(std::string_view name) override {
         execute(std::format("SAVEPOINT {}", quote_identifier(name, dialect_)));
@@ -775,15 +859,34 @@ public:
         // the server closes idle connections after wait_timeout, eight hours
         // by default, and a pool that hands out a dead one is worse than no
         // pool at all.
-        return mysql_ping(handle_) == 0;
+        const bool alive = mysql_ping(handle_) == 0;
+        if (alive) {
+            status_.note_success();
+        } else {
+            status_.note_error();
+        }
+        return alive;
     }
 
 private:
-    MYSQL*       handle_;
+    [[nodiscard]] std::optional<unsigned int> server_status() const noexcept {
+#if defined(SCHEMATA_FLAVOUR_MARIADB)
+        unsigned int status = 0;
+        if (mariadb_get_infov(handle_, MARIADB_CONNECTION_SERVER_STATUS, &status) != 0) {
+            return std::nullopt;
+        }
+        return status;
+#else
+        return handle_->server_status;
+#endif
+    }
 
-    /// Set when a statement came back with an error that rolls the whole
-    /// transaction back. Cleared by the next begin().
-    bool         transaction_lost_ = false;
+    MYSQL* handle_;
+
+    /// How far the server's status flags can be trusted. Mutable because
+    /// asking about the transaction after an error is what refreshes them.
+    mutable StatusFreshness status_;
+
     Dialect      dialect_;
     std::int64_t affected_ = 0;
 };

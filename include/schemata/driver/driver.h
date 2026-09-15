@@ -14,6 +14,8 @@
 
 namespace schemata::driver {
 
+class Connection;
+
 /// A prepared statement.
 ///
 /// Parameter and column indices are both **zero-based**. SQLite numbers its
@@ -74,6 +76,19 @@ public:
     [[nodiscard]] virtual double       get_double(int index) const = 0;
     [[nodiscard]] virtual std::string  get_string(int index) const = 0;
     [[nodiscard]] virtual std::vector<std::byte> get_blob(int index) const = 0;
+
+protected:
+    // A statement runs inside its connection's transaction, so it reports to
+    // the same watch the connection's own `execute()` does. These forward to
+    // `Connection`'s hooks of the same names; see those for what each checks.
+    // Call `before_statement` before the statement first goes to the engine,
+    // `after_statement` once the engine has finished it, and
+    // `after_failed_statement` when the engine refuses it, appending what it
+    // returns to the error raised.
+    static void before_statement(Connection& connection);
+    static void after_statement(Connection& connection, std::string_view sql);
+    [[nodiscard]] static std::string_view after_failed_statement(Connection& connection,
+                                                                 bool engine_rolled_back) noexcept;
 };
 
 /// A live connection to one database.
@@ -134,30 +149,68 @@ public:
     // changes cannot participate in a transaction. The Migrator records
     // progress per statement for exactly this reason.
 
-    /// Whether a transaction is open on this connection.
+    /// Whether a transaction Schemata opened is still counted as open.
     ///
-    /// Counted here rather than asked of the server, because the servers do
-    /// not agree and two of them answer wrongly. On the MySQL family a
-    /// `COMMIT` with nothing open succeeds quietly and DDL commits behind
-    /// your back, so "is my transaction still there?" has no answer at the
-    /// wire level -- the connection that issued the statements is the only
-    /// thing in a position to know. One count here is what lets the RAII
-    /// guard, the change tracker and the nesting refusal agree.
+    /// The count is what Schemata was asked to do: `begin()` sets it,
+    /// `commit()` and `rollback()` clear it. It is what lets the RAII guard,
+    /// the change tracker and the nesting refusal agree, and it is not the
+    /// whole story -- a deadlock, a trigger's `RAISE(ROLLBACK)` or DDL's
+    /// implicit commit can end the transaction on the server while the count
+    /// still says open. `transaction_loss()` says when that has happened, and
+    /// every statement sent while it has is refused before it goes.
     ///
-    /// It tracks what Schemata was asked to do. A caller who issues `BEGIN`
-    /// through `execute()` goes around it, which is their business; the
-    /// documented way in is these three.
+    /// A caller who issues `BEGIN` through `execute()` goes around the count,
+    /// which is their business; the documented way in is these three.
     [[nodiscard]] bool in_transaction() const noexcept { return in_transaction_; }
 
-    /// Bumped every time a transaction begins on this connection.
+    /// A number no other transaction, on this or any other connection, has
+    /// had or will have.
     ///
     /// `in_transaction()` cannot tell a second transaction from the first,
     /// and something that staged work inside one needs to. Pairing the two
     /// answers the question that actually matters: is this the same
-    /// transaction my work is sitting in?
+    /// transaction my work is sitting in? Drawn from one process-wide
+    /// sequence, because that question is asked across connections too -- a
+    /// pool hands the same tracker a different connection -- and a count per
+    /// connection gave the first transaction on each of them the same number.
     [[nodiscard]] std::uint64_t transaction_generation() const noexcept {
         return transaction_generation_;
     }
+
+    /// How a transaction the count still calls open was ended on the server.
+    enum class TransactionLoss : unsigned char {
+        /// Nothing ended it behind the connection's back.
+        none,
+
+        /// The engine rolled it back while refusing a statement: InnoDB's
+        /// deadlock victim, a lock-wait timeout under
+        /// `innodb_rollback_on_timeout`, a trigger's `RAISE(ROLLBACK)`.
+        /// Nothing in it survived.
+        rolled_back,
+
+        /// A statement that succeeded ended it -- DDL's implicit commit on the
+        /// MySQL family, or a `COMMIT` or `ROLLBACK` sent as raw SQL -- or it
+        /// ended where no statement was watching. Its work may or may not
+        /// have been committed, and nothing here can tell which.
+        outcome_unknown,
+    };
+
+    /// What ended the current or most recent transaction, if it was not
+    /// `commit()` or `rollback()`.
+    ///
+    /// Kept until the next `begin()`, so code resolving work after the
+    /// rollback -- `Context::Scope`, for one -- can still ask how it went.
+    [[nodiscard]] TransactionLoss transaction_loss() const noexcept { return loss_; }
+
+    /// Refuse to go on inside a transaction the server has already ended.
+    ///
+    /// For code about to join the caller's transaction: past this point every
+    /// statement would run on its own, committed at once, while the caller
+    /// still believed it could roll it back. Does nothing when no transaction
+    /// is counted as open, which is the caller's own case to handle.
+    ///
+    /// \throws query_build_error naming `what` and how the transaction ended.
+    void require_live_transaction(std::string_view what) const;
 
     /// Begin a transaction.
     ///
@@ -173,14 +226,34 @@ public:
     /// Refuses when nothing is open rather than sending a `COMMIT` the MySQL
     /// family accepts and quietly does nothing with -- which is how work gets
     /// reported as saved after a deadlock or an implicit commit has already
-    /// thrown the transaction away.
+    /// thrown the transaction away. Refuses too when the server has already
+    /// ended the transaction, saying how, since that decides whether its work
+    /// survived.
+    ///
+    /// A `COMMIT` the server refuses while keeping the transaction open --
+    /// SQLite's busy COMMIT in rollback-journal mode -- is rolled back before
+    /// the error goes on, so a failed commit always means nothing happened
+    /// and the connection is not left holding a write lock nobody can release.
     void commit();
 
     /// Roll back. Does nothing when nothing is open.
     ///
     /// Quiet rather than strict, because this is what destructors call while
-    /// an exception is already unwinding.
+    /// an exception is already unwinding. Sends `ROLLBACK` whenever the server
+    /// still has the transaction open, and nothing once it has let go.
     void rollback();
+
+    /// Roll back whatever transaction is open, however it was opened.
+    ///
+    /// For a connection changing hands: the pool calls this on every return,
+    /// so the next borrower never inherits a transaction. Unlike `rollback()`
+    /// it also catches one the count never saw -- a `BEGIN` sent as raw SQL,
+    /// or a SQLite `SAVEPOINT` outside a transaction -- wherever the driver
+    /// can ask the server.
+    ///
+    /// \throws whatever the `ROLLBACK` raises; a connection that cannot even
+    ///         be rolled back is not one to hand to anybody else.
+    void reset_transaction();
 
     /// Raw savepoints.
     ///
@@ -220,18 +293,20 @@ protected:
     /// What the server says about whether a transaction is open right now.
     ///
     /// The count above tracks what Schemata was asked to do, which is not
-    /// always what happened: a deadlock, a lock-wait timeout or a `KILL`
-    /// rolls the transaction back server-side, DDL on the MySQL family
-    /// commits it, and a caller can issue `ROLLBACK` through `execute()`.
-    /// Every one of those leaves the count saying "open" and the server
-    /// saying otherwise, and a `COMMIT` sent into that gap succeeds while
-    /// committing nothing.
+    /// always what happened: a deadlock or a trigger's `RAISE(ROLLBACK)` rolls
+    /// the transaction back, DDL on the MySQL family commits it, and a caller
+    /// can send `COMMIT` or `ROLLBACK` through `execute()`. Every one of those
+    /// leaves the count saying "open" and the server saying otherwise, and a
+    /// `COMMIT` sent into that gap succeeds while committing nothing.
     ///
-    /// Both engines can answer -- `sqlite3_get_autocommit`, and the MySQL
-    /// client's `SERVER_STATUS_IN_TRANS` -- and both answer from memory the
-    /// last statement already updated, so asking costs no round trip.
-    /// `std::nullopt` means this driver cannot say, and the count stands
-    /// alone.
+    /// Both engines can answer. SQLite reads `sqlite3_get_autocommit`. The
+    /// MySQL family reads `SERVER_STATUS_IN_TRANS` from the status flags of
+    /// the last packet -- `MYSQL::server_status` on libmysqlclient,
+    /// `mariadb_get_infov(MARIADB_CONNECTION_SERVER_STATUS)` on MariaDB
+    /// Connector/C -- except that an error packet carries no flags, so after
+    /// an error the first question costs one no-op round trip to refresh
+    /// them. `std::nullopt` means this driver cannot say, or the connection
+    /// is too far gone to ask, and the count stands alone.
     [[nodiscard]] virtual std::optional<bool> server_in_transaction() const {
         return std::nullopt;
     }
@@ -242,9 +317,56 @@ protected:
     /// server-side transaction is gone.
     void forget_transaction() noexcept { in_transaction_ = false; }
 
+    // The transaction's watch over the statements run inside it. A driver
+    // calls these around every statement it executes -- its Statement
+    // implementations reach them through `Statement`'s forwarders -- and they
+    // do nothing unless the count says a transaction is open. Checking at the
+    // statement is what finds the first one that would run outside the
+    // caller's transaction, rather than finding out at commit time, when all
+    // of it has already committed on its own.
+
+    /// Refuse to send a statement into a transaction the server has ended.
+    ///
+    /// \throws query_build_error, and nothing is sent.
+    void before_statement();
+
+    /// Check a statement the engine accepted did not end the transaction.
+    ///
+    /// DDL's implicit commit on the MySQL family shows here, on the DDL's own
+    /// OK packet, and so does a `COMMIT` or `ROLLBACK` sent as raw SQL.
+    ///
+    /// \throws query_error naming `sql`.
+    void after_statement(std::string_view sql);
+
+    /// Record whether a statement the engine refused ended the transaction.
+    ///
+    /// \param engine_rolled_back whether an error of this kind rolls the
+    ///        transaction back, as a deadlock does, rather than ending it some
+    ///        other way -- a failed DDL statement on the MySQL family has
+    ///        already committed implicitly.
+    /// \returns a sentence to append to the error, empty when the transaction
+    ///          is unaffected.
+    [[nodiscard]] std::string_view after_failed_statement(bool engine_rolled_back) noexcept;
+
 private:
-    bool          in_transaction_         = false;
-    std::uint64_t transaction_generation_ = 0;
+    friend class Statement;
+
+    bool            in_transaction_         = false;
+    std::uint64_t   transaction_generation_ = 0;
+    TransactionLoss loss_                   = TransactionLoss::none;
 };
+
+inline void Statement::before_statement(Connection& connection) {
+    connection.before_statement();
+}
+
+inline void Statement::after_statement(Connection& connection, std::string_view sql) {
+    connection.after_statement(sql);
+}
+
+inline std::string_view Statement::after_failed_statement(Connection& connection,
+                                                          bool engine_rolled_back) noexcept {
+    return connection.after_failed_statement(engine_rolled_back);
+}
 
 } // namespace schemata::driver

@@ -96,6 +96,12 @@ public:
     Query(driver::Connection& connection, const Model& model)
         : connection_(&connection), plan_(make_plan(connection, model)) {}
 
+    /// The plan keeps a pointer to the model, so a temporary one would
+    /// dangle from the first call onwards -- `Query<T> q(db, make_model())`
+    /// compiled and crashed on first use. Refused at compile time, as
+    /// `Context` and `ChangeTracker` refuse it.
+    Query(driver::Connection&, const Model&&) = delete;
+
     /// Narrow the result. Repeated calls are combined with AND.
     Query& where(const Predicate& predicate) {
         plan_.filter(predicate);
@@ -515,14 +521,19 @@ private:
 /// with the connection and the model already in hand.
 ///
 /// **Lifetime.** The returned `Query` keeps a pointer to both arguments and
-/// copies neither. Chaining straight through to `to_vector()` in one
-/// expression is always safe -- a temporary model lives to the end of it --
-/// but a `Query` kept in a variable needs a model and a connection that
-/// outlive it. `Context` is the way not to have to think about that.
+/// copies neither, so it needs a model and a connection that outlive it.
+/// A temporary model is refused at compile time: chaining straight through to
+/// `to_vector()` in one expression would survive it, but `auto q =
+/// from<T>(db, make_model())` compiles to exactly the same call and crashes
+/// on first use, and no overload can tell the two apart. `Context` is the way
+/// not to have to think about any of it.
 template <typename T>
 [[nodiscard]] Query<T> from(driver::Connection& connection, const Model& model) {
     return Query<T>(connection, model);
 }
+
+template <typename T>
+Query<T> from(driver::Connection&, const Model&&) = delete;
 
 // ---------------------------------------------------------------------------
 // Raw SQL, typed

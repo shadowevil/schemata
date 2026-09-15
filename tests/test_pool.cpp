@@ -7,10 +7,12 @@
 // test can do reliably; setting a bool is.
 
 #include "harness.h"
+#include "sample_model.h"
 
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -48,16 +50,37 @@ public:
     [[nodiscard]] std::int64_t last_insert_id() const override { return 0; }
 
     void do_begin() override {}
-    void do_commit() override {}
-    void do_rollback() override {}
+    void do_commit() override {
+        if (commit_fails) {
+            throw query_error("fake: database is locked", Dialect::sqlite, 5);
+        }
+    }
+    void do_rollback() override {
+        ++rollbacks;
+        if (rollback_fails) {
+            throw connection_error("fake: gone", Dialect::sqlite, 0);
+        }
+    }
     void savepoint(std::string_view) override {}
     void release_savepoint(std::string_view) override {}
     void rollback_to(std::string_view) override {}
 
     [[nodiscard]] bool is_alive() override { return alive; }
 
+    [[nodiscard]] std::optional<bool> server_in_transaction() const override {
+        return server_open;
+    }
+
     /// Flipped by a test to simulate a server that hung up while idle.
     bool alive = true;
+
+    /// What the fake "server" says about the transaction; nothing by default,
+    /// so the count stands alone as it does for a driver that cannot say.
+    std::optional<bool> server_open;
+
+    bool commit_fails   = false;
+    bool rollback_fails = false;
+    int  rollbacks      = 0;
 
 private:
     Ledger* ledger_;
@@ -381,6 +404,103 @@ TEST(core, a_waiter_survives_the_pool_being_destroyed) {
 }
 
 // ---------------------------------------------------------------------------
+// Transactions across a connection changing hands
+// ---------------------------------------------------------------------------
+
+TEST(core, a_connection_returned_mid_transaction_is_rolled_back_first) {
+    // The next borrower silently joined a transaction somebody else abandoned:
+    // its saves reported success and were never committed, and it was told
+    // about "a transaction you opened" that it never opened.
+    Ledger      ledger;
+    PoolOptions options;
+    options.max_size = 1;
+    ConnectionPool pool([&] { return std::make_unique<FakeConnection>(ledger); }, options);
+
+    {
+        auto lease = pool.acquire();
+        lease->begin();
+    }
+
+    auto next = pool.acquire();
+    CHECK(!next->in_transaction());
+    CHECK_EQ(static_cast<FakeConnection&>(next.get()).rollbacks, 1);
+    CHECK_EQ(ledger.opened.load(), 1);
+}
+
+TEST(core, a_transaction_the_count_never_saw_is_rolled_back_on_return_too) {
+    // A BEGIN sent as raw SQL, or a SQLite SAVEPOINT outside a transaction,
+    // opens one the count knows nothing about. Where the server can say so,
+    // that is enough to roll it back before the next borrower inherits it.
+    Ledger      ledger;
+    PoolOptions options;
+    options.max_size = 1;
+    ConnectionPool pool([&] { return std::make_unique<FakeConnection>(ledger); }, options);
+
+    {
+        auto lease = pool.acquire();
+        static_cast<FakeConnection&>(lease.get()).server_open = true;
+    }
+
+    auto next = pool.acquire();
+    CHECK_EQ(static_cast<FakeConnection&>(next.get()).rollbacks, 1);
+}
+
+TEST(core, a_connection_that_cannot_roll_back_on_return_is_closed) {
+    Ledger         ledger;
+    ConnectionPool pool([&] { return std::make_unique<FakeConnection>(ledger); });
+
+    {
+        auto lease = pool.acquire();
+        static_cast<FakeConnection&>(lease.get()).rollback_fails = true;
+        lease->begin();
+    }
+
+    CHECK_EQ(pool.idle(), std::size_t{0});
+    CHECK_EQ(pool.in_use(), std::size_t{0});
+    CHECK_EQ(ledger.closed.load(), 1);
+}
+
+TEST(core, no_two_transactions_share_a_generation_across_connections) {
+    // Every connection counted its own generations from zero, so staging left
+    // over from one connection's first transaction passed as live in another
+    // connection's first transaction.
+    Ledger         ledger;
+    FakeConnection a(ledger);
+    FakeConnection b(ledger);
+
+    a.begin();
+    b.begin();
+    CHECK(a.transaction_generation() != b.transaction_generation());
+    a.commit();
+    b.commit();
+
+    b.begin();
+    a.begin();
+    CHECK(a.transaction_generation() != b.transaction_generation());
+}
+
+TEST(core, a_commit_refused_with_the_transaction_still_open_rolls_it_back) {
+    // SQLite's busy COMMIT leaves the transaction active. The connection used
+    // to clear its count and send nothing, so nothing could ever close it.
+    Ledger         ledger;
+    FakeConnection f(ledger);
+
+    f.begin();
+    f.commit_fails = true;
+    f.server_open  = true;
+    CHECK_THROWS_AS(f.commit(), schemata::query_error);
+    CHECK_EQ(f.rollbacks, 1);
+    CHECK(!f.in_transaction());
+
+    // Where the server says the refused COMMIT did end it, nothing is sent.
+    f.server_open = std::nullopt;
+    f.begin();
+    f.server_open = false;
+    CHECK_THROWS_AS(f.commit(), schemata::query_build_error);
+    CHECK_EQ(f.rollbacks, 1);
+}
+
+// ---------------------------------------------------------------------------
 // Lifetimes at the front door
 // ---------------------------------------------------------------------------
 
@@ -403,3 +523,29 @@ static_assert(std::is_constructible_v<schemata::Context, schemata::driver::Conne
               "an lvalue Model is the ordinary case and must still work");
 static_assert(!std::is_constructible_v<schemata::ChangeTracker, schemata::Model&&>,
               "the guard this was copied from");
+
+// The same hole one layer down. A Query keeps a pointer to its Model in the
+// plan it builds, so `Query<T> q(db, make_model())` compiled and crashed on
+// first use -- and `auto q = from<T>(db, make_model())` is the same thing
+// spelled through the free function.
+static_assert(!std::is_constructible_v<schemata::Query<sample::User>,
+                                       schemata::driver::Connection&, schemata::Model&&>,
+              "Query must refuse a temporary Model");
+static_assert(std::is_constructible_v<schemata::Query<sample::User>,
+                                      schemata::driver::Connection&, const schemata::Model&>,
+              "a Query over an lvalue Model must still work");
+static_assert(!std::is_constructible_v<schemata::QueryPlan, schemata::Model&&,
+                                       const schemata::Table&, schemata::Dialect>,
+              "QueryPlan keeps the Model too");
+
+namespace {
+
+template <typename M>
+constexpr bool from_accepts = requires(schemata::driver::Connection& c, M&& m) {
+    schemata::from<sample::User>(c, std::forward<M>(m));
+};
+
+} // namespace
+
+static_assert(!from_accepts<schemata::Model>, "from<T>() must refuse a temporary Model");
+static_assert(from_accepts<const schemata::Model&>, "from<T>() over an lvalue Model must work");

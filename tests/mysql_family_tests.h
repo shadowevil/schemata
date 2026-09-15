@@ -10,6 +10,7 @@
 #include "db_config.h"
 #include "harness.h"
 
+#include <schemata/context/context.h>
 #include <schemata/schema/snapshot.h>
 #include <schemata/schema/manage.h>
 #include <schemata/model/model.h>
@@ -693,14 +694,20 @@ inline void ddl_causes_implicit_commit(std::string_view p,
     // Pinning the constraint that shapes the whole Migrator design: DDL in
     // the MySQL family commits the open transaction, so a rollback after it
     // cannot undo the preceding insert.
+    //
+    // The connection now says so at the DDL itself rather than letting the
+    // rollback quietly undo nothing: the server's status flag on the DDL's own
+    // OK packet shows the transaction gone.
     auto  s  = scratch(p, port, c);
     auto& db = s.db();
     db.execute("CREATE TABLE t (v INT) ENGINE=InnoDB");
 
     db.begin();
     db.execute("INSERT INTO t (v) VALUES (1)");
-    db.execute("CREATE TABLE other (v INT)");  // implicit commit here
-    db.rollback();
+    CHECK_THROWS_AS(db.execute("CREATE TABLE other (v INT)"),  // implicit commit here
+                    schemata::query_error);
+    CHECK_NOTHROW(db.rollback());
+    CHECK(!db.in_transaction());
 
     auto sel = db.prepare("SELECT COUNT(*) FROM t");
     CHECK(sel->step());
@@ -816,6 +823,234 @@ inline void find_reaches_an_unsigned_key_above_the_signed_range(std::string_view
 
     // The top of the range is a valid key too, and simply not there.
     CHECK(!ctx.find<UnsignedKeyed>(std::numeric_limits<std::uint64_t>::max()).has_value());
+}
+
+// ---------------------------------------------------------------------------
+// When the server and the connection's count disagree about the transaction
+// ---------------------------------------------------------------------------
+
+inline sample::User transaction_user(std::string_view email) {
+    sample::User u;
+    u.email        = std::string(email);
+    u.display_name = "Someone";
+    u.created_at   = schemata::timestamp{std::chrono::microseconds{1'700'000'000'000'000LL}};
+    return u;
+}
+
+inline std::int64_t count_rows(schemata::driver::Connection& db, std::string_view table) {
+    auto stmt = db.prepare(std::format("SELECT COUNT(*) FROM {}", table));
+    CHECK(stmt->step());
+    return stmt->get_int64(0);
+}
+
+/// Whether this session has a transaction open, asked of the server.
+inline bool server_has_a_transaction(schemata::driver::Connection& db) {
+    auto stmt = db.prepare("SELECT COUNT(*) FROM information_schema.innodb_trx "
+                           "WHERE trx_mysql_thread_id = CONNECTION_ID()");
+    CHECK(stmt->step());
+    return stmt->get_int64(0) != 0;
+}
+
+inline void a_lock_wait_timeout_does_not_abandon_the_transaction(std::string_view p,
+                                                                 std::uint16_t    port,
+                                                                 const ConnectFn& c) {
+    // With the default innodb_rollback_on_timeout=0, a lock-wait timeout rolls
+    // back the statement and nothing else. It was recorded as ending the
+    // transaction, so the rollback that followed sent nothing, the server
+    // kept the transaction open with the insert before the timeout in it, and
+    // the retry's START TRANSACTION committed that orphan before inserting
+    // the row again.
+    auto  s     = scratch(p, port, c);
+    auto& db    = s.db();
+    auto  other = s.connect();
+
+    schemata::Model model;
+    model.add<sample::User>().add<sample::Post>();
+    schemata::Context ctx(db, model);
+    ctx.ensure_schema();
+    db.execute("SET SESSION innodb_lock_wait_timeout = 1");
+
+    auto held = transaction_user("held@example.com");
+    ctx.add(held);
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+    other->begin();
+    other->execute(std::format("UPDATE users SET display_name = 'other' WHERE id = {}", held.id));
+
+    auto fresh = transaction_user("fresh@example.com");
+    ctx.add(fresh);
+    held.display_name = "mine";
+    CHECK_THROWS_AS(ctx.save_changes(), schemata::query_error);
+
+    // Closed on the server, not merely forgotten by the connection.
+    CHECK(!db.in_transaction());
+    CHECK(!server_has_a_transaction(db));
+    other->rollback();
+
+    auto reader = s.connect();
+    CHECK_EQ(count_rows(*reader, "users"), std::int64_t{1});
+
+    CHECK_EQ(ctx.save_changes(), std::size_t{2});
+    CHECK_EQ(count_rows(*reader, "users"), std::int64_t{2});
+}
+
+inline void a_lock_wait_timeout_caught_inside_a_scope_can_be_retried(std::string_view p,
+                                                                     std::uint16_t    port,
+                                                                     const ConnectFn& c) {
+    // The other half of the same mistake. Catching the timeout and retrying
+    // the statement is valid on this server setting -- the transaction and
+    // everything in it are still there -- and the commit afterwards was
+    // refused with a message saying the work had not survived, while the
+    // server still held it for an unrelated save to commit later.
+    auto  s     = scratch(p, port, c);
+    auto& db    = s.db();
+    auto  other = s.connect();
+
+    schemata::Model model;
+    model.add<sample::User>().add<sample::Post>();
+    schemata::Context ctx(db, model);
+    ctx.ensure_schema();
+    db.execute("SET SESSION innodb_lock_wait_timeout = 1");
+
+    auto held = transaction_user("held@example.com");
+    ctx.add(held);
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+    auto fresh = transaction_user("scoped@example.com");
+    {
+        auto scope = ctx.begin();
+        ctx.add(fresh);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+        other->begin();
+        other->execute(
+            std::format("UPDATE users SET display_name = 'other' WHERE id = {}", held.id));
+
+        held.display_name = "mine";
+        CHECK_THROWS_AS(ctx.save_changes(), schemata::query_error);
+        CHECK(db.in_transaction());
+        other->rollback();
+
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        CHECK_NOTHROW(scope.commit());
+    }
+
+    auto reader = s.connect();
+    CHECK_EQ(count_rows(*reader, "users"), std::int64_t{2});
+    CHECK_EQ(*ctx.find<sample::User>(held.id)->display_name, std::string("mine"));
+    CHECK_EQ(ctx.save_changes(), std::size_t{0});
+}
+
+inline void a_deadlock_victim_does_not_carry_on_outside_its_transaction(std::string_view p,
+                                                                        std::uint16_t    port,
+                                                                        const ConnectFn& c) {
+    // InnoDB resolves a deadlock by rolling one session's whole transaction
+    // back. The batch shape that skips a refused row and carries on then kept
+    // routing saves into save_within(), each statement committed on its own,
+    // and the Scope's rollback put all of it back as pending -- so the retry
+    // wrote every one of those rows twice.
+    auto  s     = scratch(p, port, c);
+    auto& db    = s.db();
+    auto  other = s.connect();
+
+    schemata::Model model;
+    model.add<sample::User>().add<sample::Post>();
+    schemata::Context ctx(db, model);
+    ctx.ensure_schema();
+
+    db.execute("CREATE TABLE contended (id INT PRIMARY KEY, v INT NOT NULL) ENGINE=InnoDB");
+    std::string seed = "INSERT INTO contended (id, v) VALUES (1, 0)";
+    for (int id = 2; id <= 60; ++id) {
+        seed += std::format(", ({}, 0)", id);
+    }
+    db.execute(seed);
+    db.execute("SET SESSION innodb_lock_wait_timeout = 30");
+    other->execute("SET SESSION innodb_lock_wait_timeout = 30");
+
+    auto before = transaction_user("before@example.com");
+    auto after  = transaction_user("after@example.com");
+    {
+        auto scope = ctx.begin();
+        ctx.add(before);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        (void)ctx.execute_sql("UPDATE contended SET v = v + 1 WHERE id = 1");
+
+        // The other session does far more work, so this one is the victim.
+        other->begin();
+        other->execute("UPDATE contended SET v = v + 1 WHERE id >= 2");
+        std::thread blocker([&] {
+            try {
+                other->execute("UPDATE contended SET v = v + 1 WHERE id = 1");
+            } catch (...) {
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds{500});
+
+        // Recorded rather than checked here: a failed CHECK throws, and
+        // leaving with the thread still joinable would terminate the suite.
+        bool victim = false;
+        try {
+            (void)ctx.execute_sql("UPDATE contended SET v = v + 1 WHERE id = 2");
+        } catch (const schemata::query_error&) {
+            victim = true;
+        }
+        blocker.join();
+        other->rollback();
+        CHECK(victim);
+
+        ctx.add(after);
+        CHECK_THROWS_AS(ctx.save_changes(), schemata::query_build_error);
+        CHECK_THROWS_AS(scope.commit(), schemata::query_build_error);
+    }
+
+    CHECK_EQ(count_rows(db, "users"), std::int64_t{0});
+    CHECK_EQ(ctx.save_changes(), std::size_t{2});
+    CHECK_EQ(count_rows(db, "users"), std::int64_t{2});
+}
+
+inline void ddl_through_execute_sql_inside_a_scope_is_reported(std::string_view p,
+                                                               std::uint16_t    port,
+                                                               const ConnectFn& c) {
+    // Item 2 refused ensure_schema() and migrate() inside a transaction, and
+    // the Context's own raw forwarder walked straight past: DDL through it
+    // committed the transaction implicitly, the Scope's rollback put the
+    // committed insert back as pending, and the retry wrote it twice.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    schemata::Model model;
+    model.add<sample::User>().add<sample::Post>();
+    schemata::Context ctx(db, model);
+    ctx.ensure_schema();
+
+    auto u = transaction_user("ddl@example.com");
+    {
+        auto scope = ctx.begin();
+        ctx.add(u);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+        try {
+            (void)ctx.execute_sql("CREATE INDEX IX_scratch_display ON users (display_name)");
+            CHECK(false);
+        } catch (const schemata::query_error& e) {
+            CHECK(std::string_view(e.what()).find("ended the transaction") !=
+                  std::string_view::npos);
+        }
+    }
+
+    // The DDL committed the insert, and the Scope did not pretend otherwise.
+    CHECK_EQ(count_rows(db, "users"), std::int64_t{1});
+    CHECK_THROWS_AS(ctx.save_changes(), schemata::query_build_error);
+    ctx.tracker().commit_within();
+    CHECK_EQ(ctx.save_changes(), std::size_t{0});
+    CHECK_EQ(count_rows(db, "users"), std::int64_t{1});
+
+    // DDL that does not commit is left alone.
+    {
+        auto scope = ctx.begin();
+        CHECK_NOTHROW(ctx.execute_sql("CREATE TEMPORARY TABLE scratch_tmp (v INT)"));
+        scope.rollback();
+    }
 }
 
 } // namespace sch_test::mysql_family

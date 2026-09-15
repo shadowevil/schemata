@@ -15,7 +15,9 @@
 #include <limits>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 
 #include <schemata/context/context.h>
 #include <schemata/context/pool.h>
@@ -730,6 +732,404 @@ inline void a_rolled_back_parent_key_is_not_written_into_a_child(const OpenFn& o
               .where(schemata::col(&Post::author_id) == author.id)
               .first()
               .has_value());
+}
+
+inline void a_failed_save_caught_inside_a_scope_leaves_nothing_applied(const OpenFn& open) {
+    // The batch-import shape: skip the row the database refuses and carry on.
+    // A statement failing does not end the transaction on any engine, so the
+    // insert that ran before the refused one was still there -- while the
+    // tracker had put the parent back as pending. Saving again inserted it a
+    // second time, and the commit kept both.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    User parent = make_user("parent@example.com");
+    Post orphan{};
+    orphan.title     = "no such author";
+    orphan.author_id = 987'654'321;
+
+    {
+        auto scope = ctx.begin();
+        ctx.add(parent);
+        ctx.add(orphan);
+        CHECK_THROWS_AS(ctx.save_changes(), schemata::foreign_key_violation);
+        CHECK_EQ(parent.id, std::int64_t{0});
+
+        ctx.forget(orphan);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        scope.commit();
+    }
+
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{1});
+    CHECK_EQ(ctx.query<Post>().count(), std::int64_t{0});
+    CHECK_EQ(ctx.save_changes(), std::size_t{0});
+}
+
+inline void rollback_to_restores_an_entity_saved_on_both_sides_of_the_savepoint(
+    const OpenFn& open) {
+    // The staging recorded an entity only the first time a transaction
+    // touched it, and a savepoint mark is a count of those records. An entity
+    // saved before the savepoint and again after it had no record past the
+    // mark, so rollback_to() took its rows back and left the tracker
+    // baselined at the values that were undone -- an update, or a delete,
+    // lost with nothing raised.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    User edited = make_user("edited@example.com");
+    ctx.add(edited);
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+    User doomed = make_user("doomed@example.com");
+    {
+        auto scope = ctx.begin();
+
+        edited.display_name = "before";
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        ctx.add(doomed);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+        ctx.savepoint("sp");
+        edited.display_name = "after";
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        ctx.remove(doomed);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+        ctx.rollback_to("sp");
+        scope.commit();
+    }
+
+    // What was saved before the savepoint is committed...
+    CHECK_EQ(*ctx.find<User>(edited.id)->display_name, std::string("before"));
+    CHECK(ctx.find<User>(doomed.id).has_value());
+
+    // ...and what came after it is pending again, both the update and the
+    // delete.
+    CHECK_EQ(ctx.save_changes(), std::size_t{2});
+    CHECK_EQ(*ctx.find<User>(edited.id)->display_name, std::string("after"));
+    CHECK(!ctx.find<User>(doomed.id).has_value());
+}
+
+inline void a_rolled_back_transaction_keeps_the_last_word_on_each_entity(const OpenFn& open) {
+    // The same first-touch-only recording, from the whole-transaction side.
+    // An entity updated and then removed in one transaction came back from
+    // the rollback untracked, so the retry reported success having neither
+    // updated nor deleted it. And a remove() registered after the last save
+    // was overwritten by the restored state, so the retry applied the update
+    // and never the delete that was the caller's last word.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    User saved_remove    = make_user("saved-remove@example.com");
+    User pending_remove  = make_user("pending-remove@example.com");
+    User added_then_gone = make_user("added-then-gone@example.com");
+    ctx.add(saved_remove);
+    ctx.add(pending_remove);
+    CHECK_EQ(ctx.save_changes(), std::size_t{2});
+
+    {
+        auto scope = ctx.begin();
+
+        saved_remove.display_name   = "edited";
+        pending_remove.display_name = "edited";
+        CHECK_EQ(ctx.save_changes(), std::size_t{2});
+
+        ctx.remove(saved_remove);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+        ctx.add(added_then_gone);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        ctx.remove(added_then_gone);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+        ctx.remove(pending_remove);  // registered, never saved
+        scope.rollback();
+    }
+
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{2});
+
+    // Both deletes are pending; the insert and the delete that cancelled it
+    // leave nothing behind.
+    CHECK_EQ(ctx.tracker().tracked(), std::size_t{2});
+    CHECK_EQ(ctx.save_changes(), std::size_t{2});
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{0});
+}
+
+inline void staging_from_another_connections_transaction_is_refused(const OpenFn& open) {
+    // Item 5's guard compares generations, and every connection used to
+    // count its own from zero. A tracker holding unresolved staging from one
+    // connection's first transaction saw "the same transaction" in another
+    // connection's first transaction, merged into it, and wrote the rows a
+    // second time. A pool that reopens a connection does exactly this.
+    const auto model  = blog_model();
+    auto       first  = open();
+    auto       second = open();
+    schemata::ensure_schema(*first, model);
+    schemata::ensure_schema(*second, model);
+
+    schemata::ChangeTracker tracker(model);
+    User                    a = make_user("gen-a@example.com");
+    {
+        schemata::Transaction txn(*first);
+        tracker.add(a);
+        CHECK_EQ(tracker.save_within(*first), std::size_t{1});
+        txn.commit();
+        // Deliberately no commit_within().
+    }
+
+    User b = make_user("gen-b@example.com");
+    tracker.add(b);
+    {
+        schemata::Transaction txn(*second);
+        CHECK(first->transaction_generation() != second->transaction_generation());
+        CHECK_THROWS_AS(tracker.save_within(*second), schemata::query_build_error);
+    }
+}
+
+inline void a_finished_scope_leaves_a_later_scopes_work_alone(const OpenFn& open) {
+    // begin/commit/begin with the first Scope still alive is legal, and
+    // resolving the first again must not reach the second. It did: commit()
+    // and rollback() skipped the transaction once finished but still
+    // resolved the Context's staging, which by then was the second Scope's.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    User a = make_user("scope-a@example.com");
+    User b = make_user("scope-b@example.com");
+    User c = make_user("scope-c@example.com");
+    {
+        auto first = ctx.begin();
+        ctx.add(a);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        first.commit();
+
+        {
+            auto second = ctx.begin();
+            ctx.add(b);
+            CHECK_EQ(ctx.save_changes(), std::size_t{1});
+            first.rollback();  // finished already
+            CHECK(b.id != 0);
+            second.commit();
+        }
+        CHECK_EQ(ctx.save_changes(), std::size_t{0});
+        CHECK_EQ(ctx.query<User>().count(), std::int64_t{2});
+
+        {
+            auto third = ctx.begin();
+            ctx.add(c);
+            CHECK_EQ(ctx.save_changes(), std::size_t{1});
+            first.commit();  // finished already
+            third.rollback();
+        }
+        CHECK_EQ(c.id, std::int64_t{0});
+        CHECK_EQ(ctx.query<User>().count(), std::int64_t{2});
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        CHECK_EQ(ctx.query<User>().count(), std::int64_t{3});
+    }
+
+    // A finished Scope going away does not take a live one's savepoints.
+    std::optional<Context::Scope> done;
+    done.emplace(ctx, ctx.connection());
+    done->commit();
+
+    auto live = ctx.begin();
+    ctx.savepoint("kept");
+    done.reset();
+    CHECK_NOTHROW(ctx.rollback_to("kept"));
+    live.rollback();
+}
+
+inline void a_forgotten_entity_is_not_written_by_a_rollback(const OpenFn& open) {
+    // forget() is documented as the way to release an entity about to go out
+    // of scope, and rollback still wrote the withdrawn key back into it --
+    // into a live object the caller had moved on with, or into freed memory.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    User kept = make_user("forgotten@example.com");
+    {
+        auto scope = ctx.begin();
+        ctx.add(kept);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        ctx.forget(kept);
+        kept.id = 4242;
+        scope.rollback();
+    }
+    CHECK_EQ(kept.id, std::int64_t{4242});
+    CHECK_EQ(ctx.tracker().tracked(), std::size_t{0});
+
+    // clear() lets go of everything the same way.
+    User cleared = make_user("cleared@example.com");
+    {
+        auto scope = ctx.begin();
+        ctx.add(cleared);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        ctx.tracker().clear();
+        cleared.id = 777;
+        scope.rollback();
+    }
+    CHECK_EQ(cleared.id, std::int64_t{777});
+    CHECK_EQ(ctx.tracker().tracked(), std::size_t{0});
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{0});
+}
+
+namespace detail {
+
+/// Roll back a parent and a child that copied its key, and abandon both.
+///
+/// Returns the key the parent held, which is now a withdrawn key the tracker
+/// remembers.
+inline std::int64_t abandon_a_rolled_back_pair(Context& ctx, std::string_view email) {
+    User author = make_user(email);
+    Post book{};
+    book.title = "draft";
+    std::int64_t withdrawn = 0;
+    {
+        auto scope = ctx.begin();
+        ctx.add(author);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        withdrawn      = author.id;
+        book.author_id = author.id;
+        ctx.add(book);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        scope.rollback();
+    }
+    ctx.forget(book);
+    ctx.forget(author);
+    return withdrawn;
+}
+
+/// Have somebody else legitimately end up holding `id`, with a book of theirs
+/// pointing at it.
+///
+/// SQLite hands a rolled-back id straight back out; the MySQL family does
+/// not, so the id is given explicitly there. Either way it is a real row now.
+inline void take_the_id(schemata::driver::Connection& db, const Model& model, std::int64_t id,
+                        std::string_view email) {
+    schemata::ChangeTracker other(model);
+    User                    taker = make_user(email);
+    other.add(taker);
+    other.save_changes(db);
+    if (taker.id != id) {
+        (void)schemata::execute_sql(db, "UPDATE users SET id = ? WHERE id = ?",
+                                    {schemata::Value{id}, schemata::Value{taker.id}});
+    }
+    (void)schemata::execute_sql(
+        db, "INSERT INTO posts (author_id, title, view_count) VALUES (?, ?, ?)",
+        {schemata::Value{id}, schemata::Value{std::string("theirs")},
+         schemata::Value{std::int64_t{0}}});
+}
+
+} // namespace detail
+
+inline void a_withdrawn_key_is_only_refused_where_it_would_be_written(const OpenFn& open) {
+    // Item 7 refuses to write a foreign key still holding a rolled-back
+    // parent's id. It checked every tracked entity holding that value,
+    // including one that would not write the column at all -- so once the
+    // id was legitimately somebody else's, an unrelated book pointing at it
+    // could not even be renamed.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    const auto withdrawn = detail::abandon_a_rolled_back_pair(ctx, "abandoned@example.com");
+    detail::take_the_id(*db, model, withdrawn, "taker@example.com");
+
+    auto theirs = ctx.query<Post>().where(schemata::col(&Post::author_id) == withdrawn).first();
+    CHECK(theirs.has_value());
+    ctx.track(*theirs);
+    theirs->title = "renamed";
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+    ctx.forget(*theirs);
+
+    // A write of the column itself is still refused, which is the guard.
+    const auto again = detail::abandon_a_rolled_back_pair(ctx, "again@example.com");
+    Post       child{};
+    child.title     = "stale";
+    child.author_id = again;
+    ctx.add(child);
+    CHECK_THROWS_AS(ctx.save_changes(), schemata::query_build_error);
+}
+
+inline void clear_lets_go_of_withdrawn_keys(const OpenFn& open) {
+    // clear() is "forget everything without applying it", and it kept the
+    // withdrawn keys -- so a tracker emptied after an abandoned batch still
+    // refused a new row pointing at an id that had since become real.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    const auto withdrawn = detail::abandon_a_rolled_back_pair(ctx, "abandoned@example.com");
+    ctx.tracker().clear();
+    detail::take_the_id(*db, model, withdrawn, "taker@example.com");
+
+    Post mine{};
+    mine.title     = "mine";
+    mine.author_id = withdrawn;
+    ctx.add(mine);
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+    CHECK_EQ(ctx.query<Post>().where(schemata::col(&Post::author_id) == withdrawn).count(),
+             std::int64_t{2});
+}
+
+inline void a_commit_issued_as_raw_sql_inside_a_scope_is_reported(const OpenFn& open) {
+    // The count on the connection tracks what Schemata was asked to do, and a
+    // COMMIT sent as raw SQL goes around it. Every later statement then ran
+    // on its own, committed at once, while the Scope still believed it could
+    // roll them back -- and the rollback put already-committed work back as
+    // pending, so the retry wrote it twice.
+    //
+    // The statement that ended the transaction is the one that raises now,
+    // and nothing afterwards joins a transaction that is not there. What it
+    // did to the work before it cannot be known from the outside -- it could
+    // as easily have been a ROLLBACK -- so the staging is left for the caller
+    // to resolve rather than guessed at in either direction.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    User u = make_user("rawcommit@example.com");
+    {
+        auto scope = ctx.begin();
+        ctx.add(u);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+        CHECK_THROWS_AS(ctx.execute_sql("COMMIT"), schemata::query_error);
+
+        User late = make_user("late@example.com");
+        ctx.add(late);
+        CHECK_THROWS_AS(ctx.save_changes(), schemata::query_build_error);
+        CHECK_THROWS_AS(ctx.savepoint("sp"), schemata::query_build_error);
+        ctx.forget(late);
+
+        try {
+            scope.commit();
+            CHECK(false);
+        } catch (const schemata::query_build_error& e) {
+            // Not "the work did not survive": here it did.
+            CHECK(std::string_view(e.what()).find("did not survive") == std::string_view::npos);
+        }
+    }
+
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{1});
+
+    CHECK_THROWS_AS(ctx.save_changes(), schemata::query_build_error);
+    ctx.tracker().commit_within();
+    CHECK_EQ(ctx.save_changes(), std::size_t{0});
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{1});
 }
 
 } // namespace sch_test::context_roundtrip

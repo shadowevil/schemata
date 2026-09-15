@@ -127,15 +127,24 @@ using sample::User;
 
 using OpenFn = std::function<std::unique_ptr<schemata::driver::Connection>()>;
 
-inline Model blog_model() {
-    Model m;
-    m.add<User>().add<Post>();
+// One model each for the whole suite. By reference, because `from<T>()`
+// refuses a temporary: the Query it returns keeps a pointer to the model.
+
+inline const Model& blog_model() {
+    static const Model m = [] {
+        Model built;
+        built.add<User>().add<Post>();
+        return built;
+    }();
     return m;
 }
 
-inline Model team_model() {
-    Model m;
-    m.add<Team>().add<Member>();
+inline const Model& team_model() {
+    static const Model m = [] {
+        Model built;
+        built.add<Team>().add<Member>();
+        return built;
+    }();
     return m;
 }
 
@@ -410,9 +419,14 @@ inline void an_unregistered_related_entity_is_refused(const OpenFn& open) {
                     schemata::query_build_error);
 }
 
-inline Model firm_model() {
-    Model m;
-    m.add<Firm>().add<Staff>();
+inline const Model& firm_model() {
+    // One model for the whole process, because a Query keeps a pointer to
+    // the model it was built from and refuses a temporary one.
+    static const Model m = [] {
+        Model built;
+        built.add<Firm>().add<Staff>();
+        return built;
+    }();
     return m;
 }
 
@@ -435,7 +449,7 @@ inline void a_key_the_engine_matches_but_the_library_cannot_is_refused(const Ope
 
     // The model is named rather than built inline: a Query holds a pointer to
     // it, so one kept in a variable needs a model that outlives it.
-    const auto model = firm_model();
+    const auto& model = firm_model();
 
     auto query = schemata::from<Staff>(*db, model);
     query.include(&Staff::firm);

@@ -160,7 +160,9 @@ MYSQL_TRACKER_TEST(a_failed_save_leaves_nothing_behind)
 MYSQL_TRACKER_TEST(forget_discards_a_pending_change)
 MYSQL_TRACKER_TEST(re_registering_replaces_the_pending_state)
 MYSQL_TRACKER_TEST(a_delete_follows_the_snapshotted_key)
-MYSQL_TRACKER_TEST(a_delete_follows_the_snapshot_taken_when_tracking_began)
+MYSQL_TRACKER_TEST(a_key_changed_before_remove_is_refused_rather_than_guessed)
+MYSQL_TRACKER_TEST(an_object_reused_for_another_row_is_refused_rather_than_deleting_the_first)
+MYSQL_TRACKER_TEST(tracking_a_reloaded_row_again_takes_a_fresh_snapshot)
 MYSQL_TRACKER_TEST(a_key_changed_on_its_own_is_refused_like_any_other)
 MYSQL_TRACKER_TEST(a_save_with_nothing_pending_opens_no_transaction)
 MYSQL_TRACKER_TEST(an_unregistered_entity_is_refused)
@@ -199,6 +201,22 @@ MYSQL_CONTEXT_TEST(a_savepoint_rollback_takes_its_saves_back_with_it)
 MYSQL_CONTEXT_TEST(a_released_savepoint_keeps_its_work)
 MYSQL_CONTEXT_TEST(a_savepoint_outside_a_transaction_is_refused)
 MYSQL_CONTEXT_TEST(a_rolled_back_parent_key_is_not_written_into_a_child)
+MYSQL_CONTEXT_TEST(a_failed_save_caught_inside_a_scope_leaves_nothing_applied)
+MYSQL_CONTEXT_TEST(rollback_to_restores_an_entity_saved_on_both_sides_of_the_savepoint)
+MYSQL_CONTEXT_TEST(a_rolled_back_transaction_keeps_the_last_word_on_each_entity)
+MYSQL_CONTEXT_TEST(staging_from_another_connections_transaction_is_refused)
+MYSQL_CONTEXT_TEST(a_finished_scope_leaves_a_later_scopes_work_alone)
+MYSQL_CONTEXT_TEST(a_forgotten_entity_is_not_written_by_a_rollback)
+MYSQL_CONTEXT_TEST(a_withdrawn_key_is_only_refused_where_it_would_be_written)
+MYSQL_CONTEXT_TEST(clear_lets_go_of_withdrawn_keys)
+MYSQL_CONTEXT_TEST(a_commit_issued_as_raw_sql_inside_a_scope_is_reported)
+
+// Where the server and the connection's count can disagree. MySQL family only:
+// the lock wait, the deadlock and the implicit commit are all InnoDB's.
+MYSQL_TEST(a_lock_wait_timeout_does_not_abandon_the_transaction)
+MYSQL_TEST(a_lock_wait_timeout_caught_inside_a_scope_can_be_retried)
+MYSQL_TEST(a_deadlock_victim_does_not_carry_on_outside_its_transaction)
+MYSQL_TEST(ddl_through_execute_sql_inside_a_scope_is_reported)
 
 // ---------------------------------------------------------------------------
 // Loading navigations with include(), run identically against every engine

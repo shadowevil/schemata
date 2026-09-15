@@ -100,9 +100,24 @@ void ConnectionPool::Lease::release() {
         return;
     }
 
-    auto state = std::move(state_);
-    auto owned = std::move(connection_);
-    const bool poisoned = std::exchange(poisoned_, false);
+    auto state    = std::move(state_);
+    auto owned    = std::move(connection_);
+    bool poisoned = std::exchange(poisoned_, false);
+
+    // A transaction left open goes no further than this lease. The next
+    // borrower would otherwise join it without a word: its saves report
+    // success and are never committed, and ensure_schema() tells it about "a
+    // transaction you opened" that it never opened. Rolled back here, with
+    // the lock not yet taken because it may talk to the server -- and a
+    // connection that cannot even be rolled back is in no state to hand to
+    // anybody, so it is closed instead.
+    if (owned != nullptr && !poisoned) {
+        try {
+            owned->reset_transaction();
+        } catch (...) {
+            poisoned = true;
+        }
+    }
 
     {
         std::lock_guard<std::mutex> lock(state->mutex);

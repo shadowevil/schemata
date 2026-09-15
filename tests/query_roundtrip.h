@@ -58,9 +58,14 @@ using sample::User;
 
 using OpenFn = std::function<std::unique_ptr<schemata::driver::Connection>()>;
 
-inline Model users_model() {
-    Model m;
-    m.add<User>().add<Post>();
+/// One model for the whole suite. By reference, because `from<T>()` refuses
+/// a temporary: the Query it returns keeps a pointer to the model.
+inline const Model& users_model() {
+    static const Model m = [] {
+        Model built;
+        built.add<User>().add<Post>();
+        return built;
+    }();
     return m;
 }
 

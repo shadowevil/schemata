@@ -43,12 +43,17 @@ namespace {
 /// are enabled on connect; without that, every constraint failure arrives as
 /// the same undifferentiated SQLITE_CONSTRAINT and the normalisation below
 /// cannot happen.
-[[noreturn]] void raise(sqlite3* db, int code, std::string_view context) {
+///
+/// `note` is appended as it stands: the sentence a connection adds when the
+/// failure took the whole transaction with it.
+[[noreturn]] void raise(sqlite3* db, int code, std::string_view context,
+                        std::string_view note = {}) {
     const char* message = db ? sqlite3_errmsg(db) : sqlite3_errstr(code);
-    const auto  what    = std::format("schemata: {}: {} (sqlite {})",
+    const auto  what    = std::format("schemata: {}: {} (sqlite {}){}",
                                       context,
                                       message ? message : "unknown error",
-                                      code);
+                                      code,
+                                      note);
 
     // SQLite has no SQLSTATE.
     constexpr auto d = Dialect::sqlite;
@@ -87,7 +92,8 @@ namespace {
 
 class SqliteStatement final : public driver::Statement {
 public:
-    SqliteStatement(sqlite3* db, sqlite3_stmt* stmt) noexcept : db_(db), stmt_(stmt) {}
+    SqliteStatement(sqlite3* db, sqlite3_stmt* stmt, driver::Connection& owner) noexcept
+        : db_(db), stmt_(stmt), owner_(&owner) {}
 
     ~SqliteStatement() override { sqlite3_finalize(stmt_); }
 
@@ -185,14 +191,30 @@ public:
     // -- execution -------------------------------------------------------
 
     [[nodiscard]] bool step() override {
+        // Only the first step sends the statement to the engine; the rest
+        // read rows it is already producing. Not busy means it has not been
+        // stepped since it was prepared, reset or last ran to completion.
+        if (sqlite3_stmt_busy(stmt_) == 0) {
+            before_statement(*owner_);
+        }
+
         const int rc = sqlite3_step(stmt_);
         if (rc == SQLITE_ROW) {
             return true;
         }
         if (rc == SQLITE_DONE) {
+            const char* sql = sqlite3_sql(stmt_);
+            after_statement(*owner_, sql != nullptr ? sql : "");
             return false;
         }
-        raise(db_, sqlite3_extended_errcode(db_), "step");
+
+        // SQLite never commits on its own, so a failure that leaves the
+        // connection in autocommit mid-transaction rolled it back: a trigger's
+        // RAISE(ROLLBACK), or the disk-full, I/O and out-of-memory errors that
+        // SQLite answers by abandoning the transaction.
+        const int  code = sqlite3_extended_errcode(db_);
+        const auto note = after_failed_statement(*owner_, true);
+        raise(db_, code, "step", note);
     }
 
     void reset() override {
@@ -275,6 +297,10 @@ private:
 
     sqlite3*      db_;
     sqlite3_stmt* stmt_;
+
+    /// The connection this was prepared on, whose transaction it runs in.
+    /// Outlives the statement.
+    driver::Connection* owner_;
 };
 
 // ---------------------------------------------------------------------------
@@ -322,18 +348,27 @@ public:
                 "use execute() for a script",
                 sql));
         }
-        return std::make_unique<SqliteStatement>(handle_, stmt);
+        return std::make_unique<SqliteStatement>(handle_, stmt, *this);
     }
 
     void execute(std::string_view sql) override {
+        before_statement();
+
         // sqlite3_exec needs NUL termination; string_view does not promise it.
         const std::string text(sql);
         char*             message = nullptr;
         if (sqlite3_exec(handle_, text.c_str(), nullptr, nullptr, &message) != SQLITE_OK) {
             sqlite3_free(message);
-            raise(handle_, sqlite3_extended_errcode(handle_),
-                  std::format("executing '{}'", sql));
+            // Not reported as a rollback, although it usually is one: this may
+            // be a script, and statements before the failing one -- a COMMIT
+            // among them -- have already run, so which way the transaction
+            // went cannot be told from here.
+            const int  code = sqlite3_extended_errcode(handle_);
+            const auto note = after_failed_statement(false);
+            raise(handle_, code, std::format("executing '{}'", sql), note);
         }
+
+        after_statement(sql);
     }
 
     [[nodiscard]] std::int64_t affected_rows() const override {

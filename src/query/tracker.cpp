@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <format>
 #include <iterator>
+#include <string>
+#include <string_view>
 
 #include <schemata/query/query.h>
 #include <schemata/schema/differ.h>
@@ -11,11 +13,45 @@
 namespace schemata {
 namespace {
 
+/// The savepoint each `save_within()` runs under.
+constexpr std::string_view save_within_savepoint = "schemata_save_within";
+
 /// Run one statement and its bindings.
 void run(driver::Connection& connection, const SqlFragment& fragment) {
     auto stmt = connection.prepare(fragment.text);
     bind_params(*stmt, fragment.params);
     (void)stmt->step();
+}
+
+/// A key as it would read in a message. Keys are integers or text in
+/// practice, and anything else is not worth a special case here.
+[[nodiscard]] std::string describe_key(const Value& value) {
+    switch (value.kind()) {
+        case ColumnType::int8:
+        case ColumnType::int16:
+        case ColumnType::int32:
+        case ColumnType::int64:
+            return std::format("{}", value.as_int64());
+        case ColumnType::text:
+            return std::format("'{}'", value.as_text());
+        default:
+            return "that key";
+    }
+}
+
+/// Every primary key column of `row`, as it would read in a message.
+[[nodiscard]] std::string describe_row_key(const Table& table, const std::vector<Value>& row) {
+    std::string out;
+    for (std::size_t i = 0; i < table.columns.size() && i < row.size(); ++i) {
+        if (!table.columns[i].primary_key) {
+            continue;
+        }
+        if (!out.empty()) {
+            out += ", ";
+        }
+        out += describe_key(row[i]);
+    }
+    return out;
 }
 
 } // namespace
@@ -48,24 +84,51 @@ void ChangeTracker::enter(void* entity, std::type_index type, EntityState state)
         // that is no longer there.
         const bool rebound = existing.table != table;
 
-        existing.table = table;
-        existing.state = state;
-
         if (state == EntityState::added) {
             // Nothing to compare against: every column is new.
+            existing.table = table;
+            existing.state = state;
             existing.snapshot.clear();
-        } else if (rebound || existing.snapshot.empty()) {
-            existing.snapshot = capture(*table, entity);
+            return;
         }
 
-        // Otherwise the snapshot it already has is the one to keep, and this
-        // is load-bearing rather than an optimisation. It is what the row
-        // looked like when tracking began, and `apply_rest` addresses the
-        // DELETE by it precisely so that a key changed on a tracked entity
-        // cannot point the statement at a different row. Re-capturing here
-        // would adopt the changed key and hand the delete exactly the wrong
-        // target -- nothing at all if no such row exists, and somebody else's
-        // row if one does.
+        auto now = capture(*table, entity);
+
+        // The snapshot is what the DELETE is addressed by, and the row it
+        // describes is the one this entity was tracked as. If the key the
+        // entity holds now is a different one, two quite different things
+        // look exactly alike from here: a key edited on a tracked entity,
+        // where the snapshot's row is the one meant, and an object reused to
+        // hold another row -- reassignment, or a loop local at the same
+        // address -- where the snapshot's row is the one that must survive.
+        // Keeping the old snapshot deleted the wrong row in the second case;
+        // re-capturing it deleted the wrong row in the first. Refusing is the
+        // only answer that is right in both.
+        if (!rebound && !existing.snapshot.empty()) {
+            for (std::size_t i = 0; i < table->columns.size(); ++i) {
+                if (!table->columns[i].primary_key || i >= existing.snapshot.size() ||
+                    now[i] == existing.snapshot[i]) {
+                    continue;
+                }
+                throw query_build_error(std::format(
+                    "schemata: this '{}' entity is tracked as the row with key {}, and it now "
+                    "holds key {}. Either the key was changed on a tracked entity or the object "
+                    "was reused for a different row, and the two cannot be told apart from "
+                    "here: guessing one deletes the row it used to hold, guessing the other "
+                    "deletes a row nobody asked about. If it now stands for a different row, "
+                    "forget() it and then track() or remove() it again; if the key was changed "
+                    "by mistake, put it back.",
+                    table->name, describe_row_key(*table, existing.snapshot),
+                    describe_row_key(*table, now)));
+            }
+        }
+
+        // The same row, so the snapshot is taken afresh, as track() says:
+        // an entity reloaded after somebody else changed its row compares
+        // against what the row holds now, not what it held when first seen.
+        existing.table    = table;
+        existing.state    = state;
+        existing.snapshot = std::move(now);
         return;
     }
 
@@ -87,30 +150,60 @@ void ChangeTracker::release(const void* entity) noexcept {
     if (it != entries_.end()) {
         entries_.erase(it);
     }
-}
 
-bool ChangeTracker::has_work() const {
-    for (const Entry& entry : entries_) {
-        if (entry.state != EntityState::unchanged) {
-            return true;  // an insert or a delete always has something to do
-        }
-        for (std::size_t i = 0; i < entry.table->columns.size(); ++i) {
-            const Column& column = entry.table->columns[i];
-            if (!column.get) {
-                continue;
+    // What was staged for it goes too. A rollback reached the entity through
+    // these -- writing its withdrawn key back, and putting it back as pending
+    // -- and forget() is the documented way to release an entity about to be
+    // destroyed, so by then that write lands in freed memory, or in whatever
+    // was allocated there next.
+    //
+    // Cleared in place rather than erased, because a savepoint mark is a
+    // position in these lists and has to keep meaning the same place.
+    if (staged_) {
+        for (Entry& saved : staged_->entries) {
+            if (saved.entity == entity) {
+                saved.entity = nullptr;
             }
-            // Key and identity columns count too, though nothing will be
-            // written for them. `update_statement` refuses a key changed on a
-            // tracked entity, with a message that says what to do instead --
-            // and skipping them here meant that refusal was only ever reached
-            // when some *other* column had also changed. On its own, the same
-            // mistake returned 0 and reported success.
-            if (!(column.get(entry.entity) == entry.snapshot[i])) {
-                return true;
+        }
+        for (WrittenKey& key : staged_->keys) {
+            if (key.entity == entity) {
+                key.entity = nullptr;
             }
         }
     }
+}
+
+void ChangeTracker::clear() noexcept {
+    entries_.clear();
+    staged_.reset();
+    stale_keys_.clear();
+}
+
+bool ChangeTracker::has_work(const Entry& entry) {
+    if (entry.state != EntityState::unchanged) {
+        return true;  // an insert or a delete always has something to do
+    }
+    for (std::size_t i = 0; i < entry.table->columns.size(); ++i) {
+        const Column& column = entry.table->columns[i];
+        if (!column.get) {
+            continue;
+        }
+        // Key and identity columns count too, though nothing will be
+        // written for them. `update_statement` refuses a key changed on a
+        // tracked entity, with a message that says what to do instead --
+        // and skipping them here meant that refusal was only ever reached
+        // when some *other* column had also changed. On its own, the same
+        // mistake returned 0 and reported success.
+        if (!(column.get(entry.entity) == entry.snapshot[i])) {
+            return true;
+        }
+    }
     return false;
+}
+
+bool ChangeTracker::has_work() const {
+    return std::any_of(entries_.begin(), entries_.end(),
+                       [](const Entry& entry) { return has_work(entry); });
 }
 
 std::vector<std::size_t> ChangeTracker::ordered_indices() const {
@@ -162,9 +255,14 @@ std::size_t ChangeTracker::apply_all(driver::Connection&     connection,
         // identity and anything referencing it can be given the real value
         // rather than a zero.
         if (const Column* identity = identity_column(*entry.table)) {
-            written_keys.push_back(
-                {entry.entity, identity, identity->get(entry.entity), entry.table->name});
+            WrittenKey key{entry.entity, identity, identity->get(entry.entity), Value{},
+                           entry.table->name};
             identity->set(entry.entity, Value{connection.last_insert_id()});
+            // Read back through the accessor, so it compares equal to the
+            // copy a child's foreign key will hold, whatever width the
+            // column is.
+            key.written = identity->get(entry.entity);
+            written_keys.push_back(std::move(key));
         }
     }
     return apply_rest(connection, order, applied);
@@ -175,28 +273,15 @@ void ChangeTracker::undo_written_keys(const std::vector<WrittenKey>& keys) noexc
         try {
             // Remembered before it is taken away. A copy of it may be sitting
             // in a child entity the tracker cannot reach, and that copy is
-            // about to point at a row that will never exist.
-            stale_keys_.push_back(StaleKey{it->table, it->column->get(it->entity)});
-            it->column->set(it->entity, it->previous);
+            // about to point at a row that will never exist. Taken from the
+            // record rather than the entity, which may have been forgotten.
+            stale_keys_.push_back(StaleKey{it->table, it->written});
+            if (it->entity != nullptr) {
+                it->column->set(it->entity, it->previous);
+            }
         } catch (...) {
             // Whatever brought us here is the failure worth reporting.
         }
-    }
-}
-
-/// A key as it would read in a message. Keys are integers or text in
-/// practice, and anything else is not worth a special case here.
-[[nodiscard]] static std::string describe_key(const Value& value) {
-    switch (value.kind()) {
-        case ColumnType::int8:
-        case ColumnType::int16:
-        case ColumnType::int32:
-        case ColumnType::int64:
-            return std::format("{}", value.as_int64());
-        case ColumnType::text:
-            return std::format("'{}'", value.as_text());
-        default:
-            return "that key";
     }
 }
 
@@ -219,6 +304,20 @@ void ChangeTracker::require_no_stale_foreign_keys() const {
             }
 
             const Value held = local->get(entry.entity);
+
+            // Only a write of the column is a hazard. An UPDATE sends the
+            // columns that differ from the snapshot and nothing else, so a
+            // tracked row whose foreign key is what it was when tracked does
+            // not write it at all -- and refusing it anyway blocked unrelated
+            // work for good once somebody else legitimately took the id, which
+            // SQLite hands straight back out after a rollback.
+            if (entry.state == EntityState::unchanged) {
+                const auto index = static_cast<std::size_t>(local - entry.table->columns.data());
+                if (index < entry.snapshot.size() && held == entry.snapshot[index]) {
+                    continue;
+                }
+            }
+
             for (const StaleKey& stale : stale_keys_) {
                 if (stale.table != fk.referenced_table || !(held == stale.value)) {
                     continue;
@@ -349,7 +448,10 @@ void ChangeTracker::require_live_staging(const driver::Connection& connection) c
         "since ended, and neither commit_within() nor rollback_within() was called to "
         "say how it went. Whether those rows survived cannot be known from here: "
         "carrying the staging forward would write them a second time if the transaction "
-        "committed, and dropping it would lose them if it did not. Use Context::begin() "
+        "committed, and dropping it would lose them if it did not. That is also where a "
+        "transaction ended by a statement inside it is left -- DDL's implicit commit, or a "
+        "COMMIT or ROLLBACK sent as raw SQL -- because nothing here knows which of the two "
+        "it was. Check the data and call whichever is true; otherwise use Context::begin() "
         "or Context::transaction(), which pair the calls for you.");
 }
 
@@ -365,38 +467,53 @@ std::size_t ChangeTracker::save_within(driver::Connection& connection) {
             "call save_changes(), which opens a transaction of its own.");
     }
 
+    // Before anything is sent: a transaction the engine has already rolled
+    // back, or a statement has already ended, is not one to join. Carrying on
+    // is what used to run each statement on its own, committed at once, and
+    // stage it as if the caller could still roll it back.
+    connection.require_live_transaction("a save");
+
     if (!has_work()) {
         return 0;
     }
 
-    // Every entity this save is about to touch, as it stands now. The
-    // caller's transaction can still roll back after this returns, and then
-    // the rows are gone and these have to go back to being pending.
+    // Every entity this save has work for, as it stands now. The caller's
+    // transaction can still roll back after this returns, and then these
+    // rows are gone and the entities have to go back to being pending.
     //
-    // Only the first save in a transaction records an entity: the state to
-    // restore is the one it had when the transaction began, not the one a
-    // later save in the same transaction left it in.
+    // Recorded on every save, not only the first to touch an entity: the
+    // rollback wants the row as the transaction found it and the last thing
+    // the transaction did to it, and a savepoint wants a record on its own
+    // side of the mark.
     std::vector<Entry> before;
     for (const Entry& entry : entries_) {
-        const bool already = staged_ && std::any_of(staged_->entries.begin(),
-                                                    staged_->entries.end(),
-                                                    [&](const Entry& seen) {
-                                                        return seen.entity == entry.entity;
-                                                    });
-        if (!already) {
+        if (has_work(entry)) {
             before.push_back(entry);
         }
     }
+
+    // One savepoint around the save, so it is all or nothing inside the
+    // caller's transaction. A statement failing does not end the transaction
+    // on any engine, so without this the statements before the failure stayed
+    // applied while every entity went back to pending -- and a caller who
+    // caught the error and carried on applied them a second time.
+    connection.savepoint(save_within_savepoint);
 
     std::vector<WrittenKey> written;
     std::size_t             applied = 0;
     try {
         applied = apply_all(connection, written);
+        connection.release_savepoint(save_within_savepoint);
     } catch (...) {
-        // The rollback is the caller's to make -- they own the transaction --
-        // but the keys are ours, and leaving the entries un-baselined is what
-        // lets them retry with the same pending changes.
         undo_written_keys(written);
+        try {
+            // Refused before it is sent if the failure took the whole
+            // transaction with it, which leaves nothing to roll back to.
+            connection.rollback_to(save_within_savepoint);
+            connection.release_savepoint(save_within_savepoint);
+        } catch (...) {
+            // The failure that brought us here is the one worth reporting.
+        }
         throw;
     }
 
@@ -408,7 +525,8 @@ std::size_t ChangeTracker::save_within(driver::Connection& connection) {
     staged_->generation = connection.transaction_generation();
     staged_->entries.insert(staged_->entries.end(), std::make_move_iterator(before.begin()),
                             std::make_move_iterator(before.end()));
-    staged_->keys.insert(staged_->keys.end(), written.begin(), written.end());
+    staged_->keys.insert(staged_->keys.end(), std::make_move_iterator(written.begin()),
+                         std::make_move_iterator(written.end()));
     return applied;
 }
 
@@ -419,7 +537,7 @@ ChangeTracker::StageMark ChangeTracker::stage_mark() const noexcept {
     return StageMark{staged_->entries.size(), staged_->keys.size()};
 }
 
-void ChangeTracker::rollback_within_to(StageMark mark) noexcept {
+void ChangeTracker::restore_since(std::size_t entries, std::size_t keys) noexcept {
     if (!staged_) {
         return;
     }
@@ -427,30 +545,64 @@ void ChangeTracker::rollback_within_to(StageMark mark) noexcept {
     // Clamp rather than trust. A mark from before a resolve, or from another
     // tracker, would otherwise index past the end -- and this runs where
     // throwing is not an option.
-    const std::size_t entries = std::min(mark.entries, staged_->entries.size());
-    const std::size_t keys    = std::min(mark.keys, staged_->keys.size());
-
-    const std::vector<WrittenKey> undo(staged_->keys.begin() +
-                                           static_cast<std::ptrdiff_t>(keys),
-                                       staged_->keys.end());
-    undo_written_keys(undo);
-    staged_->keys.resize(keys);
+    entries = std::min(entries, staged_->entries.size());
+    keys    = std::min(keys, staged_->keys.size());
 
     try {
-        // Newest first, so an entity staged twice since the mark ends up
-        // holding the oldest of those states -- the one it had when the
-        // savepoint was taken.
-        for (std::size_t i = staged_->entries.size(); i > entries; --i) {
-            Entry&     saved = staged_->entries[i - 1];
-            const auto it    = std::find_if(entries_.begin(), entries_.end(),
-                                            [&](const Entry& e) {
-                                                return e.entity == saved.entity;
-                                            });
-            if (it != entries_.end()) {
-                it->state    = saved.state;
-                it->snapshot = std::move(saved.snapshot);
-            } else if (saved.state == EntityState::removed) {
-                entries_.push_back(std::move(saved));
+        const std::vector<WrittenKey> undo(
+            staged_->keys.begin() + static_cast<std::ptrdiff_t>(keys), staged_->keys.end());
+        undo_written_keys(undo);
+
+        std::vector<const void*> restored;
+        for (std::size_t i = entries; i < staged_->entries.size(); ++i) {
+            Entry& first = staged_->entries[i];
+            if (first.entity == nullptr ||
+                std::find(restored.begin(), restored.end(), first.entity) != restored.end()) {
+                // Forgotten since, or already restored from an earlier record.
+                continue;
+            }
+            restored.push_back(first.entity);
+
+            // Two things decide what the entity becomes, and they come from
+            // opposite ends. The earliest record in range is the row as it
+            // stood before any of this work -- which is what the database
+            // holds again after the rollback, so it is the snapshot. The
+            // caller's intent is the latest word: whatever the entity is
+            // registered as now, or removed if the last save removed it and
+            // dropped it from tracking.
+            const auto live = std::find_if(entries_.begin(), entries_.end(),
+                                           [&](const Entry& e) { return e.entity == first.entity; });
+            const EntityState intent =
+                live != entries_.end() ? live->state : EntityState::removed;
+            const bool existed = first.state != EntityState::added;
+
+            if (!existed && intent == EntityState::removed) {
+                // Inserted and then deleted, and now neither happened: there
+                // is nothing to insert and nothing to delete.
+                if (live != entries_.end()) {
+                    entries_.erase(live);
+                }
+                continue;
+            }
+
+            Entry back;
+            back.entity = first.entity;
+            back.table  = first.table;
+            if (!existed) {
+                // The row is gone again, so whatever the caller made of it
+                // since, the first thing it needs is to be inserted.
+                back.state = EntityState::added;
+            } else {
+                back.state = intent;
+                if (intent != EntityState::added) {
+                    back.snapshot = std::move(first.snapshot);
+                }
+            }
+
+            if (live != entries_.end()) {
+                *live = std::move(back);
+            } else {
+                entries_.push_back(std::move(back));
             }
         }
     } catch (...) {
@@ -459,6 +611,11 @@ void ChangeTracker::rollback_within_to(StageMark mark) noexcept {
     }
 
     staged_->entries.resize(entries);
+    staged_->keys.resize(keys);
+}
+
+void ChangeTracker::rollback_within_to(StageMark mark) noexcept {
+    restore_since(mark.entries, mark.keys);
 
     // `staged_` itself stays, even when it is now empty. An empty staging is
     // not the same as none: the transaction is still open, and `save_within()`
@@ -470,34 +627,7 @@ void ChangeTracker::commit_within() noexcept {
 }
 
 void ChangeTracker::rollback_within() noexcept {
-    if (!staged_) {
-        return;
-    }
-
-    undo_written_keys(staged_->keys);
-
-    try {
-        for (Entry& saved : staged_->entries) {
-            const auto it = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& e) {
-                return e.entity == saved.entity;
-            });
-            if (it != entries_.end()) {
-                it->state    = saved.state;
-                it->snapshot = std::move(saved.snapshot);
-            } else if (saved.state == EntityState::removed) {
-                // rebaseline() drops what was removed, so its absence is
-                // expected and the delete goes back to being pending. An
-                // entity the caller has forgotten since the save is absent
-                // too, but never with this state, and forgetting is meant to
-                // stick.
-                entries_.push_back(std::move(saved));
-            }
-        }
-    } catch (...) {
-        // Restoring is bookkeeping over memory we already hold; there is
-        // nothing useful to do if it fails, and this runs from a destructor.
-    }
-
+    restore_since(0, 0);
     staged_.reset();
 }
 

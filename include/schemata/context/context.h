@@ -196,6 +196,13 @@ public:
     /// Bypasses the change tracker exactly as `Query::update()` and
     /// `Query::remove()` do, and with the same consequence: a tracked entity
     /// whose row this writes keeps the values it had.
+    ///
+    /// Inside a transaction, a statement that ends it raises `query_error`
+    /// once the engine has run it -- DDL on the MySQL family, which commits
+    /// implicitly, or a `COMMIT` or `ROLLBACK` written out by hand -- and
+    /// every statement after it is refused unsent, as is the commit. What it
+    /// ended cannot be taken back, so the error is there to stop the rest of
+    /// the transaction running outside it.
     std::int64_t execute_sql(std::string_view          sql,
                              const std::vector<Value>& params = {}) const {
         return schemata::execute_sql(*connection_, sql, params);
@@ -230,6 +237,12 @@ public:
     /// when to commit -- and until they do, what was applied stays pending
     /// in the tracker, so a rollback leaves it retryable rather than
     /// silently dropping it.
+    ///
+    /// Refuses, with `query_build_error` and nothing written, to join a
+    /// transaction the server has already ended -- rolled back as a deadlock
+    /// victim, or committed by DDL -- which the Context would otherwise still
+    /// count as open. Joining would write every change committed at once,
+    /// with the caller still believing it could roll them back.
     ///
     /// **There is no optimistic concurrency, and none is planned here.** An
     /// UPDATE or DELETE that matches no row is not an error: the statement
@@ -302,6 +315,11 @@ public:
     /// transaction of its own, and this is what tells the tracker afterwards
     /// whether that save counted -- a save inside a transaction is not
     /// settled until the transaction is.
+    ///
+    /// Once finished, a Scope is done with the Context: committing or rolling
+    /// it back again does nothing at all. begin() is legal again the moment
+    /// one commits, and by then the Context's staging and savepoints belong
+    /// to whichever Scope came next.
     class Scope {
     public:
         Scope(Context& context, driver::Connection& connection)
@@ -311,26 +329,31 @@ public:
         Scope& operator=(const Scope&) = delete;
 
         ~Scope() {
-            if (context_ == nullptr) {
+            if (context_ == nullptr || transaction_.finished()) {
+                // Finished already, so whatever is staged on the Context and
+                // whatever savepoints it holds are some later Scope's.
                 return;
             }
 
-            // Unfinished means the Transaction below is about to roll back,
-            // taking with it whatever a save_changes() inside this scope
-            // applied. Those entries have to go back to being pending, or the
-            // work is lost with nothing raised to say so.
-            if (!transaction_.finished()) {
-                context_->tracker_.rollback_within();
-            }
+            // Unfinished means this transaction is being abandoned, taking
+            // with it whatever a save_changes() inside this scope applied.
+            // Those entries have to go back to being pending, or the work is
+            // lost with nothing raised to say so.
+            transaction_.rollback();
+            resolve_without_commit();
             context_->savepoints_.clear();
         }
 
         void commit() {
+            if (transaction_.finished()) {
+                return;
+            }
             try {
                 transaction_.commit();
             } catch (...) {
-                // The server refused it, so nothing inside it happened.
-                context_->tracker_.rollback_within();
+                // Refused: rolled back, or already ended some other way.
+                resolve_without_commit();
+                context_->savepoints_.clear();
                 throw;
             }
             context_->tracker_.commit_within();
@@ -338,14 +361,36 @@ public:
         }
 
         void rollback() noexcept {
+            if (transaction_.finished()) {
+                return;
+            }
             transaction_.rollback();
-            context_->tracker_.rollback_within();
+            resolve_without_commit();
             context_->savepoints_.clear();
         }
 
         [[nodiscard]] bool finished() const noexcept { return transaction_.finished(); }
 
     private:
+        /// Settle the staging for a transaction that did not commit here.
+        ///
+        /// Called after the connection's own rollback, so what the connection
+        /// learned while ending it is known first. Usually the work is gone
+        /// and goes back to pending. But a transaction ended by a statement
+        /// inside it -- DDL's implicit commit, a COMMIT sent as raw SQL -- may
+        /// just as well have committed, and putting that work back as pending
+        /// is exactly how a retry writes it twice. Nothing here can tell
+        /// which, so the staging is left unresolved: the tracker refuses the
+        /// next save until the caller says, with commit_within() or
+        /// rollback_within().
+        void resolve_without_commit() noexcept {
+            if (context_->connection_->transaction_loss() ==
+                driver::Connection::TransactionLoss::outcome_unknown) {
+                return;
+            }
+            context_->tracker_.rollback_within();
+        }
+
         // The nesting refusal lives on the connection rather than here, so
         // it also catches a second Context over the same connection and a
         // bare Transaction alongside this one -- both of which walked past a
@@ -445,15 +490,20 @@ private:
     }
 
     void require_transaction(std::string_view what) const {
-        if (connection_->in_transaction()) {
-            return;
+        if (!connection_->in_transaction()) {
+            throw query_build_error(std::format(
+                "schemata: {} needs an open transaction. SQLite's SAVEPOINT would quietly "
+                "start one and the MySQL family's would not, so the same code would roll "
+                "back on one engine and commit on the other. Open a transaction with "
+                "begin() or transaction() first.",
+                what));
         }
-        throw query_build_error(std::format(
-            "schemata: {} needs an open transaction. SQLite's SAVEPOINT would quietly "
-            "start one and the MySQL family's would not, so the same code would roll "
-            "back on one engine and commit on the other. Open a transaction with "
-            "begin() or transaction() first.",
-            what));
+
+        // Counted as open is not the same as open. After the engine has rolled
+        // the transaction back, SQLite's SAVEPOINT quietly starts a fresh one
+        // -- and the commit that follows then succeeds, baselining work whose
+        // rows went with the rollback.
+        connection_->require_live_transaction(what);
     }
 
     [[nodiscard]] ChangeTracker::StageMark find_savepoint(const std::string& name) const {

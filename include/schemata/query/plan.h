@@ -48,6 +48,9 @@ class QueryPlan {
 public:
     QueryPlan(const Model& model, const Table& table, Dialect dialect);
 
+    /// Keeps a pointer to the model, so a temporary one is refused.
+    QueryPlan(const Model&&, const Table&, Dialect) = delete;
+
     /// Narrow the result. Repeated calls are combined with AND, so a filter
     /// can be built up in a loop.
     void filter(const Predicate& predicate);

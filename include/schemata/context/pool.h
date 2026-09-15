@@ -87,6 +87,11 @@ public:
         explicit operator bool() const noexcept { return valid(); }
 
         /// Return the connection now rather than at end of scope.
+        ///
+        /// A transaction still open on it -- by the count, or by the server
+        /// where the driver can say -- is rolled back first, so the next
+        /// borrower never inherits one. A connection whose rollback fails is
+        /// closed rather than returned.
         void release();
 
         /// Give the connection back closed rather than reusable.
