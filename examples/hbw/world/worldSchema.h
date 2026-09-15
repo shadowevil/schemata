@@ -229,9 +229,10 @@ struct schemata::Entity<hbw::world::DropBalanceProfile> {
     static void describe(schemata::EntityBuilder<hbw::world::DropBalanceProfile>& e) {
         e.table("drop_balance_profiles");
         SCH_KEY(e, profile_id).identity();
-        SCH_PROP(e, name).max_length(64).unique();
+        SCH_PROP(e, name).max_length(64);
         SCH_PROP(e, created_at).precision(0).default_sql("current_timestamp()");
         SCH_PROP(e, snapshot_json).max_length(2147483647);
+        e.index({"name"}, true, "name");
     }
 };
 

@@ -126,7 +126,9 @@ A regeneration should produce the same files bar the two edits above. That is
 the other thing this directory checks: if a change to the emitter makes these
 files different, the diff says exactly how. When collation support landed, a
 regeneration changed four of the 121 generated files and left the rest
-byte-identical.
+byte-identical. When unique constraints started keeping their names, it
+changed the six context headers -- each `.unique()` became a named unique
+index -- and left every entity header byte-identical.
 
 **Reapply the two portability edits afterwards.** Both are in files that say
 `Re-running the scaffold overwrites this file` and both are marked at the top

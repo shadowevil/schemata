@@ -97,12 +97,13 @@ struct schemata::Entity<hbw::admin_dashboard::Role> {
     static void describe(schemata::EntityBuilder<hbw::admin_dashboard::Role>& e) {
         e.table("roles");
         SCH_KEY(e, role_id).identity();
-        SCH_PROP(e, slug).max_length(48).unique();
+        SCH_PROP(e, slug).max_length(48);
         SCH_PROP(e, name).max_length(80);
         SCH_PROP(e, description).max_length(255).default_sql("''");
         SCH_PROP(e, rank).default_sql("0");
         SCH_PROP(e, is_system).default_sql("0");
         SCH_PROP(e, created_at).precision(0).default_sql("current_timestamp()");
+        e.index({"slug"}, true, "uq_roles_slug");
     }
 };
 

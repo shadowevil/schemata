@@ -41,7 +41,7 @@ struct schemata::Entity<hbw::commerce::Donation> {
     static void describe(schemata::EntityBuilder<hbw::commerce::Donation>& e) {
         e.table("donations");
         SCH_KEY(e, id).identity();
-        SCH_PROP(e, reference).max_length(32).unique();
+        SCH_PROP(e, reference).max_length(32);
         SCH_PROP(e, provider).max_length(24).default_sql("'paypal'");
         SCH_PROP(e, txn_id).max_length(64);
         SCH_PROP(e, account_name).max_length(64);
@@ -63,6 +63,7 @@ struct schemata::Entity<hbw::commerce::Donation> {
         e.index({"recipient_account"}, false, "idx_recipient");
         e.index({"status", "created_at"}, false, "idx_status_created");
         e.index({"provider", "txn_id"}, true, "uk_provider_txn");
+        e.index({"reference"}, true, "uk_reference");
     }
 };
 

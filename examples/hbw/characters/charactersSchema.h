@@ -83,7 +83,7 @@ struct schemata::Entity<hbw::characters::Character> {
         e.table("characters");
         SCH_KEY(e, id).identity();
         SCH_PROP(e, account_id);
-        SCH_PROP(e, character_name).max_length(64).unique();
+        SCH_PROP(e, character_name).max_length(64);
         SCH_PROP(e, slot_index).default_sql("0");
         SCH_PROP(e, state_json).max_length(2147483647).collation("utf8mb4_bin");
         SCH_PROP(e, created_at).precision(0).default_sql("current_timestamp()");
@@ -176,6 +176,7 @@ struct schemata::Entity<hbw::characters::Character> {
         SCH_PROP(e, underwear).default_sql("0");
         SCH_PROP(e, vit).default_sql("0");
         SCH_PROP(e, war_contribution).default_sql("0");
+        e.index({"character_name"}, true, "character_name");
         e.index({"account_id"}, false, "fk_characters_account");
     }
 };

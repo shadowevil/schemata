@@ -31,7 +31,7 @@ struct schemata::Entity<hbw::accounts::Account> {
     static void describe(schemata::EntityBuilder<hbw::accounts::Account>& e) {
         e.table("accounts");
         SCH_KEY(e, id).identity();
-        SCH_PROP(e, account_name).max_length(64).unique();
+        SCH_PROP(e, account_name).max_length(64);
         SCH_PROP(e, password_hash).max_length(255).default_sql("''");
         SCH_PROP(e, password_salt).max_length(255).default_sql("''");
         SCH_PROP(e, password_algo).max_length(24).default_sql("'legacy-sha256'");
@@ -42,6 +42,7 @@ struct schemata::Entity<hbw::accounts::Account> {
         SCH_PROP(e, account_json).max_length(2147483647).collation("utf8mb4_bin");
         SCH_PROP(e, created_at).precision(0).default_sql("current_timestamp()");
         SCH_PROP(e, updated_at).precision(0).on_update_now().default_sql("current_timestamp()");
+        e.index({"account_name"}, true, "account_name");
         e.index({"password_algo"}, false, "idx_accounts_password_algo");
     }
 };
@@ -187,13 +188,14 @@ struct schemata::Entity<hbw::accounts::MigrationAudit> {
     static void describe(schemata::EntityBuilder<hbw::accounts::MigrationAudit>& e) {
         e.table("migration_audit");
         SCH_KEY(e, id).identity();
-        SCH_PROP(e, source_path).max_length(260).unique();
+        SCH_PROP(e, source_path).max_length(260);
         SCH_PROP(e, account_name).max_length(64);
         SCH_PROP(e, character_count).default_sql("0");
         SCH_PROP(e, item_count).default_sql("0");
         SCH_PROP(e, bank_item_count).default_sql("0");
         SCH_PROP(e, mail_count).default_sql("0");
         SCH_PROP(e, migrated_at).precision(0).default_sql("current_timestamp()");
+        e.index({"source_path"}, true, "uq_migration_source");
     }
 };
 
@@ -203,13 +205,14 @@ struct schemata::Entity<hbw::accounts::PasswordReset> {
         e.table("password_resets");
         SCH_KEY(e, id).identity();
         SCH_PROP(e, account_name).max_length(64);
-        SCH_PROP(e, token_hash).max_length(64).fixed_length().unique();
+        SCH_PROP(e, token_hash).max_length(64).fixed_length();
         SCH_PROP(e, created_unix);
         SCH_PROP(e, expires_unix);
         SCH_PROP(e, used_unix).default_sql("0");
         SCH_PROP(e, request_ip).max_length(45).default_sql("''");
         e.index({"account_name"}, false, "idx_account");
         e.index({"expires_unix"}, false, "idx_expires");
+        e.index({"token_hash"}, true, "uk_token");
     }
 };
 

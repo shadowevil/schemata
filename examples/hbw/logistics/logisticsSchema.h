@@ -6,11 +6,12 @@
 //
 // Re-running the scaffold overwrites this file.
 //
-// EDITED AFTER SCAFFOLDING. The source schema names an index `idx_ts` on
-// seven different tables, which is ordinary where index names are per-table
-// and impossible where they are per-database. Each is renamed here to
-// `<table>_idx_ts`, the form `validate()` suggests, so this model can be
-// applied to SQLite as well. Reapply after regenerating; see the README.
+// EDITED AFTER SCAFFOLDING. The source schema reuses six index names across
+// tables -- `idx_ts` alone on seven of them -- which is ordinary where index
+// names are per-table and impossible where they are per-database. Each shared
+// name is renamed here to `<table>_<name>`, the form `validate()` suggests, so
+// this model can be applied to SQLite as well. Reapply after regenerating; see
+// the README.
 
 #pragma once
 
@@ -63,9 +64,10 @@ struct schemata::Entity<hbw::logistics::Challenge> {
     static void describe(schemata::EntityBuilder<hbw::logistics::Challenge>& e) {
         e.table("challenges");
         SCH_KEY(e, id).identity();
-        SCH_PROP(e, name).max_length(96).unique();
+        SCH_PROP(e, name).max_length(96);
         SCH_PROP(e, description).max_length(255).default_sql("''");
         SCH_PROP(e, sort_order).default_sql("0");
+        e.index({"name"}, true, "uq_challenge_name");
     }
 };
 
