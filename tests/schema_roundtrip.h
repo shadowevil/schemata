@@ -1525,6 +1525,38 @@ inline void a_key_column_a_foreign_key_references_can_be_widened(const OpenFn& o
                     schemata::constraint_violation);
 }
 
+inline void a_new_table_can_reference_a_key_the_same_run_widens(const OpenFn& open) {
+    // The child table arrives in the very run that widens the key it
+    // references. Its CREATE runs before any existing table's column work, so
+    // it named rt_parent.id as that column still was: MySQL refused the CREATE
+    // (3780) and MariaDB refused it as errno 150. Nothing could be applied at
+    // all, because the column change that would have made the two fit came
+    // after the statement that failed.
+    auto db = open();
+
+    Model narrow;
+    narrow.add<NarrowKeyParent>();
+    schemata::ensure_schema(*db, narrow);
+    db->execute("INSERT INTO rt_parent (name) VALUES ('p1')");
+
+    Model wide;
+    wide.add<WideKeyParent>().add<WideKeyChild>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, wide));
+
+    const auto drift = schemata::verify_schema(*db, wide);
+    if (!drift.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__,
+                         "expected the widened key and the new table to settle, got:\n" +
+                             drift.report());
+    }
+
+    // The key the new table arrived with is a real one.
+    db->execute("INSERT INTO rt_child (parent_id) VALUES (1)");
+    CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM rt_child"), std::int64_t{1});
+    CHECK_THROWS_AS(db->execute("INSERT INTO rt_child (parent_id) VALUES (999)"),
+                    schemata::constraint_violation);
+}
+
 inline void a_text_key_a_foreign_key_references_can_be_lengthened(const OpenFn& open) {
     // MySQL lengthens a VARCHAR under a foreign key in place. MariaDB refused
     // (1833), on every run.

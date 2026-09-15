@@ -171,6 +171,13 @@ in build-up, at the severity of the column change. Neither server will change
 such a column under a standing key -- MySQL refuses a type the other end does
 not share, and MariaDB refuses to touch the column at all.
 
+A table the same run creates has no key to lift, and its `CREATE` comes before
+any existing table's column work -- so a key onto a column the run retypes named
+that column as it still was, and the statement was refused (MySQL 3780, MariaDB
+errno 150), taking the rest of the run with it. Such a table is created bare and
+its foreign keys added after the column work, exactly as a table caught in a
+dependency cycle already is.
+
 On the MySQL family a new table's indexes are declared inside its
 `CREATE TABLE`. Every statement commits on its own there, and a table created
 by one statement and indexed by the next could be cut off between the two;

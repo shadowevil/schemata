@@ -1690,4 +1690,37 @@ TEST(diff_order, a_new_tables_indexes_arrive_in_its_create_statement_on_the_mysq
     }
 }
 
+TEST(diff_order, a_new_tables_key_onto_a_column_this_run_retypes_waits_for_the_column) {
+    // A new table is created before any existing table's column work, so its
+    // key named the column as it still was: MySQL refused the CREATE (3780) and
+    // MariaDB refused it as errno 150. Nothing else in the run could land
+    // either, because the column change that would have made the two fit came
+    // after the statement that failed. Lifting the key cannot help here -- there
+    // is no live key to lift -- so the table is created bare, as one in a
+    // dependency cycle already is.
+    for (const Dialect dialect : {Dialect::mysql, Dialect::mariadb}) {
+        auto live = int_keys_with_a_foreign_key(dialect);
+        live.tables.pop_back();  // rt_child arrives in this run
+
+        Model m;
+        m.add<WideParent>().add<WideChild>();
+        const auto diff = diff_schema(m, live, dialect, DiffOptions{});
+
+        const SchemaOperation* created = described(diff, "create table 'rt_child'");
+        CHECK(created != nullptr);
+        if (created != nullptr && !created->statements.empty()) {
+            CHECK(created->statements.front().find("FOREIGN KEY") == std::string::npos);
+        }
+
+        const int altered = position_of(diff, OperationKind::alter_column, "id");
+        const int added   = position_of(diff, OperationKind::add_foreign_key,
+                                        "FK_rt_child_rt_parent_parent_id");
+        CHECK(altered >= 0);
+        CHECK(added > altered);
+
+        // Nothing here can lose anything: the table is new and has no rows.
+        CHECK(!diff.has_destructive());
+    }
+}
+
 } // namespace

@@ -1786,6 +1786,56 @@ void alter_primary_key(SchemaDiff& table_diff, const Table& wanted, const Snapsh
     table_diff.operations = std::move(kept);
 }
 
+/// Whether this column change is one a foreign key cannot stand through: the
+/// type, signedness, length, precision, collation or identity, which are what
+/// the two ends of a key have to agree on. Nullability and the on-update
+/// clause are not among them.
+[[nodiscard]] bool retypes_column(const Column& wanted, const SnapshotColumn& live,
+                                  const Collations& aliases, Dialect dialect) {
+    SnapshotColumn aside = live;
+    aside.nullable       = wanted.nullable;
+    aside.on_update_now  = wanted.on_update_now;
+    return !column_matches(wanted, aside, dialect,
+                           collation_for(wanted, &live, aliases, dialect));
+}
+
+/// Whether a table this run creates has a foreign key onto a column the same
+/// run retypes.
+///
+/// A new table is created before any existing table's column work, so its keys
+/// name those columns as they still are. MySQL refuses a CREATE whose key does
+/// not match the column it references (3780) and MariaDB refuses it as errno
+/// 150, so a model that widens a key and adds a table referencing it -- one
+/// model, one run -- could not be applied at all: every attempt died on the
+/// CREATE, and the column work it was waiting for never ran. Lifting the key
+/// cannot help, the way it does for a key that already exists, because there is
+/// nothing live to lift. Such a table is created bare instead and its keys
+/// attached after the column work, exactly as a dependency cycle already is.
+[[nodiscard]] bool references_a_column_being_retyped(const Table&          table,
+                                                     const Model&          desired,
+                                                     const SchemaSnapshot& actual,
+                                                     Dialect               dialect) {
+    for (const auto& fk : table.foreign_keys) {
+        if (fk.referenced_table.empty()) {
+            continue;
+        }
+        const SnapshotTable* live   = actual.find(fk.referenced_table);
+        const Table*         target = desired.find_table(fk.referenced_table);
+        if (live == nullptr || target == nullptr) {
+            continue;  // itself new, so it is created as the model describes it
+        }
+        for (const auto& name : fk.referenced_columns) {
+            const Column*         column  = model_column(*target, name);
+            const SnapshotColumn* current = live->find_column(name);
+            if (column != nullptr && current != nullptr &&
+                retypes_column(*column, *current, desired.collations(), dialect)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /// A column this diff changes in a way a foreign key on either side of it
 /// cannot stand through.
 struct RetypedColumn {
@@ -1809,11 +1859,7 @@ void note_retyped_columns(const SchemaDiff& table_diff, const Table& wanted,
         if (column == nullptr || live == nullptr) {
             continue;
         }
-        SnapshotColumn aside = *live;
-        aside.nullable       = column->nullable;
-        aside.on_update_now  = column->on_update_now;
-        if (!column_matches(*column, aside, dialect,
-                            collation_for(*column, live, aliases, dialect))) {
+        if (retypes_column(*column, *live, aliases, dialect)) {
             retyped.push_back(RetypedColumn{wanted.name, column->name, op.severity});
         }
     }
@@ -1973,31 +2019,32 @@ SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Diale
 
     // New tables first, in dependency order, so a foreign key never names a
     // table that does not exist yet.
+    //
+    // Two things make a new table's keys wait on the MySQL family. A reference
+    // cycle, because MySQL requires a key's target to exist already -- SQLite
+    // does not, so a cycle needs no special handling there and the keys go in
+    // with the CREATE. And a key onto a column this same run retypes, which the
+    // CREATE would name as the column still is.
+    std::vector<const Table*> deferred;
     for (const Table* table : ordered) {
         if (actual.find(table->name) != nullptr) {
             continue;
         }
-        // SQLite lets a foreign key name a table that does not exist yet, so
-        // a cycle needs no special handling there and the keys go in with the
-        // CREATE. MySQL requires the target to exist already, so cyclic
-        // tables are created bare and their keys attached below.
         const bool defer_keys =
             is_mysql_family(dialect) &&
-            std::find(cyclic.begin(), cyclic.end(), table->name) != cyclic.end();
+            (std::find(cyclic.begin(), cyclic.end(), table->name) != cyclic.end() ||
+             references_a_column_being_retyped(*table, desired, actual, dialect));
         add_create_table(diff, *table, dialect, desired.collations(), !defer_keys);
+        if (defer_keys) {
+            deferred.push_back(table);
+        }
     }
     rank_new(create_table_rank);
 
-    // Tables in a cycle were created bare; attach their keys now. Only the
-    // MySQL family defers them, so only it has anything to do here.
-    for (const auto& name : cyclic) {
-        if (!is_mysql_family(dialect)) {
-            break;
-        }
-        const Table* table = desired.find_table(name);
-        if (table == nullptr || actual.find(name) != nullptr) {
-            continue;
-        }
+    // Those tables were created bare; attach their keys now.
+    for (const Table* table : deferred) {
+        const bool cycle =
+            std::find(cyclic.begin(), cyclic.end(), table->name) != cyclic.end();
         for (const auto& fk : table->foreign_keys) {
             if (fk.referenced_table.empty()) {
                 continue;
@@ -2005,12 +2052,13 @@ SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Diale
             SchemaOperation op;
             op.kind     = OperationKind::add_foreign_key;
             op.severity = Severity::additive;  // the table is new, so it has no rows
-            op.table    = name;
+            op.table    = table->name;
             op.object   = fk.name;
-            op.statements.push_back(add_foreign_key_sql(name, fk, dialect));
-            op.description =
-                std::format("add foreign key '{}' on '{}' (deferred: dependency cycle)",
-                            fk.name, name);
+            op.statements.push_back(add_foreign_key_sql(table->name, fk, dialect));
+            op.description = std::format(
+                "add foreign key '{}' on '{}' (deferred: {})", fk.name, table->name,
+                cycle ? "dependency cycle"
+                      : "it references a column this run changes");
             diff.operations.push_back(std::move(op));
         }
     }
