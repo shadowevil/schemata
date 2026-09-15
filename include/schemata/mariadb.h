@@ -8,7 +8,8 @@
 //
 // The two drivers are built from the same source: the client libraries
 // export the same mysql_* API, so only the linked library and a handful of
-// server dialect differences separate them.
+// server dialect differences separate them. The same fact means the two
+// archives cannot share a binary: link one, and it reaches either server.
 
 #include <memory>
 

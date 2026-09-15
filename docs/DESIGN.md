@@ -161,6 +161,23 @@ linking it is a link error naming the missing factory.
 libraries export the same `mysql_*` API; only the linked library and a
 flavour define separate them.
 
+That makes them alternatives: a binary links one or the other, never both.
+Two import libraries defining the same functions do not coexist. The linker
+binds every `mysql_*` call to whichever library it reads first, so a binary
+holding both archives sends one driver's calls into the other's client
+without a word -- and this project's own test executable did exactly that,
+running its MariaDB suite against Oracle's client for as long as it linked
+both. The combination is refused now, twice: CMake stops while generating,
+because the two archives carry different values of the compatible interface
+property `SCHEMATA_MYSQL_FAMILY_CLIENT`, and a build outside CMake meets a
+duplicate symbol named for the problem.
+
+Nothing is lost by choosing. The dialect follows the server version rather
+than the archive, so either archive reaches either server; choose by which
+client library you are prepared to ship. The scaffold CLI links Oracle's
+client where it was built and MariaDB Connector/C otherwise, and serves
+`mysql://` and `mariadb://` through whichever it has.
+
 The core is a separate archive rather than folded into each engine so a
 project can link two backends at once -- testing against SQLite while
 production runs MySQL, or migrating between them -- without duplicate

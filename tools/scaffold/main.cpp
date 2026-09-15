@@ -47,11 +47,9 @@ namespace {
 
 /// Every DLL this executable delay-loads, read from its own image.
 ///
-/// Read rather than named, because the names are the linker's decision. Both
-/// client import libraries export the same `mysql_*` functions, and each call
-/// binds to whichever library the linker met first -- so a build with both
-/// engines may import only one of the two DLLs, and a check for the other
-/// would refuse to connect over a file the tool never loads.
+/// Read rather than named, so the check asks for exactly the file the loader
+/// will look for: the name is whatever the linked client's import library
+/// said, which the build knows and this source does not.
 [[nodiscard]] std::vector<std::string> delay_loaded_libraries() {
     std::vector<std::string> names;
 
@@ -252,7 +250,7 @@ struct ServerTarget {
             return nullptr;
         }
 
-        const bool maria = std::string_view(prefix).starts_with("mariadb");
+        [[maybe_unused]] const bool maria = std::string_view(prefix).starts_with("mariadb");
 
 #if defined(SCAFFOLD_DELAY_LOADS_CLIENT)
         if (!client_library_loads(maria ? "MariaDB" : "MySQL")) {
@@ -260,31 +258,26 @@ struct ServerTarget {
         }
 #endif
 
-        if (maria) {
-#if defined(SCAFFOLD_HAS_SCH_MARIADB)
-            schemata::MariaDbOptions options;
-            options.host     = target->host;
-            options.port     = target->port == 0 ? 3306 : target->port;
-            options.user     = target->user;
-            options.password = env_or("SCHEMATA_PASSWORD", "");
-            options.database = target->database;
-            return schemata::mariadb(std::move(options));
-#else
-            std::fprintf(stderr, "schemata: this build has no MariaDB support\n");
-            return nullptr;
-#endif
-        }
-
-#if defined(SCAFFOLD_HAS_SCH_MYSQL)
+        // Both schemes go to the one MySQL-family archive this tool links.
+        // It links one because two cannot share a binary -- their clients
+        // export the same functions -- and one is enough, because the dialect
+        // is read from the server rather than taken from the archive. The
+        // scheme says what the user expects to find; the server says what is
+        // there.
+#if defined(SCAFFOLD_HAS_SCH_MYSQL) || defined(SCAFFOLD_HAS_SCH_MARIADB)
         schemata::MySqlOptions options;
         options.host     = target->host;
         options.port     = target->port == 0 ? 3306 : target->port;
         options.user     = target->user;
         options.password = env_or("SCHEMATA_PASSWORD", "");
         options.database = target->database;
+#  if defined(SCAFFOLD_HAS_SCH_MYSQL)
         return schemata::mysql(std::move(options));
+#  else
+        return schemata::mariadb(std::move(options));
+#  endif
 #else
-        std::fprintf(stderr, "schemata: this build has no MySQL support\n");
+        std::fprintf(stderr, "schemata: this build has no MySQL or MariaDB support\n");
         return nullptr;
 #endif
     }

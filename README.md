@@ -349,6 +349,14 @@ archive.
 Including a backend header without linking its archive is a link error naming
 the missing factory, rather than a silent misconfiguration.
 
+`sch_mysql` and `sch_mariadb` are alternatives: link one or the other, never
+both. Their client libraries export the same `mysql_*` functions, so a binary
+holding both would bind every call to whichever the linker read first. CMake
+refuses a target that links both, and a build outside CMake fails on a
+duplicate symbol. Either archive reaches either server, because the dialect
+comes from the server version, so choose by the client library you ship.
+SQLite links beside either.
+
 ## Consuming the installed package
 
 ```bash

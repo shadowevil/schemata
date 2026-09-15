@@ -1,8 +1,14 @@
-# One executable, one CTest entry per suite.
+# One CTest entry per suite, from two executables.
 #
 # The suite name is passed as argv[1], so CTest reports sqlite, mysql and
 # mariadb separately without needing a test name registry generated at
 # configure time.
+#
+# sch_tests holds everything but the MariaDB suite, which gets an executable
+# of its own. The two MySQL-family archives cannot share a binary -- their
+# client libraries export the same mysql_* functions and the linker binds
+# every call to whichever it reads first -- and when they did share this one,
+# the MariaDB suite ran against Oracle's client for as long as it existed.
 
 add_executable(sch_tests
     main.cpp
@@ -75,16 +81,47 @@ if(TARGET sch_sqlite)
     add_test(NAME sqlite COMMAND sch_tests sqlite)
 endif()
 
+# Each MySQL-family suite also compiles linked_client.cpp against its own
+# client's headers, which asks the loaded library for its version and holds
+# it to the header's. That is the check a shared binary failed.
 if(TARGET sch_mysql)
-    target_sources(sch_tests PRIVATE test_mysql.cpp)
+    target_sources(sch_tests PRIVATE test_mysql.cpp linked_client.cpp)
     target_link_libraries(sch_tests PRIVATE sch_mysql)
+    target_include_directories(sch_tests SYSTEM PRIVATE "${MySQLClient_INCLUDE_DIR}")
     add_test(NAME mysql COMMAND sch_tests mysql)
 endif()
 
 if(TARGET sch_mariadb)
-    target_sources(sch_tests PRIVATE test_mariadb.cpp)
-    target_link_libraries(sch_tests PRIVATE sch_mariadb)
-    add_test(NAME mariadb COMMAND sch_tests mariadb)
+    add_executable(sch_tests_mariadb main.cpp test_mariadb.cpp linked_client.cpp)
+    target_link_libraries(sch_tests_mariadb PRIVATE sch_mariadb)
+    target_include_directories(sch_tests_mariadb SYSTEM PRIVATE "${MariaDBClient_INCLUDE_DIR}")
+    target_compile_definitions(sch_tests_mariadb PRIVATE
+        _CRT_SECURE_NO_WARNINGS SCH_TEST_CLIENT_MARIADB)
+    schemata_configure_target(sch_tests_mariadb)
+    set_target_properties(sch_tests_mariadb PROPERTIES FOLDER "Schemata/tests")
+    add_test(NAME mariadb COMMAND sch_tests_mariadb mariadb)
+endif()
+
+# And the linker refuses the pair when CMake is not there to. The probe links
+# both archives by file rather than by target, which is what a hand-written
+# build does and what the CMake guard cannot see; building it has to fail on
+# the duplicate symbol mysql_driver.cpp defines for exactly this. Never part
+# of ALL -- it is not meant to link -- so the test builds it itself.
+if(TARGET sch_mysql AND TARGET sch_mariadb)
+    add_executable(sch_link_guard_probe EXCLUDE_FROM_ALL link_guard/probe.cpp)
+    target_link_libraries(sch_link_guard_probe PRIVATE
+        sch_core
+        "$<TARGET_FILE:sch_mysql>" "$<TARGET_FILE:sch_mariadb>"
+        "${MySQLClient_LIBRARY}" "${MariaDBClient_LIBRARY}")
+    add_dependencies(sch_link_guard_probe sch_mysql sch_mariadb)
+    schemata_configure_target(sch_link_guard_probe)
+    set_target_properties(sch_link_guard_probe PROPERTIES FOLDER "Schemata/tests")
+
+    add_test(NAME link_guard
+        COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
+                --target sch_link_guard_probe --config $<CONFIG>)
+    set_tests_properties(link_guard PROPERTIES
+        PASS_REGULAR_EXPRESSION "schemata_link_error_sch_mysql_and_sch_mariadb_cannot_share_a_binary")
 endif()
 
 get_property(_all_tests DIRECTORY PROPERTY TESTS)

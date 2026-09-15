@@ -137,6 +137,17 @@ shows up at runtime in production.</p>
 <p>All three need <code>sch_core</code>, which contains everything engine-agnostic
 and includes no vendor header at all.</p>
 
+<div class="warn">
+  <span class="note-title">sch_mysql and sch_mariadb never share a binary</span>
+  <p>Both client libraries export the same <code>mysql_*</code> functions, and a linker
+  binds each call to whichever library it reads first. A binary linking both archives
+  would send one driver's calls into the other's client without a word, so CMake refuses
+  a target that links both, and a build outside CMake fails on a duplicate symbol. Nothing
+  is lost: the dialect follows the server version, so either archive reaches either
+  server. Choose by the client library you are prepared to ship. SQLite links beside
+  either.</p>
+</div>
+
 <h3 id="d-typed-once">The typed layer is exactly one template deep</h3>
 
 <p><code>col(&amp;User::email)</code> is typed, so comparing it against the wrong kind
@@ -260,8 +271,10 @@ target_link_libraries(app PRIVATE Schemata::core Schemata::sqlite)
 find_package(Schemata CONFIG REQUIRED COMPONENTS mysql)
 target_link_libraries(app PRIVATE Schemata::core Schemata::mysql)
 
-# Nothing stops you linking more than one. The dialect a connection
-# reports is decided by the server it reaches, not by the archive.
+# SQLite links beside either server archive. mysql and mariadb do not
+# link together -- CMake refuses the target -- and need not: the dialect a
+# connection reports is decided by the server it reaches, not by the
+# archive, so either one reaches both servers.
 find_package(Schemata CONFIG REQUIRED COMPONENTS sqlite mysql)
 target_link_libraries(app PRIVATE Schemata::core Schemata::sqlite Schemata::mysql)</code></pre>
 

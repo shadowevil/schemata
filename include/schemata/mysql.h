@@ -4,7 +4,9 @@
 //
 // Include this header and link sch_mysql, which links Oracle's MySQL C
 // client library. For MariaDB Connector/C, use <schemata/mariadb.h> and
-// sch_mariadb instead.
+// sch_mariadb instead -- instead, not as well: the two clients export the
+// same functions, so the archives cannot share a binary. Either reaches
+// either server; the dialect is read from the server, not the archive.
 
 #include <cstdint>
 #include <memory>

@@ -143,6 +143,20 @@ endif()
 # is shared and compiled twice. The targets differ only in which client
 # library they link and in a flavour define covering the handful of server
 # dialect differences.
+#
+# And so they are alternatives, never partners. Both import libraries define
+# every mysql_* function, and a linker binds each call to whichever library it
+# reads first -- so a binary linking both archives sends one driver's calls
+# into the other's client without a word, which is exactly what this project's
+# own test executable did for as long as it linked both. Nothing is lost by
+# choosing: the dialect follows the server version rather than the archive
+# (D5), so either archive reaches either server.
+#
+# The property below makes CMake refuse the combination while generating: a
+# target whose link closure holds both archives sees two values of
+# SCHEMATA_MYSQL_FAMILY_CLIENT and stops. It is exported with the targets, so
+# a consumer of the installed package gets the same refusal, and a build that
+# bypasses CMake meets the duplicate symbol in mysql_driver.cpp instead.
 # ==========================================================================
 if(SCHEMATA_BUILD_MYSQL)
     find_package(MySQLClient QUIET)
@@ -151,7 +165,9 @@ if(SCHEMATA_BUILD_MYSQL)
         add_library(Schemata::mysql ALIAS sch_mysql)
         set_target_properties(sch_mysql PROPERTIES
             OUTPUT_NAME sch_mysql
-            EXPORT_NAME mysql)
+            EXPORT_NAME mysql
+            INTERFACE_SCHEMATA_MYSQL_FAMILY_CLIENT mysql
+            COMPATIBLE_INTERFACE_STRING SCHEMATA_MYSQL_FAMILY_CLIENT)
 
         target_link_libraries(sch_mysql PUBLIC sch_core PRIVATE MySQL::client)
         target_compile_definitions(sch_mysql PRIVATE SCHEMATA_FLAVOUR_MYSQL)
@@ -175,7 +191,9 @@ if(SCHEMATA_BUILD_MARIADB)
         add_library(Schemata::mariadb ALIAS sch_mariadb)
         set_target_properties(sch_mariadb PROPERTIES
             OUTPUT_NAME sch_mariadb
-            EXPORT_NAME mariadb)
+            EXPORT_NAME mariadb
+            INTERFACE_SCHEMATA_MYSQL_FAMILY_CLIENT mariadb
+            COMPATIBLE_INTERFACE_STRING SCHEMATA_MYSQL_FAMILY_CLIENT)
 
         target_link_libraries(sch_mariadb PUBLIC sch_core PRIVATE MariaDB::client)
         target_compile_definitions(sch_mariadb PRIVATE SCHEMATA_FLAVOUR_MARIADB)

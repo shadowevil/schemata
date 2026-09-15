@@ -845,6 +845,26 @@ constexpr Dialect connect_time_dialect =
 
 } // namespace
 
+} // namespace schemata
+
+// One MySQL-family archive per binary, enforced by the linker.
+//
+// Both flavours define this one symbol, so linking sch_mysql and sch_mariadb
+// into the same executable is a duplicate-definition error that names the
+// problem, rather than a build that succeeds and quietly binds every mysql_*
+// call to whichever client library the linker happened to read first. CMake
+// refuses the combination before it gets here (src/CMakeLists.txt); this is
+// for a build that does not go through CMake.
+//
+// It lives in this file because this object is the one a program linking
+// the archive always pulls in: it holds the factory.
+extern "C" {
+extern const char schemata_link_error_sch_mysql_and_sch_mariadb_cannot_share_a_binary;
+const char schemata_link_error_sch_mysql_and_sch_mariadb_cannot_share_a_binary = 0;
+}
+
+namespace schemata {
+
 #if defined(SCHEMATA_FLAVOUR_MARIADB)
 std::unique_ptr<driver::Connection> mariadb(MariaDbOptions options) {
     return connect(std::move(options));

@@ -1,6 +1,9 @@
 # Tests
 
-One executable, `sch_tests`, and six suites, each its own CTest entry:
+Two executables and six suites, each suite its own CTest entry. `sch_tests`
+runs everything but MariaDB, which runs from `sch_tests_mariadb`: the MySQL and
+MariaDB client libraries export the same `mysql_*` functions, so the two
+archives cannot share a binary.
 
 | Suite | Needs a server | What it covers |
 |---|---|---|
@@ -25,8 +28,9 @@ ctest --test-dir out/build/vs -C Debug
 Or run the binary directly, optionally filtered to one suite:
 
 ```bash
-sch_tests           # everything
-sch_tests sqlite    # one suite
+sch_tests                  # everything but MariaDB
+sch_tests sqlite           # one suite
+sch_tests_mariadb mariadb  # MariaDB
 ```
 
 A filter that matches no suite is a failure rather than an empty pass, so a
