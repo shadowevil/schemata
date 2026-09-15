@@ -59,6 +59,20 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
 ///
 /// \throws schema_error if the model is invalid for this dialect.
 ///
+/// **On SQLite, the default options write to the file.** Not here -- this
+/// function only reads -- but `schemata::sqlite(path)` opens with
+/// `SqliteOptions::wal` set, and switching a database into write-ahead logging
+/// is itself a write: it creates a `-wal` and a `-shm` file beside the
+/// database and leaves the mode changed after the connection closes. To
+/// attest a database without changing anything about it at all, open it
+/// read-only, which cannot create the file, cannot switch the journal mode and
+/// cannot write a row:
+///
+///     schemata::SqliteOptions options;
+///     options.path      = "app.db";
+///     options.read_only = true;
+///     const auto drift = schemata::verify_schema(*schemata::sqlite(options), model);
+///
 /// Suitable as a deploy gate or a startup assertion:
 ///
 ///     const auto drift = schemata::verify_schema(db, model);

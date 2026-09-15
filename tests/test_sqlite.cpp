@@ -584,6 +584,39 @@ TEST(sqlite, a_boolean_column_holding_text_is_refused_rather_than_read_as_false)
     CHECK(rows.at(0).enabled);
 }
 
+TEST(sqlite, a_virtual_table_and_its_shadow_tables_are_marked_and_not_scaffolded) {
+    // FTS5 keeps its index in five ordinary tables beside the virtual one, and
+    // the reader listed all six as tables. The scaffold wrote an entity for
+    // each -- one with no primary key, five that nothing but FTS5 may write --
+    // and reported success for a model validate() refused.
+    auto db = memory_db();
+    db->execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)");
+    db->execute("CREATE VIRTUAL TABLE notes_fts USING fts5(title, body)");
+    // Named like a shadow table and not one: it is the application's own.
+    db->execute("CREATE TABLE notes_fts_archive (id INTEGER PRIMARY KEY, body TEXT)");
+
+    const auto  snapshot = read_schema(*db);
+    const auto* fts      = snapshot.find("notes_fts");
+    CHECK(fts != nullptr && fts->virtual_table);
+    for (const char* shadow : {"notes_fts_data", "notes_fts_idx", "notes_fts_content",
+                               "notes_fts_docsize", "notes_fts_config"}) {
+        const auto* table = snapshot.find(shadow);
+        CHECK(table != nullptr && table->shadow_of == "notes_fts");
+    }
+    const auto* archive = snapshot.find("notes_fts_archive");
+    CHECK(archive != nullptr && !archive->virtual_table && archive->shadow_of.empty());
+
+    // Two entities and the context, and nothing for FTS5.
+    const auto files = schemata::scaffold::emit(snapshot);
+    int        fts_files = 0;
+    for (const auto& file : files) {
+        fts_files += file.path.starts_with("NotesFts") && file.path != "NotesFtsArchive.h";
+    }
+    CHECK_EQ(files.size(), std::size_t{3});
+    CHECK_EQ(fts_files, 0);
+    CHECK_EQ(schemata::scaffold::omissions(snapshot).size(), std::size_t{6});
+}
+
 // ---------------------------------------------------------------------------
 // Writing through the change tracker, run identically against every engine
 // ---------------------------------------------------------------------------
@@ -1924,3 +1957,247 @@ SQLITE_COLLATION_TEST(the_collated_schema_does_not_drift)
 SQLITE_COLLATION_TEST(a_collation_this_model_does_not_map_is_refused)
 SQLITE_COLLATION_TEST(an_unrelated_change_keeps_a_collation_the_model_never_knew)
 SQLITE_COLLATION_TEST(changing_a_declared_collation_is_destructive)
+
+// ---------------------------------------------------------------------------
+// Reading a database without changing it
+// ---------------------------------------------------------------------------
+
+TEST(sqlite, a_read_only_connection_refuses_a_database_that_is_not_there) {
+    // Opening read-write creates what is not there, which is right for an
+    // application's own database and wrong for a tool pointed at one: a
+    // mistyped path became an empty database, and the tool then reported that
+    // the database had no tables.
+    const auto path = std::filesystem::temp_directory_path() /
+                      std::format("schemata_missing_{}.db", std::chrono::steady_clock::now()
+                                                                .time_since_epoch()
+                                                                .count());
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+
+    schemata::SqliteOptions options;
+    options.path      = path.string();
+    options.read_only = true;
+
+    CHECK_THROWS_AS((void)schemata::sqlite(options), schemata::connection_error);
+    CHECK(!std::filesystem::exists(path));
+}
+
+TEST(sqlite, a_read_only_connection_changes_nothing_about_the_file) {
+    // The default options ask for WAL, and switching the journal mode is
+    // itself a write: it leaves a -wal and a -shm file beside the database and
+    // changes the mode for every other application that opens it afterwards.
+    const auto path = std::filesystem::temp_directory_path() /
+                      std::format("schemata_readonly_{}.db", std::chrono::steady_clock::now()
+                                                                 .time_since_epoch()
+                                                                 .count());
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+
+    {
+        schemata::SqliteOptions options;
+        options.path = path.string();
+        options.wal  = false;  // as a database Schemata did not write
+        auto db      = schemata::sqlite(options);
+        db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
+        db->execute("INSERT INTO t (body) VALUES ('kept')");
+    }
+
+    {
+        schemata::SqliteOptions options;
+        options.path      = path.string();
+        options.read_only = true;
+        CHECK(options.wal);  // left on, and ignored, because WAL is a write
+
+        auto db   = schemata::sqlite(options);
+        auto stmt = db->prepare("SELECT body FROM t");
+        CHECK(stmt->step());
+        CHECK_EQ(stmt->get_string(0), std::string("kept"));
+
+        auto mode = db->prepare("PRAGMA journal_mode");
+        CHECK(mode->step());
+        CHECK(mode->get_string(0) != std::string("wal"));
+
+        // And nothing can be written through it, whatever the caller asks.
+        CHECK_THROWS_AS(db->execute("INSERT INTO t (body) VALUES ('no')"), schemata::error);
+    }
+
+    CHECK(!std::filesystem::exists(std::filesystem::path(path).concat("-wal")));
+    CHECK(!std::filesystem::exists(std::filesystem::path(path).concat("-shm")));
+
+    std::filesystem::remove(path, ec);
+}
+
+// ---------------------------------------------------------------------------
+// The scaffold CLI, run as a program
+// ---------------------------------------------------------------------------
+
+#if defined(SCH_SCAFFOLD_CLI)
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace {
+
+/// Run the scaffold CLI with these arguments, and return its exit code.
+///
+/// Deliberately not the harness's run_program(), which builds one narrow
+/// string and hands it to std::system: on Windows that renders the command in
+/// the console's code page, which is the very step these tests exist to check.
+/// Here the arguments reach the process as wide characters, exactly as a shell
+/// would pass them.
+[[nodiscard]] int run_scaffold(const std::vector<std::filesystem::path>& args) {
+#if defined(_WIN32)
+    std::wstring command = L"\"" + std::filesystem::path(SCH_SCAFFOLD_CLI).wstring() + L"\"";
+    for (const auto& arg : args) {
+        command += L" \"" + arg.wstring() + L"\"";
+    }
+    std::vector<wchar_t> mutable_command(command.begin(), command.end());
+    mutable_command.push_back(L'\0');
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+
+    if (CreateProcessW(nullptr, mutable_command.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                       nullptr, &startup, &process) == 0) {
+        return -1;
+    }
+    WaitForSingleObject(process.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(process.hProcess, &code);
+    CloseHandle(process.hProcess);
+    CloseHandle(process.hThread);
+    return static_cast<int>(code);
+#else
+    std::string command = "\"" + std::string(SCH_SCAFFOLD_CLI) + "\"";
+    for (const auto& arg : args) {
+        command += " \"" + arg.string() + "\"";
+    }
+    return std::system(command.c_str()) == 0 ? 0 : 1;
+#endif
+}
+
+/// A name with an e-acute and two Han characters, written as escapes so this
+/// file stays ASCII. The bytes are UTF-8 whatever the compiler's own source
+/// and execution character sets are.
+[[nodiscard]] std::filesystem::path odd_named(std::u8string_view prefix) {
+    std::u8string name(prefix);
+    name += u8"café_測試_";
+
+    const auto stamp =
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    name.append(stamp.begin(), stamp.end());
+    return std::filesystem::path(name);
+}
+
+/// A SQLite database holding one table, in rollback-journal mode.
+void write_a_database(const std::filesystem::path& path) {
+    schemata::SqliteOptions options;
+    // SQLite takes a file name as UTF-8 on every platform, which is not what
+    // path::string() gives on Windows.
+    const auto utf8 = path.u8string();
+    options.path     = std::string(utf8.begin(), utf8.end());
+    options.wal      = false;
+
+    auto db = schemata::sqlite(options);
+    db->execute("CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+}
+
+} // namespace
+
+TEST(sqlite, the_cli_scaffolds_through_a_path_the_ansi_code_page_cannot_spell) {
+    // Windows hands a narrow main() its arguments in the process's ANSI code
+    // page, so a directory named with an e-acute and a CJK character arrived
+    // as question marks. The tool then reported the files it had written --
+    // into a directory nobody had named -- and the one the operator asked for
+    // held nothing.
+    const auto base = std::filesystem::temp_directory_path() / odd_named(u8"schemata_cli_");
+
+    std::error_code ec;
+    std::filesystem::create_directories(base, ec);
+    CHECK(!ec);
+
+    const auto database = base / odd_named(u8"db_");
+    write_a_database(database);
+
+    const auto out = base / odd_named(u8"out_");
+
+    std::filesystem::path from("sqlite:");
+    from += database;  // concatenated, so it stays one argument
+
+    CHECK_EQ(run_scaffold({"scaffold", "--from", from, "--out", out}), 0);
+
+    // Written where it was asked for, with the name it was asked for.
+    CHECK(std::filesystem::exists(out / "Customer.h"));
+    CHECK(std::filesystem::exists(out / "Schema.h"));
+
+    std::filesystem::remove_all(base, ec);
+}
+
+TEST(sqlite, the_cli_reads_the_database_without_writing_to_it) {
+    // The CLI opened read-write, so scaffolding somebody's database left a
+    // -wal and a -shm file beside it and switched its journal mode for every
+    // application that opens it afterwards -- a lasting change to production
+    // data, made by a tool that only reads.
+    const auto base = std::filesystem::temp_directory_path() /
+                      std::format("schemata_cli_ro_{}", std::chrono::steady_clock::now()
+                                                            .time_since_epoch()
+                                                            .count());
+    std::error_code ec;
+    std::filesystem::create_directories(base, ec);
+
+    const auto database = base / "app.db";
+    write_a_database(database);
+
+    std::filesystem::path from("sqlite:");
+    from += database;
+
+    CHECK_EQ(run_scaffold({"scaffold", "--from", from, "--out", base / "gen"}), 0);
+    CHECK(std::filesystem::exists(base / "gen" / "Customer.h"));
+
+    CHECK(!std::filesystem::exists(std::filesystem::path(database).concat("-wal")));
+    CHECK(!std::filesystem::exists(std::filesystem::path(database).concat("-shm")));
+
+    {
+        schemata::SqliteOptions options;
+        options.path = database.string();
+        options.wal  = false;
+        auto db      = schemata::sqlite(options);
+        auto mode    = db->prepare("PRAGMA journal_mode");
+        CHECK(mode->step());
+        CHECK(mode->get_string(0) != std::string("wal"));
+    }
+
+    std::filesystem::remove_all(base, ec);
+}
+
+TEST(sqlite, the_cli_refuses_a_database_that_is_not_there) {
+    // It used to create one, scaffold the empty result, and report that the
+    // database had no tables -- about a file it had made itself, a moment
+    // earlier, next to the one that was meant.
+    const auto base = std::filesystem::temp_directory_path() /
+                      std::format("schemata_cli_missing_{}", std::chrono::steady_clock::now()
+                                                                 .time_since_epoch()
+                                                                 .count());
+    std::error_code ec;
+    std::filesystem::create_directories(base, ec);
+
+    const auto missing = base / "not_here.db";
+
+    std::filesystem::path from("sqlite:");
+    from += missing;
+
+    CHECK(run_scaffold({"scaffold", "--from", from, "--out", base / "gen"}) != 0);
+    CHECK(!std::filesystem::exists(missing));
+
+    std::filesystem::remove_all(base, ec);
+}
+
+#endif // SCH_SCAFFOLD_CLI

@@ -3,8 +3,13 @@
 #include <schemata/core/error.h>
 #include <schemata/sql/ddl.h>
 
+#include <schemata/model/model.h>
+
 #include <algorithm>
+#include <charconv>
+#include <cmath>
 #include <format>
+#include <limits>
 #include <map>
 #include <set>
 #include <string_view>
@@ -351,35 +356,335 @@ struct CodePoint {
 /// the file-name guard it was written for.
 [[nodiscard]] std::string folded(std::string_view name);
 
+/// `text` without the ASCII whitespace around it.
+[[nodiscard]] std::string_view trimmed(std::string_view text) {
+    const auto first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
+}
+
+/// `text` without a leading `+` or `-`.
+[[nodiscard]] std::string_view unsigned_part(std::string_view text) {
+    if (!text.empty() && (text.front() == '+' || text.front() == '-')) {
+        text.remove_prefix(1);
+    }
+    return text;
+}
+
+/// Whether `text` is a number C++ can spell the same way: an optional sign,
+/// digits, then optionally a point and more digits and an exponent.
+///
+/// Deliberately narrower than what SQL accepts. `.5`, `5.` and `0x1F` are all
+/// numbers to some engine, and each is either not a C++ literal or not the
+/// same one, so a default spelled that way is left alone.
+[[nodiscard]] bool is_number_literal(std::string_view text, bool integer_only) {
+    text = unsigned_part(text);
+
+    std::size_t at     = 0;
+    const auto  digits = [&] {
+        const auto from = at;
+        while (at < text.size() && text[at] >= '0' && text[at] <= '9') {
+            ++at;
+        }
+        return at > from;
+    };
+
+    if (!digits()) {
+        return false;
+    }
+    if (!integer_only && at < text.size() && text[at] == '.') {
+        ++at;
+        if (!digits()) {
+            return false;
+        }
+    }
+    if (!integer_only && at < text.size() && (text[at] == 'e' || text[at] == 'E')) {
+        ++at;
+        if (at < text.size() && (text[at] == '+' || text[at] == '-')) {
+            ++at;
+        }
+        if (!digits()) {
+            return false;
+        }
+    }
+    return at == text.size();
+}
+
+/// What a member starts out holding when its column's default is a plain
+/// literal, as C++, or empty.
+///
+/// An insert writes every column it maps, so a database default never reached
+/// a row inserted through a scaffolded entity: the member started
+/// value-initialised, and a new row got is_active 0 where the application's
+/// own INSERT got 1. Starting the member at the default puts the same value in
+/// both.
+///
+/// Only a literal -- a number, a quoted string, TRUE or FALSE -- and only where
+/// the member's type holds it exactly. What the database works out for itself,
+/// like CURRENT_TIMESTAMP, is not a value C++ can start with, and a literal the
+/// type cannot hold is not bent into one.
+///
+/// Spelled to compile without a warning at the consumer's level. An unsigned
+/// literal carries its `u` and a float its `f`, and a narrow integer inside
+/// std::optional is constructed as its own type first, because otherwise the
+/// conversion happens inside optional's constructor and warns there.
+[[nodiscard]] std::string starting_value(const SnapshotColumn& column, Dialect dialect) {
+    if (!column.default_sql) {
+        return {};
+    }
+    const auto sql = trimmed(*column.default_sql);
+
+    if (column.type == ColumnType::boolean) {
+        const auto word = folded(sql);
+        if (word == "1" || word == "true") {
+            return "true";
+        }
+        if (word == "0" || word == "false") {
+            return "false";
+        }
+        return {};
+    }
+
+    if (is_integer(column.type)) {
+        if (!is_number_literal(sql, true)) {
+            return {};
+        }
+        const bool negative = sql.front() == '-';
+        const auto digits   = unsigned_part(sql);
+
+        std::uint64_t magnitude = 0;
+        const auto    parsed =
+            std::from_chars(digits.data(), digits.data() + digits.size(), magnitude);
+        if (parsed.ec != std::errc{}) {
+            return {};
+        }
+
+        const int   bits = 8 * integer_width(column.type);
+        std::string literal;
+        if (is_unsigned(column.type)) {
+            const std::uint64_t ceiling = bits == 64 ? std::numeric_limits<std::uint64_t>::max()
+                                                     : (std::uint64_t{1} << bits) - 1;
+            if ((negative && magnitude != 0) || magnitude > ceiling) {
+                return {};
+            }
+            literal = std::format("{}u", magnitude);
+        } else {
+            // The most negative value is left alone as well as everything past
+            // it: C++ spells it as a negated literal one beyond the positive
+            // range, which does not fit the type it is negating.
+            if (magnitude > (std::uint64_t{1} << (bits - 1)) - 1) {
+                return {};
+            }
+            literal = std::format("{}{}", negative && magnitude != 0 ? "-" : "", magnitude);
+        }
+
+        if (column.nullable && column.type != ColumnType::int32 &&
+            column.type != ColumnType::int64) {
+            auto plain     = column;
+            plain.nullable = false;
+            return std::format("{}{{{}}}", cpp_type(plain), literal);
+        }
+        return literal;
+    }
+
+    if (column.type == ColumnType::real || column.type == ColumnType::real32 ||
+        column.type == ColumnType::decimal) {
+        if (!is_number_literal(sql, false)) {
+            return {};
+        }
+        // from_chars takes a minus and not a plus, and C++ needs neither.
+        const auto body = sql.front() == '+' ? sql.substr(1) : sql;
+
+        double     value  = 0.0;
+        const auto parsed = std::from_chars(body.data(), body.data() + body.size(), value);
+        if (parsed.ec != std::errc{} || !std::isfinite(value)) {
+            return {};
+        }
+
+        std::string literal(body);
+        if (literal.find_first_of(".eE") == std::string::npos) {
+            literal += ".0";  // `1` is an int, and `1f` is not a literal at all
+        }
+        if (column.type == ColumnType::real32) {
+            if (std::fabs(value) > std::numeric_limits<float>::max()) {
+                return {};
+            }
+            literal += 'f';
+        }
+        return literal;
+    }
+
+    if (column.type == ColumnType::text) {
+        // Quoted, with a doubled quote for one inside. MySQL reports a string
+        // default without its quotes and an expression default the same way,
+        // so an unquoted one there cannot be told from `uuid()` and is left
+        // alone; MariaDB and SQLite quote a literal and nothing else.
+        if (sql.size() < 2 || sql.front() != '\'' || sql.back() != '\'') {
+            return {};
+        }
+        std::string value;
+        for (std::size_t at = 1; at + 1 < sql.size(); ++at) {
+            if (sql[at] == '\'') {
+                if (at + 2 < sql.size() && sql[at + 1] == '\'') {
+                    value += '\'';
+                    ++at;
+                    continue;
+                }
+                return {};  // two literals, as in 'a' || 'b'
+            }
+            value += sql[at];
+        }
+        // A backslash is an escape to the MySQL family and a backslash to
+        // SQLite, so what the text means there depends on the engine.
+        if (is_mysql_family(dialect) && value.find('\\') != std::string::npos) {
+            return {};
+        }
+        return std::format("\"{}\"", cpp_literal(value));
+    }
+
+    return {};
+}
+
+/// Why an index cannot be declared by a model, or empty when it can.
+///
+/// `mapped` is the table as it will be generated; `generated` names the
+/// columns left out of it because the server computes them.
+[[nodiscard]] std::string unmodellable_index(const SnapshotIndex&            index,
+                                             const SnapshotTable&            mapped,
+                                             const std::vector<std::string>& generated,
+                                             Dialect                         dialect) {
+    for (const auto& name : index.columns) {
+        // Both engines report an expression's place in an index as a column
+        // with no name, which the reader hands on as an empty one.
+        if (name.empty()) {
+            return "it indexes an expression, which a model cannot declare";
+        }
+
+        const auto* column = mapped.find_column(name);
+        if (column == nullptr) {
+            const bool is_generated =
+                std::any_of(generated.begin(), generated.end(), [&](const std::string& g) {
+                    return folded(g) == folded(name);
+                });
+            return is_generated
+                       ? std::format("it covers '{}', a generated column that is not mapped",
+                                     comment_text(name))
+                       : std::format("it covers '{}', which the table does not list as a "
+                                     "column -- on SQLite, a generated column",
+                                     comment_text(name));
+        }
+
+        // The MySQL family indexes TEXT and BLOB only by a prefix, and a model
+        // has no way to declare one -- so whatever this index was created
+        // with, the model's version of it is one neither server will build.
+        const bool lob =
+            column->allowed.empty() &&
+            ((column->type == ColumnType::text &&
+              (!column->max_length || *column->max_length > max_varchar_length)) ||
+             (column->type == ColumnType::blob &&
+              (!column->max_length || *column->max_length > max_varbinary_length)));
+        if (is_mysql_family(dialect) && lob) {
+            return std::format("it covers '{}', which is {}; the server indexes only a prefix "
+                               "of one, and a model cannot declare a prefix",
+                               comment_text(name),
+                               column->type == ColumnType::text ? "TEXT" : "BLOB");
+        }
+    }
+    return {};
+}
+
 /// What the scaffold will write for one snapshot.
 ///
 /// The snapshot says what the database holds; this says what the generated
 /// code says about it, which is not the same thing. A SQLite column is mapped
-/// by what it was declared as rather than by its affinity, and a mapping that
-/// would otherwise look like a mistake carries a comment saying why it is not
-/// one.
+/// by what it was declared as rather than by its affinity. What a model has no
+/// place for -- a virtual table, a column the server computes, an index over an
+/// expression -- is left out rather than written in a form validate() refuses.
+/// And each of those, and every mapping that would otherwise look like a
+/// mistake, carries a comment saying why.
 struct Plan {
-    /// The tables to generate, each column typed as it will be mapped.
+    /// The tables to generate, each column typed as it will be mapped, with
+    /// nothing a model cannot hold.
     SchemaSnapshot snapshot;
 
     /// Comment lines above each member, by table and then by column.
     std::vector<std::vector<std::vector<std::string>>> member_notes;
+
+    /// Comment lines after each table's last member: what was said about a
+    /// column left out after every column that was kept.
+    std::vector<std::vector<std::string>> trailing_notes;
+
+    /// What each member starts out holding, by table and then by column;
+    /// empty for a member that is value-initialised.
+    std::vector<std::vector<std::string>> starting_values;
+
+    /// Comment lines inside each table's describe().
+    std::vector<std::vector<std::string>> describe_notes;
+
+    /// Comment lines at the head of the context, for tables with no entity.
+    std::vector<std::string> context_notes;
+
+    /// One line for each thing left out, for `omissions()`.
+    std::vector<std::string> omitted;
 };
 
 [[nodiscard]] Plan plan_scaffold(const SchemaSnapshot& source) {
     Plan plan;
     plan.snapshot = source;
-    plan.member_notes.resize(plan.snapshot.tables.size());
+    auto tables   = std::move(plan.snapshot.tables);
+    plan.snapshot.tables.clear();
 
     const auto dialect = source.dialect;
-    for (std::size_t t = 0; t < plan.snapshot.tables.size(); ++t) {
-        auto& table = plan.snapshot.tables[t];
-        auto& notes = plan.member_notes[t];
-        notes.resize(table.columns.size());
+    for (auto& table : tables) {
+        const auto table_name = comment_text(table.name);
 
-        for (std::size_t c = 0; c < table.columns.size(); ++c) {
-            auto&      column = table.columns[c];
-            const auto name   = comment_text(column.name);
+        // A virtual table's columns are whatever its module declares, it has
+        // no key, and no model can create or change one; its shadow tables
+        // are the module's to write. Every one of them used to become an
+        // entity, in a model validate() refused.
+        if (table.virtual_table || !table.shadow_of.empty()) {
+            const auto what =
+                table.virtual_table
+                    ? std::format("'{}' is a virtual table, which a model can neither create "
+                                  "nor change, so it has no entity",
+                                  table_name)
+                    : std::format("'{}' is a shadow table of '{}', written only by that "
+                                  "table's module, so it has no entity",
+                                  table_name, comment_text(table.shadow_of));
+            plan.context_notes.push_back(what + ".");
+            plan.omitted.push_back(what);
+            continue;
+        }
+
+        std::vector<SnapshotColumn>           kept;
+        std::vector<std::vector<std::string>> notes;
+        std::vector<std::string>              starts;
+        std::vector<std::string>              pending;  // said of a left-out column
+        std::vector<std::string>              generated;
+
+        for (auto& column : table.columns) {
+            const auto name = comment_text(column.name);
+
+            // A column the server computes cannot be written -- MySQL refuses
+            // an INSERT naming it (3105) and MariaDB refuses the value (1906)
+            // -- and a model has no read-only column to map it to. Mapped
+            // anyway, no row of the table could be inserted through the entity.
+            if (column.generated) {
+                pending.push_back(std::format(
+                    "'{}' is a generated column, computed by the server. It cannot be written",
+                    name));
+                pending.push_back("and a model has no read-only column, so it is not mapped.");
+                plan.omitted.push_back(std::format(
+                    "'{}.{}' is a generated column, which cannot be written, so it is not mapped",
+                    table_name, name));
+                generated.push_back(column.name);
+                continue;
+            }
+
+            std::vector<std::string> said = std::move(pending);
+            pending.clear();
 
             // The affinity decides how SQLite stores a value, not what the
             // application meant. Mapped by it, DATETIME, DATE and BOOLEAN all
@@ -400,41 +705,105 @@ struct Plan {
                 // can, and even so it is not what the column holds: a stored
                 // integer reads as its digits and goes back as text.
                 if (untyped || folded(column.declared_type) == "any") {
-                    notes[c].push_back(std::format(
+                    said.push_back(std::format(
                         "'{}' {}, so SQLite stores whatever is written to it as it was", name,
                         untyped ? "has no declared type" : "is declared ANY"));
-                    notes[c].push_back("written. Mapped as text: a stored number reads back as "
-                                       "its digits, and is written back as text.");
+                    said.push_back("written. Mapped as text: a stored number reads back as "
+                                   "its digits, and is written back as text.");
                 }
             }
 
             if (is_mysql_family(dialect) && column.type == ColumnType::boolean &&
                 folded(column.declared_type).starts_with("tinyint(1)")) {
-                notes[c].push_back(std::format(
+                said.push_back(std::format(
                     "'{}' is TINYINT(1), which holds any number from -128 to 127. Read into", name));
-                notes[c].push_back(
+                said.push_back(
                     "a bool, a row holding anything but 0 or 1 is refused rather than read as true.");
             }
+
+            auto start = starting_value(column, dialect);
+            if (start.empty() && column.default_sql &&
+                folded(trimmed(*column.default_sql)) != "null") {
+                said.push_back(std::format(
+                    "'{}' defaults to {} in the database; the scaffold cannot write that as a",
+                    name, comment_text(*column.default_sql)));
+                said.push_back("starting value, so this member does not start out holding it.");
+            }
+
+            kept.push_back(std::move(column));
+            notes.push_back(std::move(said));
+            starts.push_back(std::move(start));
         }
+        table.columns = std::move(kept);
+
+        std::vector<std::string>   describe;
+        std::vector<SnapshotIndex> indexes;
+        for (auto& index : table.indexes) {
+            const auto why = index.primary || index.constraint_backed
+                                 ? std::string{}
+                                 : unmodellable_index(index, table, generated, dialect);
+            if (why.empty()) {
+                indexes.push_back(std::move(index));
+                continue;
+            }
+            describe.push_back(std::format("Index '{}' is not scaffolded: {}.",
+                                           comment_text(index.name), why));
+            plan.omitted.push_back(std::format("index '{}' on '{}' is not scaffolded: {}",
+                                               comment_text(index.name), table_name, why));
+        }
+        table.indexes = std::move(indexes);
+
+        // A key on a column that is not mapped would name a member that does
+        // not exist, which is a header that does not compile.
+        std::vector<SnapshotForeignKey> keys;
+        for (auto& fk : table.foreign_keys) {
+            if (fk.columns.size() == 1 && table.find_column(fk.columns.front()) == nullptr) {
+                describe.push_back(std::format(
+                    "Foreign key '{}' is not scaffolded: its column '{}' is not mapped.",
+                    comment_text(fk.name), comment_text(fk.columns.front())));
+                plan.omitted.push_back(std::format(
+                    "foreign key '{}' on '{}' is not scaffolded: its column '{}' is not mapped",
+                    comment_text(fk.name), table_name, comment_text(fk.columns.front())));
+                continue;
+            }
+            keys.push_back(std::move(fk));
+        }
+        table.foreign_keys = std::move(keys);
+
+        plan.snapshot.tables.push_back(std::move(table));
+        plan.member_notes.push_back(std::move(notes));
+        plan.trailing_notes.push_back(std::move(pending));
+        plan.starting_values.push_back(std::move(starts));
+        plan.describe_notes.push_back(std::move(describe));
     }
     return plan;
 }
 
-/// The struct's members, each value-initialised.
+/// The struct's members, each value-initialised or started at its default.
 ///
 /// The braces are not decoration. `std::int64_t id;` leaves the field
 /// indeterminate, and so does `schemata::timestamp t;` -- chrono's duration
 /// has a defaulted default constructor, so its representation is
 /// uninitialised too. An entity is a plain struct a caller declares on the
-/// stack, so reading one before assigning it has to be safe.
-void append_members(std::string& out, const SnapshotTable& table,
-                    const std::vector<std::vector<std::string>>& notes) {
+/// stack, so reading one before assigning it has to be safe. A member whose
+/// column has a literal default starts at that instead: see starting_value.
+void append_members(std::string& out, const Plan& plan, std::size_t t) {
+    const auto& table = plan.snapshot.tables[t];
     for (std::size_t i = 0; i < table.columns.size(); ++i) {
         const auto& column = table.columns[i];
-        for (const auto& line : notes[i]) {
+        for (const auto& line : plan.member_notes[t][i]) {
             out += std::format("    // {}\n", line);
         }
-        out += std::format("    {} {}{{}};\n", cpp_type(column), identifier(column.name));
+        const auto& start = plan.starting_values[t][i];
+        if (start.empty()) {
+            out += std::format("    {} {}{{}};\n", cpp_type(column), identifier(column.name));
+        } else {
+            out += std::format("    {} {} = {};\n", cpp_type(column), identifier(column.name),
+                               start);
+        }
+    }
+    for (const auto& line : plan.trailing_notes[t]) {
+        out += std::format("    // {}\n", line);
     }
 }
 
@@ -739,16 +1108,128 @@ void guard_option_names(const Options& options, std::vector<std::string>& proble
     }
 }
 
-void guard_generatable(const SchemaSnapshot& snapshot, const Options& options) {
+/// The model the generated headers would register, built without compiling
+/// them.
+///
+/// Every rule in `Model::validate()` is a rule about a model rather than about
+/// a schema, so the only honest way to know whether what is about to be
+/// written passes them is to build it and ask. This mirrors `column_options`
+/// and the describe() loop in `emit`: what those emit is set here, and what
+/// they leave out is left out here too, so the answer is about the file that
+/// would be written rather than about the snapshot it came from.
+[[nodiscard]] Model planned_model(const SchemaSnapshot& snapshot) {
+    Model              model;
+    std::vector<Table> mapped;
+
+    for (const auto& table : snapshot.tables) {
+        Table out;
+        out.name = table.name;
+
+        for (const auto& column : table.columns) {
+            Column c;
+            c.name          = column.name;
+            c.type          = column.type;
+            c.nullable      = column.nullable;
+            c.primary_key   = column.primary_key;
+            c.identity      = column.identity;
+            c.unique        = column_is_unique(table, column.name);
+            c.on_update_now = column.on_update_now;
+            c.default_sql   = column.default_sql;
+
+            if (!column.allowed.empty()) {
+                c.allowed = column.allowed;
+            } else if (column.max_length) {
+                c.max_length   = column.max_length;
+                c.fixed_length = column.fixed_length;
+            }
+
+            if (column.type == ColumnType::decimal) {
+                c.precision = column.precision.value_or(default_decimal_precision);
+                c.scale     = column.scale.value_or(0);
+            } else if (column.type == ColumnType::timestamp && column.precision &&
+                       *column.precision != default_timestamp_precision) {
+                c.precision = column.precision;
+            }
+
+            // A collation the guard has already refused is left off here, so
+            // one bad name is reported once rather than twice -- and adding it
+            // would throw from inside Collations::add rather than report.
+            const auto collation = deliberate_collation(table, column);
+            if (!collation.empty() && !collation_problem(collation)) {
+                c.collation = collation;
+                model.collation(collation, snapshot.dialect, collation);
+            }
+
+            out.columns.push_back(std::move(c));
+        }
+
+        for (const auto& index : table.indexes) {
+            if (index.primary || index.constraint_backed) {
+                continue;
+            }
+            if (index.unique && index.columns.size() == 1 &&
+                index.name == implicit_unique_index_name(table.name, index.columns.front())) {
+                continue;  // what .unique() on the column already renders
+            }
+            out.indexes.push_back(Index{index.name, index.columns, index.unique});
+        }
+
+        for (const auto& fk : table.foreign_keys) {
+            if (fk.columns.size() != 1) {
+                continue;  // emitted as a comment, so it is not in the model
+            }
+            ForeignKey key;
+            key.name      = fk.name;
+            key.columns   = fk.columns;
+            key.on_delete = fk.on_delete;
+            key.on_update = fk.on_update;
+
+            // Named here rather than resolved from an entity, because there is
+            // no entity: the generated belongs_to<Parent> takes the parent's
+            // key columns, and this takes the same ones.
+            //
+            // A parent outside the snapshot is left out of the model entirely
+            // rather than reported. Scaffolding one table of a database has
+            // always been allowed, and every such key would otherwise be
+            // refused as a target that is not registered -- a complaint about
+            // the caller's choice of tables rather than about the schema.
+            const auto* parent = snapshot.find(fk.referenced_table);
+            if (parent == nullptr) {
+                continue;
+            }
+            key.referenced_table = parent->name;
+            for (const auto* c : parent->key_columns()) {
+                key.referenced_columns.push_back(c->name);
+            }
+            out.foreign_keys.push_back(std::move(key));
+        }
+
+        mapped.push_back(std::move(out));
+    }
+
+    for (auto& table : mapped) {
+        model.add_table(std::move(table));
+    }
+    return model;
+}
+
+/// Refuse a schema the scaffold cannot turn into a model Schemata can use.
+///
+/// `source` is what was read and `planned` is what will be written -- the
+/// same thing, less what the plan left out. Names are checked against the
+/// source, because a name the engines cannot round-trip is worth refusing
+/// whether or not this run maps the object that carries it, and because an
+/// omitted index still has its name written into a comment. Everything about
+/// the generated model is checked against the plan, which is the model that
+/// will actually exist.
+void guard_generatable(const SchemaSnapshot& source, const SchemaSnapshot& planned,
+                       const Options& options) {
     std::vector<std::string> problems;
-    const auto               dialect = snapshot.dialect;
+    const auto               dialect = source.dialect;
 
     guard_option_names(options, problems);
 
-    // Folded entity name -> the first table to generate it, and its spelling.
-    std::map<std::string, std::pair<std::string, std::string>> entities;
-    const auto context_file = folded(options.context);
-    for (const auto& table : snapshot.tables) {
+    for (const auto& table : source.tables) {
         check_name(problems, "table", table.name, dialect);
         for (const auto& column : table.columns) {
             check_name(problems,
@@ -810,6 +1291,12 @@ void guard_generatable(const SchemaSnapshot& snapshot, const Options& options) {
             }
         }
 
+    }
+
+    // Folded entity name -> the first table to generate it, and its spelling.
+    std::map<std::string, std::pair<std::string, std::string>> entities;
+    const auto context_file = folded(options.context);
+    for (const auto& table : planned.tables) {
         const auto name = entity_name(table.name);
         const auto file = folded(name);
 
@@ -853,6 +1340,19 @@ void guard_generatable(const SchemaSnapshot& snapshot, const Options& options) {
                     "columns '{}' and '{}' of table '{}' both generate the member '{}'",
                     first->second, column.name, table.name, member));
             }
+        }
+    }
+
+    // And the model rules, applied to the model these files would register.
+    // Everything above is about the generated source -- names that collide as
+    // files or as members -- and says nothing about whether the result is a
+    // schema Schemata can manage. A table with no primary key and a
+    // DECIMAL(19,4) both scaffolded with exit 0, into a model whose very first
+    // validate() in the consumer's program refused it, a compile and a link
+    // away from the database that caused it.
+    for (auto& problem : planned_model(planned).validate(dialect)) {
+        if (std::find(problems.begin(), problems.end(), problem) == problems.end()) {
+            problems.push_back(std::move(problem));
         }
     }
 
@@ -933,8 +1433,10 @@ std::string cpp_type(const SnapshotColumn& column) {
         case ColumnType::decimal:
             // A double, because C++ has no decimal type and the column
             // builder carries the precision separately. `validate()` refuses
-            // a precision a double cannot round-trip, so this is exact for
-            // every DECIMAL it will accept.
+            // a precision a double cannot round-trip, and emit() holds the
+            // scaffold to validate() before writing it, so a wider DECIMAL is
+            // refused rather than scaffolded and this is exact for every one
+            // that is.
             base = "double";
             break;
         case ColumnType::text:      base = "std::string"; break;
@@ -951,7 +1453,7 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
 
     // Before anything is generated, so a caller is told what collides rather
     // than handed source that does not compile -- or worse, source that does.
-    guard_generatable(snapshot, options);
+    guard_generatable(source, snapshot, options);
 
     std::vector<GeneratedFile> files;
 
@@ -987,7 +1489,7 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
         }
 
         out += std::format("struct {} {{\n", name);
-        append_members(out, table, plan.member_notes[t]);
+        append_members(out, plan, t);
 
         if (options.custom_hooks) {
             out += std::format("\n    // Hand-written members go in this file; the\n"
@@ -1019,9 +1521,18 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
     }
     ctx += "\n";
 
-    for (const auto& table : snapshot.tables) {
-        const auto name = entity_name(table.name);
-        const auto full = qualified(name);
+    if (!plan.context_notes.empty()) {
+        ctx += "// Not scaffolded:\n";
+        for (const auto& note : plan.context_notes) {
+            ctx += std::format("//   {}\n", note);
+        }
+        ctx += "\n";
+    }
+
+    for (std::size_t t = 0; t < snapshot.tables.size(); ++t) {
+        const auto& table = snapshot.tables[t];
+        const auto  name  = entity_name(table.name);
+        const auto  full  = qualified(name);
 
         ctx += "template <>\n";
         ctx += std::format("struct schemata::Entity<{}> {{\n", full);
@@ -1045,6 +1556,10 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
                 ctx += std::format("        e.{}(\"{}\", &{}::{}){};\n", call,
                                    cpp_literal(column.name), full, member, options_text);
             }
+        }
+
+        for (const auto& note : plan.describe_notes[t]) {
+            ctx += std::format("        // {}\n", note);
         }
 
         // Explicit indexes, skipping the ones that back a constraint and the
@@ -1162,6 +1677,10 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
 
     files.push_back({std::format("{}.h", options.context), std::move(ctx)});
     return files;
+}
+
+std::vector<std::string> omissions(const SchemaSnapshot& snapshot) {
+    return plan_scaffold(snapshot).omitted;
 }
 
 } // namespace schemata::scaffold

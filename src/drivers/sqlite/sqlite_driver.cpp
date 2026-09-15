@@ -497,7 +497,12 @@ void enable_wal(sqlite3* db, std::chrono::milliseconds budget) {
 std::unique_ptr<driver::Connection> sqlite(SqliteOptions options) {
     sqlite3* handle = nullptr;
 
-    const int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI;
+    // No CREATE when the caller only means to read: a path that is not there
+    // is then an error rather than a new empty database, which is what a tool
+    // pointed at the wrong file should say.
+    const int flags = options.read_only
+                          ? SQLITE_OPEN_READONLY | SQLITE_OPEN_URI
+                          : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI;
 
     if (sqlite3_open_v2(options.path.c_str(), &handle, flags, nullptr) != SQLITE_OK) {
         // A failed open still yields a handle carrying the error message, so
@@ -522,7 +527,7 @@ std::unique_ptr<driver::Connection> sqlite(SqliteOptions options) {
     // contended file.
     sqlite3_busy_timeout(handle, static_cast<int>(options.busy_timeout.count()));
 
-    if (options.wal && options.path != ":memory:") {
+    if (options.wal && !options.read_only && options.path != ":memory:") {
         // An in-memory database has no WAL to enable and reports a journal
         // mode of "memory"; asking anyway is harmless but pointless.
         enable_wal(handle, options.busy_timeout);

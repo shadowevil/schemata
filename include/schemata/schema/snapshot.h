@@ -46,6 +46,16 @@ struct SnapshotColumn {
     std::vector<std::string> allowed;
     bool                     on_update_now = false;
 
+    /// Whether the server computes this column from an expression.
+    ///
+    /// Read on the MySQL family, from `EXTRA`. Such a column cannot be written
+    /// -- an INSERT naming it is refused by MySQL and by MariaDB -- and a
+    /// model has no read-only column to map it to, so the scaffolder leaves
+    /// it out, and the differ does not propose dropping it for being absent
+    /// from the model. SQLite's `pragma_table_info` does not report generated
+    /// columns at all, so none is marked there.
+    bool generated = false;
+
     /// The collation the engine reports, as the engine spells it.
     ///
     /// Unlike everything else here this is not normalised into a Schemata
@@ -135,6 +145,22 @@ struct SnapshotTable {
     /// Empty on SQLite, which has no table default; a column there either
     /// names a collation or is BINARY.
     std::string collation;
+
+    /// Whether this is a virtual table: FTS5, R*Tree and the like. SQLite only.
+    ///
+    /// Its columns are whatever its module declares, it has no primary key,
+    /// and no model can create or alter one, so the scaffolder writes no
+    /// entity for it.
+    bool virtual_table = false;
+
+    /// The virtual table this one keeps its data for, or empty. SQLite only.
+    ///
+    /// A virtual table's module stores what it holds in ordinary tables named
+    /// after it -- `notes_fts_data`, `notes_fts_idx` and three more for FTS5 --
+    /// which only the module may write. Recognised by the suffixes SQLite's
+    /// own modules use, and only beside a virtual table of the name they
+    /// extend, so an application's `notes_fts_archive` is not taken for one.
+    std::string shadow_of;
 
     /// Every trigger attached to this table.
     ///

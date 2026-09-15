@@ -33,6 +33,20 @@ struct SqliteOptions {
     /// nothing.
     bool wal = true;
 
+    /// Open the database without the ability to change it.
+    ///
+    /// For a tool that only looks. The scaffold reads a schema and writes C++,
+    /// and opening read-write meant a mistyped path created an empty database
+    /// rather than saying the file was not there -- and pointing it at a real
+    /// one left a -wal and a -shm file beside it, and switched the journal
+    /// mode of a database whose application had deliberately not.
+    ///
+    /// Nothing about the connection can write: SQLite refuses the file's
+    /// creation, every statement that would change a row, and every pragma
+    /// that would change the file. `wal` is therefore ignored when this is
+    /// set, because switching the journal mode is itself a write.
+    bool read_only = false;
+
     /// How long a blocked statement waits for a competing writer before
     /// giving up. SQLite permits exactly one writer at a time; without a
     /// busy timeout, contention surfaces as an immediate error rather than

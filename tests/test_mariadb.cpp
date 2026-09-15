@@ -52,6 +52,7 @@ MARIADB_TEST(a_table_name_the_server_folds_past_ascii_is_refused)
 MARIADB_TEST(every_long_text_and_blob_length_converges)
 MARIADB_TEST(an_index_over_a_fixed_binary_column_is_built)
 MARIADB_TEST(a_history_table_from_before_bytewise_ids_is_upgraded)
+MARIADB_TEST(a_generated_column_and_a_bit_column_scaffold_and_round_trip)
 
 TEST(mariadb, reports_mariadb_dialect) {
     // The point of a separate archive: a MariaDB server must be recognised

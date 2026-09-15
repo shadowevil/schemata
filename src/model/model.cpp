@@ -134,11 +134,23 @@ const Table* Model::find_table(std::string_view wanted) const {
     return it == tables_.end() ? nullptr : &*it;
 }
 
+Model& Model::add_table(Table table) {
+    tables_.push_back(std::move(table));
+    resolve_references();
+    return *this;
+}
+
 void Model::resolve_references() {
     for (auto& table : tables_) {
         for (auto& fk : table.foreign_keys) {
             if (!fk.referenced_table.empty()) {
                 continue;  // already resolved
+            }
+            // A key added by add_table() has no entity to resolve from, and
+            // every such table shares the same empty one -- matching on it
+            // would point the key at whichever of them came first.
+            if (fk.referenced_entity == std::type_index(typeid(void))) {
+                continue;
             }
             const Table* target = find(fk.referenced_entity);
             if (target == nullptr) {

@@ -323,6 +323,19 @@ needs `Parent` complete, and two entities that reference each other cannot
 both include the other. Generated files carry a marker, and the tool refuses
 to overwrite any file that does not have it.
 
+The tool only reads. A SQLite database is opened read-only, so it creates no
+file, switches no journal mode and leaves no `-wal` or `-shm` file beside the
+database -- and a path that is not there is an error rather than a new empty
+database. Arguments are read as Unicode on every platform, so a path holding
+any character your filesystem accepts reaches the tool as you typed it.
+
+What the generated model cannot express is left out rather than written into a
+model Schemata would refuse: a virtual table, a column the server computes, an
+index over an expression. Each is listed on stderr and commented in the
+generated source. A schema that cannot be mapped at all -- a table with no
+primary key, say -- is refused with every reason given, before any file is
+written.
+
 ## Documentation
 
 A full reference wiki lives in [`documentation/`](documentation/) -- every

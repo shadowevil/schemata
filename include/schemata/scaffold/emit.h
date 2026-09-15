@@ -59,6 +59,16 @@ struct GeneratedFile {
 [[nodiscard]] std::vector<GeneratedFile> emit(const SchemaSnapshot& snapshot,
                                               const Options&        options = {});
 
+/// What `emit()` leaves out of the model it writes, one line each.
+///
+/// Some of what a database holds has no place in a model and no effect on
+/// what the model can do: a virtual table and the tables its module keeps,
+/// an index over an expression, a column the server computes. Those are left
+/// out, each with a comment in the generated code where it would have been,
+/// rather than written in a form `validate()` refuses. This is the same list,
+/// for a tool to say out loud what the generated code says quietly.
+[[nodiscard]] std::vector<std::string> omissions(const SchemaSnapshot& snapshot);
+
 // -- naming, exposed because the rules are worth testing directly -----------
 
 /// Turn a table name into an entity name: `blog_posts` -> `BlogPost`.

@@ -87,6 +87,41 @@ if(TARGET sch_sqlite)
     target_sources(sch_tests PRIVATE test_sqlite.cpp)
     target_link_libraries(sch_tests PRIVATE sch_sqlite)
     add_test(NAME sqlite COMMAND sch_tests sqlite)
+
+    # Adoption, end to end.
+    #
+    # sch_scaffold_adopt builds the database another application would have
+    # left behind, scaffolds a model from it while this builds, and
+    # adopted_check.cpp then compiles those headers and uses them against the
+    # same schema: validate, verify_schema, and a read of every stored value.
+    # Generated at build time rather than checked in, so the test is about
+    # what the scaffolder emits today.
+    add_executable(sch_scaffold_adopt scaffold_compile/generate_adopted.cpp)
+    target_link_libraries(sch_scaffold_adopt PRIVATE sch_core sch_sqlite)
+    schemata_configure_target(sch_scaffold_adopt)
+    set_target_properties(sch_scaffold_adopt PROPERTIES FOLDER "Schemata/tests")
+
+    set(_adopted_dir "${CMAKE_CURRENT_BINARY_DIR}/scaffold_adopted")
+    set(_adopted_headers "${_adopted_dir}/Adopted.h" "${_adopted_dir}/Customer.h")
+    add_custom_command(
+        OUTPUT ${_adopted_headers}
+        COMMAND sch_scaffold_adopt "${_adopted_dir}"
+        DEPENDS sch_scaffold_adopt "${CMAKE_CURRENT_SOURCE_DIR}/scaffold_compile/adopted_schema.h"
+        COMMENT "Scaffolding a model from a database another application wrote"
+        VERBATIM)
+
+    target_sources(sch_tests PRIVATE scaffold_compile/adopted_check.cpp ${_adopted_headers})
+    set_source_files_properties(scaffold_compile/adopted_check.cpp PROPERTIES
+        INCLUDE_DIRECTORIES "${_adopted_dir}")
+
+    # The CLI, as a program. How it reads its own arguments and how it opens a
+    # database are properties of the executable rather than of the library, so
+    # the only way to test them is to run it.
+    if(TARGET schemata_scaffold)
+        target_compile_definitions(sch_tests PRIVATE
+            SCH_SCAFFOLD_CLI="$<TARGET_FILE:schemata_scaffold>")
+        add_dependencies(sch_tests schemata_scaffold)
+    endif()
 endif()
 
 # Each MySQL-family suite also compiles linked_client.cpp against its own

@@ -505,6 +505,13 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
         if (model_column(wanted, live.name) != nullptr) {
             continue;
         }
+        // A column the server computes is not the model's to drop. A model
+        // cannot map one -- there is no read-only column -- so every model of
+        // its table leaves it out, and proposing its drop made the whole diff
+        // destructive for ever. SQLite does not report such columns at all.
+        if (live.generated) {
+            continue;
+        }
         // Always reported so verify_schema() shows the drift; whether it is
         // applied is decided by the caller's opt-in, not here.
         auto description =

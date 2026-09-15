@@ -288,6 +288,17 @@ public:
     template <typename T>
     Model& add();
 
+    /// Register a table described at run time rather than by a `describe()`.
+    ///
+    /// For a tool with no C++ type to describe: the scaffolder builds the
+    /// model it is about to write this way, and holds it to `validate()`
+    /// before writing a line of it. The table maps no members, so it can be
+    /// validated, fingerprinted and diffed, and not queried -- there is no
+    /// entity to read a row into. Its foreign keys name `referenced_table`
+    /// and `referenced_columns` themselves, since there is no entity type to
+    /// resolve them from.
+    Model& add_table(Table table);
+
     [[nodiscard]] const Table* find(std::type_index entity) const;
 
     template <typename T>

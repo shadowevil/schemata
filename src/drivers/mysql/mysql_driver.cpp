@@ -233,7 +233,23 @@ struct Slot {
 }
 
 /// How a fetched column is held in its Slot.
-enum class Storage { integer, real, text };
+enum class Storage { integer, real, text, bits };
+
+/// A BIT(n) value, which the server sends as bytes, most significant first.
+///
+/// There is no integer buffer that will take one. Bound to MYSQL_TYPE_LONGLONG,
+/// MySQL's client leaves the buffer untouched and every BIT column reads back
+/// as zero, while MariaDB's copies the bytes in as they are -- so BIT(12)'s
+/// 0x0F 0xFF became 65295 on a little-endian host rather than 4095. Read as
+/// bytes and assembled here, both clients agree, and BIT(64) of all ones
+/// survives the trip.
+[[nodiscard]] std::uint64_t bits_value(std::string_view bytes) noexcept {
+    std::uint64_t value = 0;
+    for (const char byte : bytes) {
+        value = (value << 8) | static_cast<unsigned char>(byte);
+    }
+    return value;
+}
 
 [[nodiscard]] Storage storage_for(enum_field_types type) noexcept {
     switch (type) {
@@ -243,8 +259,9 @@ enum class Storage { integer, real, text };
         case MYSQL_TYPE_INT24:
         case MYSQL_TYPE_LONGLONG:
         case MYSQL_TYPE_YEAR:
-        case MYSQL_TYPE_BIT:
             return Storage::integer;
+        case MYSQL_TYPE_BIT:
+            return Storage::bits;
         case MYSQL_TYPE_FLOAT:
         case MYSQL_TYPE_DOUBLE:
             return Storage::real;
@@ -259,7 +276,9 @@ enum class Storage { integer, real, text };
     switch (s) {
         case Storage::integer: return MYSQL_TYPE_LONGLONG;
         case Storage::real:    return MYSQL_TYPE_DOUBLE;
-        case Storage::text:    break;
+        // Both come back as a run of bytes of a length only the row knows.
+        case Storage::text:
+        case Storage::bits:    break;
     }
     return MYSQL_TYPE_STRING;
 }
@@ -435,6 +454,10 @@ public:
         switch (storage_.at(i)) {
             case Storage::integer: return slot.integer;
             case Storage::real:    return static_cast<std::int64_t>(slot.real);
+            case Storage::bits:
+                // The bit pattern, as a uint64 column's value reaches the
+                // caller: BIT(64) of all ones is -1 here and 2^64 - 1 there.
+                return static_cast<std::int64_t>(bits_of(i));
             case Storage::text:    break;
         }
         std::int64_t value = 0;
@@ -452,6 +475,7 @@ public:
         switch (storage_.at(i)) {
             case Storage::real:    return slot.real;
             case Storage::integer: return static_cast<double>(slot.integer);
+            case Storage::bits:    return static_cast<double>(bits_of(i));
             case Storage::text:    break;
         }
         return parse_double(std::string_view(slot.buffer.data(), slot.buffer.size()));
@@ -463,6 +487,9 @@ public:
         switch (storage_.at(i)) {
             case Storage::integer: return std::format("{}", slot.integer);
             case Storage::real:    return std::format("{}", slot.real);
+            // As a number rather than as its bytes: BIT holds no text, and a
+            // caller asking for the string form of one means its value.
+            case Storage::bits:    return std::format("{}", bits_of(i));
             case Storage::text:    break;
         }
         return std::string(slot.buffer.data(), slot.buffer.size());
@@ -475,6 +502,12 @@ public:
     }
 
 private:
+    /// The value of a BIT column, from the bytes the row brought back.
+    [[nodiscard]] std::uint64_t bits_of(std::size_t index) const {
+        const auto& slot = result_slots_.at(index);
+        return bits_value(std::string_view(slot.buffer.data(), slot.buffer.size()));
+    }
+
     struct ParamRef {
         Slot&       slot;
         MYSQL_BIND& bind;
@@ -606,6 +639,7 @@ private:
                     bind.buffer_length = sizeof(slot.real);
                     break;
                 case Storage::text:
+                case Storage::bits:
                     bind.buffer        = nullptr;
                     bind.buffer_length = 0;
                     break;
@@ -647,7 +681,7 @@ private:
         }
 
         for (std::size_t i = 0; i < result_slots_.size(); ++i) {
-            if (storage_[i] != Storage::text) {
+            if (storage_[i] != Storage::text && storage_[i] != Storage::bits) {
                 continue;
             }
             auto& slot = result_slots_[i];

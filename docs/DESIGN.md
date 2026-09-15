@@ -262,6 +262,47 @@ what the member reads: text in a `DECIMAL` or `BOOLEAN` column that is not a
 number, or in a `DATETIME` column that is not a timestamp, is refused when read
 rather than bent into one.
 
+`BIT(n)` on the MySQL family is a run of bits rather than a number, and both
+servers send one as bytes, most significant first. It is read as the narrowest
+unsigned integer that holds `n` bits, which inserts, reads back and matches the
+column it was scaffolded from. Fetched into an integer buffer instead -- the
+obvious reading -- MySQL's client leaves the buffer untouched and every value
+comes back as zero, while MariaDB's copies the bytes in as they are, so
+`BIT(12)`'s `0x0F 0xFF` became 65295 on a little-endian host rather than 4095.
+
+**A database default becomes a member's starting value.** An insert writes
+every column the entity maps, so a row inserted through a scaffolded entity
+never saw its database's defaults: the member started value-initialised, and a
+new row got `is_active` 0 and `status` `''` where the application's own INSERT
+got 1 and `'new'`. A default that is a plain literal -- a number, a quoted
+string, `TRUE` or `FALSE` -- is therefore emitted as the member's initialiser,
+and only where the member's type holds it exactly. What the database works out
+for itself, `CURRENT_TIMESTAMP` and every other expression, is not a value C++
+can start with: the member stays value-initialised and carries a comment saying
+so. Either way the default is still declared on the column, so the schema the
+model asks for is unchanged.
+
+**What the scaffold refuses, and what it leaves out.** The scaffolder's job is
+to turn a database into a model the rest of the library accepts, so before it
+writes a file it builds the model those files would register and runs
+`Model::validate()` over it. A schema that cannot be mapped is refused with
+every problem listed at once -- a table with no primary key, a `DECIMAL` wider
+than a `double` can carry -- rather than scaffolded into a model whose first
+`validate()` in the consumer's program refuses it, a compile and a link away
+from the database that caused it.
+
+Where the offending part can be left out safely, it is left out instead of
+refusing the rest. A virtual table and the shadow tables its module owns get no
+entity, since no model can create or change one. A generated column gets no
+member: the servers refuse an INSERT that names one (MySQL 3105, MariaDB 1906)
+and a model has no read-only column, so mapping it would mean no row of that
+table could be written at all -- and the differ does not propose dropping one
+either. An index over an expression, over a column the table does not report,
+or over unbounded text on the MySQL family -- which those servers index only by
+a prefix a model cannot declare -- is not declared. Each of these leaves a
+comment in the generated source where the thing would have been, and
+`scaffold::omissions()` returns the same list, which the CLI writes to stderr.
+
 ### D8 -- Identifiers are the injection surface
 
 SQL cannot parameterise a table or column name. Identifiers are therefore

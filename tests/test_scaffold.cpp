@@ -1195,3 +1195,267 @@ TEST(core, a_tinyint1_column_stays_bool_and_says_what_it_refuses) {
     // Only on the column that is one.
     CHECK(!has(entity, "'level' is"));
 }
+
+// ---------------------------------------------------------------------------
+// Defaults
+// ---------------------------------------------------------------------------
+
+TEST(core, a_literal_default_becomes_the_members_starting_value) {
+    // An insert binds every column, and a scaffolded member started out
+    // value-initialised -- so a new entity inserted is_active 0 and status ''
+    // where the application's own INSERT got 1 and 'new'. A default that is a
+    // plain literal is now where the member starts, so a freshly constructed
+    // entity holds what the application expects of a new row.
+    SchemaSnapshot snapshot;
+    snapshot.dialect = Dialect::sqlite;
+
+    SnapshotTable t;
+    t.name  = "orders";
+    auto id = declared("id", "INTEGER", ColumnType::int64, false);
+    id.primary_key = true;
+    t.columns.push_back(id);
+
+    const auto with_default = [&](SnapshotColumn c, std::string sql) {
+        c.default_sql = std::move(sql);
+        t.columns.push_back(std::move(c));
+    };
+    with_default(declared("is_active", "BOOLEAN", ColumnType::decimal, false), "1");
+    with_default(declared("archived", "BOOLEAN", ColumnType::decimal), "FALSE");
+    with_default(declared("status", "TEXT", ColumnType::text, false), "'new'");
+    with_default(declared("note", "TEXT", ColumnType::text), "'it''s'");
+    with_default(declared("qty", "INTEGER", ColumnType::int64, false), "5");
+    with_default(declared("delta", "INTEGER", ColumnType::int64), "-2");
+    with_default(declared("balance", "REAL", ColumnType::real, false), "0.0");
+    with_default(declared("ratio", "REAL", ColumnType::real), "1");
+    with_default(declared("created_at", "DATETIME", ColumnType::decimal), "CURRENT_TIMESTAMP");
+    with_default(declared("stamp", "TEXT", ColumnType::text),
+                 "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')");
+    snapshot.tables.push_back(t);
+
+    const auto  files  = emit(snapshot);
+    const auto& entity = file(files, "Order.h");
+    const auto& ctx    = file(files, "Schema.h");
+
+    CHECK(has(entity, "bool is_active = true;"));
+    CHECK(has(entity, "std::optional<bool> archived = false;"));
+    CHECK(has(entity, "std::string status = \"new\";"));
+    CHECK(has(entity, "std::optional<std::string> note = \"it's\";"));
+    CHECK(has(entity, "std::int64_t qty = 5;"));
+    CHECK(has(entity, "std::optional<std::int64_t> delta = -2;"));
+    CHECK(has(entity, "double balance = 0.0;"));
+    CHECK(has(entity, "std::optional<double> ratio = 1.0;"));
+
+    // What the database works out for itself is not a value C++ can start
+    // with. Left as it was, and said so.
+    CHECK(has(entity, "std::optional<schemata::timestamp> created_at{};"));
+    CHECK(has(entity, "// 'created_at' defaults to CURRENT_TIMESTAMP in the database"));
+    CHECK(has(entity, "std::optional<std::string> stamp{};"));
+
+    // The default is still the schema's, and still declared there.
+    CHECK(has(ctx, ".default_sql(\"CURRENT_TIMESTAMP\")"));
+    CHECK(has(ctx, "SCH_PROP(e, is_active).default_sql(\"1\");"));
+}
+
+TEST(core, a_starting_value_is_written_so_it_compiles_quietly_for_every_type) {
+    // The generated header is compiled at the consumer's warning level, and a
+    // literal that narrows inside std::optional's constructor warns there.
+    SchemaSnapshot snapshot;
+    snapshot.dialect = Dialect::mysql;
+
+    SnapshotTable t;
+    t.name  = "widths";
+    auto id = declared("id", "int", ColumnType::int32, false);
+    id.primary_key = true;
+    t.columns.push_back(id);
+
+    const auto with_default = [&](std::string name, ColumnType type, bool nullable,
+                                  std::string sql) {
+        auto c        = declared(std::move(name), "", type, nullable);
+        c.default_sql = std::move(sql);
+        t.columns.push_back(std::move(c));
+    };
+    with_default("narrow", ColumnType::int8, true, "-3");
+    with_default("tiny", ColumnType::uint8, false, "7");
+    with_default("huge", ColumnType::uint64, true, "18446744073709551615");
+    with_default("level", ColumnType::real32, false, "0.5");
+    with_default("unsigned_negative", ColumnType::uint16, true, "-1");
+    with_default("flag", ColumnType::boolean, false, "5");
+    snapshot.tables.push_back(t);
+
+    const auto  files  = emit(snapshot);
+    const auto& entity = file(files, "Width.h");
+
+    CHECK(has(entity, "std::optional<std::int8_t> narrow = std::int8_t{-3};"));
+    CHECK(has(entity, "std::uint8_t tiny = 7u;"));
+    CHECK(has(entity, "std::optional<std::uint64_t> huge = std::uint64_t{18446744073709551615u};"));
+    CHECK(has(entity, "float level = 0.5f;"));
+
+    // A literal the member cannot hold is not bent into one.
+    CHECK(has(entity, "std::optional<std::uint16_t> unsigned_negative{};"));
+    CHECK(has(entity, "bool flag{};"));
+}
+
+// ---------------------------------------------------------------------------
+// What a model cannot hold
+// ---------------------------------------------------------------------------
+
+TEST(core, a_virtual_table_and_its_shadow_tables_are_not_scaffolded) {
+    // Every table the reader listed became an entity, FTS5's included: one
+    // with no primary key and five its module owns. The model failed
+    // validate(), and the scaffold had reported success.
+    SchemaSnapshot snapshot;
+    snapshot.dialect = Dialect::sqlite;
+
+    SnapshotTable notes;
+    notes.name = "notes";
+    auto id    = column("id", ColumnType::int64);
+    id.primary_key = true;
+    notes.columns.push_back(id);
+    snapshot.tables.push_back(notes);
+
+    SnapshotTable fts;
+    fts.name          = "notes_fts";
+    fts.virtual_table = true;
+    fts.columns.push_back(declared("title", "", ColumnType::blob));
+    snapshot.tables.push_back(fts);
+
+    SnapshotTable data;
+    data.name      = "notes_fts_data";
+    data.shadow_of = "notes_fts";
+    data.columns.push_back(id);
+    snapshot.tables.push_back(data);
+
+    const auto files = emit(snapshot);
+    CHECK_EQ(files.size(), std::size_t{2});
+    const auto& ctx = file(files, "Schema.h");
+    CHECK(!has(ctx, "NotesFt"));
+
+    // Said where the entities would have been, and to whoever ran the tool.
+    CHECK(has(ctx, "'notes_fts' is a virtual table"));
+    CHECK(has(ctx, "'notes_fts_data' is a shadow table of 'notes_fts'"));
+
+    const auto left_out = omissions(snapshot);
+    CHECK_EQ(left_out.size(), std::size_t{2});
+    for (const auto& line : left_out) {
+        CHECK(line.find("notes_fts") != std::string::npos);
+    }
+}
+
+TEST(core, an_index_the_model_cannot_express_is_left_as_a_comment) {
+    // An index over an expression reads back with a column named "", and one
+    // over a generated column names a column the table does not report. Both
+    // were written as e.index(...), which validate() refuses, and an index
+    // over unbounded text is one MySQL cannot build whole at all.
+    SchemaSnapshot snapshot;
+    snapshot.dialect = Dialect::sqlite;
+
+    SnapshotTable t;
+    t.name  = "customers";
+    auto id = column("id", ColumnType::int64);
+    id.primary_key = true;
+    t.columns.push_back(id);
+    t.columns.push_back(column("email", ColumnType::text, true));
+    t.indexes.push_back(SnapshotIndex{"ix_customers_email_lower", {""}, false, false, false});
+    t.indexes.push_back(SnapshotIndex{"ix_customers_domain", {"email_domain"}, false, false, false});
+    t.indexes.push_back(SnapshotIndex{"ix_customers_email", {"email"}, false, false, false});
+    snapshot.tables.push_back(t);
+
+    {
+        const auto  files = emit(snapshot);
+        const auto& ctx   = file(files, "Schema.h");
+        CHECK(!has(ctx, "e.index({\"\"}"));
+        CHECK(!has(ctx, "e.index({\"email_domain\"}"));
+        CHECK(has(ctx, "// Index 'ix_customers_email_lower' is not scaffolded"));
+        CHECK(has(ctx, "// Index 'ix_customers_domain' is not scaffolded"));
+        CHECK(has(ctx, "e.index({\"email\"}, false, \"ix_customers_email\");"));
+        CHECK_EQ(omissions(snapshot).size(), std::size_t{2});
+    }
+
+    // The same text index, on a server. MySQL refuses to index TEXT without a
+    // prefix length, which a model cannot declare, so the one it was read with
+    // is left out too -- and only there.
+    snapshot.dialect = Dialect::mysql;
+    {
+        const auto  files = emit(snapshot);
+        const auto& ctx   = file(files, "Schema.h");
+        CHECK(!has(ctx, "e.index({\"email\"}"));
+        CHECK(has(ctx, "// Index 'ix_customers_email' is not scaffolded"));
+        CHECK_EQ(omissions(snapshot).size(), std::size_t{3});
+    }
+}
+
+TEST(core, a_schema_whose_model_validate_refuses_is_refused_with_every_problem) {
+    // The scaffolder applied its own name checks and nothing else, so a table
+    // with no primary key and a DECIMAL(19,4) both scaffolded with exit 0 --
+    // into a model validate() refused the first time it ran. Everything the
+    // model rules say is now said before any file is written, all at once.
+    SchemaSnapshot snapshot;
+    snapshot.dialect = Dialect::mysql;
+
+    SnapshotTable keyless;
+    keyless.name = "nopk";
+    keyless.columns.push_back(column("x", ColumnType::int32, true));
+    snapshot.tables.push_back(keyless);
+
+    SnapshotTable money;
+    money.name  = "ledger";
+    auto id     = column("id", ColumnType::int64);
+    id.primary_key = true;
+    money.columns.push_back(id);
+    auto amount      = column("amount", ColumnType::decimal);
+    amount.precision = 19;
+    amount.scale     = 4;
+    money.columns.push_back(amount);
+    snapshot.tables.push_back(money);
+
+    std::string said;
+    try {
+        (void)emit(snapshot);
+    } catch (const schemata::schema_error& e) {
+        said = e.what();
+    }
+    CHECK(!said.empty());
+    CHECK(said.find("'nopk' has no primary key") != std::string::npos);
+    CHECK(said.find("ledger.amount") != std::string::npos);
+    CHECK(said.find("19 digits") != std::string::npos);
+    CHECK(said.find("2 problem(s)") != std::string::npos);
+}
+
+TEST(core, a_generated_server_column_is_left_out_of_the_entity_with_a_comment) {
+    // A generated column was mapped like any other, so every insert through
+    // the entity named it: MySQL refuses that outright (3105) and MariaDB
+    // ignores the value with an error (1906). The model has no read-only
+    // column, so the member is not written at all.
+    SchemaSnapshot snapshot;
+    snapshot.dialect = Dialect::mysql;
+
+    SnapshotTable t;
+    t.name  = "every_type";
+    auto id = column("k", ColumnType::int32);
+    id.primary_key = true;
+    t.columns.push_back(id);
+    auto code        = column("code", ColumnType::text, true);
+    code.max_length  = 36;
+    t.columns.push_back(code);
+    auto virtual_one       = column("t_gen_v", ColumnType::text, true);
+    virtual_one.max_length = 40;
+    virtual_one.generated  = true;
+    t.columns.push_back(virtual_one);
+    auto stored      = column("t_gen_s", ColumnType::int32, true);
+    stored.generated = true;
+    t.columns.push_back(stored);
+    snapshot.tables.push_back(t);
+
+    const auto  files  = emit(snapshot);
+    const auto& entity = file(files, "EveryType.h");
+    const auto& ctx    = file(files, "Schema.h");
+
+    CHECK(!has(entity, " t_gen_v{"));
+    CHECK(!has(entity, " t_gen_s{"));
+    CHECK(!has(ctx, "t_gen_v)"));
+    CHECK(!has(ctx, "t_gen_s)"));
+    CHECK(has(entity, "// 't_gen_v' is a generated column"));
+    CHECK(has(entity, "// 't_gen_s' is a generated column"));
+    CHECK(has(entity, "std::optional<std::string> code{};"));
+    CHECK_EQ(omissions(snapshot).size(), std::size_t{2});
+}

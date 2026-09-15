@@ -31,7 +31,10 @@
 #include <thread>
 #include <vector>
 #include <string>
+#include <limits>
 #include <vector>
+
+#include <schemata/scaffold/emit.h>
 
 namespace sch_test::mysql_family {
 
@@ -50,6 +53,37 @@ struct schemata::Entity<sch_test::mysql_family::UnsignedKeyed> {
         e.table("unsigned_keyed");
         SCH_KEY(e, id);
         SCH_PROP(e, label).max_length(32);
+    }
+};
+
+namespace sch_test::mysql_family {
+
+/// A table holding the two column kinds a server has and a model cannot
+/// declare a member for directly: one the server computes, and one stored as
+/// a run of bits.
+struct GenAndBits {
+    std::int32_t  id = 0;
+    std::string   label;
+    std::uint8_t  flag   = 0;
+    std::uint8_t  mask   = 0;
+    std::uint16_t wide   = 0;
+    std::uint64_t bits64 = 0;
+};
+
+} // namespace sch_test::mysql_family
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::GenAndBits> {
+    static void describe(schemata::EntityBuilder<sch_test::mysql_family::GenAndBits>& e) {
+        e.table("gen_and_bits");
+        SCH_KEY(e, id);
+        SCH_PROP(e, label).max_length(20);
+        // The generated columns are deliberately absent: this is exactly what
+        // the scaffold writes for this table.
+        SCH_PROP(e, flag);
+        SCH_PROP(e, mask);
+        SCH_PROP(e, wide);
+        SCH_PROP(e, bits64);
     }
 };
 
@@ -1351,6 +1385,93 @@ inline void a_history_table_from_before_bytewise_ids_is_upgraded(std::string_vie
 
     // A second run finds nothing, and upgrades nothing a second time.
     CHECK(schemata::migrate(db, list).applied.empty());
+}
+
+inline void a_generated_column_and_a_bit_column_scaffold_and_round_trip(std::string_view p,
+                                                                       std::uint16_t    port,
+                                                                       const ConnectFn& c) {
+    // The two column kinds the scaffold got wrong on a server. A generated
+    // column was mapped like any other, so every insert through the entity
+    // named it and the server refused the statement outright -- MySQL 3105,
+    // MariaDB 1906 -- which meant no row of the table could be written through
+    // the scaffolded model at all. A BIT(n) had no mapping and fell through to
+    // text, so the member was a std::string whose digits went back as
+    // characters, and the column drifted on every run besides.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    db.execute("CREATE TABLE gen_and_bits ("
+               "  id INT NOT NULL PRIMARY KEY,"
+               "  label VARCHAR(20) NOT NULL,"
+               "  shout VARCHAR(20) AS (UPPER(label)) VIRTUAL,"
+               "  twice INT AS (id * 2) STORED,"
+               "  flag BIT(1) NOT NULL,"
+               "  mask BIT(8) NOT NULL,"
+               "  wide BIT(12) NOT NULL,"
+               "  bits64 BIT(64) NOT NULL)");
+
+    const auto snapshot = schemata::read_schema(db);
+    const auto files    = schemata::scaffold::emit(snapshot);
+
+    std::string entity;
+    for (const auto& file : files) {
+        if (file.path == "GenAndBit.h") {
+            entity = file.content;
+        }
+    }
+    CHECK(!entity.empty());
+
+    // Each BIT column as the narrowest unsigned integer that holds it.
+    CHECK(entity.find("std::uint8_t flag{};") != std::string::npos);
+    CHECK(entity.find("std::uint8_t mask{};") != std::string::npos);
+    CHECK(entity.find("std::uint16_t wide{};") != std::string::npos);
+    CHECK(entity.find("std::uint64_t bits64{};") != std::string::npos);
+
+    // And no member for what the server computes, with a comment saying so.
+    CHECK(entity.find(" shout{") == std::string::npos);
+    CHECK(entity.find(" twice{") == std::string::npos);
+    CHECK(entity.find("// 'shout' is a generated column") != std::string::npos);
+    CHECK(entity.find("// 'twice' is a generated column") != std::string::npos);
+
+    // The entity above is that text, written by hand. Against the database it
+    // was read from, the model asks for no change at all -- in particular it
+    // does not propose dropping the columns it cannot map.
+    schemata::Model model;
+    model.add<GenAndBits>();
+    const auto drift = schemata::verify_schema(db, model);
+    CHECK(drift.empty());
+    if (!drift.empty()) {
+        std::printf("      unexpected drift:\n%s", drift.report().c_str());
+    }
+
+    schemata::Context ctx(db, model);
+
+    GenAndBits row;
+    row.id     = 7;
+    row.label  = "widget";
+    row.flag   = 1;
+    row.mask   = 0xA5;
+    row.wide   = 4095;                                        // every bit of BIT(12)
+    row.bits64 = std::numeric_limits<std::uint64_t>::max();   // and of BIT(64)
+    ctx.add(row);
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+    const auto back = ctx.query<GenAndBits>().first();
+    CHECK(back.has_value());
+    if (back.has_value()) {
+        CHECK_EQ(back->label, std::string("widget"));
+        CHECK_EQ(static_cast<int>(back->flag), 1);
+        CHECK_EQ(static_cast<int>(back->mask), 0xA5);
+        CHECK_EQ(static_cast<int>(back->wide), 4095);
+        CHECK_EQ(back->bits64, std::numeric_limits<std::uint64_t>::max());
+    }
+
+    // And the server really did compute the two columns the model leaves out,
+    // which is why they are the server's to write rather than the model's.
+    auto stmt = db.prepare("SELECT shout, twice FROM gen_and_bits WHERE id = 7");
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->get_string(0), std::string("WIDGET"));
+    CHECK_EQ(stmt->get_int64(1), std::int64_t{14});
 }
 
 } // namespace sch_test::mysql_family

@@ -569,6 +569,51 @@ namespace {
     return names;
 }
 
+[[nodiscard]] std::vector<std::string> sqlite_virtual_table_names(driver::Connection& c) {
+    std::vector<std::string> names;
+    // The only place SQLite records that a table is virtual. sqlite_master
+    // holds the statement that created it, and PRAGMA table_info describes an
+    // FTS5 table exactly as it describes an ordinary one.
+    auto stmt = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table' "
+                          "AND sql LIKE 'CREATE VIRTUAL TABLE%'");
+    while (stmt->step()) {
+        names.push_back(stmt->get_string(0));
+    }
+    return names;
+}
+
+/// The virtual table whose module owns this one, or empty.
+///
+/// A shadow table is an ordinary table to everything SQLite exposes -- real
+/// columns, a real rowid -- and nothing in its definition says whose it is.
+/// The name is what there is: FTS3, FTS4, FTS5 and R*Tree each name theirs
+/// `<the virtual table>_<a suffix of the module's>`, so a table matching that
+/// against a virtual table that really exists is one of them, or is named to
+/// be indistinguishable from one.
+[[nodiscard]] std::string sqlite_shadow_owner(const std::string&              table,
+                                              const std::vector<std::string>& virtuals) {
+    static constexpr std::string_view suffixes[] = {
+        "_DATA",   "_IDX",    "_CONTENT", "_DOCSIZE", "_CONFIG",  // FTS5
+        "_SEGMENTS", "_SEGDIR", "_STAT",                          // FTS3 and FTS4
+        "_NODE",   "_PARENT", "_ROWID",                           // R*Tree
+    };
+
+    const auto folded = upper(table);
+    for (const auto& owner : virtuals) {
+        const auto folded_owner = upper(owner);
+        if (folded.size() <= folded_owner.size() ||
+            !folded.starts_with(folded_owner)) {
+            continue;
+        }
+        const auto suffix = folded.substr(folded_owner.size());
+        if (std::find(std::begin(suffixes), std::end(suffixes), suffix) !=
+            std::end(suffixes)) {
+            return owner;
+        }
+    }
+    return {};
+}
+
 /// The original CREATE TABLE text, used only to detect AUTOINCREMENT.
 ///
 /// SQLite exposes no other way to tell a declared AUTOINCREMENT from a plain
@@ -979,9 +1024,20 @@ void read_sqlite_triggers(driver::Connection& c, SnapshotTable& table) {
     const auto version = parse_server_version(c.server_version());
     snapshot.drops_columns_in_place = !version.known() || version >= ServerVersion{3, 35, 0};
 
+    // Read once for the whole database, because whether a table is a shadow
+    // depends on what other tables are there.
+    const auto virtuals = sqlite_virtual_table_names(c);
+
     for (const auto& name : sqlite_table_names(c)) {
         SnapshotTable table;
-        table.name = name;
+        table.name          = name;
+        table.virtual_table = std::any_of(virtuals.begin(), virtuals.end(),
+                                          [&](const std::string& v) {
+                                              return upper(v) == upper(name);
+                                          });
+        if (!table.virtual_table) {
+            table.shadow_of = sqlite_shadow_owner(name, virtuals);
+        }
         read_sqlite_columns(c, table);
         read_sqlite_indexes(c, table);
         read_sqlite_foreign_keys(c, table);
@@ -1049,6 +1105,19 @@ void read_sqlite_triggers(driver::Connection& c, SnapshotTable& table) {
     if (d == "BINARY" || d == "VARBINARY" || d.ends_with("BLOB")) {
         return ColumnType::blob;
     }
+    if (d == "BIT") {
+        // An n-bit unsigned number, which both servers take and give as an
+        // integer. It fell through to text, so a scaffolded member bound the
+        // digits as a string and every insert failed as "data too long". Read
+        // as the narrowest unsigned integer that holds n bits, which inserts
+        // and reads back -- and which a model declaring it matches, rather
+        // than drifting against the column it was scaffolded from.
+        const int bits = parse_length(c).value_or(1);
+        return bits <= 8    ? ColumnType::uint8
+               : bits <= 16 ? ColumnType::uint16
+               : bits <= 32 ? ColumnType::uint32
+                            : ColumnType::uint64;
+    }
     // CHAR, VARCHAR, the TEXT family, ENUM, SET and JSON all land here.
     return ColumnType::text;
 }
@@ -1112,6 +1181,14 @@ void read_mysql_columns(driver::Connection& c, SnapshotTable& table) {
         column.type          = mysql_type(stmt->get_string(1), column.declared_type);
         column.nullable      = upper(stmt->get_string(3)) == "YES";
         column.identity      = contains(upper(stmt->get_string(5)), "AUTO_INCREMENT");
+
+        // Both servers spell it in EXTRA, as "VIRTUAL GENERATED" or "STORED
+        // GENERATED". The value is the server's to compute: an INSERT naming
+        // the column is refused (MySQL 3105, MariaDB 1906), so a model that
+        // maps one cannot write a row of its table at all.
+        const auto extra = upper(stmt->get_string(5));
+        column.generated =
+            contains(extra, "VIRTUAL GENERATED") || contains(extra, "STORED GENERATED");
 
         if (!stmt->is_null(4)) {
             auto value = stmt->get_string(4);
