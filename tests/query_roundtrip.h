@@ -12,6 +12,7 @@
 #include "sample_model.h"
 
 #include <chrono>
+#include <clocale>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -430,6 +431,43 @@ inline void an_aggregate_over_no_rows_is_null_and_not_zero(const OpenFn& open) {
     // COUNT is the exception, and is zero rather than null.
     CHECK_EQ(none().count(), std::int64_t{0});
     CHECK_EQ(none().count(&Post::view_count), std::int64_t{0});
+}
+
+inline void an_average_reads_the_same_under_a_comma_decimal_locale(const OpenFn& open) {
+    // The MySQL family answers AVG with DECIMAL, which arrives as text. Read
+    // with strtod under a locale whose decimal separator is a comma, "4.7500"
+    // stops at the point and becomes 4 -- no error, only a smaller number.
+    // The locale is the calling program's to set, never the library's, so the
+    // answer must not depend on it.
+    auto       db    = open();
+    const auto model = users_model();
+    seed_blog(*db);
+    (void)db->prepare("INSERT INTO posts (id, author_id, title, body, view_count) "
+                      "VALUES (13, 2, 'Fourth', NULL, 4)")
+        ->step();
+
+    struct Restore {
+        std::string name;
+        ~Restore() { std::setlocale(LC_ALL, name.c_str()); }
+    } restore{std::setlocale(LC_ALL, nullptr)};
+
+    bool comma = false;
+    for (const char* name : {"de_DE.UTF-8", "de_DE.utf8", "de_DE", "German_Germany.1252",
+                             "fr_FR.UTF-8", "fr_FR.utf8", "French_France.1252"}) {
+        if (std::setlocale(LC_NUMERIC, name) != nullptr &&
+            std::localeconv()->decimal_point[0] == ',') {
+            comma = true;
+            break;
+        }
+    }
+    if (!comma) {
+        SKIP("no locale with a comma decimal separator is installed");
+    }
+
+    // 3, 7, 5 and 4: a mean with a fraction, exact in binary.
+    const auto mean = schemata::from<Post>(*db, model).avg(&Post::view_count);
+    CHECK(mean.has_value());
+    CHECK_EQ(*mean, 4.75);
 }
 
 inline void a_projection_returns_only_what_it_names(const OpenFn& open) {
