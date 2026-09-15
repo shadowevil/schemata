@@ -1201,3 +1201,493 @@ TEST(diff_order, a_column_renamed_by_case_only_is_no_difference) {
 }
 
 } // namespace
+
+// ---------------------------------------------------------------------------
+// Keys, and what the columns under them carry
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// `pk_row` keyed on `code`, where the database may key it on `id`.
+struct KeyedByCode {
+    std::int64_t id{};
+    std::string  code;
+    std::string  name;
+};
+
+/// `rt_parent` and `rt_child`, with both key columns widened to BIGINT.
+struct WideParent {
+    std::int64_t id{};
+    std::string  name;
+};
+
+struct WideChild {
+    std::int64_t id{};
+    std::int64_t parent_id{};
+};
+
+/// `tl_parent` and `tl_child`, with the text key lengthened to 40.
+struct LongParent {
+    std::string code;
+};
+
+struct LongChild {
+    std::int64_t id{};
+    std::string  code;
+};
+
+/// `ou_row`, whose timestamp updates itself, and the same table where it does not.
+struct TouchedRow {
+    std::int64_t        id{};
+    schemata::timestamp touched;
+};
+
+struct UntouchedRow {
+    std::int64_t        id{};
+    schemata::timestamp touched;
+};
+
+/// `ct_parent` and `ct_child`, renamed by case only.
+struct CaseParent {
+    std::int64_t id{};
+};
+
+struct CaseChild {
+    std::int64_t id{};
+    std::int64_t pid{};
+};
+
+/// `fresh`, a new table with a unique column and an indexed one.
+struct FreshIndexed {
+    std::int64_t id{};
+    std::string  code;
+    std::string  name;
+};
+
+} // namespace
+
+template <>
+struct schemata::Entity<KeyedByCode> {
+    static void describe(EntityBuilder<KeyedByCode>& e) {
+        e.table("pk_row");
+        SCH_PROP(e, id);
+        SCH_KEY(e, code).max_length(20);
+        SCH_PROP(e, name).max_length(20);
+    }
+};
+
+template <>
+struct schemata::Entity<WideParent> {
+    static void describe(EntityBuilder<WideParent>& e) {
+        e.table("rt_parent");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, name).max_length(20);
+    }
+};
+
+template <>
+struct schemata::Entity<WideChild> {
+    static void describe(EntityBuilder<WideChild>& e) {
+        e.table("rt_child");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, parent_id);
+        e.belongs_to<WideParent>(&WideChild::parent_id);
+    }
+};
+
+template <>
+struct schemata::Entity<LongParent> {
+    static void describe(EntityBuilder<LongParent>& e) {
+        e.table("tl_parent");
+        SCH_KEY(e, code).max_length(40);
+    }
+};
+
+template <>
+struct schemata::Entity<LongChild> {
+    static void describe(EntityBuilder<LongChild>& e) {
+        e.table("tl_child");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, code).max_length(40);
+        e.belongs_to<LongParent>(&LongChild::code);
+    }
+};
+
+template <>
+struct schemata::Entity<TouchedRow> {
+    static void describe(EntityBuilder<TouchedRow>& e) {
+        e.table("ou_row");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, touched).on_update_now();
+    }
+};
+
+template <>
+struct schemata::Entity<UntouchedRow> {
+    static void describe(EntityBuilder<UntouchedRow>& e) {
+        e.table("ou_row");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, touched);
+    }
+};
+
+template <>
+struct schemata::Entity<CaseParent> {
+    static void describe(EntityBuilder<CaseParent>& e) {
+        e.table("CT_Parent");
+        SCH_KEY(e, id).identity();
+    }
+};
+
+template <>
+struct schemata::Entity<CaseChild> {
+    static void describe(EntityBuilder<CaseChild>& e) {
+        e.table("CT_Child");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, pid);
+        e.belongs_to<CaseParent>(&CaseChild::pid);
+    }
+};
+
+template <>
+struct schemata::Entity<FreshIndexed> {
+    static void describe(EntityBuilder<FreshIndexed>& e) {
+        e.table("fresh");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, code).max_length(20).unique();
+        SCH_PROP(e, name).max_length(20).indexed();
+    }
+};
+
+namespace {
+
+/// A key column the way the reader reports an `INT` one.
+SnapshotColumn snap_int32_key() {
+    SnapshotColumn c = snap_column("id", ColumnType::int32, false);
+    c.primary_key    = true;
+    c.identity       = true;
+    return c;
+}
+
+/// The one operation whose description mentions `fragment`, or null.
+[[nodiscard]] const SchemaOperation* described(const SchemaDiff& diff, std::string_view fragment) {
+    for (const auto& op : diff.operations) {
+        if (op.description.find(fragment) != std::string::npos) {
+            return &op;
+        }
+    }
+    return nullptr;
+}
+
+/// Where the first and last `alter_column` sit, or -1 for both.
+[[nodiscard]] std::pair<int, int> alter_span(const SchemaDiff& diff) {
+    int first = -1;
+    int last  = -1;
+    for (std::size_t i = 0; i < diff.operations.size(); ++i) {
+        if (diff.operations[i].kind == OperationKind::alter_column) {
+            first = first < 0 ? static_cast<int>(i) : first;
+            last  = static_cast<int>(i);
+        }
+    }
+    return {first, last};
+}
+
+[[nodiscard]] std::size_t count_of(const SchemaDiff& diff, OperationKind kind) {
+    return static_cast<std::size_t>(
+        std::count_if(diff.operations.begin(), diff.operations.end(),
+                      [&](const SchemaOperation& op) { return op.kind == kind; }));
+}
+
+TEST(diff_order, a_primary_key_moved_to_another_column_is_a_destructive_change) {
+    // Which columns make the key was never compared. A model keyed on `code`
+    // over a table keyed on `id` read clean on every engine, the database went
+    // on accepting two rows the model calls one, and removing one entity
+    // deleted both.
+    for (const Dialect dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        SnapshotTable live;
+        live.name         = "pk_row";
+        SnapshotColumn id = snap_column("id", ColumnType::int64, false);
+        id.primary_key    = true;
+        live.columns.push_back(id);
+        live.columns.push_back(snap_text("code", 20));
+        live.columns.push_back(snap_text("name", 20));
+
+        Model m;
+        m.add<KeyedByCode>();
+        const auto diff = diff_schema(m, snapshot_of(live, dialect), dialect, DiffOptions{});
+
+        const SchemaOperation* moved = described(diff, "primary key");
+        CHECK(moved != nullptr);
+        if (moved == nullptr) {
+            continue;
+        }
+        CHECK(moved->severity == Severity::destructive);
+        CHECK(moved->description.find("(id)") != std::string::npos);
+        CHECK(moved->description.find("(code)") != std::string::npos);
+
+        if (dialect == Dialect::sqlite) {
+            CHECK_EQ(to_string(moved->kind), std::string_view("rebuild_table"));
+            continue;
+        }
+        CHECK_EQ(to_string(moved->kind), std::string_view("alter_primary_key"));
+        CHECK_EQ(moved->statements.size(), std::size_t{1});
+        if (!moved->statements.empty()) {
+            CHECK_EQ(moved->statements.front(),
+                     std::string("ALTER TABLE `pk_row` DROP PRIMARY KEY, ADD PRIMARY KEY (`code`)"));
+        }
+
+        // A key moved onto a column this run adds waits for the column.
+        SnapshotTable without_code;
+        without_code.name = "pk_row";
+        without_code.columns.push_back(id);
+        without_code.columns.push_back(snap_text("name", 20));
+        const auto onto_new =
+            diff_schema(m, snapshot_of(without_code, dialect), dialect, DiffOptions{});
+        const int added = position_of(onto_new, OperationKind::add_column, "code");
+        const auto* key = described(onto_new, "primary key");
+        CHECK(added >= 0);
+        CHECK(key != nullptr);
+        if (key != nullptr) {
+            CHECK(added < static_cast<int>(key - onto_new.operations.data()));
+        }
+    }
+}
+
+TEST(diff_order, the_same_key_spelled_in_another_case_is_no_change) {
+    for (const Dialect dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        SnapshotTable live;
+        live.name         = "pk_row";
+        live.columns.push_back(snap_column("id", ColumnType::int64, false));
+        SnapshotColumn code = snap_text("CODE", 20);
+        code.primary_key    = true;
+        live.columns.push_back(code);
+        live.columns.push_back(snap_text("name", 20));
+
+        Model m;
+        m.add<KeyedByCode>();
+        const auto diff = diff_schema(m, snapshot_of(live, dialect), dialect, DiffOptions{});
+        CHECK(diff.empty());
+        for (const auto& op : diff.operations) {
+            CHECK_EQ(op.description, std::string("<no drift expected>"));
+        }
+    }
+}
+
+/// `rt_parent` and `rt_child` as a first build of INT keys left them.
+SchemaSnapshot int_keys_with_a_foreign_key(Dialect dialect) {
+    SchemaSnapshot snapshot;
+    snapshot.dialect = dialect;
+
+    SnapshotTable parent;
+    parent.name = "rt_parent";
+    parent.columns.push_back(snap_int32_key());
+    parent.columns.push_back(snap_text("name", 20));
+    snapshot.tables.push_back(parent);
+
+    SnapshotTable child;
+    child.name = "rt_child";
+    child.columns.push_back(snap_int32_key());
+    child.columns.push_back(snap_column("parent_id", ColumnType::int32, false));
+    SnapshotForeignKey fk;
+    fk.name               = "FK_rt_child_rt_parent_parent_id";
+    fk.columns            = {"parent_id"};
+    fk.referenced_table   = "rt_parent";
+    fk.referenced_columns = {"id"};
+    child.foreign_keys.push_back(fk);
+    SnapshotIndex backing;
+    backing.name              = "FK_rt_child_rt_parent_parent_id";
+    backing.columns           = {"parent_id"};
+    backing.constraint_backed = true;
+    child.indexes.push_back(backing);
+    snapshot.tables.push_back(child);
+    return snapshot;
+}
+
+/// The same with a VARCHAR(20) key, as `tl_parent` and `tl_child`.
+SchemaSnapshot text_key_with_a_foreign_key(Dialect dialect) {
+    SchemaSnapshot snapshot;
+    snapshot.dialect = dialect;
+
+    SnapshotTable parent;
+    parent.name       = "tl_parent";
+    SnapshotColumn code = snap_text("code", 20);
+    code.primary_key  = true;
+    parent.columns.push_back(code);
+    snapshot.tables.push_back(parent);
+
+    SnapshotTable child;
+    child.name = "tl_child";
+    child.columns.push_back(snap_key());
+    child.columns.push_back(snap_text("code", 20));
+    SnapshotForeignKey fk;
+    fk.name               = "FK_tl_child_tl_parent_code";
+    fk.columns            = {"code"};
+    fk.referenced_table   = "tl_parent";
+    fk.referenced_columns = {"code"};
+    child.foreign_keys.push_back(fk);
+    snapshot.tables.push_back(child);
+    return snapshot;
+}
+
+/// The key comes off before any column under it changes and goes back after,
+/// once, and costs no more than the change that needed it.
+void check_lifted_around_the_column_work(const SchemaDiff& diff, std::string_view key) {
+    const int  dropped = position_of(diff, OperationKind::drop_foreign_key, key);
+    const int  added   = position_of(diff, OperationKind::add_foreign_key, key);
+    const auto span    = alter_span(diff);
+    CHECK(dropped >= 0);
+    CHECK(added >= 0);
+    CHECK(span.first >= 0);
+    CHECK(dropped < span.first);
+    CHECK(span.second < added);
+    CHECK_EQ(count_of(diff, OperationKind::drop_foreign_key), std::size_t{1});
+    CHECK_EQ(count_of(diff, OperationKind::add_foreign_key), std::size_t{1});
+    CHECK(!diff.has_destructive());
+    for (const auto& op : diff.operations) {
+        if (op.kind == OperationKind::drop_foreign_key || op.kind == OperationKind::add_foreign_key) {
+            CHECK(op.severity == Severity::widening);
+        }
+    }
+}
+
+TEST(diff_order, a_key_column_a_foreign_key_references_is_widened_with_the_key_lifted) {
+    // MySQL refuses to MODIFY either side of a foreign key into a type the
+    // other does not share (3780), and MariaDB refuses to change a column a
+    // key uses at all (1833). Both columns were widened with the key standing,
+    // so the first MODIFY failed on every run.
+    for (const Dialect dialect : {Dialect::mysql, Dialect::mariadb}) {
+        Model m;
+        m.add<WideParent>().add<WideChild>();
+        const auto diff = diff_schema(m, int_keys_with_a_foreign_key(dialect), dialect, DiffOptions{});
+        check_lifted_around_the_column_work(diff, "FK_rt_child_rt_parent_parent_id");
+    }
+}
+
+TEST(diff_order, a_text_key_a_foreign_key_references_is_lengthened_with_the_key_lifted) {
+    // MySQL lengthens a VARCHAR under a foreign key in place; MariaDB refuses
+    // (1833). Lifted on both, so one model means one plan.
+    for (const Dialect dialect : {Dialect::mysql, Dialect::mariadb}) {
+        Model m;
+        m.add<LongParent>().add<LongChild>();
+        const auto diff = diff_schema(m, text_key_with_a_foreign_key(dialect), dialect, DiffOptions{});
+        check_lifted_around_the_column_work(diff, "FK_tl_child_tl_parent_code");
+    }
+}
+
+TEST(diff_order, an_on_update_clause_alone_is_a_widening_change_that_says_so) {
+    // Nothing else about the column changes, so no existing row can stop
+    // being valid. It fell through every branch to destructive, and said
+    // "timestamp -> timestamp".
+    for (const Dialect dialect : {Dialect::mysql, Dialect::mariadb}) {
+        for (const bool adding : {true, false}) {
+            SnapshotTable live;
+            live.name              = "ou_row";
+            live.columns.push_back(snap_key());
+            SnapshotColumn touched = snap_column("touched", ColumnType::timestamp, false);
+            touched.on_update_now  = !adding;
+            live.columns.push_back(touched);
+
+            Model m;
+            if (adding) {
+                m.add<TouchedRow>();
+            } else {
+                m.add<UntouchedRow>();
+            }
+            const auto diff = diff_schema(m, snapshot_of(live, dialect), dialect, DiffOptions{});
+            CHECK_EQ(diff.operations.size(), std::size_t{1});
+            if (diff.operations.size() != 1) {
+                continue;
+            }
+            const auto& op = diff.operations.front();
+            CHECK(op.kind == OperationKind::alter_column);
+            CHECK(op.severity == Severity::widening);
+            CHECK(op.description.find(adding ? "on update clause added"
+                                             : "on update clause removed") != std::string::npos);
+            CHECK(op.description.find("timestamp -> timestamp") == std::string::npos);
+        }
+    }
+}
+
+TEST(diff_order, a_foreign_key_named_after_a_table_renamed_by_case_is_the_same_key) {
+    // The default name embeds the tables as declared, and a folding server
+    // compares it the way it compares them. It was found and claimed byte for
+    // byte, so renaming the tables by case alone dropped every such key and
+    // added it back -- destructive, and refused on every default run.
+    for (const Dialect dialect : {Dialect::mysql, Dialect::mariadb}) {
+        SchemaSnapshot snapshot;
+        snapshot.dialect           = dialect;
+        snapshot.folds_table_names = true;
+
+        SnapshotTable parent;
+        parent.name = "ct_parent";
+        parent.columns.push_back(snap_key());
+        snapshot.tables.push_back(parent);
+
+        SnapshotTable child;
+        child.name = "ct_child";
+        child.columns.push_back(snap_key());
+        child.columns.push_back(snap_column("pid", ColumnType::int64, false));
+        SnapshotForeignKey fk;
+        fk.name               = "FK_ct_child_ct_parent_pid";
+        fk.columns            = {"pid"};
+        fk.referenced_table   = "ct_parent";
+        fk.referenced_columns = {"id"};
+        child.foreign_keys.push_back(fk);
+        SnapshotIndex backing;
+        backing.name              = "FK_ct_child_ct_parent_pid";
+        backing.columns           = {"pid"};
+        backing.constraint_backed = true;
+        child.indexes.push_back(backing);
+        snapshot.tables.push_back(child);
+
+        Model m;
+        m.add<CaseParent>().add<CaseChild>();
+        const auto diff = diff_schema(m, snapshot, dialect, DiffOptions{});
+        CHECK(diff.empty());
+        for (const auto& op : diff.operations) {
+            CHECK_EQ(op.description, std::string("<no drift expected>"));
+        }
+    }
+}
+
+TEST(diff_order, a_new_tables_indexes_arrive_in_its_create_statement_on_the_mysql_family) {
+    // Every statement commits on its own there, and the indexes used to follow
+    // CREATE TABLE as statements of their own. A first build cut off between
+    // the two left a table without its unique index, and the next default run
+    // refused to create it -- a unique index is destructive on an existing
+    // table -- for ever.
+    for (const Dialect dialect : {Dialect::mysql, Dialect::mariadb}) {
+        SchemaSnapshot empty;
+        empty.dialect = dialect;
+
+        Model m;
+        m.add<FreshIndexed>();
+        const auto diff = diff_schema(m, empty, dialect, DiffOptions{});
+        CHECK_EQ(diff.operations.size(), std::size_t{1});
+        if (diff.operations.size() != 1) {
+            continue;
+        }
+        const auto& op = diff.operations.front();
+        CHECK(op.kind == OperationKind::create_table);
+        CHECK_EQ(op.statements.size(), std::size_t{1});
+        if (op.statements.empty()) {
+            continue;
+        }
+        CHECK(op.statements.front().find("UNIQUE KEY `UX_fresh_code` (`code`)") != std::string::npos);
+        CHECK(op.statements.front().find("KEY `IX_fresh_name` (`name`)") != std::string::npos);
+    }
+
+    // SQLite creates the table inside the run's transaction, so it keeps its
+    // CREATE INDEX statements -- and has no inline form to give them anyway.
+    SchemaSnapshot empty;
+    empty.dialect = Dialect::sqlite;
+    Model m;
+    m.add<FreshIndexed>();
+    const auto diff = diff_schema(m, empty, Dialect::sqlite, DiffOptions{});
+    CHECK_EQ(diff.operations.size(), std::size_t{1});
+    if (!diff.operations.empty()) {
+        CHECK_EQ(diff.operations.front().statements.size(), std::size_t{3});
+    }
+}
+
+} // namespace

@@ -402,6 +402,11 @@ SQLITE_SCHEMA_TEST(extra_tables_in_a_reference_cycle_are_dropped)
 SQLITE_SCHEMA_TEST(a_foreign_key_to_a_mixed_case_table_does_not_drift)
 SQLITE_SCHEMA_TEST(a_column_renamed_by_case_only_is_no_change)
 SQLITE_SCHEMA_TEST(a_table_renamed_by_case_only_is_no_change)
+SQLITE_SCHEMA_TEST(a_primary_key_moved_to_another_column_is_applied_only_on_opt_in)
+SQLITE_SCHEMA_TEST(a_key_column_a_foreign_key_references_can_be_widened)
+SQLITE_SCHEMA_TEST(a_text_key_a_foreign_key_references_can_be_lengthened)
+SQLITE_SCHEMA_TEST(a_table_renamed_by_case_only_keeps_its_foreign_keys)
+SQLITE_SCHEMA_TEST(a_first_build_reads_every_index_back_as_declared)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine
@@ -479,6 +484,7 @@ SQLITE_TRACKER_TEST(tracking_a_reloaded_row_again_takes_a_fresh_snapshot)
 SQLITE_TRACKER_TEST(a_key_changed_on_its_own_is_refused_like_any_other)
 SQLITE_TRACKER_TEST(a_save_with_nothing_pending_opens_no_transaction)
 SQLITE_TRACKER_TEST(an_unregistered_entity_is_refused)
+SQLITE_TRACKER_TEST(a_keyed_write_that_reaches_more_than_one_row_is_rolled_back)
 
 // ---------------------------------------------------------------------------
 // Context and transactions, run identically against every engine

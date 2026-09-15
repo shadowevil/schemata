@@ -135,8 +135,21 @@ together: `migrate()` for the steps only a person could know about, then
 `ensure_schema()` for everything derivable.
 
 **Safety rail.** Destructive operations -- `DROP COLUMN`, `DROP TABLE`,
-narrowing a type -- are refused by default and reported. `ensure_schema()`
-can only add and widen unless destruction is explicitly opted into per run.
+narrowing a type, moving the primary key -- are refused by default and
+reported. `ensure_schema()` can only add and widen unless destruction is
+explicitly opted into per run.
+
+**Keys.** Which columns make the primary key is part of the diff. Moving it
+is destructive: one `ALTER TABLE` that drops the old key and adds the new one
+on the MySQL family, carrying any change to a column the key is made of, and
+a table rebuild on SQLite. Until that is applied the database can hold two
+rows the model calls one, so `save_changes()` looks at what each UPDATE and
+DELETE it addresses by key reached. More than one row means the key does not
+single a row out, and the save is rolled back with a `schema_error` naming the
+table rather than reported as done. The MySQL family counts the rows an
+UPDATE changed, not the rows it matched, so a second row that already held
+the new values goes uncounted there -- and nothing was written to it that it
+did not already hold.
 
 **Order.** A diff is one sequence across every table rather than a list per
 table, because the dependencies cross tables: a leftover table's foreign key
@@ -152,6 +165,19 @@ would have made for itself. And where SQLite has to stop enforcing foreign
 keys -- a rebuild, or dropping tables caught in a cycle -- the operation says
 so in `suspends_foreign_keys` rather than leaving the applier to infer it.
 
+A foreign key is lifted the same way around a change to the type, length or
+collation of a column at either end of it: dropped in teardown and added back
+in build-up, at the severity of the column change. Neither server will change
+such a column under a standing key -- MySQL refuses a type the other end does
+not share, and MariaDB refuses to touch the column at all.
+
+On the MySQL family a new table's indexes are declared inside its
+`CREATE TABLE`. Every statement commits on its own there, and a table created
+by one statement and indexed by the next could be cut off between the two;
+the next run then found an existing table missing a unique index, which is
+destructive to create, and refused to finish the build. SQLite creates the
+table inside the run's transaction and keeps its `CREATE INDEX` statements.
+
 **Names.** Column, index and trigger names compare without regard to ASCII
 case on every engine, and table names do too on SQLite and on servers that
 fold them. The differ folds the same way, so renaming by case alone is no
@@ -159,6 +185,27 @@ change, and `validate()` refuses two names that differ only in case, since no
 engine can hold both. A server that folds table names by its own character
 set lower-cases more than ASCII, so a table name it would store differently is
 refused, naming the spelling to declare instead.
+
+Foreign key names fold where table names fold. A default name carries the
+tables it joins as they were declared, so renaming those tables by case alone
+changes the name by case alone -- and on a folding server that is the same
+key, not one to drop and add again. On a server that keeps table names as
+written, key names are still matched as written: whether such a server would
+hold two keys whose names differ only in case was not tried, and matching them
+apart is the answer that cannot drop the wrong one.
+
+`validate()` also refuses a table name beginning `sqlite_` or `__schemata_`,
+in any case and for every dialect. The first is SQLite's own namespace, which
+it refuses to create a table in; the second is where this library keeps its
+bookkeeping, and the reader hides both.
+
+**Storage engines.** The engine a MySQL-family table is on is read, and a
+model foreign key on or to a table whose engine does not enforce one --
+anything but InnoDB -- is refused by `ensure_schema()` and `verify_schema()`
+alike, naming the table and the engine. MyISAM, Aria and MEMORY accept
+`FOREIGN KEY` and keep only an index, so the key was reported applied, never
+existed, and drifted for ever. A table no model key touches is left on
+whatever engine it is on.
 
 **Startup cost.** `verify_schema()` is only marginally cheaper than
 `ensure_schema()`, because both pay the dominant cost of reading the live
@@ -526,6 +573,37 @@ MySQL accepts `DELETE ... ORDER BY ... LIMIT n`; a stock SQLite build does
 not, since that needs `SQLITE_ENABLE_UPDATE_DELETE_LIMIT` at compile time.
 Rather than have the same call delete ten rows on one engine and all of them
 on the other, a delete carrying a limit is refused outright.
+
+### A changed default lands with the next unrelated rewrite
+
+Column defaults are not compared: the engines rewrite them on the way in, and
+a literal comparison reports drift on a database that matches. So nothing
+ever proposes changing one. But everything that rewrites a column writes the
+model's default back with it, and the engines rewrite at different times.
+Every MySQL-family `MODIFY` -- lengthening the column, making it nullable --
+carries the model's current default, and every SQLite rebuild regenerates
+`CREATE TABLE` from the model, defaults and all. A default changed in the
+model therefore lands on MySQL and MariaDB the next time that column is
+altered for some other reason, and on SQLite the next time anything about the
+table needs a rebuild, which may be a different column altogether. Until
+then each engine keeps the old one, and `verify_schema()` says nothing either
+way.
+
+Change a default with a migration, alongside the model: on the MySQL family
+`ALTER TABLE orders ALTER COLUMN status SET DEFAULT 'open'`. SQLite has no
+statement that changes a default in place, so there the migration is a table
+rebuild of its own, or the new default is left to arrive with the next one.
+
+### MySQL on Windows keeps a table name as a file name
+
+InnoDB stores a table in a file named after it, and writes a character
+outside ASCII into that name as an escape several characters long. On Windows
+the path to that file has a limit, so a table name of 64 accented letters --
+64 characters, within every identifier rule -- is refused by MySQL there with
+"path length too long for table" (3913), while MariaDB and SQLite take it.
+`validate()` cannot refuse it, because the limit depends on the host and on
+where its data directory sits rather than on the name. A model that has to
+deploy to MySQL on Windows is safest with short or ASCII table names.
 
 ## Settled, for now
 

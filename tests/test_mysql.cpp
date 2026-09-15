@@ -54,6 +54,8 @@ MYSQL_TEST(a_table_name_the_server_folds_past_ascii_is_refused)
 MYSQL_TEST(every_long_text_and_blob_length_converges)
 MYSQL_TEST(an_index_over_a_fixed_binary_column_is_built)
 MYSQL_TEST(a_history_table_from_before_bytewise_ids_is_upgraded)
+MYSQL_TEST(a_foreign_key_on_a_table_that_cannot_enforce_one_is_refused)
+MYSQL_TEST(a_table_named_like_sqlites_own_is_read)
 
 TEST(mysql, reports_mysql_dialect) {
     sch_test::mysql_family::reports_expected_dialect(
@@ -103,6 +105,11 @@ MYSQL_SCHEMA_TEST(extra_tables_in_a_reference_cycle_are_dropped)
 MYSQL_SCHEMA_TEST(a_foreign_key_to_a_mixed_case_table_does_not_drift)
 MYSQL_SCHEMA_TEST(a_column_renamed_by_case_only_is_no_change)
 MYSQL_SCHEMA_TEST(a_table_renamed_by_case_only_is_no_change)
+MYSQL_SCHEMA_TEST(a_primary_key_moved_to_another_column_is_applied_only_on_opt_in)
+MYSQL_SCHEMA_TEST(a_key_column_a_foreign_key_references_can_be_widened)
+MYSQL_SCHEMA_TEST(a_text_key_a_foreign_key_references_can_be_lengthened)
+MYSQL_SCHEMA_TEST(a_table_renamed_by_case_only_keeps_its_foreign_keys)
+MYSQL_SCHEMA_TEST(a_first_build_reads_every_index_back_as_declared)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine
@@ -180,6 +187,7 @@ MYSQL_TRACKER_TEST(tracking_a_reloaded_row_again_takes_a_fresh_snapshot)
 MYSQL_TRACKER_TEST(a_key_changed_on_its_own_is_refused_like_any_other)
 MYSQL_TRACKER_TEST(a_save_with_nothing_pending_opens_no_transaction)
 MYSQL_TRACKER_TEST(an_unregistered_entity_is_refused)
+MYSQL_TRACKER_TEST(a_keyed_write_that_reaches_more_than_one_row_is_rolled_back)
 
 // ---------------------------------------------------------------------------
 // Context and transactions, run identically against every engine
