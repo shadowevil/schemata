@@ -300,13 +300,15 @@ enum class Storage { integer, real, text };
 
 class MySqlStatement final : public driver::Statement {
 public:
-    MySqlStatement(MYSQL_STMT*         stmt,
+    MySqlStatement(MYSQL*              handle,
+                   MYSQL_STMT*         stmt,
                    Dialect             dialect,
                    std::int64_t*       affected,
                    driver::Connection& owner,
                    StatusFreshness*    status,
                    std::string         sql)
-        : stmt_(stmt),
+        : handle_(handle),
+          stmt_(stmt),
           dialect_(dialect),
           affected_(affected),
           owner_(&owner),
@@ -317,29 +319,18 @@ public:
         param_binds_.resize(params);
         clear_parameters();
 
-        // Result metadata is absent for statements that return no rows, and
-        // that is not an error -- INSERT and DDL land here.
-        if (MYSQL_RES* meta = mysql_stmt_result_metadata(stmt_)) {
-            const unsigned count  = mysql_num_fields(meta);
-            MYSQL_FIELD*   fields = mysql_fetch_fields(meta);
-
-            column_names_.reserve(count);
-            storage_.reserve(count);
-            unsigned_.reserve(count);
-            for (unsigned i = 0; i < count; ++i) {
-                column_names_.emplace_back(fields[i].name, fields[i].name_length);
-                storage_.push_back(storage_for(fields[i].type));
-                unsigned_.push_back((fields[i].flags & UNSIGNED_FLAG) != 0);
-            }
-            mysql_free_result(meta);
-
-            result_slots_.resize(count);
-            result_binds_.resize(count);
-            std::memset(result_binds_.data(), 0, result_binds_.size() * sizeof(MYSQL_BIND));
-        }
+        // Absent for a statement that returns no rows, which is not an error:
+        // INSERT and DDL land here. Absent too for a CALL, whose result sets
+        // the server cannot describe until the procedure has run -- so this is
+        // asked again after execute rather than only here, which is why
+        // from_sql() over a procedure used to come back empty.
+        read_metadata();
     }
 
-    ~MySqlStatement() override { mysql_stmt_close(stmt_); }
+    ~MySqlStatement() override {
+        drain_results();
+        mysql_stmt_close(stmt_);
+    }
 
     // -- binding ---------------------------------------------------------
 
@@ -425,11 +416,18 @@ public:
             // No result set: one step runs the statement and reports done.
             return false;
         }
-        return fetch_row();
+        if (fetch_row()) {
+            return true;
+        }
+        // The rows are read, so anything the statement has left to send is
+        // taken now, while there is still a caller to report a failure to.
+        report_drained();
+        return false;
     }
 
     void reset() override {
         if (executed_) {
+            drain_results();
             mysql_stmt_free_result(stmt_);
             mysql_stmt_reset(stmt_);
             executed_ = false;
@@ -603,7 +601,16 @@ private:
                              : static_cast<std::int64_t>(rows);
         }
 
+        // A CALL is described only once it has run, so this is the first place
+        // its columns can be read.
+        if (result_slots_.empty() && mysql_stmt_field_count(stmt_) > 0) {
+            read_metadata();
+        }
+
         if (result_slots_.empty()) {
+            // Nothing to read, but a procedure still has a final packet of its
+            // own to send, and the connection is busy until it arrives.
+            drain_results();
             finished();
             return;
         }
@@ -663,6 +670,77 @@ private:
         after_statement(*owner_, sql_);
     }
 
+    /// Read the columns of the result set the statement has now.
+    ///
+    /// Called at prepare, where an ordinary SELECT is already described, and
+    /// again after execute for a statement that was not: a CALL's result sets
+    /// exist only once the procedure has run.
+    void read_metadata() {
+        MYSQL_RES* meta = mysql_stmt_result_metadata(stmt_);
+        if (meta == nullptr) {
+            return;
+        }
+        const unsigned count  = mysql_num_fields(meta);
+        MYSQL_FIELD*   fields = mysql_fetch_fields(meta);
+
+        column_names_.clear();
+        storage_.clear();
+        unsigned_.clear();
+        column_names_.reserve(count);
+        storage_.reserve(count);
+        unsigned_.reserve(count);
+        for (unsigned i = 0; i < count; ++i) {
+            column_names_.emplace_back(fields[i].name, fields[i].name_length);
+            storage_.push_back(storage_for(fields[i].type));
+            unsigned_.push_back((fields[i].flags & UNSIGNED_FLAG) != 0);
+        }
+        mysql_free_result(meta);
+
+        result_slots_.clear();
+        result_slots_.resize(count);
+        result_binds_.clear();
+        result_binds_.resize(count);
+        std::memset(result_binds_.data(), 0, result_binds_.size() * sizeof(MYSQL_BIND));
+    }
+
+    /// Read past whatever the statement has still to send.
+    ///
+    /// A procedure sends one result set per SELECT it runs and then a final
+    /// packet of its own. A Statement is one result set, so only the first is
+    /// exposed -- but the rest have to be read off the wire regardless, or the
+    /// next statement on this connection fails with "commands out of sync".
+    ///
+    /// Never throws: the destructor calls it too, and a connection that cannot
+    /// be drained is reported by whatever asks it for something next.
+    ///
+    /// \returns whether there was anything to drain.
+    bool drain_results() noexcept {
+        if (!executed_) {
+            return false;
+        }
+        bool drained = false;
+        while (mysql_more_results(handle_) != 0) {
+            drained = true;
+            if (mysql_stmt_next_result(stmt_) != 0) {
+                break;
+            }
+            mysql_stmt_free_result(stmt_);
+        }
+        return drained;
+    }
+
+    /// Drain, and where there was something to drain, check the transaction.
+    ///
+    /// The status flags that came with the first result set were the ones the
+    /// procedure had partway through itself; the ones worth reading arrive
+    /// with its last packet.
+    void report_drained() {
+        if (drain_results()) {
+            status_->note_success();
+            after_statement(*owner_, sql_);
+        }
+    }
+
     [[nodiscard]] bool fetch_row() {
         const int rc = mysql_stmt_fetch(stmt_);
 
@@ -705,6 +783,9 @@ private:
         return true;
     }
 
+    /// The connection's handle, for the questions only it can answer -- which
+    /// is whether more result sets are waiting.
+    MYSQL*        handle_;
     MYSQL_STMT*   stmt_;
     Dialect       dialect_;
     std::int64_t* affected_;
@@ -761,8 +842,8 @@ public:
             mysql_stmt_close(stmt);
             raise(dialect_, code, state, message, std::format("preparing '{}'", sql));
         }
-        return std::make_unique<MySqlStatement>(stmt, dialect_, &affected_, *this, &status_,
-                                                std::string(sql));
+        return std::make_unique<MySqlStatement>(handle_, stmt, dialect_, &affected_, *this,
+                                                &status_, std::string(sql));
     }
 
     void execute(std::string_view sql) override {

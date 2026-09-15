@@ -603,6 +603,11 @@ std::int64_t execute_sql(driver::Connection& connection, std::string_view sql,
 /// Nothing here is tracked: these are plain entities, like everything
 /// `to_vector()` returns. Pass one to `Context::track()` to make it writable.
 ///
+/// A `CALL` is read here like any other statement, with one limit: a
+/// procedure sends a result set for every `SELECT` it runs, and this reads the
+/// **first**. The rest are drained so the connection stays usable, and their
+/// rows are not returned.
+///
 /// Transaction control is refused here as it is in `execute_sql()`, and for
 /// the same reason; see that function for what is refused and what a `CALL`
 /// can still do unseen.
@@ -643,6 +648,11 @@ template <typename T>
 /// One type comes back as a plain vector rather than a vector of
 /// one-element tuples, matching `Query::select()`.
 ///
+/// A `CALL` is read here too, and as in `from_sql()` it is the procedure's
+/// **first** result set that comes back; the rest are drained. The column
+/// count of a procedure is only known once it has run, so a mismatch is
+/// reported after the call rather than before it.
+///
 /// Transaction control is refused here as it is in `execute_sql()`, and for
 /// the same reason; see that function for what is refused and what a `CALL`
 /// can still do unseen.
@@ -659,15 +669,43 @@ template <typename... Ts>
     auto stmt = connection.prepare(sql);
     bind_params(*stmt, params);
 
-    if (stmt->column_count() < static_cast<int>(sizeof...(Ts))) {
+    // A CALL reports no columns until the procedure has run, so for one the
+    // count is checked after the first step rather than before it. Asking too
+    // early is what answered "the statement returns 0" for every procedure,
+    // however many rows it was about to send.
+    const bool runs_first = driver::statement_kind(sql) == driver::StatementKind::routine;
+
+    const auto require_columns = [&] {
+        if (stmt->column_count() >= static_cast<int>(sizeof...(Ts))) {
+            return;
+        }
+        if (runs_first && stmt->column_count() == 0) {
+            throw query_build_error(std::format(
+                "schemata: this CALL returned no result set, so the {} column(s) asked for "
+                "cannot be read from it. A procedure that only writes belongs in "
+                "execute_sql(); one whose rows are wanted here has to SELECT them.",
+                sizeof...(Ts)));
+        }
         throw query_build_error(std::format(
             "schemata: {} column(s) were asked for but the statement returns {}",
             sizeof...(Ts), stmt->column_count()));
+    };
+
+    if (!runs_first) {
+        require_columns();
     }
 
     std::vector<Row> rows;
+    bool             checked = !runs_first;
     while (stmt->step()) {
+        if (!checked) {
+            require_columns();
+            checked = true;
+        }
         rows.push_back(detail::read_row<Row>(*stmt, types, std::index_sequence_for<Ts...>{}));
+    }
+    if (!checked) {
+        require_columns();
     }
 
     if constexpr (sizeof...(Ts) == 1) {

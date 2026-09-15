@@ -1643,4 +1643,64 @@ inline void a_write_conflict_under_snapshot_isolation_is_retried_by_the_transact
              std::int64_t{1});
 }
 
+inline void from_sql_reads_the_rows_a_procedure_returns(std::string_view p,
+                                                        std::uint16_t    port,
+                                                        const ConnectFn& c) {
+    // Result metadata was read when the statement was prepared, and a CALL
+    // has none then: what it returns is only known once it has run. from_sql()
+    // came back empty with nothing said, and rows_from_sql() claimed the
+    // statement returned no columns.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    schemata::Model model;
+    model.add<sample::User>().add<sample::Post>();
+    schemata::Context ctx(db, model);
+    ctx.ensure_schema();
+
+    auto first  = transaction_user("first@example.com");
+    auto second = transaction_user("second@example.com");
+    ctx.add(first);
+    ctx.add(second);
+    CHECK_EQ(ctx.save_changes(), std::size_t{2});
+
+    // Two result sets: the first is the one read, the second is drained.
+    db.execute("CREATE PROCEDURE list_users() BEGIN "
+               "SELECT * FROM users ORDER BY id; SELECT COUNT(*) FROM posts; END");
+    db.execute("CREATE PROCEDURE touch_users() BEGIN UPDATE users SET active = 1; END");
+
+    const auto users = ctx.from_sql<sample::User>("CALL list_users()");
+    CHECK_EQ(users.size(), std::size_t{2});
+    if (users.size() == 2) {
+        CHECK_EQ(users[0].email, first.email);
+        CHECK_EQ(users[1].email, second.email);
+    }
+
+    const auto pairs = [&] {
+        return ctx.rows_from_sql<std::int64_t, std::string>("CALL list_users()");
+    }();
+    CHECK_EQ(pairs.size(), std::size_t{2});
+    if (pairs.size() == 2) {
+        CHECK_EQ(std::get<0>(pairs[1]), second.id);
+        CHECK_EQ(std::get<1>(pairs[1]), second.email);
+    }
+
+    // A procedure that returns nothing still has nothing to read, and says so.
+    CHECK_THROWS_AS(ctx.rows_from_sql<std::int64_t>("CALL touch_users()"),
+                    schemata::query_build_error);
+
+    // The connection is left usable, and a CALL inside a Scope is still allowed.
+    CHECK_EQ(count_rows(db, "users"), std::int64_t{2});
+    auto third = transaction_user("third@example.com");
+    {
+        auto scope = ctx.begin();
+        CHECK_EQ(ctx.from_sql<sample::User>("CALL list_users()").size(), std::size_t{2});
+        ctx.add(third);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        CHECK_NOTHROW(ctx.execute_sql("CALL touch_users()"));
+        CHECK_NOTHROW(scope.commit());
+    }
+    CHECK_EQ(count_rows(db, "users"), std::int64_t{3});
+}
+
 } // namespace sch_test::mysql_family
