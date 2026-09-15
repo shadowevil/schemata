@@ -246,3 +246,127 @@ jobs:
           SCHEMATA_TEST_MYSQL_CREATE_USERS: 1
           SCHEMATA_TEST_MARIADB_CREATE_USERS: 1
         run: ctest --test-dir build -R "^upgrade_" --output-on-failure
+
+  # The engine suites on the server releases people actually run, not just
+  # the newest. The engines job covers mysql:8.4 and mariadb:11 at
+  # lower_case_table_names = 0; this adds the older LTS lines, the newest
+  # MySQL, and the folding setting Windows and macOS default to, which a
+  # Linux server can only take when its data directory is initialised.
+  #
+  # Started by hand rather than as a service container, because a service
+  # cannot be passed server options.
+  servers:
+    name: ${{ matrix.image }} (lower_case_table_names=${{ matrix.lctn }})
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { engine: mysql,   image: "mysql:8.0",     lctn: 0 }
+          - { engine: mysql,   image: "mysql:8.4",     lctn: 1 }
+          - { engine: mysql,   image: "mysql:9",       lctn: 0 }
+          - { engine: mariadb, image: "mariadb:10.6",  lctn: 0 }
+          - { engine: mariadb, image: "mariadb:10.11", lctn: 0 }
+          - { engine: mariadb, image: "mariadb:11.4",  lctn: 0 }
+          - { engine: mariadb, image: "mariadb:11.8",  lctn: 1 }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start ${{ matrix.image }}
+        run: |
+          if [ "${{ matrix.engine }}" = mysql ]; then
+            password="-e MYSQL_ROOT_PASSWORD=root"
+            health="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          else
+            password="-e MARIADB_ROOT_PASSWORD=root"
+            health="healthcheck.sh --connect --innodb_initialized"
+          fi
+          docker run -d --name db -p 3306:3306 $password \
+            --health-cmd="$health" --health-interval=5s --health-timeout=5s \
+            "${{ matrix.image }}" --lower-case-table-names=${{ matrix.lctn }}
+          for _ in $(seq 1 90); do
+            status="$(docker inspect -f '{{.State.Health.Status}}' db)"
+            [ "$status" = healthy ] && break
+            sleep 2
+          done
+          if [ "$(docker inspect -f '{{.State.Health.Status}}' db)" != healthy ]; then
+            docker logs db
+            exit 1
+          fi
+
+      # A server that ignored the option would pass everything below while
+      # testing the setting the engines job already covers.
+      - name: Confirm the server's version and folding
+        run: |
+          client=mysql
+          [ "${{ matrix.engine }}" = mariadb ] && client=mariadb
+          docker exec db $client -uroot -proot -N -e "SELECT VERSION(), @@lower_case_table_names"
+          folds="$(docker exec db $client -uroot -proot -N -e "SELECT @@lower_case_table_names")"
+          test "$folds" = "${{ matrix.lctn }}"
+
+      - name: Install client library
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev ${{ matrix.engine == 'mysql' && 'libmysqlclient-dev' || 'libmariadb-dev' }}
+
+      - name: Configure
+        run: >-
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug -DSCHEMATA_WERROR=ON
+          -DSCHEMATA_BUILD_${{ matrix.engine == 'mysql' && 'MARIADB' || 'MYSQL' }}=OFF
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        env:
+          SCHEMATA_TEST_MYSQL_HOST: 127.0.0.1
+          SCHEMATA_TEST_MYSQL_PORT: 3306
+          SCHEMATA_TEST_MYSQL_USER: root
+          SCHEMATA_TEST_MYSQL_PASSWORD: root
+          SCHEMATA_TEST_MARIADB_HOST: 127.0.0.1
+          SCHEMATA_TEST_MARIADB_PORT: 3306
+          SCHEMATA_TEST_MARIADB_USER: root
+          SCHEMATA_TEST_MARIADB_PASSWORD: root
+        run: ctest --test-dir build -R "^${{ matrix.engine }}$" --output-on-failure
+
+  # The SQLite a distribution ships rather than the one the portable job
+  # fetches. An application linking the system library gets whatever that
+  # is: 3.26 on RHEL 8, 3.31 on Ubuntu 20.04, 3.34 on Debian 11 and RHEL 9,
+  # 3.37 on Ubuntu 22.04.
+  sqlite-versions:
+    name: sqlite ${{ matrix.version }}
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { version: "3.26.0", number: "3260000", year: "2018" }
+          - { version: "3.31.1", number: "3310100", year: "2020" }
+          - { version: "3.34.1", number: "3340100", year: "2021" }
+          - { version: "3.35.5", number: "3350500", year: "2021" }
+          - { version: "3.37.2", number: "3370200", year: "2022" }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch SQLite ${{ matrix.version }}
+        run: |
+          curl -sfL -o sqlite.zip \
+            "https://sqlite.org/${{ matrix.year }}/sqlite-amalgamation-${{ matrix.number }}.zip"
+          python3 -c "import zipfile; zipfile.ZipFile('sqlite.zip').extractall('vendor')"
+          mv "vendor/sqlite-amalgamation-${{ matrix.number }}" vendor/sqlite
+
+      - name: Configure
+        run: >-
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug -DSCHEMATA_WERROR=ON
+          -DSCHEMATA_SQLITE_AMALGAMATION="${PWD}/vendor/sqlite"
+          -DSCHEMATA_BUILD_MYSQL=OFF -DSCHEMATA_BUILD_MARIADB=OFF
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        run: ctest --test-dir build -R "^(core|sqlite)$" --output-on-failure
