@@ -171,7 +171,9 @@ Behaviour a caller can notice:
   stop being refused.
 - **The MySQL-family migration history key becomes `VARBINARY(760)`.** An
   existing `VARCHAR(190)` key is converted by a one-time `ALTER TABLE` on the
-  next `migrate()`, which needs the ALTER privilege.
+  next `migrate()` run by a user with the ALTER privilege. A user without it
+  keeps the old key and migrates as before (as first shipped, the conversion
+  refused that user outright; the upgrade tests caught it).
 - **`Query` and `from<T>()` refuse a temporary `Model`** at compile time.
 
 **Found while fixing: `sch_mysql` and `sch_mariadb` could share a binary.**

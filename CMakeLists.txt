@@ -35,6 +35,11 @@ option(SCHEMATA_BUILD_EXAMPLES  "Build the examples"                     OFF)
 option(SCHEMATA_WERROR          "Treat compiler warnings as errors"      OFF)
 option(SCHEMATA_STATIC_RUNTIME  "Link the MSVC static runtime (/MT)"     OFF)
 
+# Builds the older commits in SCHEMATA_UPGRADE_BASELINES and tests that this
+# build takes over the databases they leave behind. Off by default: it builds
+# Schemata again per baseline and needs the repository's git history.
+option(SCHEMATA_BUILD_UPGRADE_TESTS "Build the upgrade tests (needs git history)" OFF)
+
 # Path to a directory containing the SQLite amalgamation (sqlite3.c and
 # sqlite3.h). When set, it is compiled in place of a system SQLite. Nothing
 # is vendored by this repository; the implementer supplies the source.

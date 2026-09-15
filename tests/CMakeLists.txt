@@ -135,6 +135,12 @@ if(TARGET sch_mysql AND TARGET sch_mariadb)
         PASS_REGULAR_EXPRESSION "schemata_link_error_sch_mysql_and_sch_mariadb_cannot_share_a_binary")
 endif()
 
+# Included rather than added as a subdirectory, so the upgrade tests get the
+# skip code and the client libraries' loader path below like every other.
+if(SCHEMATA_BUILD_UPGRADE_TESTS)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/upgrade/upgrade.cmake")
+endif()
+
 get_property(_all_tests DIRECTORY PROPERTY TESTS)
 
 # 77 is the harness's "everything skipped" code; CTest renders that as

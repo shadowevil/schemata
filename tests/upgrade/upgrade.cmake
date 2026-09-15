@@ -1,0 +1,143 @@
+# Upgrade tests: a database built by an older Schemata, taken over by this one.
+#
+# Every other test builds its database with the code under test, so none of
+# them can see what an older release leaves behind -- a history table keyed
+# the old way, a trigger in the old text, an index under the old name, a
+# fingerprint from the old hash. Here each baseline commit is exported from
+# git and built with a small writer that lays down the fixture: schema, rows
+# and migration history. This build's sch_tests_upgrade then opens the result
+# and checks that it is taken over without drift, without a rebuild and
+# without running anything twice.
+#
+# Included from tests/CMakeLists.txt when SCHEMATA_BUILD_UPGRADE_TESTS is on.
+
+include(ExternalProject)
+find_package(Git REQUIRED)
+
+# Full hashes, oldest first. There are no release tags yet, so the baselines
+# are where each hardening round began and ended: every schema a user of this
+# library could have built sits on one of them.
+#
+#   2179ded  before round 1
+#   77824e2  end of round 1
+#   e0705d2  end of round 2 (the schema code round 3 started from)
+set(SCHEMATA_UPGRADE_BASELINES
+    "2179deda761f336f64f962c56f9a0d465a4e4d1b"
+    "77824e2d850f86009410ec882425b0bb015961f0"
+    "e0705d21c1fbffe60f71e8c7a31c32daef0c28d0"
+    CACHE STRING "Commits whose databases this build must take over")
+
+set(_upgrade_root "${CMAKE_BINARY_DIR}/upgrade")
+set(_upgrade_writers "${_upgrade_root}/writers")
+file(MAKE_DIRECTORY "${_upgrade_root}")
+
+# The writer configures its baseline with this build's client libraries and
+# SQLite, and builds only the engines this build has.
+set(_upgrade_engine_args "")
+foreach(_engine sqlite mysql mariadb)
+    string(TOUPPER "${_engine}" _upper)
+    if(TARGET sch_${_engine})
+        list(APPEND _upgrade_engine_args "-DSCHEMATA_BUILD_${_upper}=ON")
+    else()
+        list(APPEND _upgrade_engine_args "-DSCHEMATA_BUILD_${_upper}=OFF")
+    endif()
+endforeach()
+foreach(_var MySQLClient_INCLUDE_DIR MySQLClient_LIBRARY
+             MariaDBClient_INCLUDE_DIR MariaDBClient_LIBRARY)
+    if(${_var})
+        list(APPEND _upgrade_engine_args "-D${_var}=${${_var}}")
+    endif()
+endforeach()
+if(NOT CMAKE_CONFIGURATION_TYPES)
+    list(APPEND _upgrade_engine_args "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}")
+endif()
+
+set(_upgrade_writer_targets "")
+set(_upgrade_short_hashes "")
+
+foreach(_sha IN LISTS SCHEMATA_UPGRADE_BASELINES)
+    string(SUBSTRING "${_sha}" 0 7 _short)
+    list(APPEND _upgrade_short_hashes "${_short}")
+    set(_source "${_upgrade_root}/src-${_short}")
+
+    # Exported once. A tree is never rebuilt from a different commit under
+    # the same name, because the name is the commit.
+    if(NOT EXISTS "${_source}/CMakeLists.txt")
+        set(_tar "${_upgrade_root}/${_short}.tar")
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" -C "${PROJECT_SOURCE_DIR}" archive --format=tar
+                    --output "${_tar}" "${_sha}"
+            RESULT_VARIABLE _result
+            ERROR_VARIABLE  _error)
+        if(NOT _result EQUAL 0)
+            message(FATAL_ERROR
+                "SCHEMATA_BUILD_UPGRADE_TESTS: cannot export baseline ${_sha}: ${_error}\n"
+                "A shallow clone does not hold it; 'git fetch --unshallow' does.")
+        endif()
+        file(ARCHIVE_EXTRACT INPUT "${_tar}" DESTINATION "${_source}")
+        file(REMOVE "${_tar}")
+    endif()
+
+    ExternalProject_Add(sch_upgrade_writer_${_short}
+        SOURCE_DIR      "${CMAKE_CURRENT_SOURCE_DIR}/upgrade/writer"
+        BINARY_DIR      "${_upgrade_root}/build-${_short}"
+        CMAKE_ARGS
+            "-DSCHEMATA_BASELINE_SOURCE=${_source}"
+            "-DSCHEMATA_UPGRADE_BASELINE=${_short}"
+            "-DSCHEMATA_UPGRADE_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/upgrade"
+            "-DSCHEMATA_UPGRADE_WRITER_DIR=${_upgrade_writers}"
+            "-DSCHEMATA_SQLITE_AMALGAMATION=${SCHEMATA_SQLITE_AMALGAMATION}"
+            ${_upgrade_engine_args}
+        BUILD_COMMAND   "${CMAKE_COMMAND}" --build <BINARY_DIR> --config $<CONFIG>
+        INSTALL_COMMAND ""
+        # The fixture belongs to this tree, so an edit to it has to reach the
+        # writers; the rebuild itself is incremental.
+        BUILD_ALWAYS    ON)
+    set_target_properties(sch_upgrade_writer_${_short} PROPERTIES FOLDER "Schemata/tests/upgrade")
+    list(APPEND _upgrade_writer_targets sch_upgrade_writer_${_short})
+endforeach()
+
+string(JOIN "," _upgrade_baseline_list ${_upgrade_short_hashes})
+
+function(_sch_upgrade_driver target)
+    # tests/ for the harness and the server configuration, upgrade/ for the
+    # fixture the writers share.
+    target_include_directories(${target} PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/upgrade")
+    target_compile_definitions(${target} PRIVATE
+        _CRT_SECURE_NO_WARNINGS
+        "SCH_UPGRADE_BASELINES=\"${_upgrade_baseline_list}\"")
+    add_dependencies(${target} ${_upgrade_writer_targets})
+    schemata_configure_target(${target})
+    set_target_properties(${target} PROPERTIES FOLDER "Schemata/tests/upgrade")
+endfunction()
+
+function(_sch_upgrade_test suite target)
+    add_test(NAME ${suite} COMMAND ${target} ${suite})
+    set_tests_properties(${suite} PROPERTIES
+        ENVIRONMENT "SCHEMATA_UPGRADE_WRITER_DIR=${_upgrade_writers}/$<CONFIG>")
+endfunction()
+
+# SQLite and MySQL share a driver, and MariaDB has its own, for the reason
+# sch_tests and sch_tests_mariadb are split.
+if(TARGET sch_sqlite OR TARGET sch_mysql)
+    add_executable(sch_tests_upgrade main.cpp)
+    _sch_upgrade_driver(sch_tests_upgrade)
+    if(TARGET sch_sqlite)
+        target_sources(sch_tests_upgrade PRIVATE upgrade/test_upgrade_sqlite.cpp)
+        target_link_libraries(sch_tests_upgrade PRIVATE sch_sqlite)
+        _sch_upgrade_test(upgrade_sqlite sch_tests_upgrade)
+    endif()
+    if(TARGET sch_mysql)
+        target_sources(sch_tests_upgrade PRIVATE upgrade/test_upgrade_mysql.cpp)
+        target_link_libraries(sch_tests_upgrade PRIVATE sch_mysql)
+        _sch_upgrade_test(upgrade_mysql sch_tests_upgrade)
+    endif()
+endif()
+
+if(TARGET sch_mariadb)
+    add_executable(sch_tests_upgrade_mariadb main.cpp upgrade/test_upgrade_mariadb.cpp)
+    _sch_upgrade_driver(sch_tests_upgrade_mariadb)
+    target_link_libraries(sch_tests_upgrade_mariadb PRIVATE sch_mariadb)
+    _sch_upgrade_test(upgrade_mariadb sch_tests_upgrade_mariadb)
+endif()

@@ -92,9 +92,22 @@ void upgrade_history_key(driver::Connection& c) {
         return;
     }
 
-    c.execute(std::format("ALTER TABLE {} MODIFY {} {} NOT NULL",
-                          quote_identifier(migrations_table, d), quote_identifier("id", d),
-                          history_key_type));
+    // Converting needs ALTER, and a user allowed only to CREATE and write does
+    // not have it -- yet every earlier release ran that user's data
+    // migrations, because CREATE TABLE IF NOT EXISTS is all the history table
+    // ever asked of them. Refusing here would stop a deploy that worked the
+    // day before the library was upgraded. So that user keeps the old key, and
+    // with it the old key's one hazard, and the first run by a user who may
+    // ALTER converts it.
+    try {
+        c.execute(std::format("ALTER TABLE {} MODIFY {} {} NOT NULL",
+                              quote_identifier(migrations_table, d), quote_identifier("id", d),
+                              history_key_type));
+    } catch (const database_error& e) {
+        if (e.native_code() != 1142) {  // ER_TABLEACCESS_DENIED_ERROR, on both servers
+            throw;
+        }
+    }
 }
 
 /// Lowercase the ASCII letters and nothing else.

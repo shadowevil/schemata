@@ -169,3 +169,80 @@ jobs:
           cmake -B build-consumer -S tests/consumer             -DCMAKE_BUILD_TYPE=Debug             -DCMAKE_PREFIX_PATH="${PWD}/stage"             -DSCHEMATA_CONSUMER_COMPONENTS=sqlite             -DCMAKE_DISABLE_FIND_PACKAGE_MySQLClient=ON             -DCMAKE_DISABLE_FIND_PACKAGE_MariaDBClient=ON
           cmake --build build-consumer --parallel
           ctest --test-dir build-consumer --output-on-failure
+
+  # Databases built by older Schemata commits, taken over by this one.
+  #
+  # Every other job builds its database with the code under test, so none of
+  # them can see what an earlier release left behind. This one exports each
+  # baseline in SCHEMATA_UPGRADE_BASELINES from git, has it lay the fixture
+  # down, and checks this build takes the result over without drift, without
+  # a rebuild and without running a migration twice. The checkout is full
+  # because the baselines are exported from its history. Split by client for
+  # the same reason as the engines job; SQLite runs in both legs.
+  upgrade:
+    name: upgrade (${{ matrix.engine }})
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: mysql
+            package: libmysqlclient-dev
+            cmake_flags: -DSCHEMATA_BUILD_MARIADB=OFF
+          - engine: mariadb
+            package: libmariadb-dev
+            cmake_flags: -DSCHEMATA_BUILD_MYSQL=OFF
+
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: root
+        ports: ["3307:3306"]
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install client library
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev ${{ matrix.package }}
+
+      - name: Configure
+        run: >-
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug -DSCHEMATA_WERROR=ON
+          -DSCHEMATA_BUILD_UPGRADE_TESTS=ON ${{ matrix.cmake_flags }}
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        env:
+          SCHEMATA_TEST_MYSQL_HOST: 127.0.0.1
+          SCHEMATA_TEST_MYSQL_PORT: 3306
+          SCHEMATA_TEST_MYSQL_USER: root
+          SCHEMATA_TEST_MYSQL_PASSWORD: root
+          SCHEMATA_TEST_MARIADB_HOST: 127.0.0.1
+          SCHEMATA_TEST_MARIADB_PORT: 3307
+          SCHEMATA_TEST_MARIADB_USER: root
+          SCHEMATA_TEST_MARIADB_PASSWORD: root
+          # Both servers are throwaway containers, so the test that needs a
+          # user without ALTER may make one.
+          SCHEMATA_TEST_MYSQL_CREATE_USERS: 1
+          SCHEMATA_TEST_MARIADB_CREATE_USERS: 1
+        run: ctest --test-dir build -R "^upgrade_" --output-on-failure

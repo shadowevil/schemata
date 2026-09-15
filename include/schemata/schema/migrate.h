@@ -117,6 +117,12 @@ struct MigrateResult {
 /// converted the next time `migrate()` runs; 760 bytes is what that column
 /// could hold, so the conversion never truncates an id already recorded.
 ///
+/// Converting needs the ALTER privilege. A user without it -- one allowed to
+/// CREATE and write, which is all a data migration ever needed -- keeps the
+/// old key and migrates as every earlier release did, and with it keeps the
+/// old key's hazard: two ids the collation calls equal still collide. The
+/// first run by a user who may ALTER converts it.
+///
 /// The limit itself is unchanged. A longer id is accepted by SQLite and
 /// rejected by the MySQL family, which is a divergence worth catching before
 /// anything has run.

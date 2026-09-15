@@ -498,8 +498,13 @@ are written by hand, run once, in a fixed order, and recorded.</p>
     <code>VARBINARY(760)</code>, because a text column takes the database's collation, under
     which <code>0001_cafe</code> and <code>0001_caf&eacute;</code> are one row. A history table
     made by an earlier release, keyed on <code>VARCHAR(190)</code>, is converted by a one-time
-    <code>ALTER TABLE</code> the next time <code>migrate()</code> runs &mdash; so that first run
-    needs the <code>ALTER</code> privilege &mdash; and no id already recorded is truncated.</p>
+    <code>ALTER TABLE</code> the next time <code>migrate()</code> runs, and no id already
+    recorded is truncated.</p>
+    <p>That conversion needs the <code>ALTER</code> privilege. A user without it &mdash; one
+    allowed to create tables and write rows, which is all a data migration ever needed &mdash;
+    keeps the old key and migrates exactly as before, hazard included: two ids the collation
+    calls equal still collide. The first run by a user who may <code>ALTER</code> converts
+    it.</p>
     <p>Two ids that differ only in case are refused, and so is a pending id that matches a
     recorded one except in case: that is almost always the migration that already ran, renamed
     since, and running it would apply it a second time.</p>
