@@ -858,9 +858,19 @@ inline std::int64_t count_rows(schemata::driver::Connection& db, std::string_vie
 }
 
 /// Whether this session has a transaction open, asked of the server.
+///
+/// Not through `information_schema.innodb_trx`. InnoDB fills that from a
+/// cache it refreshes only when nobody has read it in the last tenth of a
+/// second, so on a server where anybody else is watching transactions it goes
+/// on describing one for a while after it has ended -- and on a loaded server
+/// it is read constantly. Each server can answer for its own session without
+/// a cache: MariaDB in `@@in_transaction`, MySQL in the performance schema's
+/// current transaction event for this thread.
 inline bool server_has_a_transaction(schemata::driver::Connection& db) {
-    auto stmt = db.prepare("SELECT COUNT(*) FROM information_schema.innodb_trx "
-                           "WHERE trx_mysql_thread_id = CONNECTION_ID()");
+    auto stmt = db.prepare(db.dialect() == Dialect::mariadb
+                               ? "SELECT @@in_transaction"
+                               : "SELECT COUNT(*) FROM performance_schema.events_transactions_current "
+                                 "WHERE THREAD_ID = PS_CURRENT_THREAD_ID() AND STATE = 'ACTIVE'");
     CHECK(stmt->step());
     return stmt->get_int64(0) != 0;
 }
@@ -883,6 +893,12 @@ inline void a_lock_wait_timeout_does_not_abandon_the_transaction(std::string_vie
     schemata::Context ctx(db, model);
     ctx.ensure_schema();
     db.execute("SET SESSION innodb_lock_wait_timeout = 1");
+
+    // The question below has to be able to say yes, or its no proves nothing.
+    db.begin();
+    CHECK(server_has_a_transaction(db));
+    db.rollback();
+    CHECK(!server_has_a_transaction(db));
 
     auto held = transaction_user("held@example.com");
     ctx.add(held);
