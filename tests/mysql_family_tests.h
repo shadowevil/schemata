@@ -955,6 +955,41 @@ inline void a_lock_wait_timeout_caught_inside_a_scope_can_be_retried(std::string
     CHECK_EQ(ctx.save_changes(), std::size_t{0});
 }
 
+inline void a_lock_wait_timeout_is_a_lock_timeout(std::string_view p,
+                                                  std::uint16_t    port,
+                                                  const ConnectFn& c) {
+    // A lock wait that gave up is the one failure retrying can cure, and it
+    // arrived as a plain query_error that only its native code told apart
+    // from a syntax error. The type says why the statement failed and changes
+    // nothing about the transaction around it, which under the default
+    // innodb_rollback_on_timeout=0 is still open.
+    auto  s     = scratch(p, port, c);
+    auto& db    = s.db();
+    auto  other = s.connect();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+    db.execute("INSERT INTO t (id, v) VALUES (1, 0)");
+    db.execute("SET SESSION innodb_lock_wait_timeout = 1");
+
+    other->begin();
+    other->execute("UPDATE t SET v = 1 WHERE id = 1");
+
+    db.begin();
+    CHECK_THROWS_AS(db.execute("UPDATE t SET v = 2 WHERE id = 1"), schemata::lock_timeout);
+    CHECK(db.in_transaction());
+    CHECK(db.transaction_loss() == schemata::driver::Connection::TransactionLoss::none);
+
+    // Still a query_error, for a handler written before it had a name.
+    CHECK_THROWS_AS(db.execute("UPDATE t SET v = 2 WHERE id = 1"), schemata::query_error);
+
+    other->rollback();
+    db.execute("UPDATE t SET v = 2 WHERE id = 1");
+    db.commit();
+
+    auto stmt = other->prepare("SELECT v FROM t WHERE id = 1");
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->get_int64(0), std::int64_t{2});
+}
+
 inline void a_deadlock_victim_does_not_carry_on_outside_its_transaction(std::string_view p,
                                                                         std::uint16_t    port,
                                                                         const ConnectFn& c) {
@@ -1388,6 +1423,125 @@ inline void an_index_the_model_cannot_express_is_left_out_of_the_diff(std::strin
                            "AND INDEX_NAME LIKE 'ix_label_%'");
     CHECK(stmt->step());
     CHECK_EQ(stmt->get_int64(0), functional ? std::int64_t{2} : std::int64_t{1});
+}
+
+/// `en_parent` and `en_child`, without the key and with it.
+struct EngineParent {
+    std::int64_t id = 0;
+};
+
+struct EngineChild {
+    std::int64_t                id = 0;
+    std::optional<std::int64_t> pid;
+};
+
+struct EngineChildKeyed {
+    std::int64_t                id = 0;
+    std::optional<std::int64_t> pid;
+};
+
+} // namespace sch_test::mysql_family
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::EngineParent> {
+    static void describe(EntityBuilder<sch_test::mysql_family::EngineParent>& e) {
+        e.table("en_parent");
+        SCH_KEY(e, id).identity();
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::EngineChild> {
+    static void describe(EntityBuilder<sch_test::mysql_family::EngineChild>& e) {
+        e.table("en_child");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, pid);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::EngineChildKeyed> {
+    static void describe(EntityBuilder<sch_test::mysql_family::EngineChildKeyed>& e) {
+        e.table("en_child");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, pid);
+        e.belongs_to<sch_test::mysql_family::EngineParent>(
+            &sch_test::mysql_family::EngineChildKeyed::pid);
+    }
+};
+
+namespace sch_test::mysql_family {
+
+inline void a_foreign_key_on_a_table_that_cannot_enforce_one_is_refused(std::string_view p,
+                                                                        std::uint16_t    port,
+                                                                        const ConnectFn& c) {
+    // MyISAM parses FOREIGN KEY and keeps only an index. A key the model added
+    // to a table moved there out of band was reported applied, never existed,
+    // and drifted for ever while an orphan row went straight in. Refused now,
+    // on either end of the key and whatever the options, naming the table and
+    // its engine -- by verify_schema as well as ensure_schema.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    schemata::Model loose;
+    loose.add<EngineParent>().add<EngineChild>();
+    schemata::ensure_schema(db, loose);
+
+    schemata::Model keyed;
+    keyed.add<EngineParent>().add<EngineChildKeyed>();
+
+    schemata::DiffOptions everything;
+    everything.allow_destructive  = true;
+    everything.ignore_fingerprint = true;
+
+    for (const std::string_view moved : {"en_child", "en_parent"}) {
+        db.execute(std::format("ALTER TABLE {} ENGINE=MyISAM", moved));
+
+        // A table no model key touches is left to whatever engine it is on.
+        CHECK_NOTHROW(schemata::ensure_schema(db, loose, everything));
+
+        std::string said;
+        try {
+            (void)schemata::ensure_schema(db, keyed, everything);
+        } catch (const schemata::schema_error& e) {
+            said = e.what();
+        }
+        CHECK(said.find(moved) != std::string::npos);
+        CHECK(said.find("MyISAM") != std::string::npos);
+        CHECK_THROWS_AS(schemata::verify_schema(db, keyed), schemata::schema_error);
+
+        db.execute(std::format("ALTER TABLE {} ENGINE=InnoDB", moved));
+    }
+
+    // On InnoDB the same model applies, and the key is real. With the same
+    // options: adding a foreign key to a table that already has rows is
+    // destructive in its own right, whatever engine it is on.
+    CHECK_NOTHROW(schemata::ensure_schema(db, keyed, everything));
+    CHECK(schemata::verify_schema(db, keyed).empty());
+    CHECK_THROWS_AS(db.execute("INSERT INTO en_child (pid) VALUES (999)"),
+                    schemata::constraint_violation);
+}
+
+inline void a_table_named_like_sqlites_own_is_read(std::string_view p, std::uint16_t port,
+                                                   const ConnectFn& c) {
+    // `sqlite_` is SQLite's namespace alone, and the reader skipped it on every
+    // engine. A server table called that was invisible: a model naming it was
+    // built, then proposed again on every run and refused with 1050, and
+    // drop_extra_tables could never see it to drop it.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    db.execute("CREATE TABLE sqlite_x (id INT PRIMARY KEY) ENGINE=InnoDB");
+
+    schemata::Model m;
+    m.add<UnsignedKeyed>();
+    schemata::ensure_schema(db, m);
+
+    const auto snapshot = schemata::read_schema(db);
+    CHECK(snapshot.find("sqlite_x") != nullptr);
+    CHECK(snapshot.find("unsigned_keyed") != nullptr);
+    // The library's own tables are still nobody's business but its own.
+    CHECK(snapshot.find("__schemata_meta") == nullptr);
 }
 
 } // namespace sch_test::mysql_family

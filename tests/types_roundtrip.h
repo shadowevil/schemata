@@ -15,6 +15,7 @@
 
 #include "harness.h"
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -90,6 +91,14 @@ struct TooWide {
     double       amount = 0.0;
 };
 
+/// Calendar values, at the edges of what the stored form can say.
+struct Dated {
+    std::int32_t                  id = 0;
+    schemata::date                due{};
+    std::optional<schemata::date> maybe_due;
+    schemata::timestamp           stamped{};
+};
+
 /// An enumeration, and a column that maintains itself.
 struct Post {
     std::int32_t id = 0;
@@ -119,6 +128,18 @@ struct schemata::Entity<sch_test::types_roundtrip::Post> {
         e.prop("title", &P::title).max_length(120);
         e.prop("created_at", &P::created_at);
         e.prop("updated_at", &P::updated_at).on_update_now();
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::types_roundtrip::Dated> {
+    static void describe(schemata::EntityBuilder<sch_test::types_roundtrip::Dated>& e) {
+        using D = sch_test::types_roundtrip::Dated;
+        e.table("dated");
+        e.key("id", &D::id);
+        e.prop("due", &D::due);
+        e.prop("maybe_due", &D::maybe_due);
+        e.prop("stamped", &D::stamped);
     }
 };
 
@@ -865,6 +886,145 @@ inline void an_enumeration_value_holding_a_parenthesis_reads_back_whole(const Op
     schemata::DiffOptions again;
     again.ignore_fingerprint = true;
     CHECK(schemata::ensure_schema(*db, m, again).diff.empty());
+}
+
+inline schemata::timestamp midnight_of(schemata::date day) {
+    return schemata::timestamp{std::chrono::sys_days{day}};
+}
+
+inline void a_date_no_engine_can_read_back_is_refused_before_it_is_stored(const OpenFn& open) {
+    // A date the stored form cannot say was written without a word, and then
+    // every read of its row failed -- including a whole-table read, which is
+    // what made one row enough to lose the table. The engines did not even
+    // agree about writing it: MySQL refused all of these, MariaDB kept
+    // 0000-00-00, and SQLite kept everything.
+    //
+    // The realistic way in is a date member nobody set, which is
+    // value-initialised to year 0, month 0, day 0.
+    using namespace std::chrono;
+    using schemata::col;
+
+    auto  db = open();
+    Model m;
+    m.add<Dated>();
+    schemata::ensure_schema(*db, m);
+    schemata::Context ctx(*db, m);
+
+    const schemata::date leap = year{2024} / February / day{29};
+    const auto           row  = [&](std::int32_t id) {
+        Dated d;
+        d.id      = id;
+        d.due     = leap;
+        d.stamped = midnight_of(leap);
+        return d;
+    };
+
+    // An unset member, and a message that says that is what it probably is.
+    {
+        Dated unset = row(1);
+        unset.due   = schemata::date{};
+        ctx.add(unset);
+        try {
+            (void)ctx.save_changes();
+            CHECK(false);
+        } catch (const schemata::query_build_error& e) {
+            const std::string_view said = e.what();
+            CHECK(said.find("dated.due") != std::string_view::npos);
+            CHECK(said.find("0000-00-00") != std::string_view::npos);
+            CHECK(said.find("nothing set it") != std::string_view::npos);
+        }
+        ctx.forget(unset);
+    }
+
+    // A day the month does not have, in the nullable column; a year past
+    // 9999 in a date and in a timestamp; and a year before 0000.
+    const auto refused = [&](Dated candidate) {
+        ctx.add(candidate);
+        CHECK_THROWS_AS((void)ctx.save_changes(), schemata::query_build_error);
+        ctx.forget(candidate);
+    };
+    {
+        Dated d     = row(2);
+        d.maybe_due = year{2024} / February / day{30};
+        refused(d);
+    }
+    {
+        Dated d = row(3);
+        d.due   = year{10000} / January / day{1};
+        refused(d);
+    }
+    {
+        Dated d   = row(4);
+        d.stamped = midnight_of(year{10000} / January / day{1});
+        refused(d);
+    }
+    {
+        Dated d   = row(5);
+        d.stamped = midnight_of(year{-1} / June / day{1});
+        refused(d);
+    }
+
+    // A tracked update, and a bulk one.
+    Dated kept = row(6);
+    ctx.add(kept);
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+    kept.due = schemata::date{};
+    CHECK_THROWS_AS((void)ctx.save_changes(), schemata::query_build_error);
+    kept.due = leap;
+    CHECK_THROWS_AS((void)ctx.query<Dated>().update(schemata::set(&Dated::due, schemata::date{})),
+                    schemata::query_build_error);
+
+    // A comparand, which SQLite would compare as text and get wrong.
+    CHECK_THROWS_AS((void)(col(&Dated::due) == schemata::date{}), schemata::query_build_error);
+    CHECK_THROWS_AS(
+        (void)(col(&Dated::stamped) < midnight_of(year{10000} / January / day{1})),
+        schemata::query_build_error);
+
+    // The edges themselves are ordinary values.
+    Dated edges   = row(7);
+    edges.due     = year{0} / January / day{1};
+    edges.stamped = midnight_of(year{9999} / December / day{31}) + hours{23} + minutes{59} +
+                    seconds{59} + microseconds{999'999};
+    ctx.add(edges);
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+    const auto back = ctx.find<Dated>(7);
+    CHECK(back.has_value());
+    if (back) {
+        CHECK(back->due == edges.due);
+        CHECK(back->stamped == edges.stamped);
+    }
+
+    // Nothing refused got through, and the table still reads whole.
+    CHECK_EQ(ctx.query<Dated>().to_vector().size(), std::size_t{2});
+}
+
+inline void a_stored_date_that_is_not_a_date_is_reported_by_column(const OpenFn& open) {
+    // Written by something other than Schemata -- MariaDB keeps a zero date
+    // under its default sql_mode, and SQLite keeps any text. Reading it raised
+    // std::invalid_argument, which no handler for schemata::error catches, and
+    // named neither the table nor the column.
+    auto  db = open();
+    Model m;
+    m.add<Dated>();
+    schemata::ensure_schema(*db, m);
+
+    if (db->dialect() != schemata::Dialect::sqlite) {
+        // MySQL refuses the zero date under its default sql_mode; this
+        // session only is relaxed to store what an older writer could have.
+        exec(*db, "SET SESSION sql_mode = ''");
+    }
+    exec(*db, "INSERT INTO dated (id, due, maybe_due, stamped) "
+              "VALUES (1, '0000-00-00', NULL, '2024-01-01 00:00:00')");
+
+    try {
+        (void)schemata::from<Dated>(*db, m).to_vector();
+        CHECK(false);
+    } catch (const schemata::conversion_error& e) {
+        const std::string_view said = e.what();
+        CHECK(said.find("dated.due") != std::string_view::npos);
+        CHECK(said.find("0000-00-00") != std::string_view::npos);
+    }
+    CHECK_THROWS_AS((void)schemata::from<Dated>(*db, m).to_vector(), schemata::error);
 }
 
 } // namespace sch_test::types_roundtrip

@@ -105,14 +105,27 @@ private:
 
 /// `CREATE TABLE`, including primary key and foreign key clauses.
 ///
-/// Unique constraints are *not* emitted here. They are emitted as unique
-/// indexes by `table_index_statements`, because that is how both engines
-/// report them when read back: MySQL lists them in `STATISTICS` and SQLite
-/// in `pragma_index_list`. Emitting them the way they are read keeps the
-/// differ from seeing drift that is not there.
+/// Unique constraints are *not* emitted as constraints. They are unique
+/// indexes, because that is how both engines report them when read back:
+/// MySQL lists them in `STATISTICS` and SQLite in `pragma_index_list`.
+/// Emitting them the way they are read keeps the differ from seeing drift that
+/// is not there.
+///
+/// By default every index is left to `table_index_statements`. With
+/// `with_indexes` on the MySQL family they are declared inside this statement
+/// instead -- `UNIQUE KEY` and `KEY` under the same names and columns, which
+/// read back identically -- so that a new table and its indexes arrive in one
+/// statement where every statement commits on its own. SQLite has no inline
+/// index syntax, and `with_indexes` changes nothing there.
+///
+/// `types` names the columns whose declared type is to be written as the
+/// database already spells it rather than as the model would -- see
+/// `ColumnTypes`. Only the SQLite rebuild fills it in, and only for a type
+/// both sides already agree on.
 [[nodiscard]] std::string create_table_sql(const Table& table, Dialect dialect,
-                                           const ColumnCollations& collations = {},
-                                           const ColumnTypes&      types      = {});
+                                           const ColumnCollations& collations   = {},
+                                           const ColumnTypes&      types        = {},
+                                           bool                    with_indexes = false);
 
 /// The triggers a table needs that its column definitions could not express.
 ///

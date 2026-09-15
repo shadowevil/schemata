@@ -38,8 +38,15 @@ namespace {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
 }
 
-[[nodiscard]] bool is_internal(std::string_view table) {
-    return table.starts_with(internal_table_prefix) || table.starts_with("sqlite_");
+/// Tables the reader leaves out: the library's own on every engine, and
+/// SQLite's own on SQLite.
+///
+/// `sqlite_` is SQLite's namespace and nobody else's. Filtered on the servers
+/// too, it hid a real table of that name there: a model declaring one built it
+/// and then proposed building it again on every run, refused with 1050.
+[[nodiscard]] bool is_internal(std::string_view table, Dialect dialect) {
+    return table.starts_with(internal_table_prefix) ||
+           (!is_mysql_family(dialect) && table.starts_with("sqlite_"));
 }
 
 /// Report what the engine said, faithfully.
@@ -530,7 +537,7 @@ namespace {
                           "ORDER BY name");
     while (stmt->step()) {
         auto name = stmt->get_string(0);
-        if (!is_internal(name)) {
+        if (!is_internal(name, Dialect::sqlite)) {
             names.push_back(std::move(name));
         }
     }
@@ -1879,28 +1886,43 @@ void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
 
     // The table's own default collation travels with its name, because the
     // scaffolder needs to know which columns deviate from it and which merely
-    // inherit it.
-    std::vector<std::pair<std::string, std::string>> defaults;
+    // inherit it. So does its storage engine, which decides whether a foreign
+    // key declared on it exists at all.
+    struct Listed {
+        std::string name;
+        std::string collation;
+        std::string engine;
+    };
+    std::vector<Listed> listed;
     {
         // DATABASE() rather than a configured name: Schemata manages the
         // tables in the schema it is connected to, not the server.
-        auto stmt = c.prepare("SELECT TABLE_NAME, TABLE_COLLATION "
+        //
+        // MariaDB lists a system-versioned table as 'SYSTEM VERSIONED' rather
+        // than 'BASE TABLE', and it is a table. Left out, it was not there as
+        // far as anything in the library could tell: a model declaring it
+        // proposed a CREATE the server refuses, and the scaffolder passed over
+        // it without a word. Views and MariaDB's sequences stay out.
+        auto stmt = c.prepare("SELECT TABLE_NAME, TABLE_COLLATION, ENGINE "
                               "FROM information_schema.TABLES "
-                              "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' "
+                              "WHERE TABLE_SCHEMA = DATABASE() "
+                              "AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') "
                               "ORDER BY TABLE_NAME");
         while (stmt->step()) {
             auto name = stmt->get_string(0);
-            if (!is_internal(name)) {
-                defaults.push_back({std::move(name),
-                                    stmt->is_null(1) ? std::string{} : stmt->get_string(1)});
+            if (!is_internal(name, c.dialect())) {
+                listed.push_back({std::move(name),
+                                  stmt->is_null(1) ? std::string{} : stmt->get_string(1),
+                                  stmt->is_null(2) ? std::string{} : stmt->get_string(2)});
             }
         }
     }
 
-    for (auto& [name, table_collation] : defaults) {
+    for (auto& entry : listed) {
         SnapshotTable table;
-        table.name      = name;
-        table.collation = std::move(table_collation);
+        table.name      = std::move(entry.name);
+        table.collation = std::move(entry.collation);
+        table.engine    = std::move(entry.engine);
         read_mysql_columns(c, table);
         read_mysql_indexes(c, table);
         read_mysql_foreign_keys(c, table);

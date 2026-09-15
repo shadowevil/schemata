@@ -24,6 +24,21 @@ namespace {
     return out;
 }
 
+/// Every index a table declares: first the unique ones a column marked
+/// `unique()` implies, then the ones declared on the table.
+[[nodiscard]] std::vector<Index> declared_indexes(const Table& table) {
+    std::vector<Index> indexes;
+    for (const auto& column : table.columns) {
+        if (column.unique) {
+            indexes.push_back(Index{implicit_unique_index_name(table.name, column.name),
+                                    {column.name},
+                                    true});
+        }
+    }
+    indexes.insert(indexes.end(), table.indexes.begin(), table.indexes.end());
+    return indexes;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -533,7 +548,8 @@ std::vector<std::string> table_trigger_statements(const Table& table, Dialect di
 }
 
 std::string create_table_sql(const Table& table, Dialect dialect,
-                             const ColumnCollations& collations, const ColumnTypes& types) {
+                             const ColumnCollations& collations, const ColumnTypes& types,
+                             bool with_indexes) {
     const bool inline_key = uses_inline_identity_key(table, dialect);
 
     std::string sql = std::format("CREATE TABLE {} (\n", quote(table.name, dialect));
@@ -559,6 +575,16 @@ std::string create_table_sql(const Table& table, Dialect dialect,
                 names.push_back(k->name);
             }
             sql += std::format(",\n  PRIMARY KEY ({})", quote_list(names, dialect));
+        }
+    }
+
+    // Before the foreign keys, so that InnoDB finds a declared index already
+    // covering a key's columns and makes none of its own -- the state the
+    // separate CREATE INDEX left behind too, once it had displaced InnoDB's.
+    if (with_indexes && is_mysql_family(dialect)) {
+        for (const auto& index : declared_indexes(table)) {
+            sql += std::format(",\n  {}KEY {} ({})", index.unique ? "UNIQUE " : "",
+                               quote(index.name, dialect), quote_list(index.columns, dialect));
         }
     }
 
@@ -631,18 +657,7 @@ std::vector<std::string> table_index_statements(const Table& table, Dialect dial
 
     // A column marked unique() becomes a unique index rather than a column
     // constraint, because that is how both engines report it when read back.
-    for (const auto& column : table.columns) {
-        if (!column.unique) {
-            continue;
-        }
-        Index implied;
-        implied.name    = implicit_unique_index_name(table.name, column.name);
-        implied.columns = {column.name};
-        implied.unique  = true;
-        statements.push_back(create_index_sql(table.name, implied, dialect));
-    }
-
-    for (const auto& index : table.indexes) {
+    for (const auto& index : declared_indexes(table)) {
         statements.push_back(create_index_sql(table.name, index, dialect));
     }
 

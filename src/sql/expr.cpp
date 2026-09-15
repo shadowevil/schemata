@@ -118,6 +118,15 @@ struct Emitter {
         }
         if (node.member) {
             out.text += resolve(*node.member);
+            if (node.op == AggregateOp::avg && is_mysql_family(dialect)) {
+                // The MySQL family averages exact numbers as DECIMAL, rounded
+                // to div_precision_increment's four places, so 1, 1 and 2
+                // averaged to 1.3333 there and to 1.3333333333333333 on
+                // SQLite. A double operand makes the average DOUBLE.
+                // Multiplied rather than CAST(... AS DOUBLE), which MySQL
+                // accepts only from 8.0.17, and by one, which keeps -0.0.
+                out.text += " * 1E0";
+            }
         } else if (node.op == AggregateOp::count) {
             out.text += '*';
         } else {
@@ -224,6 +233,79 @@ std::string_view to_string(AggregateOp op) noexcept {
     }
     return "?";
 }
+
+namespace detail {
+namespace {
+
+/// Four digits of year, and the dash after them.
+///
+/// Asked apart from parsing, because the parser reads the year with
+/// from_chars and so accepts a sign. A year before 0000 renders as "-001",
+/// which reads back on SQLite and sorts there before every real date; both
+/// servers refuse it, so it is refused on all three.
+[[nodiscard]] bool has_four_digit_year(std::string_view text) noexcept {
+    if (text.size() < 5 || text[4] != '-') {
+        return false;
+    }
+    for (std::size_t i = 0; i < 4; ++i) {
+        if (text[i] < '0' || text[i] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool reads_back_as_calendar(const Value& value, ColumnType type) {
+    if (!std::holds_alternative<std::string>(value.storage())) {
+        return true;
+    }
+    const std::string& text = value.as_text();
+    if (!has_four_digit_year(text)) {
+        return false;
+    }
+    try {
+        if (type == ColumnType::date) {
+            (void)parse_date(text);
+        } else {
+            (void)parse_timestamp(text);
+        }
+    } catch (const conversion_error&) {
+        return false;
+    }
+    return true;
+}
+
+void refuse_unreadable_calendar(const Value& value, ColumnType type, std::string_view subject) {
+    const std::string_view text = std::holds_alternative<std::string>(value.storage())
+                                      ? std::string_view{value.as_text()}
+                                      : std::string_view{};
+
+    if (type == ColumnType::date && text.starts_with("0000-00-00")) {
+        throw query_build_error(std::format(
+            "schemata: {} the date 0000-00-00, which is not a calendar date and cannot be read "
+            "back as one: MySQL refuses it, and MariaDB and SQLite keep it and then fail every "
+            "read of the row. It is what a schemata::date holds when nothing set it -- "
+            "value-initialised, its year, month and day are all zero. Give the member a value, "
+            "or make it std::optional<schemata::date> and leave it empty.",
+            subject));
+    }
+    if (!has_four_digit_year(text)) {
+        throw query_build_error(std::format(
+            "schemata: {} '{}', whose year is outside 0000 to 9999. The stored form has four "
+            "digits for the year, so MySQL and MariaDB refuse it, and SQLite keeps text that "
+            "neither reads back nor sorts as a date.",
+            subject, text));
+    }
+    throw query_build_error(std::format(
+        "schemata: {} '{}', which is not a calendar date and cannot be read back as one: "
+        "MySQL and MariaDB refuse it, and SQLite keeps it and then fails every read of the "
+        "row. year_month_day::ok() says whether a date is a real one.",
+        subject, text));
+}
+
+} // namespace detail
 
 SqlFragment emit_expr(const ExprNode& expr, Dialect dialect, const ColumnResolver& resolve) {
     Emitter emitter{dialect, resolve, {}};

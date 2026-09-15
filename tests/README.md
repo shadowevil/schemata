@@ -40,6 +40,18 @@ A filter that matches no suite is a failure rather than an empty pass, so a
 suite that exists in source but is missing from `tests/CMakeLists.txt`
 announces itself the first time anyone runs it.
 
+The tests run in a worker process the executable starts itself. A test that
+crashes rather than fails -- indexing an empty result is enough -- is reported
+as `CRASH` and counted as a failure, and a new worker carries on with the next
+test, so one crash no longer hides the rest of the suite. Under a debugger, run
+the tests in the debugged process instead:
+
+```bash
+sch_tests --in-process sqlite
+```
+
+The `harness_crash` suite checks this and runs only when named.
+
 ## Credentials
 
 Live-server suites read connection details from the environment. Nothing is

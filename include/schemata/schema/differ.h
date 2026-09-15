@@ -22,6 +22,11 @@ enum class OperationKind {
     create_trigger,
     drop_trigger,
     rebuild_table,
+
+    /// Move a table's primary key to other columns: `DROP PRIMARY KEY, ADD
+    /// PRIMARY KEY` in one statement, MySQL family only. SQLite rebuilds the
+    /// table instead.
+    alter_primary_key,
 };
 
 [[nodiscard]] std::string_view to_string(OperationKind kind) noexcept;
@@ -146,16 +151,31 @@ struct DiffOptions {
 /// into the snapshot and still emitted on CREATE; they are simply not a
 /// reason to propose an alteration.
 ///
+/// They are emitted on every rewrite too, which has a consequence. Every
+/// MySQL-family `MODIFY` writes the model's default back with the column, and
+/// every SQLite rebuild regenerates the whole table from the model. So a
+/// default changed in the model lands as a side effect of unrelated work -- on
+/// MySQL and MariaDB when that column is next altered for another reason, on
+/// SQLite when anything about the table next needs a rebuild -- and until then
+/// the database keeps the old one and nothing reports it. Change a default with
+/// a migration, alongside the model.
+///
+/// Which columns make each table's primary key *is* compared. A change is
+/// destructive: `alter_primary_key` on the MySQL family, a rebuild on SQLite.
+/// A foreign key standing on a column whose type, length or collation changes
+/// is dropped before the column work and added back after it, at the severity
+/// of that change, because neither server alters a column under a key.
+///
 /// An index no model could have declared -- over an expression, over some of
 /// the rows, over a column prefix, or over a generated column -- is left out
-/// for a related reason. Reported as an ordinary index it read as one the
-/// model had dropped, which is destructive, so an application that indexed
-/// its own data found every later change to that table refused along with it.
-/// It is neither proposed for dropping nor counted as drift. What is not
-/// silent is a SQLite rebuild, which regenerates the table from the model and
-/// would lose such an index along with anything else the model cannot say --
-/// a CHECK of the application's own, a UNIQUE constraint, a generated column,
-/// DEFERRABLE, WITHOUT ROWID, STRICT. A rebuild that would lose any of them is
+/// altogether. Reported as an ordinary index it read as one the model had
+/// dropped, which is destructive, so an application that indexed its own data
+/// found every later change to that table refused along with it. It is neither
+/// proposed for dropping nor counted as drift. What is not silent is a SQLite
+/// rebuild, which regenerates the table from the model and would lose such an
+/// index along with anything else the model cannot say -- a CHECK of the
+/// application's own, a UNIQUE constraint, a generated column, DEFERRABLE,
+/// WITHOUT ROWID, STRICT. A rebuild that would lose any of them is
 /// `destructive` whatever its reasons were, and its description names each
 /// one.
 [[nodiscard]] SchemaDiff diff_schema(const Model&          desired,

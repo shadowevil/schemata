@@ -402,6 +402,11 @@ SQLITE_SCHEMA_TEST(extra_tables_in_a_reference_cycle_are_dropped)
 SQLITE_SCHEMA_TEST(a_foreign_key_to_a_mixed_case_table_does_not_drift)
 SQLITE_SCHEMA_TEST(a_column_renamed_by_case_only_is_no_change)
 SQLITE_SCHEMA_TEST(a_table_renamed_by_case_only_is_no_change)
+SQLITE_SCHEMA_TEST(a_primary_key_moved_to_another_column_is_applied_only_on_opt_in)
+SQLITE_SCHEMA_TEST(a_key_column_a_foreign_key_references_can_be_widened)
+SQLITE_SCHEMA_TEST(a_text_key_a_foreign_key_references_can_be_lengthened)
+SQLITE_SCHEMA_TEST(a_table_renamed_by_case_only_keeps_its_foreign_keys)
+SQLITE_SCHEMA_TEST(a_first_build_reads_every_index_back_as_declared)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine
@@ -430,6 +435,7 @@ SQLITE_QUERY_TEST(aggregates_agree_with_the_rows)
 SQLITE_QUERY_TEST(an_aggregate_respects_the_filter)
 SQLITE_QUERY_TEST(an_aggregate_over_no_rows_is_null_and_not_zero)
 SQLITE_QUERY_TEST(an_average_reads_the_same_under_a_comma_decimal_locale)
+SQLITE_QUERY_TEST(an_average_of_whole_numbers_reads_the_same_on_every_engine)
 SQLITE_QUERY_TEST(a_projection_returns_only_what_it_names)
 SQLITE_QUERY_TEST(a_grouped_query_returns_one_row_per_group)
 SQLITE_QUERY_TEST(having_narrows_the_groups_and_not_the_rows)
@@ -451,6 +457,7 @@ SQLITE_QUERY_TEST(raw_sql_asking_for_more_columns_than_it_returns_is_refused)
 SQLITE_QUERY_TEST(execute_sql_binds_its_parameters)
 SQLITE_QUERY_TEST(a_non_finite_value_compares_but_is_never_stored)
 SQLITE_QUERY_TEST(find_refuses_an_unsigned_key_its_column_cannot_hold)
+SQLITE_QUERY_TEST(a_total_past_the_int64_range_raises_on_every_engine)
 
 // ---------------------------------------------------------------------------
 // Writing through the change tracker, run identically against every engine
@@ -479,6 +486,7 @@ SQLITE_TRACKER_TEST(tracking_a_reloaded_row_again_takes_a_fresh_snapshot)
 SQLITE_TRACKER_TEST(a_key_changed_on_its_own_is_refused_like_any_other)
 SQLITE_TRACKER_TEST(a_save_with_nothing_pending_opens_no_transaction)
 SQLITE_TRACKER_TEST(an_unregistered_entity_is_refused)
+SQLITE_TRACKER_TEST(a_keyed_write_that_reaches_more_than_one_row_is_rolled_back)
 
 // ---------------------------------------------------------------------------
 // Context and transactions, run identically against every engine
@@ -552,6 +560,7 @@ TEST(sqlite, a_nan_is_refused_at_bind_rather_than_bound_as_null) {
 
 SQLITE_CONTEXT_TEST(a_context_builds_and_queries)
 SQLITE_CONTEXT_TEST(find_loads_a_row_by_key)
+SQLITE_CONTEXT_TEST(a_found_row_is_saved_only_once_it_is_tracked)
 SQLITE_CONTEXT_TEST(a_key_that_cannot_be_the_key_is_refused)
 SQLITE_CONTEXT_TEST(a_write_that_matches_no_row_is_not_an_error)
 SQLITE_CONTEXT_TEST(a_committed_transaction_keeps_its_work)
@@ -585,6 +594,7 @@ SQLITE_CONTEXT_TEST(a_forgotten_entity_is_not_written_by_a_rollback)
 SQLITE_CONTEXT_TEST(a_withdrawn_key_is_only_refused_where_it_would_be_written)
 SQLITE_CONTEXT_TEST(clear_lets_go_of_withdrawn_keys)
 SQLITE_CONTEXT_TEST(a_commit_issued_as_raw_sql_inside_a_scope_is_reported)
+SQLITE_CONTEXT_TEST(a_default_applies_only_to_rows_other_code_inserts)
 
 TEST(sqlite, a_transaction_the_engine_rolled_back_is_not_joined_afterwards) {
     // RAISE(ROLLBACK) in a trigger rolls the whole transaction back as part of
@@ -704,6 +714,53 @@ TEST(sqlite, a_commit_refused_as_busy_does_not_leave_the_transaction_open) {
 
     std::filesystem::remove(path, ec);
     std::filesystem::remove(path.string() + "-journal", ec);
+}
+
+TEST(sqlite, a_database_locked_past_the_busy_timeout_is_a_lock_timeout) {
+    // The busy timeout is a wait and not a queue, so a writer in another
+    // process can hold the lock for longer than it -- a trial beside a busy
+    // co-tenant saw exactly that. What surfaced was a plain query_error with
+    // native code 5, which a retry loop could tell from a syntax error only
+    // by the number.
+    const auto path = std::filesystem::temp_directory_path() /
+                      std::format("schemata_lock_timeout_{}.db", std::chrono::steady_clock::now()
+                                                                     .time_since_epoch()
+                                                                     .count());
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+
+    {
+        SqliteOptions options;
+        options.path         = path.string();
+        options.busy_timeout = std::chrono::milliseconds{100};
+
+        auto holder = sqlite(options);
+        auto waiter = sqlite(options);
+        holder->execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+
+        holder->begin();
+        holder->execute("INSERT INTO t (v) VALUES (1)");
+
+        CHECK_THROWS_AS(waiter->begin(), schemata::lock_timeout);
+        CHECK(!waiter->in_transaction());
+        CHECK_THROWS_AS(waiter->execute("INSERT INTO t (v) VALUES (2)"), schemata::lock_timeout);
+
+        // Still a query_error, for a handler written before it had a name.
+        CHECK_THROWS_AS(waiter->begin(), schemata::query_error);
+
+        holder->commit();
+        waiter->begin();
+        waiter->execute("INSERT INTO t (v) VALUES (2)");
+        waiter->commit();
+
+        auto count = holder->prepare("SELECT COUNT(*) FROM t");
+        CHECK(count->step());
+        CHECK_EQ(count->get_int64(0), std::int64_t{2});
+    }
+
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(path.string() + "-wal", ec);
+    std::filesystem::remove(path.string() + "-shm", ec);
 }
 
 // ---------------------------------------------------------------------------
@@ -2365,6 +2422,8 @@ SQLITE_TYPES_TEST(an_enumeration_on_a_column_named_with_a_quote_settles)
 SQLITE_TYPES_TEST(a_default_that_reads_like_the_enumeration_check_settles)
 SQLITE_TYPES_TEST(a_timestamp_holding_null_moves_on_update)
 SQLITE_TYPES_TEST(an_update_assigning_the_timestamp_its_own_value_moves_it_only_on_sqlite)
+SQLITE_TYPES_TEST(a_date_no_engine_can_read_back_is_refused_before_it_is_stored)
+SQLITE_TYPES_TEST(a_stored_date_that_is_not_a_date_is_reported_by_column)
 
 #define SQLITE_COLLATION_TEST(name) TEST(sqlite, name) { sch_test::collation_roundtrip::name([] { return schemata::sqlite(":memory:"); }); }
 

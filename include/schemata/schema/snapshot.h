@@ -193,6 +193,16 @@ struct SnapshotTable {
     /// names a collation or is BINARY.
     std::string collation;
 
+    /// The storage engine, as the server names it. MySQL family only.
+    ///
+    /// Read because engines are not alike to a foreign key: InnoDB enforces
+    /// one, while MyISAM, Aria and MEMORY accept the definition and keep only
+    /// an index. `ensure_schema()` and `verify_schema()` refuse a model key on
+    /// or to a table on such an engine rather than report it applied. Never
+    /// diffed otherwise. Empty on SQLite and in a snapshot built by hand, and
+    /// empty counts as enforcing.
+    std::string engine;
+
     /// Every trigger attached to this table.
     ///
     /// SQLite only, and read for two reasons. A table rebuild drops the
@@ -322,13 +332,17 @@ struct SchemaSnapshot {
 /// lives in sch_core rather than in an engine archive, and needs no vendor
 /// header.
 ///
-/// Schemata's own bookkeeping tables and the engines' internal tables are
-/// excluded, so the differ never proposes dropping them. So are views, as
-/// *tables*: a model describes tables, and a view is not one -- listing them
-/// there would have the differ propose dropping every view in the schema.
-/// SQLite's views are read into `views` instead, where nothing diffs them and
-/// the one thing that reads them is the guard that refuses to take a column
-/// out from under one.
+/// Schemata's own bookkeeping tables are excluded on every engine, and
+/// SQLite's internal `sqlite_` tables on SQLite, so the differ never proposes
+/// dropping them. Only SQLite reserves that prefix: on MySQL and MariaDB a
+/// table called `sqlite_x` is an ordinary table and is read like one. Views
+/// are excluded from `tables` too: a model describes tables, and a view is not
+/// one -- listing them there would have the differ propose dropping every view
+/// in the schema. SQLite's views are read into `views` instead, where nothing
+/// diffs them and the one thing that reads them is the guard that refuses to
+/// take a column out from under one. A MariaDB system-versioned table is a
+/// table, and is read; a MariaDB sequence, which the server lists beside its
+/// tables, is not.
 [[nodiscard]] SchemaSnapshot read_schema(driver::Connection& connection);
 
 /// The granularity at which two types can be told apart on this engine.

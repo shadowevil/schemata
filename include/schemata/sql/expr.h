@@ -457,11 +457,44 @@ inline void require_storable(const Value& value, std::string_view subject) {
     }
 }
 
+/// Whether a date or timestamp is text the parsers read back, year in four
+/// digits. True for anything that is not text, which is not this rule's to
+/// judge. Out of line because it parses.
+[[nodiscard]] bool reads_back_as_calendar(const Value& value, ColumnType type);
+
+/// Refuse a date or timestamp that no engine can read back.
+///
+/// The stored form is fixed -- `YYYY-MM-DD`, and a time after it -- so a value
+/// it cannot say is not stored differently, it is stored wrongly. A
+/// `schemata::date{}` renders as 0000-00-00, a day its month does not have as
+/// itself, and a year past 9999 in five digits. MySQL refused those, MariaDB
+/// kept the zero date and SQLite kept every one -- and from then on each read
+/// of the row failed, a whole-table read included. Refused before a statement
+/// exists, as a non-finite double is, so every engine gives the same answer.
+///
+/// Judged on the rendered text rather than on the C++ value: the write paths
+/// only ever see a `Value`, and the rule that matters is the round trip
+/// itself, that what is written is what `parse_date` and `parse_timestamp`
+/// read back.
+///
+/// `subject` opens the message and says what was about to happen to the
+/// value: "'orders.due' would store", "a comparison would use".
+[[noreturn]] void refuse_unreadable_calendar(const Value&     value,
+                                             ColumnType       type,
+                                             std::string_view subject);
+
 /// The same, naming the column. Formats nothing unless it refuses, because
 /// the write paths call it for every column of every row.
+///
+/// A date or timestamp column is held to the calendar rule as well.
 inline void require_storable(const Value& value, const Table& table, const Column& column) {
     if (std::holds_alternative<double>(value.storage()) && !std::isfinite(value.as_real())) {
         require_storable(value.as_real(), std::format("'{}.{}'", table.name, column.name));
+    }
+    if ((column.type == ColumnType::date || column.type == ColumnType::timestamp) &&
+        !reads_back_as_calendar(value, column.type)) {
+        refuse_unreadable_calendar(value, column.type,
+                                   std::format("'{}.{}' would store", table.name, column.name));
     }
 }
 
@@ -536,28 +569,49 @@ inline void require_key_matches(const Value& key, ColumnType type) {
             "would match no row whatever is in the table. Pass a number, or look the row "
             "up by a column that holds text.");
     }
+
+    if ((type == ColumnType::date || type == ColumnType::timestamp) &&
+        !reads_back_as_calendar(key, type)) {
+        refuse_unreadable_calendar(key, type, "find() would look for");
+    }
 }
 
 /// Convert a comparand to the column's own type before storing it.
 ///
 /// The conversion is what makes `email == "bob"` bind a string rather than a
 /// pointer, and `id == 5` bind a 64-bit integer rather than an int.
+///
+/// A date or timestamp no engine could read back is refused here too,
+/// because a comparison against one means something different on each of
+/// them: SQLite compares the text, where "10000-01-01" sorts before
+/// "2024-01-01". `subject` opens that refusal and says what the value was
+/// for.
 template <typename Wanted, typename Given>
-[[nodiscard]] Value operand_value(const Given& value) {
-    if constexpr (std::same_as<Wanted, timestamp> && is_sys_time_v<Given> &&
-                  !std::same_as<Given, timestamp>) {
-        // A coarsening time_point conversion is not a static_cast, and the
-        // clock's own precision varies by standard library.
-        return ValueConverter<timestamp>::to_value(
-            std::chrono::time_point_cast<std::chrono::microseconds>(value));
-    } else {
-        // Range first, so a NaN against an integral column is told it has no
-        // conversion -- the more specific complaint -- before being told it
-        // cannot be compared.
-        require_representable<Wanted>(value);
-        require_comparable(value);
-        return ValueConverter<Wanted>::to_value(static_cast<Wanted>(value));
+[[nodiscard]] Value operand_value(const Given&     value,
+                                  std::string_view subject = "a comparison would use") {
+    Value converted = [&] {
+        if constexpr (std::same_as<Wanted, timestamp> && is_sys_time_v<Given> &&
+                      !std::same_as<Given, timestamp>) {
+            // A coarsening time_point conversion is not a static_cast, and the
+            // clock's own precision varies by standard library.
+            return ValueConverter<timestamp>::to_value(
+                std::chrono::time_point_cast<std::chrono::microseconds>(value));
+        } else {
+            // Range first, so a NaN against an integral column is told it has
+            // no conversion -- the more specific complaint -- before being
+            // told it cannot be compared.
+            require_representable<Wanted>(value);
+            require_comparable(value);
+            return ValueConverter<Wanted>::to_value(static_cast<Wanted>(value));
+        }
+    }();
+
+    const ColumnType type = ValueConverter<Wanted>::column_type();
+    if ((type == ColumnType::date || type == ColumnType::timestamp) &&
+        !reads_back_as_calendar(converted, type)) {
+        refuse_unreadable_calendar(converted, type, subject);
     }
+    return converted;
 }
 
 } // namespace detail
@@ -743,11 +797,12 @@ namespace detail {
 /// going through `double` would start losing whole units past 2^53. Anything
 /// else sums to `double`.
 ///
-/// The one case this cannot carry is a total that overflows 64 bits. MySQL
-/// returns `DECIMAL` for an integer `SUM` and would have held it; SQLite
-/// would have spilled to a float. Neither is representable in the type the
-/// call site asked for, so the limit is documented rather than hidden behind
-/// a wider return type nobody wants for an ordinary total.
+/// The one case this cannot carry is a total that overflows 64 bits, and
+/// every engine refuses it with a `query_error` rather than answer wrongly.
+/// SQLite raises "integer overflow". MySQL and MariaDB return `DECIMAL` for an
+/// integer `SUM` and hold the total, which the driver then refuses to read
+/// into an int64, naming what the server sent. A wider return type would
+/// carry it, at a cost to every ordinary total that nobody wants to pay.
 template <typename M>
 using sum_result_t =
     std::conditional_t<std::integral<query_operand_t<M>>, std::int64_t, double>;
@@ -790,7 +845,11 @@ template <typename C, typename M>
         detail::agg_node(AggregateOp::sum, ptr));
 }
 
-/// `AVG(column)`. Always fractional, whatever the column holds.
+/// `AVG(column)`. Always fractional, whatever the column holds, and a double
+/// on every engine. The MySQL family would average whole numbers as `DECIMAL`,
+/// rounded to the four places `div_precision_increment` allows, so there the
+/// average is taken over the column as DOUBLE. The engines then agree to
+/// within a double's precision.
 template <typename C, typename M>
     requires detail::PlainNumber<query_operand_t<M>>
 [[nodiscard]] Agg<std::optional<double>> avg(M C::*ptr) {
@@ -862,14 +921,16 @@ struct Assignment {
 /// The value rule is the stricter, storing one: infinity compares but does not
 /// store, so `set(&Reading::d, inf)` is refused where `col(&Reading::d) < inf`
 /// is not. Checked first, so a NaN is told it cannot be stored rather than
-/// that it cannot be compared.
+/// that it cannot be compared. A date no engine could read back is likewise
+/// told it cannot be stored.
 template <typename C, typename M, typename V>
     requires Storable<query_operand_t<M>> && Comparand<V, query_operand_t<M>>
 [[nodiscard]] Assignment set(M C::*ptr, const V& value) {
     if constexpr (std::floating_point<V>) {
         detail::require_storable(static_cast<double>(value), "this assignment");
     }
-    return Assignment{member_key(ptr), detail::operand_value<query_operand_t<M>>(value)};
+    return Assignment{member_key(ptr), detail::operand_value<query_operand_t<M>>(
+                                           value, "this assignment would store")};
 }
 
 /// Assign null. Separate from the typed overload because `std::nullopt` has

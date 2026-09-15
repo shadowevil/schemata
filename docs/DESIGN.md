@@ -118,6 +118,14 @@ checked against each other before any SQL is emitted, on every engine
 equally, and a query the two families would answer differently is refused on
 both.
 
+**An average is a double everywhere.** Left to itself the MySQL family
+averages whole numbers as `DECIMAL`, rounded to the four places
+`div_precision_increment` allows, so 1, 1 and 2 average to 1.3333 there and to
+1.3333333333333333 on SQLite. `avg()` is emitted there as `AVG(column * 1E0)`,
+which makes the argument DOUBLE and the result a double that agrees with
+SQLite's to within its precision. Multiplied rather than cast, because
+`CAST(... AS DOUBLE)` needs MySQL 8.0.17 and the supported floor is 8.0.
+
 ### D4 -- One differ, three front doors
 
     ensure_schema()   build and heal: apply the diff now
@@ -135,8 +143,21 @@ together: `migrate()` for the steps only a person could know about, then
 `ensure_schema()` for everything derivable.
 
 **Safety rail.** Destructive operations -- `DROP COLUMN`, `DROP TABLE`,
-narrowing a type -- are refused by default and reported. `ensure_schema()`
-can only add and widen unless destruction is explicitly opted into per run.
+narrowing a type, moving the primary key -- are refused by default and
+reported. `ensure_schema()` can only add and widen unless destruction is
+explicitly opted into per run.
+
+**Keys.** Which columns make the primary key is part of the diff. Moving it
+is destructive: one `ALTER TABLE` that drops the old key and adds the new one
+on the MySQL family, carrying any change to a column the key is made of, and
+a table rebuild on SQLite. Until that is applied the database can hold two
+rows the model calls one, so `save_changes()` looks at what each UPDATE and
+DELETE it addresses by key reached. More than one row means the key does not
+single a row out, and the save is rolled back with a `schema_error` naming the
+table rather than reported as done. The MySQL family counts the rows an
+UPDATE changed, not the rows it matched, so a second row that already held
+the new values goes uncounted there -- and nothing was written to it that it
+did not already hold.
 
 **Order.** A diff is one sequence across every table rather than a list per
 table, because the dependencies cross tables: a leftover table's foreign key
@@ -152,6 +173,19 @@ would have made for itself. And where SQLite has to stop enforcing foreign
 keys -- a rebuild, or dropping tables caught in a cycle -- the operation says
 so in `suspends_foreign_keys` rather than leaving the applier to infer it.
 
+A foreign key is lifted the same way around a change to the type, length or
+collation of a column at either end of it: dropped in teardown and added back
+in build-up, at the severity of the column change. Neither server will change
+such a column under a standing key -- MySQL refuses a type the other end does
+not share, and MariaDB refuses to touch the column at all.
+
+On the MySQL family a new table's indexes are declared inside its
+`CREATE TABLE`. Every statement commits on its own there, and a table created
+by one statement and indexed by the next could be cut off between the two;
+the next run then found an existing table missing a unique index, which is
+destructive to create, and refused to finish the build. SQLite creates the
+table inside the run's transaction and keeps its `CREATE INDEX` statements.
+
 **Names.** Column, index and trigger names compare without regard to ASCII
 case on every engine, and table names do too on SQLite and on servers that
 fold them. The differ folds the same way, so renaming by case alone is no
@@ -159,6 +193,27 @@ change, and `validate()` refuses two names that differ only in case, since no
 engine can hold both. A server that folds table names by its own character
 set lower-cases more than ASCII, so a table name it would store differently is
 refused, naming the spelling to declare instead.
+
+Foreign key names fold where table names fold. A default name carries the
+tables it joins as they were declared, so renaming those tables by case alone
+changes the name by case alone -- and on a folding server that is the same
+key, not one to drop and add again. On a server that keeps table names as
+written, key names are still matched as written: whether such a server would
+hold two keys whose names differ only in case was not tried, and matching them
+apart is the answer that cannot drop the wrong one.
+
+`validate()` also refuses a table name beginning `sqlite_` or `__schemata_`,
+in any case and for every dialect. The first is SQLite's own namespace, which
+it refuses to create a table in; the second is where this library keeps its
+bookkeeping, and the reader hides both.
+
+**Storage engines.** The engine a MySQL-family table is on is read, and a
+model foreign key on or to a table whose engine does not enforce one --
+anything but InnoDB -- is refused by `ensure_schema()` and `verify_schema()`
+alike, naming the table and the engine. MyISAM, Aria and MEMORY accept
+`FOREIGN KEY` and keep only an index, so the key was reported applied, never
+existed, and drifted for ever. A table no model key touches is left on
+whatever engine it is on.
 
 **Startup cost.** `verify_schema()` is only marginally cheaper than
 `ensure_schema()`, because both pay the dominant cost of reading the live
@@ -238,6 +293,17 @@ Everything else is a standard type.
 Enums and user types go through `ValueConverter<T>` rather than becoming
 library types.
 
+**An insert writes every mapped column**, bar a generated key, so a column's
+`default_sql()` never applies to a row Schemata inserts. An empty
+`std::optional` is written as NULL and a plain member as whatever it holds;
+the default fills rows other code inserts, and the rows already there when the
+column is added. The obvious alternative, leaving an empty optional out of the
+INSERT so that the default applies, was turned down: it would leave no way to
+insert NULL into a nullable column that has a default, and `std::nullopt` would
+mean "NULL" on an UPDATE and "whatever the schema says" on an INSERT. A member
+that should carry the default on a Schemata insert is initialised to it, which
+is what the scaffolder does with a literal default.
+
 ### D8 -- Identifiers are the injection surface
 
 SQL cannot parameterise a table or column name. Identifiers are therefore
@@ -264,6 +330,26 @@ connection a statement runs on, not where threads come from.
   hot path.
 - SQLite gets WAL and a busy timeout enabled on connect. Without WAL, any
   concurrency at all fails with `SQLITE_BUSY`.
+- The busy timeout is a wait, not a queue. SQLite's busy handler sleeps and
+  tries again rather than taking a place in any line, so beside a co-tenant
+  that writes continuously -- another process on the same file -- a writer can
+  lose every try until its timeout runs out. A trial measured it: beside an
+  application committing about 600 times a second, the 5 s default ran out
+  five times in one 330 s run and twice in another, and 20 s not at all. Code
+  that writes beside another process has to be prepared to retry, and
+  `lock_timeout` is what to catch. It covers `SQLITE_BUSY` and `SQLITE_LOCKED` in
+  every extended form, and 1205 on the MySQL family, which is the same
+  condition there. It is a `query_error`, so a handler written before it
+  still catches it, and it says nothing about the transaction:
+  `Connection::transaction_loss()` still says whether a 1205 took that with it.
+- Some `SQLITE_BUSY` is not contention a timeout waits out. SQLite documents
+  three cases in WAL mode: another connection holding the file in exclusive
+  locking mode; the last connection closing, which takes an exclusive lock
+  while it removes the WAL and shared-memory files; and recovery, when the
+  first connection after one that crashed rebuilds the shared-memory index
+  under an exclusive lock. A trial killing writers mid-commit saw one
+  `BEGIN IMMEDIATE` refused despite a 10 s timeout. Recovery is the likely
+  cause there, though it was not traced.
 
 ### D10 -- C++20
 
@@ -291,20 +377,30 @@ inspecting message strings or native codes:
       database_error          carries dialect, native code, SQLSTATE
         connection_error
         query_error
+          lock_timeout        waited for a lock and gave up; the one worth retrying
         constraint_violation
           unique_violation
           foreign_key_violation
           not_null_violation
           check_violation
       query_build_error       refused before anything reached the server
+      conversion_error        a stored value the mapped C++ type cannot hold
       schema_error            a schema or migration history that cannot be changed as asked
       migration_error         migrate() called inside the caller's transaction
 
 `query_build_error` is the one most code meets first. It is Schemata refusing
 a statement, where `query_error` is the server refusing one: a predicate over
 a member the model does not map, a grouped query the engines would answer
-differently, a comparand that does not fit its column, a transaction that is
-not open. It carries no native code because no engine was involved.
+differently, a comparand that does not fit its column, a date no engine could
+read back, a transaction that is not open. It carries no native code because
+no engine was involved.
+
+`conversion_error` is the reading half of that last kind: a value already
+stored that cannot be read as its column's type, such as a `0000-00-00` left
+in a date column by another writer. It names the column. It is not a
+`query_build_error`, because the query did reach the server. The date parsers
+used to raise `std::invalid_argument` for it, so one such row escaped every
+handler for `error` and took a whole-table read down with it.
 
 `constraint_violation` and its subtypes are **normalised across engines**:
 the same logical violation raises the same C++ type from SQLite, MySQL and
@@ -601,6 +697,60 @@ MySQL accepts `DELETE ... ORDER BY ... LIMIT n`; a stock SQLite build does
 not, since that needs `SQLITE_ENABLE_UPDATE_DELETE_LIMIT` at compile time.
 Rather than have the same call delete ten rows on one engine and all of them
 on the other, a delete carrying a limit is refused outright.
+
+### A changed default lands with the next unrelated rewrite
+
+Column defaults are not compared: the engines rewrite them on the way in, and
+a literal comparison reports drift on a database that matches. So nothing
+ever proposes changing one. But everything that rewrites a column writes the
+model's default back with it, and the engines rewrite at different times.
+Every MySQL-family `MODIFY` -- lengthening the column, making it nullable --
+carries the model's current default, and every SQLite rebuild regenerates
+`CREATE TABLE` from the model, defaults and all. A default changed in the
+model therefore lands on MySQL and MariaDB the next time that column is
+altered for some other reason, and on SQLite the next time anything about the
+table needs a rebuild, which may be a different column altogether. Until
+then each engine keeps the old one, and `verify_schema()` says nothing either
+way.
+
+Change a default with a migration, alongside the model: on the MySQL family
+`ALTER TABLE orders ALTER COLUMN status SET DEFAULT 'open'`. SQLite has no
+statement that changes a default in place, so there the migration is a table
+rebuild of its own, or the new default is left to arrive with the next one.
+
+### MySQL on Windows keeps a table name as a file name
+
+InnoDB stores a table in a file named after it, and writes a character
+outside ASCII into that name as an escape several characters long. On Windows
+the path to that file has a limit, so a table name of 64 accented letters --
+64 characters, within every identifier rule -- is refused by MySQL there with
+"path length too long for table" (3913), while MariaDB and SQLite take it.
+`validate()` cannot refuse it, because the limit depends on the host and on
+where its data directory sits rather than on the name. A model that has to
+deploy to MySQL on Windows is safest with short or ASCII table names.
+### -0.0 keeps its sign only on MySQL
+
+Written to a `double` column, -0.0 reads back as -0.0 on MySQL and as 0.0 on
+SQLite and MariaDB. SQLite writes a REAL with no fractional part to disk as an
+integer, which has no negative zero, and MariaDB hands back an unsigned zero as
+well. The two compare equal on every engine and in C++, so only code that asks
+`std::signbit` can tell them apart. No reader can restore a sign the engine did
+not keep, and refusing -0.0 on the way in would refuse a value every engine
+stores as zero without complaint, so it is left as the engines have it.
+
+### Invalid UTF-8 in text is stored only by SQLite
+
+SQLite keeps the bytes of a `std::string` as they are, valid UTF-8 or not, and
+hands them back unchanged. MySQL and MariaDB check text against the column's
+`utf8mb4` character set and refuse a malformed sequence with error 1366,
+"Incorrect string value". The same write therefore succeeds on one engine and
+raises `query_error` on the other two.
+
+Not guarded, though identifiers are. An identifier is syntax and is checked
+once, when the model is; a value is data, a check would scan every string
+written, and bytes that are not UTF-8 have no one right reading to convert
+them to. Text that may not be UTF-8 belongs in a `schemata::Blob`, which every
+engine stores as given.
 
 ## Settled, for now
 

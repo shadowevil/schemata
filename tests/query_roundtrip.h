@@ -39,7 +39,22 @@ struct Reading {
     std::optional<double> maybe;
 };
 
+/// Whole numbers, for totals and averages over an integer column.
+struct Tally {
+    std::int64_t id     = 0;
+    std::int64_t amount = 0;
+};
+
 } // namespace sch_test::query_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::query_roundtrip::Tally> {
+    static void describe(schemata::EntityBuilder<sch_test::query_roundtrip::Tally>& e) {
+        e.table("tallies");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, amount);
+    }
+};
 
 template <>
 struct schemata::Entity<sch_test::query_roundtrip::Reading> {
@@ -468,6 +483,33 @@ inline void an_average_reads_the_same_under_a_comma_decimal_locale(const OpenFn&
     const auto mean = schemata::from<Post>(*db, model).avg(&Post::view_count);
     CHECK(mean.has_value());
     CHECK_EQ(*mean, 4.75);
+}
+
+inline void an_average_of_whole_numbers_reads_the_same_on_every_engine(const OpenFn& open) {
+    // The MySQL family averaged whole numbers as DECIMAL, rounded to the four
+    // places div_precision_increment allows: 1, 1 and 2 came back as 1.3333
+    // there and as 1.3333333333333333 on SQLite. The same query gave a
+    // different number, with nothing to say it had been rounded.
+    auto  db = open();
+    Model model;
+    model.add<Tally>();
+    schemata::ensure_schema(*db, model);
+    schemata::Context ctx(*db, model);
+
+    std::vector<Tally> rows(3);
+    rows[0].amount = 1;
+    rows[1].amount = 1;
+    rows[2].amount = 2;
+    for (Tally& row : rows) {
+        ctx.add(row);
+    }
+    CHECK_EQ(ctx.save_changes(), std::size_t{3});
+
+    const auto mean = ctx.query<Tally>().avg(&Tally::amount);
+    CHECK(mean.has_value());
+    if (mean) {
+        CHECK_EQ(*mean, 4.0 / 3.0);
+    }
 }
 
 inline void a_projection_returns_only_what_it_names(const OpenFn& open) {
@@ -979,6 +1021,38 @@ inline void find_refuses_an_unsigned_key_its_column_cannot_hold(const OpenFn& op
     CHECK(ctx.find<User>(std::uint64_t{2}).has_value());
     CHECK(ctx.find<User>(2u).has_value());
     CHECK(!ctx.find<User>(std::uint64_t{99}).has_value());
+}
+
+inline void a_total_past_the_int64_range_raises_on_every_engine(const OpenFn& open) {
+    // SQLite refuses this total with "integer overflow". The MySQL family
+    // computes it as DECIMAL and holds it, and the driver read that text into
+    // an int64 without asking whether it fit -- so both servers answered 0,
+    // an ordinary-looking total for rows whose sum is eighteen quintillion.
+    auto  db = open();
+    Model model;
+    model.add<Tally>();
+    schemata::ensure_schema(*db, model);
+    schemata::Context ctx(*db, model);
+
+    std::vector<Tally> rows(2);
+    rows[0].amount = std::numeric_limits<std::int64_t>::max() - 1;
+    rows[1].amount = std::numeric_limits<std::int64_t>::max() - 2;
+    for (Tally& row : rows) {
+        ctx.add(row);
+    }
+    CHECK_EQ(ctx.save_changes(), std::size_t{2});
+
+    try {
+        const auto total = ctx.query<Tally>().sum(&Tally::amount);
+        CHECK(false);
+        (void)total;
+    } catch (const schemata::query_error& e) {
+        if (schemata::is_mysql_family(db->dialect())) {
+            // Named, so a log says what the server actually answered.
+            const std::string_view said = e.what();
+            CHECK(said.find("18446744073709551611") != std::string_view::npos);
+        }
+    }
 }
 
 } // namespace sch_test::query_roundtrip

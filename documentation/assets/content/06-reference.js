@@ -351,12 +351,14 @@ migration.</p>
      ├─ schemata::database_error          + dialect(), native_code(), sqlstate()
      │   ├─ schemata::connection_error
      │   ├─ schemata::query_error
+     │   │   └─ schemata::lock_timeout
      │   └─ schemata::constraint_violation
      │       ├─ schemata::unique_violation
      │       ├─ schemata::foreign_key_violation
      │       ├─ schemata::not_null_violation
      │       └─ schemata::check_violation
      ├─ schemata::query_build_error
+     ├─ schemata::conversion_error
      ├─ schemata::schema_error
      └─ schemata::migration_error</code></pre>
 
@@ -377,6 +379,26 @@ or native codes.</p>
     necessarily <em>incomplete</em>: engines invent codes faster than any mapping can track
     them.</p>
     <p><code>sqlstate()</code> is empty on SQLite, which does not supply one.</p>
+  </div>
+</div>
+
+<h2 id="lock-timeout">lock_timeout</h2>
+
+<div class="api">
+  <div class="api-sig">class schemata::lock_timeout : public query_error {};</div>
+  <div class="api-body">
+    <p>A statement waited for a lock another connection held, and gave up: SQLite's
+    <code>SQLITE_BUSY</code> or <code>SQLITE_LOCKED</code> in any extended form, or error 1205 on
+    MySQL and MariaDB. The statement did not run, so this is the failure that trying again
+    cures.</p>
+    <p>A <code>query_error</code>, so a handler for that still catches it. It says nothing about
+    the transaction around the statement &mdash; under the default
+    <code>innodb_rollback_on_timeout=0</code> a 1205 leaves it open &mdash; which is what
+    <code>Connection::transaction_loss()</code> is for. A deadlock (1213) stays a plain
+    <code>query_error</code>: it always takes the transaction with it.</p>
+    <p>SQLite's busy timeout is a wait, not a queue: beside another process that writes
+    continuously, a writer can lose every try until the timeout runs out. Code writing beside
+    a co-tenant should expect this and retry.</p>
   </div>
 </div>
 
@@ -437,7 +459,26 @@ or native codes.</p>
       than the statement returns &mdash; see <a href="#/raw-sql">Raw SQL</a>.</li>
   <li>A comparand does not fit the column's type &mdash; see
       <a href="#/predicates">Predicates</a>.</li>
+  <li>A date or timestamp that no engine could read back would be stored, compared or looked
+      up: a <code>schemata::date{}</code> (0000-00-00), a day its month does not have, or a
+      year outside 0000&ndash;9999.</li>
 </ul>
+
+<h2 id="conversion">conversion_error</h2>
+
+<div class="api">
+  <div class="api-sig">class schemata::conversion_error : public error {};</div>
+  <div class="api-body">
+    <p>A value read from the database is not one the C++ type it maps to can hold &mdash; a
+    <code>0000-00-00</code> in a date column, or a timestamp past the year 9999 that other code
+    wrote. The materialiser names the column, as in
+    <code>reading 'orders.due': '0000-00-00' is not a valid date</code>. Also raised by
+    <code>parse_timestamp()</code> and <code>parse_date()</code>.</p>
+    <p>Not a <code>query_build_error</code>, because the query did reach the server, and not a
+    <code>database_error</code>, because nothing went wrong there; it carries no native
+    code.</p>
+  </div>
+</div>
 
 <h2 id="schema">schema_error</h2>
 
@@ -479,8 +520,7 @@ or native codes.</p>
 <tr><td><code>std::logic_error</code></td>
     <td>A <code>describe()</code> that never called <code>table()</code>.</td></tr>
 <tr><td><code>std::invalid_argument</code></td>
-    <td><code>quote_identifier()</code> on an empty name or one containing a NUL;
-        <code>parse_timestamp()</code> / <code>parse_date()</code> on text that is not one.</td></tr>
+    <td><code>quote_identifier()</code> on an empty name or one containing a NUL.</td></tr>
 <tr><td><code>std::bad_variant_access</code></td>
     <td>A <code>Value</code> accessor called for the wrong alternative.</td></tr>
 </tbody>
