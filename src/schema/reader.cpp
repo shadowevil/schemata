@@ -1681,13 +1681,27 @@ void read_mysql_columns(driver::Connection& c, SnapshotTable& table) {
         "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, "
         "       EXTRA, CHARACTER_MAXIMUM_LENGTH, COLUMN_KEY, "
         "       NUMERIC_PRECISION, NUMERIC_SCALE, DATETIME_PRECISION, "
-        "       COLLATION_NAME "
+        "       COLLATION_NAME, GENERATION_EXPRESSION "
         "FROM information_schema.COLUMNS "
         "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? "
         "ORDER BY ORDINAL_POSITION");
     stmt->bind(0, std::string_view{table.name});
 
     while (stmt->step()) {
+        // The two columns a MariaDB system-versioned table keeps its period in.
+        // Declared implicitly they are invisible and never listed here at all;
+        // declared by name (`GENERATED ALWAYS AS ROW START`) they are listed
+        // like any other column, so the differ read them as columns no model
+        // declares and proposed dropping them -- destructive drift on every
+        // run, and a drop the server refuses anyway (4119). They belong to the
+        // table's versioning, not to its data.
+        if (!stmt->is_null(12)) {
+            const auto generated = upper(stmt->get_string(12));
+            if (generated == "ROW START" || generated == "ROW END") {
+                continue;
+            }
+        }
+
         SnapshotColumn column;
         column.name          = stmt->get_string(0);
         column.declared_type = stmt->get_string(2);
@@ -1892,6 +1906,7 @@ void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
         std::string name;
         std::string collation;
         std::string engine;
+        std::string type;
     };
     std::vector<Listed> listed;
     {
@@ -1903,7 +1918,7 @@ void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
         // far as anything in the library could tell: a model declaring it
         // proposed a CREATE the server refuses, and the scaffolder passed over
         // it without a word. Views and MariaDB's sequences stay out.
-        auto stmt = c.prepare("SELECT TABLE_NAME, TABLE_COLLATION, ENGINE "
+        auto stmt = c.prepare("SELECT TABLE_NAME, TABLE_COLLATION, ENGINE, TABLE_TYPE "
                               "FROM information_schema.TABLES "
                               "WHERE TABLE_SCHEMA = DATABASE() "
                               "AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') "
@@ -1913,16 +1928,18 @@ void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
             if (!is_internal(name, c.dialect())) {
                 listed.push_back({std::move(name),
                                   stmt->is_null(1) ? std::string{} : stmt->get_string(1),
-                                  stmt->is_null(2) ? std::string{} : stmt->get_string(2)});
+                                  stmt->is_null(2) ? std::string{} : stmt->get_string(2),
+                                  stmt->is_null(3) ? std::string{} : stmt->get_string(3)});
             }
         }
     }
 
     for (auto& entry : listed) {
         SnapshotTable table;
-        table.name      = std::move(entry.name);
-        table.collation = std::move(entry.collation);
-        table.engine    = std::move(entry.engine);
+        table.name             = std::move(entry.name);
+        table.collation        = std::move(entry.collation);
+        table.engine           = std::move(entry.engine);
+        table.system_versioned = upper(entry.type) == "SYSTEM VERSIONED";
         read_mysql_columns(c, table);
         read_mysql_indexes(c, table);
         read_mysql_foreign_keys(c, table);

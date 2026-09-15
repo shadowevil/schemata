@@ -179,6 +179,13 @@ in build-up, at the severity of the column change. Neither server will change
 such a column under a standing key -- MySQL refuses a type the other end does
 not share, and MariaDB refuses to touch the column at all.
 
+A table the same run creates has no key to lift, and its `CREATE` comes before
+any existing table's column work -- so a key onto a column the run retypes named
+that column as it still was, and the statement was refused (MySQL 3780, MariaDB
+errno 150), taking the rest of the run with it. Such a table is created bare and
+its foreign keys added after the column work, exactly as a table caught in a
+dependency cycle already is.
+
 On the MySQL family a new table's indexes are declared inside its
 `CREATE TABLE`. Every statement commits on its own there, and a table created
 by one statement and indexed by the next could be cut off between the two;
@@ -214,6 +221,20 @@ alike, naming the table and the engine. MyISAM, Aria and MEMORY accept
 `FOREIGN KEY` and keep only an index, so the key was reported applied, never
 existed, and drifted for ever. A table no model key touches is left on
 whatever engine it is on.
+
+**System-versioned tables.** MariaDB reports a table `WITH SYSTEM VERSIONING`
+under a `TABLE_TYPE` of its own; it is a table and is read as one. What the
+server will not do to it is add, change or drop a column, move its primary key,
+or create a unique index over it, while `@@system_versioning_alter_history`
+leaves the fate of the history unsaid (4119) -- a plain index, a foreign key, a
+rename and a drop it allows. `ensure_schema()` and `verify_schema()` refuse such
+a plan themselves, naming the table, the operations and that variable, rather
+than letting the server refuse it partway through. Schemata does not set the
+variable: whether the rows already in the history should read back under the new
+definition is a claim about that data, and the session making the change is the
+place to make it. The two columns holding the period are not the model's
+business either -- left implicit the server never reports them, and declared by
+name they are skipped, so neither spelling is proposed for dropping.
 
 **Startup cost.** `verify_schema()` is only marginally cheaper than
 `ensure_schema()`, because both pay the dominant cost of reading the live
@@ -811,6 +832,7 @@ the path to that file has a limit, so a table name of 64 accented letters --
 `validate()` cannot refuse it, because the limit depends on the host and on
 where its data directory sits rather than on the name. A model that has to
 deploy to MySQL on Windows is safest with short or ASCII table names.
+
 ### -0.0 keeps its sign only on MySQL
 
 Written to a `double` column, -0.0 reads back as -0.0 on MySQL and as 0.0 on

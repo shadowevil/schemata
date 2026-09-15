@@ -407,6 +407,7 @@ SQLITE_SCHEMA_TEST(a_key_column_a_foreign_key_references_can_be_widened)
 SQLITE_SCHEMA_TEST(a_text_key_a_foreign_key_references_can_be_lengthened)
 SQLITE_SCHEMA_TEST(a_table_renamed_by_case_only_keeps_its_foreign_keys)
 SQLITE_SCHEMA_TEST(a_first_build_reads_every_index_back_as_declared)
+SQLITE_SCHEMA_TEST(a_new_table_can_reference_a_key_the_same_run_widens)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine
