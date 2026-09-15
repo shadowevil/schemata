@@ -1,4 +1,5 @@
 #include "upgrade_checks.h"
+#include "upgrade_evolution.h"
 
 #include <chrono>
 #include <filesystem>
@@ -37,5 +38,13 @@ TEST(upgrade_sqlite, a_database_from_every_baseline_is_taken_over) {
         const ScratchFile file(baseline);
         sch_upgrade::lay_down("sqlite", baseline, file.path.string());
         sch_upgrade::take_over(baseline, [&] { return schemata::sqlite(file.path.string()); });
+    }
+}
+
+TEST(upgrade_sqlite, a_changed_model_is_applied_to_every_baseline) {
+    for (const auto& baseline : sch_upgrade::baselines()) {
+        const ScratchFile file(baseline);
+        sch_upgrade::lay_down("sqlite", baseline, file.path.string());
+        sch_upgrade::evolve(baseline, [&] { return schemata::sqlite(file.path.string()); });
     }
 }

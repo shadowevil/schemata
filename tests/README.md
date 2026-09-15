@@ -14,6 +14,9 @@ archives cannot share a binary.
 | `mysql` | yes | A scratch database per test |
 | `mariadb` | yes | A scratch database per test |
 
+Three more suites -- `upgrade_sqlite`, `upgrade_mysql` and `upgrade_mariadb` --
+are opt-in; see [Upgrade tests](#upgrade-tests).
+
 The live suites share most of their tests. The round-trip headers --
 `schema_roundtrip.h`, `query_roundtrip.h`, `tracker_roundtrip.h`,
 `context_roundtrip.h` and the rest -- are written once and registered from
@@ -74,3 +77,47 @@ The rules, ordered by how much damage breaking them would do:
 
 This applies to every server the suite touches, including ones believed to be
 empty. An empty server today is not a promise about tomorrow.
+
+## Upgrade tests
+
+Every suite above builds its database with the code under test, so none of
+them can see what an earlier release leaves behind: a history table keyed the
+old way, a trigger in the old text, an index under the old name. The upgrade
+suites build the older releases too.
+
+```bash
+cmake -B out/build/vs -DSCHEMATA_BUILD_UPGRADE_TESTS=ON
+ctest --test-dir out/build/vs -C Debug -R "^upgrade_"
+```
+
+Off by default, because they build Schemata again once per baseline and need
+the repository's git history. A shallow clone does not hold the baselines;
+`git fetch --unshallow` does.
+
+For each commit in `SCHEMATA_UPGRADE_BASELINES` -- where each hardening round
+began and ended -- the build exports that commit from git and compiles a
+writer against it (`upgrade/writer`). The writer lays the shared fixture down
+with that version: the schema, rows through its own write path, and migration
+history. The upgrade suites then open each result with this build and check
+that:
+
+- **it is taken over as it is.** `ensure_schema` changes nothing, whether it
+  trusts the old fingerprint or reads the live schema; `verify_schema` reports
+  no drift; `migrate` runs nothing twice; every row reads back as written; and
+  this build's own writes and a new migration land on it.
+- **a changed model applies to it.** A widened column, added columns, an added
+  index and an added table apply without a rebuild or anything destructive.
+
+The writer and the checks share `upgrade/fixture.h`, so a column feature added
+there is exercised against every baseline -- and has to compile against the
+oldest one.
+
+### Server users
+
+`a_user_without_alter_still_migrates` runs `migrate()` as a user allowed to
+create and write but not to alter, so it needs a server user of its own. It
+makes one only where `SCHEMATA_TEST_MYSQL_CREATE_USERS` or
+`SCHEMATA_TEST_MARIADB_CREATE_USERS` is `1`, and skips otherwise: a database is
+contained, and a user is server-wide. The user keeps the scratch database's
+rules -- a generated `schemata_test_` name, dropped by that exact name with the
+prefix re-checked, and a teardown that never throws.
