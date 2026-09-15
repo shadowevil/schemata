@@ -82,64 +82,79 @@ Severity first. Every item needs a regression test that fails without its fix.
 
 | # | Finding | Severity | Engines | Source | Status |
 |---|---|---|---|---|---|
-| **1** | A SQLite rebuild regenerates the table from the model and discards user CHECKs, table UNIQUE, generated columns, DEFERRABLE, `WITHOUT ROWID`, `STRICT` and declared types -- a widening one with no opt-in -- then attests clean | silent constraint loss | sqlite | K3, L1 | |
-| **2** | A primary-key change is invisible to the differ; `remove()` then deletes every row sharing the model's key | wrong-row delete | all | K2 | |
-| **3** | A COMMIT whose reply is lost is treated as rolled back: keys are withdrawn, committed work is re-pended, and the retry duplicates it | duplicate rows | mysql, mariadb | J1 | |
-| **4** | A statement that ends the transaction and opens another (`CALL` doing COMMIT; START TRANSACTION, or raw `START TRANSACTION` on MariaDB) is not seen | duplicates / loss | mysql, mariadb | J2 | |
-| **5** | A key column referenced by a foreign key cannot be retyped (both servers) or lengthened (MariaDB) | permanent wedge | mysql, mariadb | K1 | |
-| **6** | The `on_update_now` trigger is keyed on `rowid`: on a WITHOUT ROWID table every UPDATE fails for every client; beside a column named `rowid` it stamps other rows | broken writes, wrong rows | sqlite | L2 | |
-| **7** | A `date{}`, an invalid date or a year above 9999 is stored and can never be read back; one such row makes the whole table unreadable, through `std::invalid_argument` | unreadable data | sqlite, mariadb | L3 | |
-| **8** | The server reader hides tables that exist (`sqlite_*`, MariaDB system-versioned): phantom `create table`, 1050 on every run after | permanent wedge | mysql, mariadb | L4 | |
+| **1** | A SQLite rebuild regenerates the table from the model and discards user CHECKs, table UNIQUE, generated columns, DEFERRABLE, `WITHOUT ROWID`, `STRICT` and declared types -- a widening one with no opt-in -- then attests clean | silent constraint loss | sqlite | K3, L1 | fixed |
+| **2** | A primary-key change is invisible to the differ; `remove()` then deletes every row sharing the model's key | wrong-row delete | all | K2 | fixed |
+| **3** | A COMMIT whose reply is lost is treated as rolled back: keys are withdrawn, committed work is re-pended, and the retry duplicates it | duplicate rows | mysql, mariadb | J1 | fixed |
+| **4** | A statement that ends the transaction and opens another (`CALL` doing COMMIT; START TRANSACTION, or raw `START TRANSACTION` on MariaDB) is not seen | duplicates / loss | mysql, mariadb | J2 | fixed |
+| **5** | A key column referenced by a foreign key cannot be retyped (both servers) or lengthened (MariaDB) | permanent wedge | mysql, mariadb | K1 | fixed |
+| **6** | The `on_update_now` trigger is keyed on `rowid`: on a WITHOUT ROWID table every UPDATE fails for every client; beside a column named `rowid` it stamps other rows | broken writes, wrong rows | sqlite | L2 | fixed |
+| **7** | A `date{}`, an invalid date or a year above 9999 is stored and can never be read back; one such row makes the whole table unreadable, through `std::invalid_argument` | unreadable data | sqlite, mariadb | L3 | fixed |
+| **8** | The server reader hides tables that exist (`sqlite_*`, MariaDB system-versioned): phantom `create table`, 1050 on every run after | permanent wedge | mysql, mariadb | L4 | fixed |
 
 ### Tier 2 -- silent wrong results and phantom drift
 
 | # | Finding | Severity | Engines | Source | Status |
 |---|---|---|---|---|---|
-| **9** | Scaffolded DATETIME/DATE/TIME/TIMESTAMP/BOOLEAN and other unrecognised types read as `double`; `parse_decimal` accepts a numeric prefix | silent truncation | sqlite | L5 | |
-| **10** | Untyped and `ANY` columns scaffold to `Blob`; a write changes the stored type | silent type change | sqlite | L6 | |
-| **11** | `INTEGER PRIMARY KEY` without AUTOINCREMENT is not identity: an insert stores key 0; fixing it by hand is a destructive rebuild described `int64 -> int64` | wrong key | sqlite | L7 | |
-| **12** | `Context::find()` does not track the entity its documentation says it tracks | silent lost write | all | L8 | |
-| **13** | Inserts bind every column, so a column default never applies to a Schemata insert | wrong values | all | L9 | |
-| **14** | `SUM` over an int64 overflow returns 0 on the servers; `expr.h` describes SQLite wrongly | wrong result | mysql, mariadb | L10 | |
-| **15** | `TINYINT(1)` is scaffolded as `bool`: a stored 5 is written back as 1 | silent value change | mysql, mariadb | L11 | |
-| **16** | The SQLite unsigned CHECK is never read back: removal and signedness changes attest clean, and a later rebuild wedges | silent, then wedge | sqlite | K4 | |
-| **17** | The storage engine is never read: a model foreign key on a MyISAM table is "applied", never exists, and drifts for ever | silent + drift | mysql, mariadb | K5 | |
-| **18** | The SQLite enumeration CHECK is found by raw text: a quoted column name or a CHECK-like default gives a rebuild on every run | phantom drift | sqlite | K6, L12 | |
-| **19** | SQLite `on_update_now` never moves a column holding NULL, and overwrites an UPDATE that sets the column to its current value; DESIGN.md says an explicit set keeps its value on all three | divergence, wrong doc | sqlite | probe | |
-| **20** | `from_sql()` over a `CALL` returns no rows, silently | wrong result | mysql, mariadb | J4 | |
-| **21** | The pool does not reset session state: a borrower that leaves `autocommit=0` makes the next borrower's reported-successful writes roll back on return | silent loss | mysql, mariadb | J5 | |
+| **9** | Scaffolded DATETIME/DATE/TIME/TIMESTAMP/BOOLEAN and other unrecognised types read as `double`; `parse_decimal` accepts a numeric prefix | silent truncation | sqlite | L5 | fixed |
+| **10** | Untyped and `ANY` columns scaffold to `Blob`; a write changes the stored type | silent type change | sqlite | L6 | fixed |
+| **11** | `INTEGER PRIMARY KEY` without AUTOINCREMENT is not identity: an insert stores key 0; fixing it by hand is a destructive rebuild described `int64 -> int64` | wrong key | sqlite | L7 | fixed |
+| **12** | `Context::find()` does not track the entity its documentation says it tracks | silent lost write | all | L8 | documented |
+| **13** | Inserts bind every column, so a column default never applies to a Schemata insert | wrong values | all | L9 | documented |
+| **14** | `SUM` over an int64 overflow returns 0 on the servers; `expr.h` describes SQLite wrongly | wrong result | mysql, mariadb | L10 | fixed |
+| **15** | `TINYINT(1)` is scaffolded as `bool`: a stored 5 is written back as 1 | silent value change | mysql, mariadb | L11 | fixed |
+| **16** | The SQLite unsigned CHECK is never read back: removal and signedness changes attest clean, and a later rebuild wedges | silent, then wedge | sqlite | K4 | fixed |
+| **17** | The storage engine is never read: a model foreign key on a MyISAM table is "applied", never exists, and drifts for ever | silent + drift | mysql, mariadb | K5 | fixed |
+| **18** | The SQLite enumeration CHECK is found by raw text: a quoted column name or a CHECK-like default gives a rebuild on every run | phantom drift | sqlite | K6, L12 | fixed |
+| **19** | SQLite `on_update_now` never moves a column holding NULL, and overwrites an UPDATE that sets the column to its current value; DESIGN.md says an explicit set keeps its value on all three | divergence, wrong doc | sqlite | probe | fixed |
+| **20** | `from_sql()` over a `CALL` returns no rows, silently | wrong result | mysql, mariadb | J4 | fixed |
+| **21** | The pool does not reset session state: a borrower that leaves `autocommit=0` makes the next borrower's reported-successful writes roll back on return | silent loss | mysql, mariadb | J5 | fixed |
 
 ### Tier 3 -- blocked work
 
 | # | Finding | Severity | Engines | Source | Status |
 |---|---|---|---|---|---|
-| **22** | The scaffolder reports success for schemas its own `validate()` refuses (expression indexes as column `""`, generated-column indexes, FTS shadow tables, no key, `DECIMAL(19,4)`, TEXT prefix indexes) | blocked | all | L13 | |
-| **23** | An index the model cannot express is permanent destructive drift; every later additive change is refused | blocked | sqlite | L14 | |
-| **24** | `ADD COLUMN ... NOT NULL DEFAULT CURRENT_TIMESTAMP` is classified additive; SQLite refuses it on every run | blocked | sqlite | L15 | |
-| **25** | Server scaffold maps generated columns as writable and BIT as `std::string`: no row of such a table can be inserted | blocked | mysql, mariadb | L16 | |
-| **26** | `schemata.exe` cannot open a SQLite path holding a non-ASCII character | blocked | sqlite (CLI) | L17 | |
-| **27** | A first build interrupted before its `CREATE UNIQUE INDEX` is refused by every default run | blocked | mysql, mariadb | K7 | |
-| **28** | A table renamed by case only needs `allow_destructive`; foreign-key names are compared byte-exact | blocked | mysql, mariadb | K8 | |
-| **29** | SQLite: a user view over a dropped column blocks `DROP COLUMN` for ever, or breaks silently beside a rebuild | blocked / inconsistent | sqlite | K9 | |
-| **30** | A whole-transaction rollback by any error but 1213/1205 (MariaDB 1020, a handler's ROLLBACK) is reported as possibly committed, and the retry loop is refused | blocked | mysql, mariadb | J3 | |
+| **22** | The scaffolder reports success for schemas its own `validate()` refuses (expression indexes as column `""`, generated-column indexes, FTS shadow tables, no key, `DECIMAL(19,4)`, TEXT prefix indexes) | blocked | all | L13 | fixed |
+| **23** | An index the model cannot express is permanent destructive drift; every later additive change is refused | blocked | sqlite | L14 | fixed |
+| **24** | `ADD COLUMN ... NOT NULL DEFAULT CURRENT_TIMESTAMP` is classified additive; SQLite refuses it on every run | blocked | sqlite | L15 | fixed |
+| **25** | Server scaffold maps generated columns as writable and BIT as `std::string`: no row of such a table can be inserted | blocked | mysql, mariadb | L16 | fixed |
+| **26** | `schemata.exe` cannot open a SQLite path holding a non-ASCII character | blocked | sqlite (CLI) | L17 | fixed |
+| **27** | A first build interrupted before its `CREATE UNIQUE INDEX` is refused by every default run | blocked | mysql, mariadb | K7 | fixed |
+| **28** | A table renamed by case only needs `allow_destructive`; foreign-key names are compared byte-exact | blocked | mysql, mariadb | K8 | fixed |
+| **29** | SQLite: a user view over a dropped column blocks `DROP COLUMN` for ever, or breaks silently beside a rebuild | blocked / inconsistent | sqlite | K9 | fixed |
+| **30** | A whole-transaction rollback by any error but 1213/1205 (MariaDB 1020, a handler's ROLLBACK) is reported as possibly committed, and the retry loop is refused | blocked | mysql, mariadb | J3 | fixed |
 
 ### Tier 4 -- guards, messages and consistency
 
 | # | Finding | Severity | Engines | Source | Status |
 |---|---|---|---|---|---|
-| **31** | Adding or restoring `on_update_now` on the MySQL family is destructive, described `timestamp -> timestamp` | guard, message | mysql, mariadb | K10 | |
-| **32** | Read-only operations change the database: scaffold and `verify_schema` switch it to WAL; the CLI creates a mistyped path | consistency | sqlite | L18 | |
-| **33** | The 5 s busy timeout does not absorb a co-tenant writer, and `SQLITE_BUSY` has no retryable error class | consistency | sqlite | L19 | |
-| **34** | `validate()` admits `sqlite_` and `__schemata_` table names | guard | all | L20 | |
-| **35** | Undocumented divergences: server `AVG` precision, the sign of -0.0, invalid UTF-8 text | consistency | all | L21 | |
+| **31** | Adding or restoring `on_update_now` on the MySQL family is destructive, described `timestamp -> timestamp` | guard, message | mysql, mariadb | K10 | fixed |
+| **32** | Read-only operations change the database: scaffold and `verify_schema` switch it to WAL; the CLI creates a mistyped path | consistency | sqlite | L18 | fixed |
+| **33** | The 5 s busy timeout does not absorb a co-tenant writer, and `SQLITE_BUSY` has no retryable error class | consistency | sqlite | L19 | fixed |
+| **34** | `validate()` admits `sqlite_` and `__schemata_` table names | guard | all | L20 | fixed |
+| **35** | Undocumented divergences: server `AVG` precision, the sign of -0.0, invalid UTF-8 text | consistency | all | L21 | fixed |
 
 ### Tier 5 -- documentation and the test suite
 
 | # | Finding | Status |
 |---|---|---|
-| **36** | A changed default lands only as a side effect of unrelated work, at different steps per engine; undocumented (K11) | |
-| **37** | Tests index a result (`.front()`, `[0]`) without checking its size, about 200 sites; on a regression that is undefined behaviour, and a crash takes the whole suite executable down with every later result (seen on SQLite 3.34 and MySQL 9) | |
-| **38** | MariaDB `a_lock_wait_timeout_does_not_abandon_the_transaction` failed once under trial load and passed on two reruns; its message was not captured | |
+| **36** | A changed default lands only as a side effect of unrelated work, at different steps per engine; undocumented (K11) | documented |
+| **37** | Tests index a result (`.front()`, `[0]`) without checking its size, about 200 sites; on a regression that is undefined behaviour, and a crash takes the whole suite executable down with every later result (seen on SQLite 3.34 and MySQL 9) | fixed |
+| **38** | MariaDB `a_lock_wait_timeout_does_not_abandon_the_transaction` failed once under trial load and passed on two reruns; its message was not captured | fixed |
+
+### Found while fixing this round
+
+Each was found by the work on another item, and confirmed at `file:line` by
+whoever found it.
+
+| # | Finding | Severity | Engines | Status |
+|---|---|---|---|---|
+| **39** | A new table whose foreign key references a column the same diff retypes is created before the column changes (`create_table` ranks 40, column work 53), so the CREATE fails (3780 / errno 150). Item 5's lift cannot help: there is no live key yet | blocked | mysql, mariadb | fixed |
+| **40** | A MariaDB system-versioned table is now read (item 8), but every `ALTER` the differ proposes for one is refused by the server with 4119, and nothing refuses it up front | blocked | mariadb | fixed |
+| **41** | `get_int64`'s real path casts a double to `std::int64_t` unchecked, which is undefined outside the integer's range; item 14 checked only the text path | silent wrong result | mysql, mariadb | fixed |
+| **42** | After item 35, `an_average_reads_the_same_under_a_comma_decimal_locale` no longer reaches `parse_double` on the servers, because `AVG` comes back as a real: the locale fix it pins is unexercised there | test coverage | mysql, mariadb | fixed |
+| **43** | `drop_extra_tables` proposes dropping any live table the model does not map, which includes a virtual table's shadow tables (`..._data`, `_idx`, `_content`): dropping one corrupts the FTS table that owns it | data corruption | sqlite | fixed |
+| **44** | A scaffolded foreign key whose parent table is not in the snapshot still emits `belongs_to<Parent>`, naming a type no generated header declares, so the output does not compile | blocked | all | fixed |
+| **45** | MySQL reports a string column default unquoted where MariaDB and SQLite quote it, so a scaffolded `.default_sql("x")` renders invalid DDL on MySQL -- and an unquoted default cannot be told from an expression such as `uuid()` | blocked | mysql | fixed |
 
 ---
 
@@ -175,3 +190,36 @@ resumed after the test it announced last, which is reported as crashed.
 despite a 10 s timeout, and a remove and re-add of the same explicit key in one
 save failing (inserts appear to run before deletes). Neither was traced; both
 get a test before they are dismissed.
+
+Both were traced in the end, and both had a cause.
+
+- The `SQLITE_BUSY` is real and not a bug: the busy timeout is a wait, not a
+  queue, so a writer in another process can hold the lock for longer than it.
+  What was wrong is that the failure had no retryable class. It is a
+  `lock_timeout` now, pinned by `sqlite.a_database_locked_past_the_busy_timeout_is_a_lock_timeout`.
+- The re-add was a real ordering bug, fixed with item 3's work and pinned on
+  all three engines by `a_re_added_key_still_deletes_the_rows_removed_beneath_it_first`
+  and `a_re_added_key_beside_an_update_still_pointing_at_it_is_refused`.
+
+---
+
+## Outcome
+
+All 45 items are closed: 42 fixed, 3 documented (12, 13, 36 -- each is
+behaviour that was correct and described wrongly, so the description changed).
+Every fix carries a regression test that was seen failing without it.
+
+The work was split five ways -- the SQLite reader and rebuild, the server's
+keys and engines, transactions and the tracker, values and queries, the
+scaffolder -- each on its own branch, each merging `main` back into itself
+before being taken. The one signature the split contended over was
+`create_table_sql`, which two groups extended independently; it now reads
+`create_table_sql(table, dialect, collations, types, with_indexes)`.
+
+**The pilot gate is passed.** Items 1, 9, 11, 22 and 23 are fixed, and the
+scaffolder's output is now compiled by the suite rather than only compared as
+text.
+
+After the round the MariaDB server's `hbw_*` schemas were compared against the
+same metadata baseline again: 144 tables and views, identical. No `schemata%`
+database on either server, and no `schemata%` user.

@@ -370,6 +370,10 @@ index. It is static HTML with no build step; serve the directory and open it:
 python -m http.server 8777 --directory documentation
 ```
 
+[`CHANGELOG.md`](CHANGELOG.md) records what changed in each release, and
+[`docs/DESIGN.md`](docs/DESIGN.md) records why -- including where the three
+engines diverge and what the library does about it.
+
 ## Layout
 
 Four archives. Backends are chosen at **link time**, not by preprocessor

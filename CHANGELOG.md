@@ -1,0 +1,208 @@
+# Changelog
+
+All notable changes to Schemata. Dates are ISO; versions follow semantic
+versioning, with the caveat that everything before 1.0 may change.
+
+## v0.1.0-rc.1 -- 2026-09-15
+
+The first tagged release candidate: four rounds of adversarial hardening, a
+version matrix across the engines each release supports, and upgrade tests
+that open databases older builds wrote.
+
+Nothing before this was released, so the entries below are not upgrade notes
+from a shipped version. They are what a caller who has been building against
+`main` will notice.
+
+### Supported engines
+
+- **SQLite 3.34 or newer, MySQL 8.0 or newer, MariaDB 10.6 or newer**, tested
+  in CI at both `lower_case_table_names` settings. Below SQLite 3.35 there is
+  no `DROP COLUMN`, so dropping a column is planned as a table rebuild and is
+  destructive there.
+- **MySQL 9 removed `MD5()`.** The schema lock names itself with SHA2 where
+  MD5 is not available, and still shares a lock with older builds elsewhere.
+
+### Transactions and the tracker
+
+- **A transaction the server ended is refused rather than joined.** After a
+  deadlock, a lock-wait timeout, a trigger's `RAISE(ROLLBACK)` or DDL's
+  implicit commit, `save_changes()`, `save_within()` and `commit()` raise.
+  `Connection::transaction_loss()` says which happened, and the pool resets a
+  connection handed back with a transaction open.
+- **A COMMIT that dies with its connection has an unknown outcome**, and says
+  so. The MySQL family runs the COMMIT on the server, so a lost reply may mean
+  the work was committed or rolled back; the keys and staged work are left
+  alone for `commit_within()` / `rollback_within()` rather than withdrawn and
+  written again by a retry. SQLite is unchanged: it knows its own outcome.
+- **A failing statement that takes the transaction with it is reported as
+  rolled back**, and is retryable. Only DDL keeps the "commits implicitly"
+  wording, and only a stored procedure or a SQLite script leaves the outcome
+  unknown. MariaDB's 1020 joins 1213 and 1205 as a rollback.
+- **Transaction control sent as raw SQL inside a library transaction is
+  refused before it is sent** -- COMMIT, ROLLBACK, BEGIN, START TRANSACTION,
+  END, XA, `SET autocommit` -- naming the call to use instead.
+  `ROLLBACK TO SAVEPOINT` still works. A stored procedure that commits or
+  restarts the transaction cannot be seen from the client at all, which is
+  documented rather than guessed at.
+- **A returned pooled connection sheds its whole session**, not just its
+  transaction: `mysql_reset_connection` and the configured character set on
+  the servers, the busy timeout and foreign-key enforcement on SQLite. What
+  SQLite cannot shed is documented.
+- **A row can be removed and another added under the same key in one save.**
+  The delete now runs before the insert, with its dependants, and an update
+  still pointing at the removed row is refused before anything is sent.
+- **`from_sql()` over a `CALL` returns its rows.** Result metadata is read
+  after execute, and further result sets are drained so the connection stays
+  usable.
+- **A keyed UPDATE or DELETE that reaches more than one row raises
+  `schema_error` and rolls back**, instead of reporting one statement saved.
+  That happens when the model keys a table on columns the database does not.
+- **`lock_timeout`**, a `query_error` subclass, is raised for `SQLITE_BUSY`,
+  `SQLITE_LOCKED` and MySQL-family 1205: the one failure a plain retry cures.
+  A deadlock (1213) keeps its own meaning and stays a `query_error`.
+
+### Schema management
+
+- **Primary keys are compared.** A model keyed on other columns than the table
+  is a destructive change -- `ALTER TABLE ... DROP PRIMARY KEY, ADD PRIMARY
+  KEY` on the MySQL family, a rebuild on SQLite -- where before it was
+  invisible and attested clean.
+- **A foreign key is lifted around a column it stands on.** Retyping,
+  lengthening or re-collating a key column now drops each affected foreign key
+  before the column work and adds it back after, at the severity of the column
+  change. Neither server alters a column under a key, so this previously
+  failed on every run.
+- **A foreign key the engine cannot enforce is refused.** The storage engine is
+  read, and `ensure_schema()` and `verify_schema()` refuse a model key on or to
+  a table on MyISAM, Aria or MEMORY, naming the table and engine.
+- **A new table's indexes arrive inside its `CREATE TABLE`** on MySQL and
+  MariaDB, where every DDL statement commits on its own, so an interrupted
+  first build can no longer leave a table standing without its unique index.
+- **Tables the reader used to hide are read**: a server table named `sqlite_x`
+  (only SQLite reserves that prefix) and MariaDB system-versioned tables.
+- **A table renamed by case only keeps its foreign keys** on a folding server.
+- **Adding or removing `on_update_now` alone is a widening change**, described
+  as "on update clause added/removed" rather than "timestamp -> timestamp".
+- **`validate()` refuses more**: table names beginning `sqlite_` or
+  `__schemata_`, tables differing only in case, `fixed_length()` past 255,
+  enumeration values the servers call equal or that hold a NUL, and SQLite
+  trigger-name collisions. It stops refusing BINARY and VARBINARY indexes.
+- **A SQLite rebuild refuses to lose what the model cannot declare.** The
+  reader now reads the table's stored `CREATE TABLE`: a user CHECK, a UNIQUE
+  constraint, a generated column, `DEFERRABLE`, `ON CONFLICT`, `WITHOUT ROWID`
+  and `STRICT`. A rebuild that would drop any of them is destructive whatever
+  its column changes were, and names each one -- where before a merely
+  widening change took them away silently and then attested clean.
+- **A rebuild keeps what it used to rewrite**: a column's declared type where
+  both sides mean the same type (so `DATE`, `TIMESTAMP` and `NUMERIC(10,2)`
+  survive, and readers such as Python's `PARSE_DECLTYPES` keep working), and
+  an index's own `COLLATE` and `DESC`.
+- **An index no model could declare is left alone** -- over an expression,
+  over some rows, over a column prefix, or over a generated column. It used to
+  read as an index the model had dropped, which made every later change to
+  that table destructive.
+- **The `on_update_now` trigger is keyed on the primary key**, so it works on
+  a `WITHOUT ROWID` table and beside a column named `rowid`, and it uses `IS`,
+  so a column holding NULL is stamped. A trigger in the old text is recognised
+  and replaced as an additive heal.
+- **A column a view still names cannot be dropped**, on either the in-place
+  path or a rebuild, and `allow_destructive` does not lift it: that option
+  covers losing rows, not leaving the rest of the database broken.
+  `verify_schema()` refuses it by name as well, where it used to report the
+  drop as ordinary drift and leave the deploy to be refused.
+- **`INTEGER PRIMARY KEY` is identity** on SQLite whether or not AUTOINCREMENT
+  follows it, so an insert stops storing key 0.
+- **SQLite signedness is compared**, through the `CHECK (col >= 0)` that
+  stands in for an unsigned type.
+- **A new table whose foreign key references a column the same run retypes**
+  is created bare and gets its keys once the column has changed.
+- **A virtual table and its shadow tables are never dropped as extras.** An
+  FTS5 table stores its index in `..._data`, `_idx` and `_content` tables the
+  model cannot map; `drop_extra_tables` proposed dropping them, and dropping
+  one corrupts the table that owns it. A table that really is extra is still
+  dropped.
+- **A change MariaDB will not make to a system-versioned table is refused**
+  before the server refuses it, naming the operations and the setting.
+- **The MySQL-family migration history key is `VARBINARY(760)`.** An existing
+  `VARCHAR(190)` key is converted by a one-time `ALTER TABLE` on the next
+  `migrate()` run by a user with the ALTER privilege; a user without it keeps
+  the old key and migrates as before.
+
+### Values and queries
+
+- **A date or timestamp no engine can read back is refused before it is
+  stored**: an unset `schemata::date{}` (which renders as `0000-00-00`), a day
+  its month does not have, or a year outside 0000-9999. Previously MariaDB and
+  SQLite stored these and every later read of the row threw.
+- **`conversion_error`** is raised when a stored value cannot be read as the
+  type it maps to, and the materialiser names the column. The value parsers
+  raised `std::invalid_argument`, from outside `schemata::error`.
+- **A total past the int64 range raises** on the MySQL family instead of
+  reading as 0, naming what the server sent. SQLite already refused it.
+- **`AVG` returns the same double on every engine.** On the MySQL family the
+  average is taken over `column * 1E0`, where whole numbers previously
+  averaged as DECIMAL rounded to four places.
+- **`Context::find()` returns an untracked copy**, which is what it always did;
+  its documentation said otherwise. Pass the object to `track()` to save
+  changes to it.
+- **A column default never applies to a row Schemata inserts**, which is also
+  unchanged and now documented: the INSERT names every mapped column.
+
+### Scaffolding an existing database
+
+- **SQLite columns scaffold by their declared type, not their affinity.**
+  `DATETIME` and `TIMESTAMP` become `schemata::timestamp`, `DATE` becomes
+  `schemata::date`, `BOOLEAN` becomes `bool`, and anything unrecognised
+  becomes `std::string`. They used to become `double`, so
+  `'2019-03-18 14:45:10'` read back as `2019`. The differ accepts either
+  reading, so a model scaffolded from a database does not drift against it.
+- **An untyped column becomes `std::string`** rather than a blob, with a
+  comment saying so.
+- **A column's literal default becomes the member's starting value**, so a
+  freshly constructed entity carries what the database would have filled in.
+- **The scaffolder refuses to write a model its own `validate()` rejects**,
+  listing every problem. Virtual tables and their shadow tables, generated
+  columns, and indexes no model can express are left out with a comment and
+  named on stderr instead of being emitted as code that does not compile.
+- **`BIT(n)` maps to an unsigned integer** and round-trips on both servers.
+  Generated server columns get no member, since writing one fails every
+  insert.
+- **Reading a value other than 0 or 1 into a `bool` is refused** with a
+  `conversion_error` naming the column and value, rather than silently writing
+  1 back over it. A `TINYINT(1)` holding 5 is a value the model cannot carry,
+  not a true.
+- **A foreign key onto a table outside the scaffold becomes a comment**, not a
+  `belongs_to<Parent>` naming a type no generated header declares. The key is
+  listed in `omissions()` so the CLI prints it; scaffold the parent as well and
+  it is a relationship again.
+- **A MySQL column default reads back as the SQL that produces it.** MySQL
+  reports a literal's value where MariaDB and SQLite report its SQL text, so a
+  scaffolded `.default_sql("x")` rendered invalid DDL and a model declaring
+  `.default_sql("'new'")` drifted for ever. Literals are now quoted on MySQL
+  too, and an expression default is told apart by `DEFAULT_GENERATED`.
+- **The CLI only reads.** It opens the database read-only, so it neither
+  switches an application's journal mode to WAL nor creates a database when
+  the path is wrong -- it says the file is not there. `SqliteOptions::read_only`
+  exposes the same for callers.
+- **The CLI accepts any path the filesystem does**, including non-ASCII ones.
+
+### Packaging and tools
+
+- **`Schemata::mysql` and `Schemata::mariadb` cannot share a binary.** Their
+  client libraries export the same symbols, so linking both bound every call to
+  whichever the linker read first. Refused in CMake and again at link time.
+- **`Query` and `from<T>()` refuse a temporary `Model`** at compile time.
+- The scaffolder names on stderr what it skipped: views, and anything else the
+  reader does not scaffold.
+
+### Tests
+
+- The suite runs its cases in a worker process, so a test that crashes is
+  reported as a crash and the rest of the suite still runs, rather than every
+  later result in that suite being lost with the process. A filter that matches
+  nothing fails, and every suite has a CTest entry.
+- Upgrade tests build the three previous hardening baselines and check that
+  databases they wrote are taken over unchanged, and that a changed model
+  applies to them.
+- A scaffold of an adopted database is compiled, not only compared as text, so
+  output that reads correctly but does not build fails the suite.
