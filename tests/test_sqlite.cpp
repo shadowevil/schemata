@@ -2600,6 +2600,77 @@ SQLITE_COLLATION_TEST(an_unrelated_change_keeps_a_collation_the_model_never_knew
 SQLITE_COLLATION_TEST(changing_a_declared_collation_is_destructive)
 
 // ---------------------------------------------------------------------------
+// A virtual table is nobody's to drop
+// ---------------------------------------------------------------------------
+
+namespace sqlite_fts {
+
+/// The ordinary table beside an FTS5 index of the same name.
+struct Note {
+    std::int64_t               id = 0;
+    std::optional<std::string> body;
+};
+
+} // namespace sqlite_fts
+
+template <>
+struct schemata::Entity<sqlite_fts::Note> {
+    static void describe(schemata::EntityBuilder<sqlite_fts::Note>& e) {
+        e.table("notes");
+        SCH_KEY(e, id);
+        SCH_PROP(e, body);
+    }
+};
+
+TEST(sqlite, a_virtual_table_and_its_shadows_are_never_dropped_as_extras) {
+    // drop_extra_tables proposed dropping every live table the model does not
+    // map, which is every virtual table and every shadow table a module keeps
+    // its data in. A model cannot declare either, so no model ever maps them;
+    // dropping a shadow table leaves the virtual table that owns it corrupt,
+    // with its index gone and its own definition still in place.
+    auto db = memory_db();
+
+    Model model;
+    model.add<sqlite_fts::Note>();
+    schemata::ensure_schema(*db, model);
+
+    db->execute("CREATE VIRTUAL TABLE notes_fts USING fts5(title, body)");
+    db->execute("INSERT INTO notes_fts (title, body) VALUES ('first', 'hello world')");
+    db->execute("CREATE TABLE leftovers (id INTEGER PRIMARY KEY)");
+
+    schemata::DiffOptions options;
+    options.drop_extra_tables  = true;
+    options.ignore_fingerprint = true;
+
+    const auto snapshot = read_schema(*db);
+    const auto diff     = schemata::diff_schema(model, snapshot, db->dialect(), options);
+
+    bool drops_leftovers = false;
+    for (const auto& op : diff.operations) {
+        if (op.kind != schemata::OperationKind::drop_table) {
+            continue;
+        }
+        drops_leftovers = drops_leftovers || op.table == "leftovers";
+        // Neither the virtual table nor any of the five tables FTS5 keeps
+        // beside it.
+        CHECK(op.table.find("notes_fts") == std::string::npos);
+    }
+
+    // A table that really is an extra is still an extra.
+    CHECK(drops_leftovers);
+
+    // And after the drops run, the virtual table still answers for its rows,
+    // which is the difference between a table left alone and one half dropped.
+    schemata::DiffOptions applying = options;
+    applying.allow_destructive     = true;
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model, applying));
+
+    auto stmt = db->prepare("SELECT COUNT(*) FROM notes_fts WHERE notes_fts MATCH 'hello'");
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->get_int64(0), std::int64_t{1});
+}
+
+// ---------------------------------------------------------------------------
 // Reading a database without changing it
 // ---------------------------------------------------------------------------
 

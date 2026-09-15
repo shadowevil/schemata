@@ -1932,9 +1932,23 @@ struct ExtraTables {
 [[nodiscard]] ExtraTables drop_order(const SchemaSnapshot& actual, const Model& desired) {
     std::vector<const SnapshotTable*> remaining;
     for (const auto& live : actual.tables) {
-        if (!model_declares(desired, actual, live.name)) {
-            remaining.push_back(&live);
+        if (model_declares(desired, actual, live.name)) {
+            continue;
         }
+        // A virtual table is not something a model can declare, so it is not
+        // the model's to drop -- and neither are the ordinary tables its
+        // module keeps its data in. Every model of such a database read as
+        // having dropped all six of an FTS5 table's tables, and dropping a
+        // shadow table leaves the virtual table that owns it with its index
+        // gone and its own definition still in place: the next query against
+        // it fails inside the module, on a database nothing else had touched.
+        //
+        // Left out of the diff like an index no model could express, rather
+        // than reported as drift nobody can heal.
+        if (live.virtual_table || !live.shadow_of.empty()) {
+            continue;
+        }
+        remaining.push_back(&live);
     }
 
     ExtraTables out;

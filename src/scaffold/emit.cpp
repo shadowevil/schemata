@@ -636,6 +636,16 @@ struct Plan {
     auto tables   = std::move(plan.snapshot.tables);
     plan.snapshot.tables.clear();
 
+    // Which tables will have an entity, folded, so a foreign key can be told
+    // from one onto a table this run does not scaffold. Gathered first because
+    // a key may point at a table that comes later.
+    std::vector<std::string> entities;
+    for (const auto& table : tables) {
+        if (!table.virtual_table && table.shadow_of.empty()) {
+            entities.push_back(folded(table.name));
+        }
+    }
+
     const auto dialect = source.dialect;
     for (auto& table : tables) {
         const auto table_name = comment_text(table.name);
@@ -754,19 +764,36 @@ struct Plan {
         table.indexes = std::move(indexes);
 
         // A key on a column that is not mapped would name a member that does
-        // not exist, which is a header that does not compile.
+        // not exist, and one onto a table that is not scaffolded would name an
+        // entity that was never written -- `e.belongs_to<model::User>` where
+        // no User.h exists. Either is a header that does not compile, from a
+        // run that reported success.
         std::vector<SnapshotForeignKey> keys;
         for (auto& fk : table.foreign_keys) {
+            std::string why;
             if (fk.columns.size() == 1 && table.find_column(fk.columns.front()) == nullptr) {
-                describe.push_back(std::format(
-                    "Foreign key '{}' is not scaffolded: its column '{}' is not mapped.",
-                    comment_text(fk.name), comment_text(fk.columns.front())));
-                plan.omitted.push_back(std::format(
-                    "foreign key '{}' on '{}' is not scaffolded: its column '{}' is not mapped",
-                    comment_text(fk.name), table_name, comment_text(fk.columns.front())));
+                why = std::format("its column '{}' is not mapped",
+                                  comment_text(fk.columns.front()));
+            } else if (fk.columns.size() == 1 &&
+                       std::find(entities.begin(), entities.end(),
+                                 folded(fk.referenced_table)) == entities.end()) {
+                // Scaffolding one table of a database is ordinary, so this is
+                // a comment rather than a refusal: the key is still in the
+                // database, and the generated model simply does not declare
+                // it. Scaffold the parent too and it becomes a relationship.
+                why = std::format("it references '{}', which this scaffold does not map",
+                                  comment_text(fk.referenced_table));
+            }
+
+            if (why.empty()) {
+                keys.push_back(std::move(fk));
                 continue;
             }
-            keys.push_back(std::move(fk));
+            describe.push_back(std::format("Foreign key '{}' is not scaffolded: {}.",
+                                           comment_text(fk.name), why));
+            plan.omitted.push_back(
+                std::format("foreign key '{}' on '{}' is not scaffolded: {}",
+                            comment_text(fk.name), table_name, why));
         }
         table.foreign_keys = std::move(keys);
 
@@ -1482,10 +1509,17 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
         out += "#include <schemata/core/types.h>\n\n";
         out += open;
 
-        if (looks_like_a_join_table(table)) {
+        // Asked of the table as it was read rather than as it is mapped: a
+        // join table is one whether or not this run scaffolds the two tables
+        // its keys point at, and saying so is most of the use of saying it.
+        if (const auto* live = source.find(table.name);
+            live != nullptr && looks_like_a_join_table(*live)) {
             out += "/// A join table: its primary key is exactly two foreign keys.\n"
-                   "/// Schemata has no many-to-many declaration yet, so this is mapped\n"
-                   "/// as an ordinary entity with two relationships.\n";
+                   "/// Schemata has no many-to-many declaration yet, so this is mapped\n";
+            out += table.foreign_keys.size() == 2
+                       ? "/// as an ordinary entity with two relationships.\n"
+                       : "/// as an ordinary entity; the context header says which of its\n"
+                         "/// keys this scaffold could not declare, and why.\n";
         }
 
         out += std::format("struct {} {{\n", name);

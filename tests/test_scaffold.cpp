@@ -267,6 +267,47 @@ TEST(core, a_join_table_is_called_out) {
     CHECK(has(file(files, "UserRole.h"), "A join table"));
 }
 
+TEST(core, a_foreign_key_to_a_table_outside_the_snapshot_is_a_comment) {
+    // Scaffolding one table of a database emitted belongs_to<User> for a key
+    // pointing at a table nothing here maps, so the generated context named a
+    // type no generated header declares: the output did not compile, and the
+    // tool had reported success.
+    SchemaSnapshot snapshot;
+    SnapshotTable  t;
+    t.name = "orders";
+    t.columns.push_back(column("id", ColumnType::int64));
+    t.columns.front().primary_key = true;
+    t.columns.push_back(column("user_id", ColumnType::int64));
+    t.foreign_keys.push_back(SnapshotForeignKey{"FK_orders_user",
+                                                {"user_id"},
+                                                "users",
+                                                {"id"},
+                                                ReferentialAction::no_action,
+                                                ReferentialAction::no_action});
+    snapshot.tables.push_back(t);
+
+    {
+        const auto  files = emit(snapshot);
+        const auto& ctx   = file(files, "Schema.h");
+        CHECK(!has(ctx, "e.belongs_to<"));
+        CHECK(has(ctx, "Foreign key 'FK_orders_user' is not scaffolded"));
+        CHECK(has(ctx, "'users'"));
+        CHECK_EQ(omissions(snapshot).size(), std::size_t{1});
+    }
+
+    // Scaffold the parent as well and it is a relationship again.
+    SnapshotTable users;
+    users.name = "users";
+    users.columns.push_back(column("id", ColumnType::int64));
+    users.columns.front().primary_key = true;
+    snapshot.tables.push_back(std::move(users));
+
+    const auto  files = emit(snapshot);
+    const auto& ctx   = file(files, "Schema.h");
+    CHECK(has(ctx, "e.belongs_to<"));
+    CHECK(omissions(snapshot).empty());
+}
+
 TEST(core, a_composite_foreign_key_is_flagged_rather_than_mis_emitted) {
     // belongs_to takes one member. Emitting a wrong single-column key would
     // be worse than saying so.

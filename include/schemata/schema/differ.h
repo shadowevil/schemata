@@ -113,6 +113,12 @@ struct DiffOptions {
     /// Off by default, because a database routinely holds tables that are
     /// none of Schemata's business -- other applications, other tools,
     /// migration leftovers.
+    ///
+    /// Two kinds are never proposed even when this is on, because no model
+    /// can declare them and so every model reads as having dropped them: a
+    /// SQLite virtual table, and the ordinary tables a virtual table's module
+    /// keeps its data in (`notes_fts_data` and the rest). Dropping one of
+    /// those shadow tables leaves the virtual table that owns it corrupt.
     bool drop_extra_tables = false;
 
     /// Read the live schema even when the recorded fingerprint matches.

@@ -362,12 +362,23 @@ refusing the rest. A virtual table and the shadow tables its module owns get no
 entity, since no model can create or change one. A generated column gets no
 member: the servers refuse an INSERT that names one (MySQL 3105, MariaDB 1906)
 and a model has no read-only column, so mapping it would mean no row of that
-table could be written at all -- and the differ does not propose dropping one
-either. An index over an expression, over a column the table does not report,
-or over unbounded text on the MySQL family -- which those servers index only by
-a prefix a model cannot declare -- is not declared. Each of these leaves a
-comment in the generated source where the thing would have been, and
-`scaffold::omissions()` returns the same list, which the CLI writes to stderr.
+table could be written at all. An index over an expression, over a column the
+table does not report, or over unbounded text on the MySQL family -- which
+those servers index only by a prefix a model cannot declare -- is not declared.
+Nor is a foreign key onto a table this run does not scaffold, which would
+otherwise emit `belongs_to<User>` against a `User.h` that was never written:
+scaffolding one table of a database is ordinary, so that is a comment rather
+than a refusal. Each of these leaves a comment in the generated source where
+the thing would have been, and `scaffold::omissions()` returns the same list,
+which the CLI writes to stderr.
+
+The differ keeps the other half of that bargain. It does not propose dropping a
+generated column, and `drop_extra_tables` does not propose dropping a virtual
+table or one of the shadow tables a module keeps its data in: no model can
+declare any of them, so every model reads as having dropped them, and dropping
+a shadow table leaves the virtual table that owns it corrupt. Like an index no
+model can express, they are left out of the diff rather than reported as drift
+nobody can heal.
 
 ### D8 -- Identifiers are the injection surface
 
@@ -671,6 +682,23 @@ it renders as `VARCHAR(n)`, or set the value on insert.
 MariaDB accepts a plain literal from 10.2.1 and returns it unchanged, so it is
 allowed there -- checked against the live server, since it is genuinely a
 version question on that engine and only that engine.
+
+### MySQL reports a default's value, MariaDB the SQL it was written as
+
+`DEFAULT 'new'` on a `VARCHAR` column reads back from `information_schema` as
+`new` on MySQL and as `'new'` on MariaDB. SQLite, which keeps the text of the
+statement, agrees with MariaDB. Left as reported, a model declaring the default
+it wanted matched two of the three engines and drifted for ever on the third --
+the same `MODIFY` proposed on every run -- and the bare text could not be told
+from an expression such as `uuid()`, which MySQL reports the same way.
+
+`EXTRA` is what separates them: MySQL marks an expression default
+`DEFAULT_GENERATED` and a literal not at all. So the reader quotes what MySQL
+reports for a literal on any column whose type is not a number, doubling a
+quote or a backslash inside it exactly as MariaDB reports one. The three
+engines then describe one schema rather than three, and a default that is a
+literal can be recognised as one -- which is what lets the scaffolder start a
+member off holding it.
 
 ### Migrations are atomic on SQLite and resumable on the MySQL family
 

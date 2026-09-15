@@ -347,8 +347,8 @@ any character your filesystem accepts reaches the tool as you typed it.
 
 What the generated model cannot express is left out rather than written into a
 model Schemata would refuse: a virtual table, a column the server computes, an
-index over an expression. Each is listed on stderr and commented in the
-generated source. A schema that cannot be mapped at all -- a table with no
+index over an expression, a foreign key onto a table you did not scaffold. Each
+is listed on stderr and commented in the generated source. A schema that cannot be mapped at all -- a table with no
 primary key, say -- is refused with every reason given, before any file is
 written.
 
