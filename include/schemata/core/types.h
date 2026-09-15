@@ -14,9 +14,9 @@ namespace schemata {
 /// the storage can actually hold: `DATETIME(6)` is the finest MySQL offers,
 /// and pretending to nanoseconds would silently truncate on every write.
 ///
-/// One of only two aliases in the public surface. Both exist because the
-/// underlying spellings are unreasonable to type, not because Schemata
-/// wants types of its own.
+/// One of three aliases in this header, with `date` and `Blob` below. All
+/// three exist because the underlying spellings are unreasonable to type,
+/// not because Schemata wants types of its own.
 using timestamp = std::chrono::sys_time<std::chrono::microseconds>;
 
 /// A calendar date with no time and no zone.

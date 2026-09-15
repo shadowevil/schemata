@@ -33,7 +33,9 @@ namespace schemata {
 ///
 /// Not nestable, because neither engine nests: SQLite refuses a second
 /// BEGIN, and MySQL's START TRANSACTION silently commits whatever was in
-/// flight. Use `savepoint()` on the connection for partial rollback.
+/// flight. For partial rollback take `Context::savepoint()` inside a
+/// `Context::begin()` Scope: the connection's raw savepoint does not mark the
+/// tracker's staging, so returning to it loses tracked work silently.
 class Transaction {
 public:
     explicit Transaction(driver::Connection& connection) : connection_(&connection) {

@@ -260,7 +260,10 @@ one in a schema it did not write.</p>
     <p>Pad to <code>max_length</code> rather than storing what was given:
     <code>CHAR(n)</code> instead of <code>VARCHAR(n)</code>, <code>BINARY(n)</code>
     instead of <code>VARBINARY(n)</code>. Meaningless without
-    <code>max_length</code>, and <code>validate()</code> says so.</p>
+    <code>max_length</code>, and <code>validate()</code> says so. At most 255: both
+    servers refuse a longer <code>CHAR</code> or <code>BINARY</code>, and
+    <code>validate()</code> refuses it on every dialect rather than let a model pass on
+    SQLite that no server will build.</p>
     <p>Worth it for a column that genuinely is fixed &mdash; a hex digest, a currency
     code &mdash; where it saves the per-value length prefix and says what the column
     means.</p>
@@ -369,9 +372,8 @@ row written before a value was removed still holds it.</p>
 <div class="api">
   <div class="api-sig">ColumnBuilder&amp; on_update_now();</div>
   <div class="api-body">
-    <p>Set this column to the current time on every UPDATE that changes the row. Only
-    for a <code>timestamp</code> column; <code>validate()</code> refuses it
-    elsewhere.</p>
+    <p>Set this column to the current time when the row is updated. Only for a
+    <code>timestamp</code> column; <code>validate()</code> refuses it elsewhere.</p>
   </div>
 </div>
 
@@ -389,6 +391,20 @@ row written before a value was removed still holds it.</p>
 jobs: it leaves the column alone when the statement set it explicitly &mdash; which is
 what the MySQL clause does &mdash; and it terminates the trigger, since the inner
 UPDATE would otherwise fire it again under recursive triggers.</p>
+
+<div class="warn">
+  <span class="note-title">An UPDATE that changes nothing moves the timestamp only on SQLite</span>
+  <p>MySQL and MariaDB move the column only when the UPDATE actually changes a value in the
+  row. The trigger fires on any UPDATE that leaves this column as it was, so
+  <code>UPDATE t SET title = title</code> moves the timestamp on SQLite and leaves it alone on
+  the servers. That is left as it is on purpose: closing it would take a trigger comparing
+  every other column, and the reader recognises the library's trigger by its text, so a new
+  text would read every existing trigger as somebody else's and replace it.</p>
+  <p>SQLite trigger names are unique across the database, and the generated name joins table
+  and column with an underscore either may contain. Two columns that generate one name &mdash;
+  <code>a_b.c</code> and <code>a.b_c</code> &mdash; are refused by <code>validate()</code>
+  rather than left to fight over it.</p>
+</div>
 
 <h2 id="collation">collation()</h2>
 
@@ -863,17 +879,20 @@ as which C++ member a column maps to.</p>
 <thead><tr><th>Area</th><th>Rule</th><th>Dialect</th></tr></thead>
 <tbody>
 <tr><td>Identifiers</td><td>Legal, non-empty, at most 64 bytes, no control characters, no trailing space</td><td>all</td></tr>
-<tr><td>Tables</td><td>Not mapped twice; not empty of columns</td><td>all</td></tr>
-<tr><td>Columns</td><td>Not declared twice</td><td>all</td></tr>
+<tr><td>Tables</td><td>Not mapped twice, nor under two names differing only in case; not empty of columns</td><td>all</td></tr>
+<tr><td>Columns</td><td>Not declared twice, nor in two cases</td><td>all</td></tr>
 <tr><td>Keys</td><td>An identity column is part of the key, and is an integer</td><td>all</td></tr>
 <tr><td>Keys</td><td>A key column is not <code>std::optional</code></td><td>all</td></tr>
 <tr><td>Defaults</td><td>A real default on a column rendering as TEXT/BLOB is refused</td><td>mysql</td></tr>
 <tr><td>Lengths</td><td><code>max_length</code> is positive, and applies only to text or blob</td><td>all</td></tr>
+<tr><td>Lengths</td><td><code>fixed_length()</code> has a <code>max_length</code>, of at most 255</td><td>all</td></tr>
 <tr><td>Decimals</td><td>At least one digit, at most 15; scale not negative and not above precision</td><td>all</td></tr>
-<tr><td>Enumerations</td><td>Text column; no duplicates; no quote or backslash in a value</td><td>all</td></tr>
+<tr><td>Enumerations</td><td>Text column; no duplicates; no NUL, quote or backslash in a value</td><td>all</td></tr>
+<tr><td>Enumerations</td><td>No two values differing only in case, which the servers call one value</td><td>mysql, mariadb</td></tr>
 <tr><td>Timestamps</td><td><code>on_update_now()</code> only on a timestamp column</td><td>all</td></tr>
+<tr><td>Timestamps</td><td>No two <code>on_update_now()</code> columns whose generated trigger names coincide</td><td>sqlite</td></tr>
 <tr><td>Collations</td><td>Text column only; the alias is mapped for this dialect</td><td>all</td></tr>
-<tr><td>Indexes</td><td>Index entry within InnoDB's 3072-byte limit; column exists</td><td>mysql, mariadb</td></tr>
+<tr><td>Indexes</td><td>Index entry within InnoDB's 3072-byte limit (a <code>BINARY</code> or <code>VARBINARY</code> column counts its length; <code>TEXT</code> and <code>BLOB</code> never fit whole); column exists</td><td>mysql, mariadb</td></tr>
 <tr><td>Indexes</td><td>No two indexes share a name across the whole model</td><td>sqlite</td></tr>
 <tr><td>Foreign keys</td><td>Target is mapped; SET NULL column is nullable; SET DEFAULT refused</td><td>varies</td></tr>
 </tbody>

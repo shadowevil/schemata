@@ -448,10 +448,12 @@ or native codes.</p>
     either because <code>verify_schema()</code> only reports, or because the diff contained a
     destructive operation that was not opted into.</p>
     <p>Also raised by <code>migrate()</code> for a migration list or recorded history that
-    does not hold together &mdash; a duplicate id, an applied migration whose statements
-    changed, a new one sorting before one already applied, a statement string holding two
-    statements &mdash; and when another process holds the migration lock. A statement the
-    engine rejects is the engine's own <code>query_error</code>.</p>
+    does not hold together &mdash; a missing, duplicate or over-long id, two ids differing
+    only in case, a pending id matching a recorded one except in case, an applied migration
+    whose statements changed, a new one sorting before one already applied, a statement string
+    holding two statements, a history row that vanished while its migration ran &mdash; and
+    when another process holds the migration lock. A statement the engine rejects is the
+    engine's own <code>query_error</code>.</p>
   </div>
 </div>
 

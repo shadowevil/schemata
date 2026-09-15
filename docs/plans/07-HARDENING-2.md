@@ -310,9 +310,12 @@ Comparing the body is safe here in a way it would not be for a hand-written
 object: the trigger is generated, and SQLite stores `CREATE TRIGGER` text
 exactly as given, so the comparison is against a string this library wrote --
 verified byte-identical before the change was made. The one thing that
-rewrites it is `ALTER TABLE ... RENAME`, and a trigger that has moved to a
-renamed table is not this table's trigger any more, which item 17 already
-handles. A mismatched body is now reported as no clause at all and the differ
+rewrites it is `ALTER TABLE ... RENAME`. This paragraph originally said a
+trigger moved to a renamed table is not that table's trigger any more and
+item 17 handles it; round 3 item 18 (H8) showed otherwise -- a model that
+follows an out-of-band rename was attested clean while its trigger still
+wrote to the old name. The reader now recognises the carried trigger by its
+body and has it replaced. A mismatched body is now reported as no clause at all and the differ
 drops and recreates it, which needed `diff_triggers` walking the snapshot's
 triggers as well as the model's columns: a hijacked trigger belongs to no
 model column, so nothing driven from the model could see it.

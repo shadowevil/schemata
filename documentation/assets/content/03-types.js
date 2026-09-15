@@ -108,8 +108,9 @@ a <code>VARCHAR</code> is simply not available.</p>
 <thead><tr><th>max_length</th><th>text renders as</th><th>blob renders as</th></tr></thead>
 <tbody>
 <tr><td>absent</td><td><code>TEXT</code></td><td><code>BLOB</code></td></tr>
-<tr><td>&le; 16383</td><td><code>VARCHAR(n)</code> &mdash; or <code>CHAR(n)</code> with <code>fixed_length()</code></td><td><code>VARBINARY(n)</code> / <code>BINARY(n)</code></td></tr>
-<tr><td>&le; 65535</td><td><code>TEXT</code></td><td><code>VARBINARY(n)</code> / <code>BINARY(n)</code></td></tr>
+<tr><td>&le; 255</td><td><code>VARCHAR(n)</code> &mdash; or <code>CHAR(n)</code> with <code>fixed_length()</code></td><td><code>VARBINARY(n)</code> &mdash; or <code>BINARY(n)</code> with <code>fixed_length()</code></td></tr>
+<tr><td>&le; 16383</td><td><code>VARCHAR(n)</code></td><td><code>VARBINARY(n)</code></td></tr>
+<tr><td>&le; 65535</td><td><code>TEXT</code></td><td><code>VARBINARY(n)</code></td></tr>
 <tr><td>&le; 16777215</td><td><code>MEDIUMTEXT</code></td><td><code>MEDIUMBLOB</code></td></tr>
 <tr><td>beyond</td><td><code>LONGTEXT</code></td><td><code>LONGBLOB</code></td></tr>
 </tbody>
@@ -875,10 +876,11 @@ run on SQLite too</code></pre>
   <li><code>max_length</code> must be positive, and applies only to text and blob columns.</li>
   <li><code>fixed_length()</code> with no <code>max_length</code> &mdash; there is no length
       to pad to.</li>
-  <li><code>fixed_length()</code> longer than a <code>CHAR</code> or <code>BINARY</code>
-      column can be. Above the cut-over the column renders as a TEXT or BLOB variant, which
-      is never padded; silently dropping the padding would be a column that is not what it
-      says.</li>
+  <li><code>fixed_length()</code> longer than <strong>255</strong>, the most a
+      <code>CHAR</code> or <code>BINARY</code> column can be on MySQL and MariaDB, whatever a
+      varying column of the same type could hold. Silently dropping the padding would be a
+      column that is not what it says; drop <code>fixed_length()</code> to ask for a varying
+      column of that length.</li>
   <li>A decimal needs at least one digit of precision, a non-negative scale, and a scale no
       greater than its precision.</li>
   <li>A decimal wider than <strong>15 digits</strong>. The value travels through a

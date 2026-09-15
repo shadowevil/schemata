@@ -146,7 +146,7 @@ public:
     // over calling these directly.
     //
     // Note for the MySQL family: DDL causes an implicit commit, so schema
-    // changes cannot participate in a transaction. The Migrator records
+    // changes cannot participate in a transaction. `migrate()` records
     // progress per statement for exactly this reason.
 
     /// Whether a transaction Schemata opened is still counted as open.

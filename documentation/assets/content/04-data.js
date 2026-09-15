@@ -284,6 +284,11 @@ void                close_idle();</div>
     connection and its state is no longer known &mdash; a half-consumed result, an abandoned
     transaction. The connection is closed rather than handed to the next caller in an unknown
     state.</p>
+    <p><strong>A transaction left open does not travel.</strong> Returning a lease rolls back
+    whatever transaction is still open on the connection &mdash; one Schemata counted, or one
+    only the server knows about, such as a <code>BEGIN</code> sent as raw SQL &mdash; so the
+    next borrower never joins work it did not start. A connection whose rollback fails is
+    closed instead of returned.</p>
   </div>
 </div>
 
@@ -562,6 +567,27 @@ class Context::Scope {
   to run inside a transaction you opened.</p>
 </div>
 
+<div class="danger-note">
+  <span class="note-title">A transaction the server has already ended is not carried on</span>
+  <p>Schemata counts the transaction it opened, and the server can end it behind that count:
+  InnoDB rolls a deadlock victim back whole, a SQLite trigger's <code>RAISE(ROLLBACK)</code>
+  does the same, and on the MySQL family DDL &mdash; or a <code>COMMIT</code> or
+  <code>ROLLBACK</code> sent through <code>execute_sql()</code> &mdash; ends it outright.
+  Every statement inside a transaction checks, so the first one to find it gone is refused
+  unsent rather than run on its own and committed at once, and so is every save, savepoint
+  and commit after it. A statement that itself ends the transaction raises
+  <code>query_error</code> once the engine has run it.</p>
+  <p><code>Connection::transaction_loss()</code> says which it was.
+  <code>rolled_back</code> means nothing in it survived: roll back and retry the work.
+  <code>outcome_unknown</code> means a statement ended it and what came before may already be
+  committed, so the <code>Scope</code> leaves the tracker's staged work unresolved, and the
+  next save is refused until you check the data and call
+  <code>tracker().commit_within()</code> or <code>tracker().rollback_within()</code>.</p>
+  <p>A lock-wait timeout (error 1205) is not one of these under the default
+  <code>innodb_rollback_on_timeout=0</code>: only the statement is rolled back, the transaction
+  stays open, and catching the error and retrying inside it is fine.</p>
+</div>
+
 <h2 id="schema">Schema, from the Context</h2>
 
 <div class="api">
@@ -620,10 +646,11 @@ template &lt;typename T&gt;
 
 <div class="warn">
   <span class="note-title">from() keeps pointers to both arguments</span>
-  <p>Chaining straight through to <code>to_vector()</code> in one expression is always safe
-  &mdash; a temporary model lives to the end of it &mdash; but a <code>Query</code> kept in a
-  variable needs a model and a connection that outlive it. <code>Context</code> is the way
-  not to have to think about that.</p>
+  <p>A <code>Query</code> needs a model and a connection that outlive it, so a temporary model
+  is refused at compile time. Chaining straight through to <code>to_vector()</code> in one
+  expression would survive one, but <code>auto q = from&lt;T&gt;(db, make_model())</code> is
+  the same call and crashes on first use, and no overload can tell the two apart. Pass a
+  named model. <code>Context</code> is the way not to have to think about any of it.</p>
 </div>
 
 <h2 id="filtering">Filtering</h2>
@@ -1283,6 +1310,11 @@ std::int64_t Context::execute_sql(
     <p><code>Connection::execute()</code> takes no parameters, so without this the only
     parameterised write available is through an entity &mdash; which means a one-off
     maintenance statement either interpolates its values or does not run here at all.</p>
+    <p>The statement is not parsed, so nothing can tell a parameter being stored from one
+    being compared, and every parameter is held to the storing rule: a NaN or an infinity is
+    refused with <code>query_build_error</code>, as it is on every other write path. A bound of
+    infinity belongs in <code>from_sql()</code> or <code>rows_from_sql()</code>, which take it.
+    <span class="pill pill-throws">throws</span></p>
   </div>
 </div>
 
@@ -1425,6 +1457,19 @@ produce a query nobody meant to write.</p>
   so a filter written to match nothing matches every row. And that reaches
   <code>remove()</code> as readily as <code>to_vector()</code>.</p>
   <p>So building the predicate throws <code>query_build_error</code> instead.</p>
+</div>
+
+<div class="warn">
+  <span class="note-title">NaN is not a comparand; infinity is</span>
+  <p>NaN is unequal to everything, itself included, and the engines do not even agree about
+  that: SQLite binds it as NULL, so <code>d != NaN</code> matches no row there and every row on
+  the MySQL family. Comparing a column against NaN throws <code>query_build_error</code>;
+  compare against the condition the NaN stands for instead &mdash; <code>is_null()</code>, or
+  a range.</p>
+  <p>Infinity is an ordinary bound: <code>col(&amp;Reading::d) &lt; inf</code> answers the same
+  on all three engines. Storing either is another matter. No two engines store them alike, so
+  <code>set()</code>, inserts, tracked and bulk updates and <code>execute_sql()</code> refuse
+  NaN and both infinities.</p>
 </div>
 
 <h2 id="combining">Combining</h2>
@@ -1618,9 +1663,20 @@ void        clear() noexcept;</div>
     the first call onwards. That overload is deleted rather than left to surface as a crash
     somewhere else.</p>
     <p><code>track()</code> is what you call after materialising a row you intend to modify.
-    Anything changed on it afterwards becomes the <code>UPDATE</code>.</p>
+    Anything changed on it afterwards becomes the <code>UPDATE</code>. Tracking an entity
+    again takes a fresh snapshot, so reloading a row into the same object starts from what the
+    row holds now &mdash; provided the object still holds the same row.</p>
+    <p>An object whose key has changed since it was tracked is refused by
+    <code>track()</code> and <code>remove()</code>. An edited key and an object reused for a
+    different row look the same from inside the tracker, and each guess deletes or overwrites
+    a row nobody asked about. <code>forget()</code> it first if it now stands for another
+    row.</p>
     <p><code>forget()</code> discards any pending change to the entity &mdash; the way to
-    release one that is about to go out of scope.</p>
+    release one that is about to go out of scope. Work staged for it inside a transaction goes
+    with it, so a later rollback neither writes a key back into the object nor puts it back as
+    pending. <code>clear()</code> does the same for everything, and also lets go of the keys a
+    rollback withdrew, so an id the database later hands out again is not refused as
+    stale.</p>
   </div>
 </div>
 
@@ -1659,9 +1715,14 @@ std::size_t save_within(driver::Connection&amp; connection);</div>
   <code>BEGIN</code>, while MySQL's <code>START TRANSACTION</code> <em>silently commits
   whatever was in flight</em>. A nested save would quietly end the caller's transaction and
   leave half its work committed.</p>
-  <p>On failure <code>save_within()</code> leaves the entries untouched rather than
-  re-baselining, so the caller's rollback and a later retry still see the same pending
-  changes.</p>
+  <p>Each <code>save_within()</code> is atomic inside the caller's transaction: it runs under
+  a savepoint of its own, so a failure partway takes back the statements before it and leaves
+  every entry pending exactly as it was. A caller who catches the error and carries on does
+  not find those rows applied twice. The savepoint is named
+  <code>schemata_save_within</code>; do not take one of that name yourself.</p>
+  <p>It also refuses a transaction the server has already ended &mdash; a deadlock, a
+  trigger's <code>RAISE(ROLLBACK)</code>, DDL's implicit commit &mdash; rather than running
+  each statement on its own as if it were still part of one.</p>
 </div>
 
 <h2 id="ordering">Ordering follows the foreign keys</h2>

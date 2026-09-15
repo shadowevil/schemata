@@ -115,7 +115,10 @@ rather than something to reason about disabling.</p>
       <li><strong><code>drop_extra_tables</code></strong> &mdash; propose dropping tables
           that exist in the database but not in the model. Off by default, because a database
           routinely holds tables that are none of Schemata's business: other applications,
-          other tools, migration leftovers.</li>
+          other tools, migration leftovers. Tables caught in a reference cycle with each other
+          have no order to drop in, so the cycle is broken first: the MySQL family drops the
+          foreign keys between them, and SQLite drops them with foreign key enforcement
+          suspended.</li>
       <li><strong><code>ignore_fingerprint</code></strong> &mdash; read the live schema even
           when the recorded fingerprint matches.</li>
     </ul>
@@ -381,6 +384,13 @@ explicitly would then never match.</p>
           <code>BINARY</code>, so absent and <code>BINARY</code> must compare equal.
           What it deliberately does <em>not</em> do is relate one engine's names to another's
           &mdash; see <a href="#/collations">Collations</a>.</li>
+      <li><strong>Names</strong> &mdash; every engine compares column, index and trigger names
+          without regard to ASCII case, and so does the differ: a model that renames
+          <code>name</code> to <code>Name</code> is not drift, where it used to be an
+          <code>ADD COLUMN</code> every engine refuses as a duplicate. Table names fold the same
+          way on SQLite, and under the server's own fold on a MySQL-family server with
+          <code>lower_case_table_names</code> set &mdash; including the referenced table of a
+          foreign key. The name the model spells is still the one emitted.</li>
     </ul>
   </div>
 </div>
@@ -481,10 +491,18 @@ are written by hand, run once, in a fixed order, and recorded.</p>
     <p><code>id</code> is sorted <strong>as text</strong>, so a numeric prefix is the usual
     shape: <code>"0001_initial"</code>, <code>"0002_split_display_name"</code>. It is recorded
     in the database, so <strong>it must not change once a migration has run anywhere</strong>.</p>
-    <p>At most <code>max_migration_id_length</code> = <strong>190</strong> characters. The key
-    column is <code>VARCHAR(190)</code>: 190 characters of utf8mb4 is 760 bytes, well inside
-    InnoDB's 3072-byte index key limit. A longer id is accepted by SQLite and rejected outright
-    by the MySQL family, which is a divergence worth catching before anything has run.</p>
+    <p>At most <code>max_migration_id_length</code> = <strong>190</strong> bytes. A longer id is
+    accepted by SQLite and rejected outright by the MySQL family, which is a divergence worth
+    catching before anything has run.</p>
+    <p>Ids compare as bytes on every engine. On the MySQL family the key column is
+    <code>VARBINARY(760)</code>, because a text column takes the database's collation, under
+    which <code>0001_cafe</code> and <code>0001_caf&eacute;</code> are one row. A history table
+    made by an earlier release, keyed on <code>VARCHAR(190)</code>, is converted by a one-time
+    <code>ALTER TABLE</code> the next time <code>migrate()</code> runs &mdash; so that first run
+    needs the <code>ALTER</code> privilege &mdash; and no id already recorded is truncated.</p>
+    <p>Two ids that differ only in case are refused, and so is a pending id that matches a
+    recorded one except in case: that is almost always the migration that already ran, renamed
+    since, and running it would apply it a second time.</p>
   </div>
 </div>
 
@@ -882,6 +900,18 @@ schemata scaffold --from 'mysql://app@db.internal/shop' \
 <pre><code data-lang="bash"># See what it would do first.
 schemata scaffold --from 'sqlite:app.db' --out src/model --dry-run</code></pre>
 
+<div class="note">
+  <span class="note-title">One MySQL-family client, loaded only when it is needed</span>
+  <p>The tool links SQLite and one of the two MySQL-family archives &mdash; Oracle's client
+  where it was built, MariaDB Connector/C otherwise &mdash; and serves both
+  <code>mysql://</code> and <code>mariadb://</code> through it, because the dialect is read
+  from the server. It cannot link both: the two clients export the same functions.</p>
+  <p>On Windows that client's DLL is delay-loaded, so <code>--version</code> and a SQLite
+  scaffold run on a machine without it. Connecting to a server needs it on
+  <code>PATH</code> or beside <code>schemata.exe</code>, and a missing one is reported by
+  name.</p>
+</div>
+
 <h2 id="output">What it writes</h2>
 
 <p>One header per entity, plus one context header.</p>
@@ -890,6 +920,14 @@ schemata scaffold --from 'sqlite:app.db' --out src/model --dry-run</code></pre>
   User.h            struct User { ... };
   Post.h            struct Post { ... };
   ShopSchema.h      every describe(), plus make_shop_schema_model()</code></pre>
+
+<p><code>--namespace</code> takes one identifier or several joined by <code>::</code>. A
+segment named <code>std</code> or <code>schemata</code> is refused: the generated headers name
+<code>std::</code> and <code>schemata::</code> from inside the namespace they open, and either
+name would capture those lookups so that nothing generated compiled. Two tables whose entity
+names differ only in case are refused as well, and so is an entity named like the context in
+another case &mdash; <code>OrderItem.h</code> and <code>Orderitem.h</code> are one file on
+Windows and macOS.</p>
 
 <div class="note">
   <span class="note-title">Why every describe() lives in the context header</span>

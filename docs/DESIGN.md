@@ -138,6 +138,28 @@ together: `migrate()` for the steps only a person could know about, then
 narrowing a type -- are refused by default and reported. `ensure_schema()`
 can only add and widen unless destruction is explicitly opted into per run.
 
+**Order.** A diff is one sequence across every table rather than a list per
+table, because the dependencies cross tables: a leftover table's foreign key
+can hold up a kept table's `DROP INDEX`. Teardown runs outermost first --
+triggers, then foreign keys, then the leftover tables (after any keys tying
+them into a cycle), then indexes -- and build-up runs the other way: new
+tables, column work and rebuilds, indexes, foreign keys, triggers. A recreated
+index or foreign key is two operations, a drop in teardown and a create in
+build-up, so an old definition is never still standing when column work needs
+it gone. Where a kept foreign key rests on an index being dropped, the MySQL
+family replaces that index in the same `ALTER TABLE` with the one InnoDB
+would have made for itself. And where SQLite has to stop enforcing foreign
+keys -- a rebuild, or dropping tables caught in a cycle -- the operation says
+so in `suspends_foreign_keys` rather than leaving the applier to infer it.
+
+**Names.** Column, index and trigger names compare without regard to ASCII
+case on every engine, and table names do too on SQLite and on servers that
+fold them. The differ folds the same way, so renaming by case alone is no
+change, and `validate()` refuses two names that differ only in case, since no
+engine can hold both. A server that folds table names by its own character
+set lower-cases more than ASCII, so a table name it would store differently is
+refused, naming the spelling to declare instead.
+
 **Startup cost.** `verify_schema()` is only marginally cheaper than
 `ensure_schema()`, because both pay the dominant cost of reading the live
 schema. The real lever is a model fingerprint stored in `__schemata_meta`:
@@ -417,6 +439,19 @@ every read and would then be wrong for anyone reading the same database with
 another tool. A column whose values are genuinely all the same length behaves
 the same on all three; one whose values are not is relying on padding, which
 is a thing only two of the three do.
+
+### An UPDATE that changes nothing moves `on_update_now` only on SQLite
+
+MySQL and MariaDB move an `ON UPDATE CURRENT_TIMESTAMP` column only when the
+UPDATE changes a value in the row. SQLite has no such clause, and the trigger
+standing in for it fires on any UPDATE that leaves the column as it was -- so
+`UPDATE t SET title = title` moves the timestamp there and nowhere else. A
+statement that sets the column itself keeps its value on all three.
+
+Left as it is on purpose. Closing it would take a trigger that compares every
+other column, and the reader recognises the library's trigger by its text: a
+new text would read every existing trigger in every database as somebody
+else's and replace it. A test pins the divergence so it cannot change quietly.
 
 ### MySQL cannot give a TEXT or BLOB column a default, at any version
 
