@@ -340,6 +340,18 @@ public:
     /// the weaker guard. Collation names are held to a stricter rule, for a
     /// reason given in the same place.
     ///
+    /// Two table-name prefixes are refused on every dialect, in any case:
+    /// `sqlite_`, which SQLite keeps for its own tables and will not create,
+    /// and `__schemata_`, which this library keeps for its bookkeeping and
+    /// never reads back as a table. Refused everywhere, not only where each
+    /// bites, so that a model does not work on one engine and fail on the next.
+    ///
+    /// One limit is not checked because it belongs to the host rather than the
+    /// engine: MySQL on Windows keeps each table as a file named after it, and
+    /// encodes a character outside ASCII as several bytes of that file name, so
+    /// a long non-ASCII table name the length check passes can still exceed
+    /// the file system's path limit and be refused by the server (3913).
+    ///
     /// \returns one description per problem, empty when the model is sound.
     [[nodiscard]] std::vector<std::string> validate(Dialect dialect) const;
 

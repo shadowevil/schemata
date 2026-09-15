@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <format>
 #include <set>
+#include <utility>
 #include <vector>
 
 #include <schemata/core/error.h>
@@ -151,6 +152,92 @@ void guard_server(driver::Connection& c, const Model& model,
 
     std::string detail = std::format("schemata: the model asks for {} thing(s) this "
                                      "server cannot store:\n",
+                                     problems.size());
+    for (const auto& p : problems) {
+        detail += std::format("  - {}\n", p);
+    }
+    throw schema_error(detail);
+}
+
+/// Refuse a model foreign key on or to a table whose storage engine does not
+/// enforce foreign keys.
+///
+/// Schemata creates every table on InnoDB, because that is the engine that
+/// has them. A table moved to MyISAM, Aria or MEMORY out of band still takes
+/// `ADD CONSTRAINT ... FOREIGN KEY` without complaint and keeps nothing but an
+/// index, so the key the model asked for was reported applied, never existed,
+/// let orphan rows in, and drifted on every verify after -- with every heal
+/// dropping the index and "adding" the key again.
+///
+/// Refused whatever the options, because no option makes the key exist, and
+/// on both ends: InnoDB will not reference a table on another engine either.
+/// A table on another engine that no model key touches is its own business.
+/// Needs the snapshot, so it runs after the read, in `verify_schema()` as well
+/// as `ensure_schema()`: an attestation that passed what the deploy refuses
+/// would be worse than none.
+void guard_storage_engines(const SchemaSnapshot& snapshot, const Model& model) {
+    if (!is_mysql_family(snapshot.dialect)) {
+        return;
+    }
+
+    // Empty is a snapshot that did not say, which is not a reason to refuse.
+    const auto enforces = [](std::string_view engine) {
+        static constexpr std::string_view innodb = "innodb";
+        if (engine.empty()) {
+            return true;
+        }
+        if (engine.size() != innodb.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < engine.size(); ++i) {
+            const char c = engine[i] >= 'A' && engine[i] <= 'Z'
+                               ? static_cast<char>(engine[i] - 'A' + 'a')
+                               : engine[i];
+            if (c != innodb[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    std::vector<std::string> problems;
+    for (const auto& table : model.tables()) {
+        for (const auto& fk : table.foreign_keys) {
+            if (fk.referenced_table.empty()) {
+                continue;  // unresolved; Model::validate reports it
+            }
+
+            std::vector<const SnapshotTable*> ends;
+            if (const auto* holder = snapshot.find(table.name)) {
+                ends.push_back(holder);
+            }
+            if (const auto* target = snapshot.find(fk.referenced_table)) {
+                if (std::find(ends.begin(), ends.end(), target) == ends.end()) {
+                    ends.push_back(target);
+                }
+            }
+
+            for (const SnapshotTable* live : ends) {
+                if (enforces(live->engine)) {
+                    continue;
+                }
+                problems.push_back(std::format(
+                    "foreign key '{}' on '{}' needs table '{}' to enforce it, and that table is "
+                    "on the {} storage engine, which accepts a foreign key and keeps only an "
+                    "index. Move the table to InnoDB (ALTER TABLE {} ENGINE=InnoDB), or take the "
+                    "key out of the model",
+                    fk.name, table.name, live->name, live->engine,
+                    quote_identifier(live->name, snapshot.dialect)));
+            }
+        }
+    }
+
+    if (problems.empty()) {
+        return;
+    }
+
+    std::string detail = std::format("schemata: the model declares {} foreign key(s) this "
+                                     "database cannot enforce:\n",
                                      problems.size());
     for (const auto& p : problems) {
         detail += std::format("  - {}\n", p);
@@ -370,6 +457,100 @@ void refuse_inside_a_transaction(const driver::Connection& connection,
         what));
 }
 
+/// Two names the engines would call the same, without regard to ASCII case.
+[[nodiscard]] bool same_column_name(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const auto fold = [](char c) {
+            return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+        };
+        if (fold(a[i]) != fold(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Refuse to take a column out from under a view. SQLite only.
+///
+/// SQLite runs this check itself for `ALTER TABLE ... DROP COLUMN` and fails
+/// with its own message -- but a table rebuild runs with `legacy_alter_table`
+/// on, which switches that check off, so the very same drop went through
+/// whenever anything else about the table needed a rebuild. What it left
+/// behind was a view that failed on every read, in a database that had just
+/// been reported as successfully migrated.
+///
+/// Refused on both paths, and `allow_destructive` does not lift it. That
+/// option says yes to losing rows; it does not say yes to leaving the rest of
+/// the database broken for every other reader. A view is the user's own
+/// object, Schemata does not model one, and the fix -- drop it, or write it
+/// against the new shape -- is theirs to choose.
+///
+/// Name-based and deliberately blunt: see `SnapshotView::mentions`.
+void guard_views(const SchemaSnapshot& snapshot, const Model& model, const SchemaDiff& diff) {
+    if (snapshot.views.empty()) {
+        return;
+    }
+
+    // Table and column, for every column this diff would take away.
+    std::vector<std::pair<std::string, std::string>> removed;
+    for (const auto& op : diff.operations) {
+        if (op.kind == OperationKind::drop_column) {
+            removed.emplace_back(op.table, op.object);
+            continue;
+        }
+        if (op.kind != OperationKind::rebuild_table) {
+            continue;
+        }
+
+        // A rebuild regenerates the table from the model, so every live column
+        // the model does not have is gone when it finishes -- and so is every
+        // generated column, which no model can carry.
+        const SnapshotTable* live   = snapshot.find(op.table);
+        const Table*         wanted = model.find_table(op.table);
+        if (live == nullptr) {
+            continue;
+        }
+        for (const auto& column : live->columns) {
+            const bool kept =
+                wanted != nullptr &&
+                std::any_of(wanted->columns.begin(), wanted->columns.end(),
+                            [&](const Column& c) {
+                                return same_column_name(c.name, column.name);
+                            });
+            if (!kept) {
+                removed.emplace_back(live->name, column.name);
+            }
+        }
+        for (const auto& column : live->generated_columns) {
+            removed.emplace_back(live->name, column);
+        }
+    }
+
+    std::string detail;
+    for (const auto& [table, column] : removed) {
+        for (const auto& view : snapshot.views) {
+            if (view.mentions(table) && view.mentions(column)) {
+                detail += std::format("  - view '{}' names '{}.{}'\n", view.name, table, column);
+            }
+        }
+    }
+    if (detail.empty()) {
+        return;
+    }
+
+    throw schema_error(std::format(
+        "schemata: refusing to remove a column a view still names:\n{}"
+        "SQLite does not rewrite a view when a column it reads goes away, so the view "
+        "would fail on every read from then on -- and a table rebuild switches off the "
+        "check that would otherwise have stopped this. Drop or change the view first, "
+        "then run this again. allow_destructive does not cover it: it says yes to losing "
+        "rows, not to leaving the rest of the database broken.",
+        detail));
+}
+
 /// Whether the database was last brought in line with exactly this model.
 [[nodiscard]] bool fingerprint_matches(driver::Connection& c, const std::string& wanted,
                                        const DiffOptions& options) {
@@ -392,6 +573,7 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
                                   "building the schema of");
 
     const auto snapshot = read_schema(connection);
+    guard_storage_engines(snapshot, model);
     result.diff         = diff_schema(model, snapshot, connection.dialect(), options);
 
     // After the diff, so it judges what this run would actually change. An
@@ -482,6 +664,10 @@ EnsureResult ensure_sqlite(driver::Connection& connection, const Model& model,
 
                 const auto snapshot = read_schema(connection);
                 result.diff         = diff_schema(model, snapshot, Dialect::sqlite, options);
+
+                // Before the destructive guard, because this one is not about
+                // losing rows and no option lifts it.
+                guard_views(snapshot, model, result.diff);
                 guard_destructive(result.diff, options);
 
                 if (!suspended && suspends_foreign_keys(result.diff)) {
@@ -571,6 +757,7 @@ SchemaDiff verify_schema(driver::Connection& connection, const Model& model) {
     guard_folded_table_names(connection, model);
 
     const auto snapshot = read_schema(connection);
+    guard_storage_engines(snapshot, model);
     return diff_schema(model, snapshot, connection.dialect());
 }
 

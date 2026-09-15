@@ -26,6 +26,27 @@
 
 namespace sch_test::context_roundtrip {
 
+/// Two columns with defaults: one nullable, one not.
+struct Defaulted {
+    std::int64_t                id = 0;
+    std::optional<std::int32_t> priority;
+    std::int32_t                level = 0;
+};
+
+} // namespace sch_test::context_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::context_roundtrip::Defaulted> {
+    static void describe(schemata::EntityBuilder<sch_test::context_roundtrip::Defaulted>& e) {
+        e.table("defaulted");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, priority).default_sql("5");
+        SCH_PROP(e, level).default_sql("7");
+    }
+};
+
+namespace sch_test::context_roundtrip {
+
 using schemata::Context;
 using schemata::Model;
 using sample::Post;
@@ -81,6 +102,42 @@ inline void find_loads_a_row_by_key(const OpenFn& open) {
 
     // A key that is not there is an ordinary outcome, not a fault.
     CHECK(!ctx.find<User>(u.id + 1000).has_value());
+}
+
+inline void a_found_row_is_saved_only_once_it_is_tracked(const OpenFn& open) {
+    // find() was documented as tracking the row it loads. It returns a copy
+    // by value and cannot track that, since the caller's object does not exist
+    // yet when find() returns -- so a change to what it handed back was
+    // silently never saved. This pins the flow the documentation now gives.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    User u = make_user("bob@example.com");
+    ctx.add(u);
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+    ctx.forget(u);
+
+    auto copy = ctx.find<User>(u.id);
+    CHECK(copy.has_value());
+    if (!copy) {
+        return;
+    }
+    copy->display_name = "Untracked";
+    CHECK_EQ(ctx.save_changes(), std::size_t{0});
+    CHECK_EQ(*ctx.find<User>(u.id)->display_name, std::string("Someone"));
+
+    auto tracked = ctx.find<User>(u.id);
+    CHECK(tracked.has_value());
+    if (!tracked) {
+        return;
+    }
+    ctx.track(*tracked);
+    tracked->display_name = "Tracked";
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+    CHECK_EQ(*ctx.find<User>(u.id)->display_name, std::string("Tracked"));
+    ctx.forget(*tracked);
 }
 
 inline void a_key_that_cannot_be_the_key_is_refused(const OpenFn& open) {
@@ -1130,6 +1187,43 @@ inline void a_commit_issued_as_raw_sql_inside_a_scope_is_reported(const OpenFn& 
     ctx.tracker().commit_within();
     CHECK_EQ(ctx.save_changes(), std::size_t{0});
     CHECK_EQ(ctx.query<User>().count(), std::int64_t{1});
+}
+
+inline void a_default_applies_only_to_rows_other_code_inserts(const OpenFn& open) {
+    // Schemata's INSERT names every mapped column but a generated key, so a
+    // column's default never applies to a row it writes: an empty optional is
+    // written as NULL, and a plain member as whatever it holds. Documented
+    // rather than changed, because leaving an empty optional out so that the
+    // default applies would take away the only way to insert NULL into a
+    // nullable column that has one. Pinned so it cannot change quietly.
+    auto  db = open();
+    Model model;
+    model.add<Defaulted>();
+    Context ctx(*db, model);
+    ctx.ensure_schema();
+
+    Defaulted ours;
+    ctx.add(ours);
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+    const auto written = ctx.find<Defaulted>(ours.id);
+    CHECK(written.has_value());
+    if (written) {
+        CHECK(!written->priority.has_value());
+        CHECK_EQ(written->level, std::int32_t{0});
+    }
+
+    // A row inserted without naming the columns gets both defaults.
+    (void)ctx.execute_sql(schemata::is_mysql_family(db->dialect())
+                              ? "INSERT INTO defaulted () VALUES ()"
+                              : "INSERT INTO defaulted DEFAULT VALUES");
+    const auto theirs =
+        ctx.query<Defaulted>().where(schemata::col(&Defaulted::id) != ours.id).to_vector();
+    CHECK_EQ(theirs.size(), std::size_t{1});
+    if (theirs.size() == 1) {
+        CHECK(theirs.front().priority == std::optional<std::int32_t>{5});
+        CHECK_EQ(theirs.front().level, std::int32_t{7});
+    }
+    ctx.forget(ours);
 }
 
 } // namespace sch_test::context_roundtrip

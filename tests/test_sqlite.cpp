@@ -402,6 +402,11 @@ SQLITE_SCHEMA_TEST(extra_tables_in_a_reference_cycle_are_dropped)
 SQLITE_SCHEMA_TEST(a_foreign_key_to_a_mixed_case_table_does_not_drift)
 SQLITE_SCHEMA_TEST(a_column_renamed_by_case_only_is_no_change)
 SQLITE_SCHEMA_TEST(a_table_renamed_by_case_only_is_no_change)
+SQLITE_SCHEMA_TEST(a_primary_key_moved_to_another_column_is_applied_only_on_opt_in)
+SQLITE_SCHEMA_TEST(a_key_column_a_foreign_key_references_can_be_widened)
+SQLITE_SCHEMA_TEST(a_text_key_a_foreign_key_references_can_be_lengthened)
+SQLITE_SCHEMA_TEST(a_table_renamed_by_case_only_keeps_its_foreign_keys)
+SQLITE_SCHEMA_TEST(a_first_build_reads_every_index_back_as_declared)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine
@@ -430,6 +435,7 @@ SQLITE_QUERY_TEST(aggregates_agree_with_the_rows)
 SQLITE_QUERY_TEST(an_aggregate_respects_the_filter)
 SQLITE_QUERY_TEST(an_aggregate_over_no_rows_is_null_and_not_zero)
 SQLITE_QUERY_TEST(an_average_reads_the_same_under_a_comma_decimal_locale)
+SQLITE_QUERY_TEST(an_average_of_whole_numbers_reads_the_same_on_every_engine)
 SQLITE_QUERY_TEST(a_projection_returns_only_what_it_names)
 SQLITE_QUERY_TEST(a_grouped_query_returns_one_row_per_group)
 SQLITE_QUERY_TEST(having_narrows_the_groups_and_not_the_rows)
@@ -452,6 +458,7 @@ SQLITE_QUERY_TEST(execute_sql_binds_its_parameters)
 SQLITE_QUERY_TEST(a_non_finite_value_compares_but_is_never_stored)
 SQLITE_QUERY_TEST(find_refuses_an_unsigned_key_its_column_cannot_hold)
 SQLITE_QUERY_TEST(a_boolean_column_holding_another_number_is_refused)
+SQLITE_QUERY_TEST(a_total_past_the_int64_range_raises_on_every_engine)
 
 // ---------------------------------------------------------------------------
 // Reading a database another application wrote
@@ -551,11 +558,11 @@ TEST(sqlite, a_decimal_column_holding_text_is_refused_rather_than_truncated) {
     model.add<sqlite_adoption::Amount>();
 
     CHECK_THROWS_AS(schemata::from<sqlite_adoption::Amount>(*db, model).to_vector(),
-                    query_build_error);
+                    conversion_error);
 
     db->execute("UPDATE amounts SET amount = 'abc'");
     CHECK_THROWS_AS(schemata::from<sqlite_adoption::Amount>(*db, model).to_vector(),
-                    query_build_error);
+                    conversion_error);
 
     // A number is still a number.
     db->execute("UPDATE amounts SET amount = '12.50'");
@@ -576,7 +583,7 @@ TEST(sqlite, a_boolean_column_holding_text_is_refused_rather_than_read_as_false)
     model.add<sqlite_adoption::Flag>();
 
     CHECK_THROWS_AS(schemata::from<sqlite_adoption::Flag>(*db, model).to_vector(),
-                    query_build_error);
+                    conversion_error);
 
     db->execute("UPDATE flags SET enabled = 1");
     const auto rows = schemata::from<sqlite_adoption::Flag>(*db, model).to_vector();
@@ -644,6 +651,7 @@ SQLITE_TRACKER_TEST(tracking_a_reloaded_row_again_takes_a_fresh_snapshot)
 SQLITE_TRACKER_TEST(a_key_changed_on_its_own_is_refused_like_any_other)
 SQLITE_TRACKER_TEST(a_save_with_nothing_pending_opens_no_transaction)
 SQLITE_TRACKER_TEST(an_unregistered_entity_is_refused)
+SQLITE_TRACKER_TEST(a_keyed_write_that_reaches_more_than_one_row_is_rolled_back)
 
 // ---------------------------------------------------------------------------
 // Context and transactions, run identically against every engine
@@ -717,6 +725,7 @@ TEST(sqlite, a_nan_is_refused_at_bind_rather_than_bound_as_null) {
 
 SQLITE_CONTEXT_TEST(a_context_builds_and_queries)
 SQLITE_CONTEXT_TEST(find_loads_a_row_by_key)
+SQLITE_CONTEXT_TEST(a_found_row_is_saved_only_once_it_is_tracked)
 SQLITE_CONTEXT_TEST(a_key_that_cannot_be_the_key_is_refused)
 SQLITE_CONTEXT_TEST(a_write_that_matches_no_row_is_not_an_error)
 SQLITE_CONTEXT_TEST(a_committed_transaction_keeps_its_work)
@@ -750,6 +759,7 @@ SQLITE_CONTEXT_TEST(a_forgotten_entity_is_not_written_by_a_rollback)
 SQLITE_CONTEXT_TEST(a_withdrawn_key_is_only_refused_where_it_would_be_written)
 SQLITE_CONTEXT_TEST(clear_lets_go_of_withdrawn_keys)
 SQLITE_CONTEXT_TEST(a_commit_issued_as_raw_sql_inside_a_scope_is_reported)
+SQLITE_CONTEXT_TEST(a_default_applies_only_to_rows_other_code_inserts)
 
 TEST(sqlite, a_transaction_the_engine_rolled_back_is_not_joined_afterwards) {
     // RAISE(ROLLBACK) in a trigger rolls the whole transaction back as part of
@@ -871,6 +881,53 @@ TEST(sqlite, a_commit_refused_as_busy_does_not_leave_the_transaction_open) {
     std::filesystem::remove(path.string() + "-journal", ec);
 }
 
+TEST(sqlite, a_database_locked_past_the_busy_timeout_is_a_lock_timeout) {
+    // The busy timeout is a wait and not a queue, so a writer in another
+    // process can hold the lock for longer than it -- a trial beside a busy
+    // co-tenant saw exactly that. What surfaced was a plain query_error with
+    // native code 5, which a retry loop could tell from a syntax error only
+    // by the number.
+    const auto path = std::filesystem::temp_directory_path() /
+                      std::format("schemata_lock_timeout_{}.db", std::chrono::steady_clock::now()
+                                                                     .time_since_epoch()
+                                                                     .count());
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+
+    {
+        SqliteOptions options;
+        options.path         = path.string();
+        options.busy_timeout = std::chrono::milliseconds{100};
+
+        auto holder = sqlite(options);
+        auto waiter = sqlite(options);
+        holder->execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+
+        holder->begin();
+        holder->execute("INSERT INTO t (v) VALUES (1)");
+
+        CHECK_THROWS_AS(waiter->begin(), schemata::lock_timeout);
+        CHECK(!waiter->in_transaction());
+        CHECK_THROWS_AS(waiter->execute("INSERT INTO t (v) VALUES (2)"), schemata::lock_timeout);
+
+        // Still a query_error, for a handler written before it had a name.
+        CHECK_THROWS_AS(waiter->begin(), schemata::query_error);
+
+        holder->commit();
+        waiter->begin();
+        waiter->execute("INSERT INTO t (v) VALUES (2)");
+        waiter->commit();
+
+        auto count = holder->prepare("SELECT COUNT(*) FROM t");
+        CHECK(count->step());
+        CHECK_EQ(count->get_int64(0), std::int64_t{2});
+    }
+
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(path.string() + "-wal", ec);
+    std::filesystem::remove(path.string() + "-shm", ec);
+}
+
 // ---------------------------------------------------------------------------
 // Loading navigations with include(), run identically against every engine
 // ---------------------------------------------------------------------------
@@ -922,6 +979,11 @@ SQLITE_REBUILD_TEST(a_rebuild_leaves_the_rename_behaviour_as_it_found_it)
 SQLITE_REBUILD_TEST(a_failed_rebuild_leaves_the_rename_behaviour_as_it_found_it)
 SQLITE_REBUILD_TEST(a_rebuild_does_not_let_a_generated_key_be_reused)
 SQLITE_REBUILD_TEST(a_staging_table_left_by_a_crash_is_cleared)
+SQLITE_REBUILD_TEST(a_widening_rebuild_that_would_lose_what_the_model_cannot_declare_is_refused)
+SQLITE_REBUILD_TEST(a_rebuild_that_would_lose_a_table_option_is_refused)
+SQLITE_REBUILD_TEST(a_rebuild_keeps_a_declared_type_the_model_spells_differently)
+SQLITE_REBUILD_TEST(a_rebuild_keeps_the_order_and_collation_of_an_index_the_model_declares)
+SQLITE_REBUILD_TEST(an_adopted_database_verifies_clean_and_names_what_a_rebuild_would_lose)
 
 // ---------------------------------------------------------------------------
 // Reading a collation out of DDL nobody here wrote
@@ -1591,6 +1653,579 @@ TEST(sqlite, a_trigger_carried_across_a_column_rename_is_recognised_by_its_body)
 }
 
 // ---------------------------------------------------------------------------
+// What the stored CREATE TABLE says, beyond pragma_table_info
+// ---------------------------------------------------------------------------
+
+namespace ddl_reader {
+
+/// A text-keyed table an application made WITHOUT ROWID, with a timestamp the
+/// model asks the library to maintain.
+struct Product {
+    std::string         sku;
+    std::string         title;
+    schemata::timestamp touched;
+};
+
+/// A table with a column called `rowid`, which hides SQLite's own.
+struct Shadowed {
+    std::int64_t        id = 0;
+    std::string         body;
+    std::int64_t        rowid = 0;
+    schemata::timestamp touched;
+};
+
+/// `rk_orders`, a plain INTEGER PRIMARY KEY, with the key generated...
+struct KeyedOrder {
+    std::int64_t id = 0;
+    std::string  note;
+};
+
+/// ...and with the application supplying it, which is how Schemata itself
+/// writes an integer key that is not an identity.
+struct KeyedOrderSupplied {
+    std::int64_t id = 0;
+    std::string  note;
+};
+
+/// An unsigned quantity, and the same column signed.
+struct Stock {
+    std::int64_t  id  = 0;
+    std::uint32_t qty = 0;
+};
+
+struct StockSigned {
+    std::int64_t id  = 0;
+    std::int32_t qty = 0;
+};
+
+/// A table an application has added its own indexes to.
+struct Person {
+    std::int64_t id = 0;
+    std::string  email;
+};
+
+/// The same table with a column added, which is additive.
+struct PersonNicknamed {
+    std::int64_t               id = 0;
+    std::string                email;
+    std::optional<std::string> nickname;
+};
+
+/// The same again with `email` relaxed, which takes a rebuild.
+struct PersonRelaxed {
+    std::int64_t               id = 0;
+    std::optional<std::string> email;
+    std::optional<std::string> nickname;
+};
+
+/// A table, and the same table with a column stamped when a row is written.
+struct Note {
+    std::int64_t id = 0;
+    std::string  body;
+};
+
+struct NoteStamped {
+    std::int64_t        id = 0;
+    std::string         body;
+    schemata::timestamp created_at;
+};
+
+/// A column a view reads, and the model dropping it: in place, and alongside
+/// a change that takes a rebuild.
+struct Legacy {
+    std::int64_t               id = 0;
+    std::string                keep;
+    std::optional<std::string> legacy;
+};
+
+struct LegacyDropped {
+    std::int64_t id = 0;
+    std::string  keep;
+};
+
+struct LegacyDroppedRelaxed {
+    std::int64_t               id = 0;
+    std::optional<std::string> keep;
+};
+
+} // namespace ddl_reader
+
+template <>
+struct schemata::Entity<ddl_reader::Product> {
+    static void describe(schemata::EntityBuilder<ddl_reader::Product>& e) {
+        e.table("wr_products");
+        e.key("sku", &ddl_reader::Product::sku).max_length(20);
+        e.prop("title", &ddl_reader::Product::title).max_length(80);
+        e.prop("touched", &ddl_reader::Product::touched).on_update_now();
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::Shadowed> {
+    static void describe(schemata::EntityBuilder<ddl_reader::Shadowed>& e) {
+        e.table("shadowed");
+        e.key("id", &ddl_reader::Shadowed::id).identity();
+        e.prop("body", &ddl_reader::Shadowed::body).max_length(20);
+        e.prop("rowid", &ddl_reader::Shadowed::rowid);
+        e.prop("touched", &ddl_reader::Shadowed::touched).on_update_now();
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::KeyedOrder> {
+    static void describe(schemata::EntityBuilder<ddl_reader::KeyedOrder>& e) {
+        e.table("rk_orders");
+        e.key("id", &ddl_reader::KeyedOrder::id).identity();
+        e.prop("note", &ddl_reader::KeyedOrder::note).max_length(40);
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::KeyedOrderSupplied> {
+    static void describe(schemata::EntityBuilder<ddl_reader::KeyedOrderSupplied>& e) {
+        e.table("rk_orders");
+        e.key("id", &ddl_reader::KeyedOrderSupplied::id);
+        e.prop("note", &ddl_reader::KeyedOrderSupplied::note).max_length(40);
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::Stock> {
+    static void describe(schemata::EntityBuilder<ddl_reader::Stock>& e) {
+        e.table("uq_stock");
+        e.key("id", &ddl_reader::Stock::id).identity();
+        e.prop("qty", &ddl_reader::Stock::qty);
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::StockSigned> {
+    static void describe(schemata::EntityBuilder<ddl_reader::StockSigned>& e) {
+        e.table("uq_stock");
+        e.key("id", &ddl_reader::StockSigned::id).identity();
+        e.prop("qty", &ddl_reader::StockSigned::qty);
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::Person> {
+    static void describe(schemata::EntityBuilder<ddl_reader::Person>& e) {
+        e.table("ix_people");
+        e.key("id", &ddl_reader::Person::id).identity();
+        e.prop("email", &ddl_reader::Person::email).max_length(80);
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::PersonNicknamed> {
+    static void describe(schemata::EntityBuilder<ddl_reader::PersonNicknamed>& e) {
+        e.table("ix_people");
+        e.key("id", &ddl_reader::PersonNicknamed::id).identity();
+        e.prop("email", &ddl_reader::PersonNicknamed::email).max_length(80);
+        e.prop("nickname", &ddl_reader::PersonNicknamed::nickname).max_length(40);
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::PersonRelaxed> {
+    static void describe(schemata::EntityBuilder<ddl_reader::PersonRelaxed>& e) {
+        e.table("ix_people");
+        e.key("id", &ddl_reader::PersonRelaxed::id).identity();
+        e.prop("email", &ddl_reader::PersonRelaxed::email).max_length(80);
+        e.prop("nickname", &ddl_reader::PersonRelaxed::nickname).max_length(40);
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::Note> {
+    static void describe(schemata::EntityBuilder<ddl_reader::Note>& e) {
+        e.table("stamped_notes");
+        e.key("id", &ddl_reader::Note::id).identity();
+        e.prop("body", &ddl_reader::Note::body).max_length(40);
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::NoteStamped> {
+    static void describe(schemata::EntityBuilder<ddl_reader::NoteStamped>& e) {
+        e.table("stamped_notes");
+        e.key("id", &ddl_reader::NoteStamped::id).identity();
+        e.prop("body", &ddl_reader::NoteStamped::body).max_length(40);
+        e.prop("created_at", &ddl_reader::NoteStamped::created_at)
+            .default_sql("CURRENT_TIMESTAMP");
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::Legacy> {
+    static void describe(schemata::EntityBuilder<ddl_reader::Legacy>& e) {
+        e.table("dc_row");
+        e.key("id", &ddl_reader::Legacy::id).identity();
+        e.prop("keep", &ddl_reader::Legacy::keep).max_length(20);
+        e.prop("legacy", &ddl_reader::Legacy::legacy).max_length(20);
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::LegacyDropped> {
+    static void describe(schemata::EntityBuilder<ddl_reader::LegacyDropped>& e) {
+        e.table("dc_row");
+        e.key("id", &ddl_reader::LegacyDropped::id).identity();
+        e.prop("keep", &ddl_reader::LegacyDropped::keep).max_length(20);
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::LegacyDroppedRelaxed> {
+    static void describe(schemata::EntityBuilder<ddl_reader::LegacyDroppedRelaxed>& e) {
+        e.table("dc_row");
+        e.key("id", &ddl_reader::LegacyDroppedRelaxed::id).identity();
+        e.prop("keep", &ddl_reader::LegacyDroppedRelaxed::keep).max_length(20);
+    }
+};
+
+namespace {
+
+std::string text_of(driver::Connection& db, std::string_view sql) {
+    auto stmt = db.prepare(sql);
+    return stmt->step() && !stmt->is_null(0) ? stmt->get_string(0) : std::string{};
+}
+
+/// The message a call was refused with, or empty when it was not refused.
+template <typename Call>
+std::string schema_refusal(Call&& call) {
+    try {
+        std::forward<Call>(call)();
+    } catch (const schemata::schema_error& e) {
+        return e.what();
+    }
+    return {};
+}
+
+} // namespace
+
+TEST(sqlite, on_update_now_works_on_a_table_without_rowid) {
+    // The trigger standing in for the clause was keyed on rowid, on the
+    // grounds that Schemata never writes WITHOUT ROWID. It does write the
+    // trigger onto tables it did not create: adding the clause to one was
+    // additive, and from then on every UPDATE of the table failed for every
+    // client with "no such column: rowid".
+    auto db = memory_db();
+    db->execute("CREATE TABLE wr_products (sku TEXT NOT NULL PRIMARY KEY, "
+                "title TEXT NOT NULL, touched TEXT NOT NULL) WITHOUT ROWID");
+    db->execute("INSERT INTO wr_products (sku, title, touched) VALUES "
+                "('A', 'first', '2000-01-01 00:00:00.000000'), "
+                "('B', 'second', '2000-01-01 00:00:00.000000')");
+
+    Model m;
+    m.add<ddl_reader::Product>();
+    const auto result = schemata::ensure_schema(*db, m);
+    CHECK(!result.diff.has_destructive());
+
+    CHECK_NOTHROW(db->execute("UPDATE wr_products SET title = 'renamed' WHERE sku = 'A'"));
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM wr_products "
+                           "WHERE touched = '2000-01-01 00:00:00.000000'"),
+             std::int64_t{1});
+    CHECK(schemata::verify_schema(*db, m).empty());
+}
+
+TEST(sqlite, on_update_now_stamps_only_the_row_it_updates_beside_a_column_named_rowid) {
+    // A column called rowid hides SQLite's own, so `WHERE rowid = NEW.rowid`
+    // compared that column instead -- and stamped every row sharing its value.
+    auto db = memory_db();
+    Model m;
+    m.add<ddl_reader::Shadowed>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, m));
+
+    db->execute("INSERT INTO shadowed (id, body, \"rowid\", touched) VALUES "
+                "(1, 'a', 7, '2000-01-01 00:00:00.000000'), "
+                "(2, 'b', 7, '2000-01-01 00:00:00.000000'), "
+                "(3, 'c', 7, '2000-01-01 00:00:00.000000')");
+    db->execute("UPDATE shadowed SET body = 'z' WHERE id = 1");
+
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM shadowed "
+                           "WHERE touched = '2000-01-01 00:00:00.000000'"),
+             std::int64_t{2});
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM shadowed WHERE id = 1 "
+                           "AND touched = '2000-01-01 00:00:00.000000'"),
+             std::int64_t{0});
+}
+
+TEST(sqlite, an_on_update_trigger_an_older_release_wrote_is_replaced_without_the_opt_in) {
+    // The trigger's text changed, and the reader recognises the library's
+    // trigger by its text. The old text has to go on reading as the library's
+    // -- a rebuild must not replay it beside the new one -- and be replaced, as
+    // a heal nobody has to opt into: it is the same clause, now keyed on the
+    // primary key and moving a column that holds NULL.
+    auto db = memory_db();
+    Model m;
+    m.add<on_update::Row>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, m));
+
+    db->execute("DROP TRIGGER \"trg_rows_touched_on_update\"");
+    db->execute("CREATE TRIGGER \"trg_rows_touched_on_update\" AFTER UPDATE ON \"rows\" "
+                "FOR EACH ROW WHEN NEW.\"touched\" = OLD.\"touched\" "
+                "BEGIN UPDATE \"rows\" SET \"touched\" = strftime('%Y-%m-%d %H:%M:%f', 'now') "
+                "WHERE rowid = NEW.rowid; END");
+
+    const auto  snapshot = read_schema(*db);
+    const auto* table    = snapshot.find("rows");
+    CHECK(table != nullptr);
+    if (table != nullptr) {
+        CHECK_EQ(table->triggers.size(), std::size_t{1});
+        CHECK(!table->triggers.empty() && table->triggers.front().modelled);
+    }
+
+    const auto drift = schemata::verify_schema(*db, m);
+    CHECK(!drift.empty());
+    CHECK(!drift.has_destructive());
+    bool replaced = false;
+    for (const auto& op : drift.operations) {
+        replaced = replaced || (op.kind == schemata::OperationKind::create_trigger &&
+                                op.object == "trg_rows_touched_on_update");
+    }
+    CHECK(replaced);
+
+    DiffOptions heal;
+    heal.ignore_fingerprint = true;
+    CHECK_NOTHROW(schemata::ensure_schema(*db, m, heal));
+
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'"),
+             std::int64_t{1});
+    CHECK(text_of(*db, "SELECT sql FROM sqlite_master WHERE type = 'trigger'").find("rowid") ==
+          std::string::npos);
+    CHECK(schemata::verify_schema(*db, m).empty());
+    CHECK(schemata::ensure_schema(*db, m, heal).diff.empty());
+}
+
+TEST(sqlite, an_integer_primary_key_without_autoincrement_reads_as_identity) {
+    // `INTEGER PRIMARY KEY` is the rowid alias whether or not AUTOINCREMENT
+    // follows, and SQLite gives it a key on every insert that leaves it out.
+    // Identity was read off the keyword alone, so a scaffolded model sent the
+    // key as 0 -- stored as 0, and the next insert refused as a duplicate --
+    // and adding .identity() by hand proposed a destructive rebuild described
+    // as int64 -> int64.
+    auto db = memory_db();
+    db->execute("CREATE TABLE rk_orders (id INTEGER PRIMARY KEY, note TEXT NOT NULL)");
+    db->execute("INSERT INTO rk_orders (id, note) VALUES (1000, 'a'), (1001, 'b')");
+
+    {
+        const auto  snapshot = read_schema(*db);
+        const auto* table    = snapshot.find("rk_orders");
+        CHECK(table != nullptr);
+        const auto* id = table != nullptr ? table->find_column("id") : nullptr;
+        CHECK(id != nullptr && id->identity);
+
+        bool scaffolded = false;
+        for (const auto& file : schemata::scaffold::emit(snapshot)) {
+            scaffolded = scaffolded || file.content.find(".identity()") != std::string::npos;
+        }
+        CHECK(scaffolded);
+    }
+
+    Model generated;
+    generated.add<ddl_reader::KeyedOrder>();
+    const auto drift = schemata::verify_schema(*db, generated);
+    if (!drift.empty()) {
+        sch_test::fail(__FILE__, __LINE__, "a generated rowid key drifts:\n" + drift.report());
+    }
+
+    // The shape Schemata writes for an integer key the application supplies
+    // is the same rowid alias, and must not start drifting either.
+    Model supplied;
+    supplied.add<ddl_reader::KeyedOrderSupplied>();
+    CHECK(schemata::verify_schema(*db, supplied).empty());
+
+    ddl_reader::KeyedOrder order;
+    order.note = "c";
+    {
+        Context ctx(*db, generated);
+        ctx.add(order);
+        CHECK_NOTHROW(ctx.save_changes());
+    }
+    CHECK(order.id > 1001);
+
+    // Only the alias. INT is an ordinary column, WITHOUT ROWID has no rowid
+    // to alias, and a column-constraint PRIMARY KEY DESC is SQLite's one quirk
+    // that is not an alias.
+    db->execute("CREATE TABLE rk_int (id INT PRIMARY KEY, note TEXT)");
+    db->execute("CREATE TABLE rk_unrowed (id INTEGER PRIMARY KEY, note TEXT) WITHOUT ROWID");
+    db->execute("CREATE TABLE rk_desc (id INTEGER PRIMARY KEY DESC, note TEXT)");
+    const auto snapshot = read_schema(*db);
+    for (const std::string_view name : {"rk_int", "rk_unrowed", "rk_desc"}) {
+        const auto* table = snapshot.find(name);
+        CHECK(table != nullptr);
+        const auto* id = table != nullptr ? table->find_column("id") : nullptr;
+        CHECK(id != nullptr && !id->identity);
+    }
+}
+
+TEST(sqlite, an_unsigned_check_removed_out_of_band_is_reported) {
+    // An unsigned column is an INTEGER with CHECK (col >= 0) here, and the
+    // reader never read the CHECK back: take it away and verify_schema()
+    // attested the table while -5 went in. Both servers report the same
+    // situation as a destructive change.
+    auto db = memory_db();
+    Model m;
+    m.add<ddl_reader::Stock>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, m));
+
+    db->execute("CREATE TABLE uq_stock_bare (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "qty INTEGER NOT NULL)");
+    db->execute("DROP TABLE uq_stock");
+    db->execute("ALTER TABLE uq_stock_bare RENAME TO uq_stock");
+
+    const auto drift = schemata::verify_schema(*db, m);
+    CHECK(!drift.empty());
+    CHECK(drift.has_destructive());
+
+    DiffOptions heal;
+    heal.ignore_fingerprint = true;
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, m, heal), schemata::schema_error);
+    heal.allow_destructive = true;
+    CHECK_NOTHROW(schemata::ensure_schema(*db, m, heal));
+
+    CHECK_THROWS_AS(db->execute("INSERT INTO uq_stock (qty) VALUES (-5)"),
+                    schemata::constraint_violation);
+    CHECK(schemata::verify_schema(*db, m).empty());
+}
+
+TEST(sqlite, a_change_of_signedness_is_compared_through_the_unsigned_check) {
+    // Signedness folded away on SQLite, so neither direction was a change:
+    // an unsigned model over a signed table attested clean while negatives
+    // went in, and the next unrelated rebuild re-created the CHECK and failed
+    // on those rows for ever.
+    auto db = memory_db();
+    Model unsigned_model;
+    unsigned_model.add<ddl_reader::Stock>();
+    Model signed_model;
+    signed_model.add<ddl_reader::StockSigned>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, unsigned_model));
+
+    // Unsigned to signed takes the CHECK away, which loses nothing.
+    const auto relax = schemata::verify_schema(*db, signed_model);
+    CHECK(!relax.empty());
+    CHECK(!relax.has_destructive());
+    CHECK_NOTHROW(schemata::ensure_schema(*db, signed_model));
+    CHECK_NOTHROW(db->execute("INSERT INTO uq_stock (qty) VALUES (-1)"));
+    CHECK(schemata::verify_schema(*db, signed_model).empty());
+
+    // Signed to unsigned adds one the rows may not meet.
+    const auto tighten = schemata::verify_schema(*db, unsigned_model);
+    CHECK(tighten.has_destructive());
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, unsigned_model), schemata::schema_error);
+}
+
+TEST(sqlite, an_index_the_model_cannot_express_is_left_out_of_the_diff) {
+    // No model can declare an index over an expression, a partial index, or
+    // one over a generated column. Each read as an index the model had
+    // dropped -- a destructive drop -- so every later change, additive ones
+    // included, was refused until the application gave its indexes up.
+    auto db = memory_db();
+    Model person;
+    person.add<ddl_reader::Person>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, person));
+    db->execute("INSERT INTO ix_people (email) VALUES ('ann@example.com')");
+    db->execute("ALTER TABLE ix_people ADD COLUMN domain TEXT GENERATED ALWAYS AS "
+                "(lower(substr(email, instr(email, '@') + 1))) VIRTUAL");
+    db->execute("CREATE INDEX ix_people_lower ON ix_people (lower(email))");
+    db->execute("CREATE INDEX ix_people_partial ON ix_people (email) WHERE email <> ''");
+    db->execute("CREATE INDEX ix_people_domain ON ix_people (domain)");
+
+    const auto drift = schemata::verify_schema(*db, person);
+    if (!drift.empty()) {
+        sch_test::fail(__FILE__, __LINE__,
+                       "indexes no model can declare read as drift:\n" + drift.report());
+    }
+
+    Model nicknamed;
+    nicknamed.add<ddl_reader::PersonNicknamed>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, nicknamed));
+    CHECK(schemata::verify_schema(*db, nicknamed).empty());
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' "
+                           "AND name LIKE 'ix_people_%'"),
+             std::int64_t{3});
+
+    // A rebuild would still lose them, and says so rather than going ahead.
+    Model relaxed;
+    relaxed.add<ddl_reader::PersonRelaxed>();
+    const auto refusal =
+        schema_refusal([&] { (void)schemata::ensure_schema(*db, relaxed); });
+    for (const std::string_view index : {"ix_people_lower", "ix_people_partial",
+                                         "ix_people_domain"}) {
+        CHECK(refusal.find(index) != std::string::npos);
+    }
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' "
+                           "AND name LIKE 'ix_people_%'"),
+             std::int64_t{3});
+}
+
+TEST(sqlite, a_column_defaulting_to_the_current_time_is_added_by_a_rebuild) {
+    // SQLite refuses ADD COLUMN with a default that is not a constant --
+    // CURRENT_TIMESTAMP, or anything in parentheses -- on a table holding rows.
+    // The column was classified additive and the ADD COLUMN emitted anyway, so
+    // every ensure_schema() failed on it.
+    auto db = memory_db();
+    Model before;
+    before.add<ddl_reader::Note>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, before));
+    db->execute("INSERT INTO stamped_notes (body) VALUES ('one'), ('two')");
+
+    Model after;
+    after.add<ddl_reader::NoteStamped>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, after));
+
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM stamped_notes"), std::int64_t{2});
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM stamped_notes "
+                           "WHERE created_at IS NULL OR created_at = ''"),
+             std::int64_t{0});
+    CHECK(schemata::verify_schema(*db, after).empty());
+
+    DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK(schemata::ensure_schema(*db, after, again).diff.empty());
+}
+
+TEST(sqlite, a_view_over_a_column_the_model_drops_refuses_the_drop_by_name) {
+    // SQLite checks views when a column is dropped in place, and failed with
+    // its own message on every run. A rebuild switches that check off, so the
+    // same drop beside any change needing one went through and left the view
+    // failing on every read. The view is the user's either way, and no opt-in
+    // makes breaking it the library's call.
+    auto db = memory_db();
+    Model legacy;
+    legacy.add<ddl_reader::Legacy>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, legacy));
+    db->execute("INSERT INTO dc_row (keep, legacy) VALUES ('k', 'l')");
+    db->execute("CREATE VIEW dc_view AS SELECT id, legacy FROM dc_row");
+
+    DiffOptions all;
+    all.allow_destructive = true;
+
+    Model dropped;
+    dropped.add<ddl_reader::LegacyDropped>();
+    const auto in_place =
+        schema_refusal([&] { (void)schemata::ensure_schema(*db, dropped, all); });
+    CHECK(in_place.find("dc_view") != std::string::npos);
+    CHECK(in_place.find("legacy") != std::string::npos);
+
+    Model rebuilt;
+    rebuilt.add<ddl_reader::LegacyDroppedRelaxed>();
+    const auto by_rebuild =
+        schema_refusal([&] { (void)schemata::ensure_schema(*db, rebuilt, all); });
+    CHECK(by_rebuild.find("dc_view") != std::string::npos);
+    CHECK(by_rebuild.find("legacy") != std::string::npos);
+
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM dc_view"), std::int64_t{1});
+
+    // A view that does not read the column is no reason to stop.
+    db->execute("DROP VIEW dc_view");
+    db->execute("CREATE VIEW dc_keep AS SELECT id, keep FROM dc_row");
+    CHECK_NOTHROW(schemata::ensure_schema(*db, dropped, all));
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM dc_keep"), std::int64_t{1});
+}
+
+// ---------------------------------------------------------------------------
 // Processes racing to build one file
 // ---------------------------------------------------------------------------
 
@@ -1948,6 +2583,12 @@ SQLITE_TYPES_TEST(an_updated_row_gets_a_new_timestamp)
 SQLITE_TYPES_TEST(an_explicitly_set_timestamp_is_left_alone)
 SQLITE_TYPES_TEST(an_update_that_changes_nothing_moves_the_timestamp_only_on_sqlite)
 SQLITE_TYPES_TEST(an_enumeration_value_holding_a_parenthesis_reads_back_whole)
+SQLITE_TYPES_TEST(an_enumeration_on_a_column_named_with_a_quote_settles)
+SQLITE_TYPES_TEST(a_default_that_reads_like_the_enumeration_check_settles)
+SQLITE_TYPES_TEST(a_timestamp_holding_null_moves_on_update)
+SQLITE_TYPES_TEST(an_update_assigning_the_timestamp_its_own_value_moves_it_only_on_sqlite)
+SQLITE_TYPES_TEST(a_date_no_engine_can_read_back_is_refused_before_it_is_stored)
+SQLITE_TYPES_TEST(a_stored_date_that_is_not_a_date_is_reported_by_column)
 
 #define SQLITE_COLLATION_TEST(name) TEST(sqlite, name) { sch_test::collation_roundtrip::name([] { return schemata::sqlite(":memory:"); }); }
 

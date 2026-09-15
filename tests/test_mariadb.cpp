@@ -53,6 +53,51 @@ MARIADB_TEST(every_long_text_and_blob_length_converges)
 MARIADB_TEST(an_index_over_a_fixed_binary_column_is_built)
 MARIADB_TEST(a_history_table_from_before_bytewise_ids_is_upgraded)
 MARIADB_TEST(a_generated_column_and_a_bit_column_scaffold_and_round_trip)
+MARIADB_TEST(an_index_the_model_cannot_express_is_left_out_of_the_diff)
+MARIADB_TEST(a_foreign_key_on_a_table_that_cannot_enforce_one_is_refused)
+MARIADB_TEST(a_table_named_like_sqlites_own_is_read)
+
+namespace sch_test::mysql_family {
+
+/// `versioned`, which the database keeps WITH SYSTEM VERSIONING.
+struct Versioned {
+    std::int64_t id = 0;
+    std::string  v;
+};
+
+} // namespace sch_test::mysql_family
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::Versioned> {
+    static void describe(schemata::EntityBuilder<sch_test::mysql_family::Versioned>& e) {
+        e.table("versioned");
+        SCH_KEY(e, id);
+        SCH_PROP(e, v).max_length(10);
+    }
+};
+
+TEST(mariadb, a_system_versioned_table_is_a_table) {
+    // MariaDB reports a table WITH SYSTEM VERSIONING under a TABLE_TYPE of its
+    // own, and the reader took 'BASE TABLE' alone. The table was invisible: a
+    // model declaring it proposed CREATE TABLE on every run and failed with
+    // 1050, and the scaffolder left it out without a word.
+    auto  s  = sch_test::mysql_family::scratch(kPrefix, kPort, kConnect);
+    auto& db = s.db();
+    db.execute("CREATE TABLE versioned (id BIGINT NOT NULL, v VARCHAR(10) NOT NULL, "
+               "PRIMARY KEY (id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 WITH SYSTEM VERSIONING");
+
+    CHECK(schemata::read_schema(db).find("versioned") != nullptr);
+
+    schemata::Model m;
+    m.add<sch_test::mysql_family::Versioned>();
+
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    schemata::EnsureResult result;
+    CHECK_NOTHROW(result = schemata::ensure_schema(db, m, again));
+    CHECK(result.diff.empty());
+    CHECK(schemata::verify_schema(db, m).empty());
+}
 
 TEST(mariadb, reports_mariadb_dialect) {
     // The point of a separate archive: a MariaDB server must be recognised
@@ -120,6 +165,11 @@ MARIADB_SCHEMA_TEST(extra_tables_in_a_reference_cycle_are_dropped)
 MARIADB_SCHEMA_TEST(a_foreign_key_to_a_mixed_case_table_does_not_drift)
 MARIADB_SCHEMA_TEST(a_column_renamed_by_case_only_is_no_change)
 MARIADB_SCHEMA_TEST(a_table_renamed_by_case_only_is_no_change)
+MARIADB_SCHEMA_TEST(a_primary_key_moved_to_another_column_is_applied_only_on_opt_in)
+MARIADB_SCHEMA_TEST(a_key_column_a_foreign_key_references_can_be_widened)
+MARIADB_SCHEMA_TEST(a_text_key_a_foreign_key_references_can_be_lengthened)
+MARIADB_SCHEMA_TEST(a_table_renamed_by_case_only_keeps_its_foreign_keys)
+MARIADB_SCHEMA_TEST(a_first_build_reads_every_index_back_as_declared)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine
@@ -148,6 +198,7 @@ MARIADB_QUERY_TEST(aggregates_agree_with_the_rows)
 MARIADB_QUERY_TEST(an_aggregate_respects_the_filter)
 MARIADB_QUERY_TEST(an_aggregate_over_no_rows_is_null_and_not_zero)
 MARIADB_QUERY_TEST(an_average_reads_the_same_under_a_comma_decimal_locale)
+MARIADB_QUERY_TEST(an_average_of_whole_numbers_reads_the_same_on_every_engine)
 MARIADB_QUERY_TEST(a_projection_returns_only_what_it_names)
 MARIADB_QUERY_TEST(a_grouped_query_returns_one_row_per_group)
 MARIADB_QUERY_TEST(having_narrows_the_groups_and_not_the_rows)
@@ -170,6 +221,7 @@ MARIADB_QUERY_TEST(execute_sql_binds_its_parameters)
 MARIADB_QUERY_TEST(a_non_finite_value_compares_but_is_never_stored)
 MARIADB_QUERY_TEST(find_refuses_an_unsigned_key_its_column_cannot_hold)
 MARIADB_QUERY_TEST(a_boolean_column_holding_another_number_is_refused)
+MARIADB_QUERY_TEST(a_total_past_the_int64_range_raises_on_every_engine)
 
 // ---------------------------------------------------------------------------
 // Writing through the change tracker, run identically against every engine
@@ -198,6 +250,7 @@ MARIADB_TRACKER_TEST(tracking_a_reloaded_row_again_takes_a_fresh_snapshot)
 MARIADB_TRACKER_TEST(a_key_changed_on_its_own_is_refused_like_any_other)
 MARIADB_TRACKER_TEST(a_save_with_nothing_pending_opens_no_transaction)
 MARIADB_TRACKER_TEST(an_unregistered_entity_is_refused)
+MARIADB_TRACKER_TEST(a_keyed_write_that_reaches_more_than_one_row_is_rolled_back)
 
 // ---------------------------------------------------------------------------
 // Context and transactions, run identically against every engine
@@ -209,6 +262,7 @@ MARIADB_TRACKER_TEST(an_unregistered_entity_is_refused)
 
 MARIADB_CONTEXT_TEST(a_context_builds_and_queries)
 MARIADB_CONTEXT_TEST(find_loads_a_row_by_key)
+MARIADB_CONTEXT_TEST(a_found_row_is_saved_only_once_it_is_tracked)
 MARIADB_CONTEXT_TEST(a_key_that_cannot_be_the_key_is_refused)
 MARIADB_CONTEXT_TEST(a_write_that_matches_no_row_is_not_an_error)
 MARIADB_CONTEXT_TEST(a_committed_transaction_keeps_its_work)
@@ -242,11 +296,13 @@ MARIADB_CONTEXT_TEST(a_forgotten_entity_is_not_written_by_a_rollback)
 MARIADB_CONTEXT_TEST(a_withdrawn_key_is_only_refused_where_it_would_be_written)
 MARIADB_CONTEXT_TEST(clear_lets_go_of_withdrawn_keys)
 MARIADB_CONTEXT_TEST(a_commit_issued_as_raw_sql_inside_a_scope_is_reported)
+MARIADB_CONTEXT_TEST(a_default_applies_only_to_rows_other_code_inserts)
 
 // Where the server and the connection's count can disagree. MySQL family only:
 // the lock wait, the deadlock and the implicit commit are all InnoDB's.
 MARIADB_TEST(a_lock_wait_timeout_does_not_abandon_the_transaction)
 MARIADB_TEST(a_lock_wait_timeout_caught_inside_a_scope_can_be_retried)
+MARIADB_TEST(a_lock_wait_timeout_is_a_lock_timeout)
 MARIADB_TEST(a_deadlock_victim_does_not_carry_on_outside_its_transaction)
 MARIADB_TEST(ddl_through_execute_sql_inside_a_scope_is_reported)
 
@@ -338,6 +394,12 @@ MARIADB_TYPES_TEST(an_updated_row_gets_a_new_timestamp)
 MARIADB_TYPES_TEST(an_explicitly_set_timestamp_is_left_alone)
 MARIADB_TYPES_TEST(an_update_that_changes_nothing_moves_the_timestamp_only_on_sqlite)
 MARIADB_TYPES_TEST(an_enumeration_value_holding_a_parenthesis_reads_back_whole)
+MARIADB_TYPES_TEST(an_enumeration_on_a_column_named_with_a_quote_settles)
+MARIADB_TYPES_TEST(a_default_that_reads_like_the_enumeration_check_settles)
+MARIADB_TYPES_TEST(a_timestamp_holding_null_moves_on_update)
+MARIADB_TYPES_TEST(an_update_assigning_the_timestamp_its_own_value_moves_it_only_on_sqlite)
+MARIADB_TYPES_TEST(a_date_no_engine_can_read_back_is_refused_before_it_is_stored)
+MARIADB_TYPES_TEST(a_stored_date_that_is_not_a_date_is_reported_by_column)
 
 #define MARIADB_COLLATION_TEST(name) TEST(mariadb, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MARIADB_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::collation_roundtrip::name([&scratch] { return scratch.connect(); }); }
 

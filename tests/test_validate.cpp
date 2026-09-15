@@ -1097,3 +1097,70 @@ TEST(core, an_enumeration_member_holding_a_nul_is_refused_everywhere) {
     }
 }
 
+namespace {
+
+/// A table in the namespace SQLite keeps for itself.
+struct ReservedBySqlite {
+    std::int64_t id = 0;
+};
+
+/// A table in the namespace Schemata keeps for itself, spelled the way a
+/// folding server would not store it.
+struct ReservedByLibrary {
+    std::int64_t id = 0;
+};
+
+/// A name that merely contains both reserved words.
+struct MerelySimilar {
+    std::int64_t id = 0;
+};
+
+} // namespace
+
+template <>
+struct schemata::Entity<ReservedBySqlite> {
+    static void describe(schemata::EntityBuilder<ReservedBySqlite>& e) {
+        e.table("SQLite_stat");
+        SCH_KEY(e, id).identity();
+    }
+};
+
+template <>
+struct schemata::Entity<ReservedByLibrary> {
+    static void describe(schemata::EntityBuilder<ReservedByLibrary>& e) {
+        e.table("__Schemata_meta");
+        SCH_KEY(e, id).identity();
+    }
+};
+
+template <>
+struct schemata::Entity<MerelySimilar> {
+    static void describe(schemata::EntityBuilder<MerelySimilar>& e) {
+        e.table("my_sqlite___schemata_log");
+        SCH_KEY(e, id).identity();
+    }
+};
+
+TEST(core, a_table_name_an_engine_or_the_library_reserves_is_refused) {
+    // SQLite refuses to create a table whose name begins `sqlite_`, in any
+    // case, and the server reader skipped one on every engine: a model naming
+    // it built the table on MySQL and proposed building it again on every run
+    // after. `__schemata_` is where the library keeps its own tables, and a
+    // model table called `__schemata_meta` was that table. Refused on every
+    // dialect, because a model has to stay portable.
+    Model m;
+    m.add<ReservedBySqlite>().add<ReservedByLibrary>();
+    for (const auto dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        const auto problems = m.validate(dialect);
+        CHECK(reports(problems, "table 'SQLite_stat'"));
+        CHECK(reports(problems, "table '__Schemata_meta'"));
+        CHECK(reports(problems, "reserved"));
+    }
+
+    Model similar;
+    similar.add<MerelySimilar>();
+    for (const auto dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        CHECK(similar.validate(dialect).empty());
+    }
+}
+

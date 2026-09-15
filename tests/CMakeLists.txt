@@ -23,7 +23,8 @@ add_executable(sch_tests
     test_identifier.cpp
     test_model.cpp
     test_pool.cpp
-    test_value.cpp)
+    test_value.cpp
+    test_harness.cpp)
 
 target_link_libraries(sch_tests PRIVATE sch_core)
 
@@ -79,6 +80,14 @@ set_source_files_properties(scaffold_compile/compile_check.cpp PROPERTIES
 add_test(NAME core COMMAND sch_tests core)
 add_test(NAME expr COMMAND sch_tests expr)
 add_test(NAME diff_order COMMAND sch_tests diff_order)
+
+# The harness runs cases in a worker process and replaces one that crashes.
+# This suite's first test aborts; the run is right only when that is reported
+# and the test after it still passes. The exit code is a failure either way,
+# so the output is what is checked.
+add_test(NAME harness_crash COMMAND sch_tests harness_crash)
+set_tests_properties(harness_crash PROPERTIES PASS_REGULAR_EXPRESSION
+    "CRASH  harness_crash\\.a_test_that_crashes_is_reported.*pass  harness_crash\\.the_test_after_a_crash_still_runs.*1 passed, 1 failed, 0 skipped")
 
 # Engine suites are compiled in only when that engine was built, and skip at
 # runtime when no server is configured. A machine with no database still

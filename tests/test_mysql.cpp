@@ -55,6 +55,9 @@ MYSQL_TEST(every_long_text_and_blob_length_converges)
 MYSQL_TEST(an_index_over_a_fixed_binary_column_is_built)
 MYSQL_TEST(a_history_table_from_before_bytewise_ids_is_upgraded)
 MYSQL_TEST(a_generated_column_and_a_bit_column_scaffold_and_round_trip)
+MYSQL_TEST(an_index_the_model_cannot_express_is_left_out_of_the_diff)
+MYSQL_TEST(a_foreign_key_on_a_table_that_cannot_enforce_one_is_refused)
+MYSQL_TEST(a_table_named_like_sqlites_own_is_read)
 
 TEST(mysql, reports_mysql_dialect) {
     sch_test::mysql_family::reports_expected_dialect(
@@ -104,6 +107,11 @@ MYSQL_SCHEMA_TEST(extra_tables_in_a_reference_cycle_are_dropped)
 MYSQL_SCHEMA_TEST(a_foreign_key_to_a_mixed_case_table_does_not_drift)
 MYSQL_SCHEMA_TEST(a_column_renamed_by_case_only_is_no_change)
 MYSQL_SCHEMA_TEST(a_table_renamed_by_case_only_is_no_change)
+MYSQL_SCHEMA_TEST(a_primary_key_moved_to_another_column_is_applied_only_on_opt_in)
+MYSQL_SCHEMA_TEST(a_key_column_a_foreign_key_references_can_be_widened)
+MYSQL_SCHEMA_TEST(a_text_key_a_foreign_key_references_can_be_lengthened)
+MYSQL_SCHEMA_TEST(a_table_renamed_by_case_only_keeps_its_foreign_keys)
+MYSQL_SCHEMA_TEST(a_first_build_reads_every_index_back_as_declared)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine
@@ -132,6 +140,7 @@ MYSQL_QUERY_TEST(aggregates_agree_with_the_rows)
 MYSQL_QUERY_TEST(an_aggregate_respects_the_filter)
 MYSQL_QUERY_TEST(an_aggregate_over_no_rows_is_null_and_not_zero)
 MYSQL_QUERY_TEST(an_average_reads_the_same_under_a_comma_decimal_locale)
+MYSQL_QUERY_TEST(an_average_of_whole_numbers_reads_the_same_on_every_engine)
 MYSQL_QUERY_TEST(a_projection_returns_only_what_it_names)
 MYSQL_QUERY_TEST(a_grouped_query_returns_one_row_per_group)
 MYSQL_QUERY_TEST(having_narrows_the_groups_and_not_the_rows)
@@ -154,6 +163,7 @@ MYSQL_QUERY_TEST(execute_sql_binds_its_parameters)
 MYSQL_QUERY_TEST(a_non_finite_value_compares_but_is_never_stored)
 MYSQL_QUERY_TEST(find_refuses_an_unsigned_key_its_column_cannot_hold)
 MYSQL_QUERY_TEST(a_boolean_column_holding_another_number_is_refused)
+MYSQL_QUERY_TEST(a_total_past_the_int64_range_raises_on_every_engine)
 
 // ---------------------------------------------------------------------------
 // Writing through the change tracker, run identically against every engine
@@ -182,6 +192,7 @@ MYSQL_TRACKER_TEST(tracking_a_reloaded_row_again_takes_a_fresh_snapshot)
 MYSQL_TRACKER_TEST(a_key_changed_on_its_own_is_refused_like_any_other)
 MYSQL_TRACKER_TEST(a_save_with_nothing_pending_opens_no_transaction)
 MYSQL_TRACKER_TEST(an_unregistered_entity_is_refused)
+MYSQL_TRACKER_TEST(a_keyed_write_that_reaches_more_than_one_row_is_rolled_back)
 
 // ---------------------------------------------------------------------------
 // Context and transactions, run identically against every engine
@@ -193,6 +204,7 @@ MYSQL_TRACKER_TEST(an_unregistered_entity_is_refused)
 
 MYSQL_CONTEXT_TEST(a_context_builds_and_queries)
 MYSQL_CONTEXT_TEST(find_loads_a_row_by_key)
+MYSQL_CONTEXT_TEST(a_found_row_is_saved_only_once_it_is_tracked)
 MYSQL_CONTEXT_TEST(a_key_that_cannot_be_the_key_is_refused)
 MYSQL_CONTEXT_TEST(a_write_that_matches_no_row_is_not_an_error)
 MYSQL_CONTEXT_TEST(a_committed_transaction_keeps_its_work)
@@ -226,11 +238,13 @@ MYSQL_CONTEXT_TEST(a_forgotten_entity_is_not_written_by_a_rollback)
 MYSQL_CONTEXT_TEST(a_withdrawn_key_is_only_refused_where_it_would_be_written)
 MYSQL_CONTEXT_TEST(clear_lets_go_of_withdrawn_keys)
 MYSQL_CONTEXT_TEST(a_commit_issued_as_raw_sql_inside_a_scope_is_reported)
+MYSQL_CONTEXT_TEST(a_default_applies_only_to_rows_other_code_inserts)
 
 // Where the server and the connection's count can disagree. MySQL family only:
 // the lock wait, the deadlock and the implicit commit are all InnoDB's.
 MYSQL_TEST(a_lock_wait_timeout_does_not_abandon_the_transaction)
 MYSQL_TEST(a_lock_wait_timeout_caught_inside_a_scope_can_be_retried)
+MYSQL_TEST(a_lock_wait_timeout_is_a_lock_timeout)
 MYSQL_TEST(a_deadlock_victim_does_not_carry_on_outside_its_transaction)
 MYSQL_TEST(ddl_through_execute_sql_inside_a_scope_is_reported)
 
@@ -322,6 +336,12 @@ MYSQL_TYPES_TEST(an_updated_row_gets_a_new_timestamp)
 MYSQL_TYPES_TEST(an_explicitly_set_timestamp_is_left_alone)
 MYSQL_TYPES_TEST(an_update_that_changes_nothing_moves_the_timestamp_only_on_sqlite)
 MYSQL_TYPES_TEST(an_enumeration_value_holding_a_parenthesis_reads_back_whole)
+MYSQL_TYPES_TEST(an_enumeration_on_a_column_named_with_a_quote_settles)
+MYSQL_TYPES_TEST(a_default_that_reads_like_the_enumeration_check_settles)
+MYSQL_TYPES_TEST(a_timestamp_holding_null_moves_on_update)
+MYSQL_TYPES_TEST(an_update_assigning_the_timestamp_its_own_value_moves_it_only_on_sqlite)
+MYSQL_TYPES_TEST(a_date_no_engine_can_read_back_is_refused_before_it_is_stored)
+MYSQL_TYPES_TEST(a_stored_date_that_is_not_a_date_is_reported_by_column)
 
 #define MYSQL_COLLATION_TEST(name) TEST(mysql, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MYSQL_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::collation_roundtrip::name([&scratch] { return scratch.connect(); }); }
 

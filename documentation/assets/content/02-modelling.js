@@ -478,6 +478,16 @@ clause. Schemata handles that for you; a rebuild also restores the
   </div>
 </div>
 
+<div class="warn">
+  <span class="note-title">A default never applies to a row Schemata inserts</span>
+  <p>Schemata's <code>INSERT</code> names every mapped column except a generated key, so an
+  empty <code>std::optional</code> is written as <code>NULL</code> and a plain member as
+  whatever it holds. The default fills rows that other code inserts, and the rows already
+  there when the column is added. Leaving an empty optional out of the insert instead would
+  make <code>NULL</code> impossible to insert into a nullable column that has a default.
+  Initialise the member to the same value if a Schemata insert should carry it too.</p>
+</div>
+
 <pre><code data-lang="cpp">SCH_PROP(e, active).default_sql("1");
 SCH_PROP(e, status).default_sql("'draft'");        // note the SQL quotes
 SCH_PROP(e, created_at).default_sql("CURRENT_TIMESTAMP");

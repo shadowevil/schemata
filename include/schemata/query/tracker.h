@@ -143,6 +143,14 @@ public:
     /// as unchanged with a fresh snapshot, and removed entities are
     /// forgotten -- so calling twice does not repeat the work.
     ///
+    /// An update or delete addresses its row by the model's key, and it is
+    /// the database that makes a key unique. Where the table's primary key is
+    /// not the model's, one entity's statement can reach several rows; that
+    /// raises `schema_error` naming the table, and nothing is saved. MySQL and
+    /// MariaDB count only the rows an UPDATE changed, so a second row already
+    /// holding the new values is not noticed there. A statement that reaches
+    /// no row at all is not an error.
+    ///
     /// \returns the number of statements executed.
     /// \throws  anything the driver raises. The transaction is rolled back
     ///          first, so a failed save leaves the database as it was.

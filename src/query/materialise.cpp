@@ -3,7 +3,6 @@
 #include <format>
 
 #include <charconv>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -28,14 +27,15 @@ namespace {
     // an application stored, and a DECIMAL column holding '12abc' read back
     // as 12 -- a wrong value with nothing to say so.
     //
-    // A query_build_error, like every other result that does not fit what the
-    // model maps: nothing went wrong at the server, the text simply is not
-    // what a decimal column is supposed to hand back. It used to be
-    // std::invalid_argument, which is the type D11 keeps for programmer
-    // errors, and which a caller catching schemata::error never saw.
+    // A conversion_error, which is D11's type for a stored value that cannot
+    // be read as its column's type: something did reach the server and nothing
+    // there went wrong, the text simply is not what a decimal column is
+    // supposed to hand back. It used to be std::invalid_argument, which is the
+    // type D11 keeps for programmer errors, and which a caller catching
+    // schemata::error never saw.
     const auto result = std::from_chars(first, last, value);
     if (result.ec != std::errc{} || result.ptr != last) {
-        throw query_build_error(std::format(
+        throw conversion_error(std::format(
             "schemata: '{}' came back from a decimal column and is not a number",
             text));
     }
@@ -56,32 +56,10 @@ namespace {
 
     const auto result = std::from_chars(first, last, value);
     if (result.ec != std::errc{} || result.ptr != last) {
-        throw query_build_error(std::format(
+        throw conversion_error(std::format(
             "schemata: '{}' came back from a boolean column and is not a number", text));
     }
     return value;
-}
-
-/// Read one column into its member, naming the column when the value does not
-/// fit.
-///
-/// The parser and the converter know what went wrong and not where: a decimal
-/// holding 'abc' or a bool holding 5 is one column of one table among
-/// hundreds, and a message that does not say which leaves the caller searching
-/// the database for it.
-void read_into(const Table& table, const Column& column, const driver::Statement& row,
-               int index, void* entity) {
-    try {
-        column.set(entity, read_column(row, index, column.type));
-    } catch (const query_build_error& e) {
-        constexpr std::string_view prefix = "schemata: ";
-        std::string_view           said   = e.what();
-        if (said.starts_with(prefix)) {
-            said.remove_prefix(prefix.size());
-        }
-        throw query_build_error(
-            std::format("schemata: reading '{}.{}': {}", table.name, column.name, said));
-    }
 }
 
 /// Compare two names, folding ASCII letters and nothing else.
@@ -103,6 +81,42 @@ void read_into(const Table& table, const Column& column, const driver::Statement
         }
     }
     return true;
+}
+
+} // namespace
+
+namespace {
+
+/// Set one column of an entity from the row, naming the column when its
+/// value cannot be read.
+///
+/// The parsers and the converters see a value and not where it came from, so a
+/// stored `0000-00-00` said only that it was not a valid date, a decimal
+/// holding 'abc' only that it was not a number, and a 5 read into a bool only
+/// that a bool holds 0 and 1 -- half an answer in a table with a dozen such
+/// columns, and none at all in a log.
+///
+/// Each refusal is re-raised as the type it arrived as. Reading a stored value
+/// that cannot be read as its column's type is a `conversion_error` (D11); a
+/// row that does not match what the model maps at all is Schemata refusing,
+/// which is a `query_build_error`.
+void read_into(const Table& table, const Column& column, const driver::Statement& row,
+               int index, void* entity) {
+    const auto named = [&](std::string_view said) {
+        constexpr std::string_view prefix = "schemata: ";
+        if (said.starts_with(prefix)) {
+            said.remove_prefix(prefix.size());
+        }
+        return std::format("schemata: reading '{}.{}': {}", table.name, column.name, said);
+    };
+
+    try {
+        column.set(entity, read_column(row, index, column.type));
+    } catch (const conversion_error& e) {
+        throw conversion_error(named(e.what()));
+    } catch (const query_build_error& e) {
+        throw query_build_error(named(e.what()));
+    }
 }
 
 } // namespace

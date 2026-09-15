@@ -24,6 +24,21 @@ namespace {
     return out;
 }
 
+/// Every index a table declares: first the unique ones a column marked
+/// `unique()` implies, then the ones declared on the table.
+[[nodiscard]] std::vector<Index> declared_indexes(const Table& table) {
+    std::vector<Index> indexes;
+    for (const auto& column : table.columns) {
+        if (column.unique) {
+            indexes.push_back(Index{implicit_unique_index_name(table.name, column.name),
+                                    {column.name},
+                                    true});
+        }
+    }
+    indexes.insert(indexes.end(), table.indexes.begin(), table.indexes.end());
+    return indexes;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -371,8 +386,28 @@ std::string_view ColumnCollations::get(std::string_view column) const noexcept {
     return {};
 }
 
+void ColumnTypes::set(std::string_view column, std::string_view declared_type) {
+    for (auto& entry : entries_) {
+        if (entry.first == column) {
+            entry.second = std::string{declared_type};
+            return;
+        }
+    }
+    entries_.emplace_back(std::string{column}, std::string{declared_type});
+}
+
+std::string_view ColumnTypes::get(std::string_view column) const noexcept {
+    for (const auto& entry : entries_) {
+        if (entry.first == column) {
+            return entry.second;
+        }
+    }
+    return {};
+}
+
 std::string column_definition_sql(const Column& column, Dialect dialect,
-                                  bool inline_primary_key, std::string_view collation) {
+                                  bool inline_primary_key, std::string_view collation,
+                                  std::string_view declared_type) {
     std::string sql = quote(column.name, dialect);
 
     if (inline_primary_key) {
@@ -386,7 +421,10 @@ std::string column_definition_sql(const Column& column, Dialect dialect,
     }
 
     sql += " ";
-    sql += column_type_sql(column, dialect);
+    // The database's own spelling where the caller kept one, and it is only
+    // ever kept where it means what the model means.
+    sql += declared_type.empty() ? column_type_sql(column, dialect)
+                                 : std::string{declared_type};
 
     if (!collation.empty()) {
         // Checked here as well as where it was declared, because this one is
@@ -457,6 +495,28 @@ std::vector<std::string> table_trigger_statements(const Table& table, Dialect di
         return statements;  // said in the column definition instead
     }
 
+    // The row to stamp, found by primary key. Keyed on rowid instead, this
+    // trigger failed outright on a table that has none -- adding the clause to
+    // a WITHOUT ROWID table was additive, and from then on every UPDATE of it
+    // failed for every client with "no such column: rowid" -- and stamped the
+    // wrong rows on a table with a column of its own called `rowid`, which
+    // hides SQLite's.
+    //
+    // The key columns are the ones this table carries, so a caller generating
+    // the statement for one column has to hand over the rest of the key with
+    // it. The order is the order they are declared in, on both sides, because
+    // the reader recognises the trigger by regenerating its text.
+    std::string keyed;
+    for (const Column* key : table.key_columns()) {
+        const auto k = quote_identifier(key->name, dialect);
+        keyed += keyed.empty() ? "" : " AND ";
+        keyed += std::format("{} = NEW.{}", k, k);
+    }
+    if (keyed.empty()) {
+        // A rowid table with no declared key: SQLite's own is all there is.
+        keyed = "rowid = NEW.rowid";
+    }
+
     for (const auto& column : table.columns) {
         if (!column.on_update_now) {
             continue;
@@ -473,21 +533,23 @@ std::vector<std::string> table_trigger_statements(const Table& table, Dialect di
         // again under PRAGMA recursive_triggers and the second time round the
         // old and new values differ, so the condition is false.
         //
-        // Keyed on rowid, which every table Schemata emits has -- WITHOUT
-        // ROWID is never written.
+        // `IS` rather than `=`, because `=` is NULL rather than true when the
+        // column holds NULL -- so a maintained timestamp that began empty was
+        // never stamped by anything, and stayed empty for the life of the row.
         statements.push_back(std::format(
             "CREATE TRIGGER {} AFTER UPDATE ON {} FOR EACH ROW "
-            "WHEN NEW.{} = OLD.{} "
+            "WHEN NEW.{} IS OLD.{} "
             "BEGIN UPDATE {} SET {} = strftime('%Y-%m-%d %H:%M:%f', 'now') "
-            "WHERE rowid = NEW.rowid; END",
-            name, tbl, col, col, tbl, col));
+            "WHERE {}; END",
+            name, tbl, col, col, tbl, col, keyed));
     }
 
     return statements;
 }
 
 std::string create_table_sql(const Table& table, Dialect dialect,
-                             const ColumnCollations& collations) {
+                             const ColumnCollations& collations, const ColumnTypes& types,
+                             bool with_indexes) {
     const bool inline_key = uses_inline_identity_key(table, dialect);
 
     std::string sql = std::format("CREATE TABLE {} (\n", quote(table.name, dialect));
@@ -500,7 +562,8 @@ std::string create_table_sql(const Table& table, Dialect dialect,
         first = false;
         const bool is_the_inline_key = inline_key && column.primary_key;
         sql += "  " + column_definition_sql(column, dialect, is_the_inline_key,
-                                            collations.get(column.name));
+                                            collations.get(column.name),
+                                            types.get(column.name));
     }
 
     if (!inline_key) {
@@ -512,6 +575,16 @@ std::string create_table_sql(const Table& table, Dialect dialect,
                 names.push_back(k->name);
             }
             sql += std::format(",\n  PRIMARY KEY ({})", quote_list(names, dialect));
+        }
+    }
+
+    // Before the foreign keys, so that InnoDB finds a declared index already
+    // covering a key's columns and makes none of its own -- the state the
+    // separate CREATE INDEX left behind too, once it had displaced InnoDB's.
+    if (with_indexes && is_mysql_family(dialect)) {
+        for (const auto& index : declared_indexes(table)) {
+            sql += std::format(",\n  {}KEY {} ({})", index.unique ? "UNIQUE " : "",
+                               quote(index.name, dialect), quote_list(index.columns, dialect));
         }
     }
 
@@ -584,18 +657,7 @@ std::vector<std::string> table_index_statements(const Table& table, Dialect dial
 
     // A column marked unique() becomes a unique index rather than a column
     // constraint, because that is how both engines report it when read back.
-    for (const auto& column : table.columns) {
-        if (!column.unique) {
-            continue;
-        }
-        Index implied;
-        implied.name    = implicit_unique_index_name(table.name, column.name);
-        implied.columns = {column.name};
-        implied.unique  = true;
-        statements.push_back(create_index_sql(table.name, implied, dialect));
-    }
-
-    for (const auto& index : table.indexes) {
+    for (const auto& index : declared_indexes(table)) {
         statements.push_back(create_index_sql(table.name, index, dialect));
     }
 

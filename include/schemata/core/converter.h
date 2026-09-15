@@ -61,7 +61,7 @@ struct ValueConverter<bool> {
         // made. Refused, so the column can be mapped as the integer it holds.
         const std::int64_t number = v.as_int64();
         if (number != 0 && number != 1) {
-            throw query_build_error(std::format(
+            throw conversion_error(std::format(
                 "schemata: {} came back for a bool, which holds only 0 and 1; reading it "
                 "as true would write 1 over it on the next save. Map the column as an "
                 "integer if it holds other numbers",

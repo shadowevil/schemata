@@ -72,6 +72,13 @@ the two can never disagree. Every comparand is a bound parameter -- there is
 no literal node in the expression tree at all -- and comparing a column
 against the wrong kind of value does not compile.
 
+**Schemata's inserts write every mapped column**, bar a generated key, so a
+`default_sql()` never applies to a row Schemata inserts: an empty
+`std::optional` is written as `NULL` and a plain member as whatever it holds.
+The default fills rows other code inserts, and the rows already there when the
+column is added. That is why `active` above is initialised to `true` as well as
+given `default_sql("1")`.
+
 Writing goes through a change tracker, which snapshots what it is given and
 sends only the columns that actually changed:
 
@@ -240,6 +247,15 @@ On SQLite a change that has no `ALTER` -- a type, a nullability, a
 constraint -- becomes a table rebuild: the table is built again beside the
 old one, the rows copied across and the two swapped over, with the triggers
 put back and a `foreign_key_check` before it commits.
+
+Because the new table is regenerated from the model, a rebuild of a table
+Schemata did not write can only keep what a model can say. It carries what it
+can -- the database's own spelling of a type, an index's `COLLATE` and `DESC`,
+a collation the model never knew -- and refuses rather than lose the rest: a
+CHECK of the application's own, a UNIQUE constraint, a generated column,
+`DEFERRABLE`, `WITHOUT ROWID`, `STRICT`, an index over an expression. The
+refusal names each one, so `allow_destructive` is a decision about something
+specific.
 
 ### Collations
 

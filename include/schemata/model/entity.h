@@ -227,6 +227,15 @@ public:
     ///
     /// Part of the schema rather than a value, so it comes from the model
     /// and is never a bound parameter.
+    ///
+    /// A default never applies to a row Schemata inserts. Its INSERT names
+    /// every mapped column but a generated key, so an empty `std::optional`
+    /// is written as NULL and a plain member as whatever it holds; the
+    /// default fills rows that other code inserts, and the rows already there
+    /// when the column is added. Leaving an empty optional out of the INSERT
+    /// instead would make NULL impossible to insert into a nullable column
+    /// that has a default. Initialise the member to the same value if a
+    /// Schemata insert should carry it too.
     ColumnBuilder& default_sql(std::string sql) {
         col().default_sql = std::move(sql);
         return *this;
