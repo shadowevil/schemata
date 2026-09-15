@@ -52,6 +52,50 @@ MARIADB_TEST(a_table_name_the_server_folds_past_ascii_is_refused)
 MARIADB_TEST(every_long_text_and_blob_length_converges)
 MARIADB_TEST(an_index_over_a_fixed_binary_column_is_built)
 MARIADB_TEST(a_history_table_from_before_bytewise_ids_is_upgraded)
+MARIADB_TEST(a_foreign_key_on_a_table_that_cannot_enforce_one_is_refused)
+MARIADB_TEST(a_table_named_like_sqlites_own_is_read)
+
+namespace sch_test::mysql_family {
+
+/// `versioned`, which the database keeps WITH SYSTEM VERSIONING.
+struct Versioned {
+    std::int64_t id = 0;
+    std::string  v;
+};
+
+} // namespace sch_test::mysql_family
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::Versioned> {
+    static void describe(schemata::EntityBuilder<sch_test::mysql_family::Versioned>& e) {
+        e.table("versioned");
+        SCH_KEY(e, id);
+        SCH_PROP(e, v).max_length(10);
+    }
+};
+
+TEST(mariadb, a_system_versioned_table_is_a_table) {
+    // MariaDB reports a table WITH SYSTEM VERSIONING under a TABLE_TYPE of its
+    // own, and the reader took 'BASE TABLE' alone. The table was invisible: a
+    // model declaring it proposed CREATE TABLE on every run and failed with
+    // 1050, and the scaffolder left it out without a word.
+    auto  s  = sch_test::mysql_family::scratch(kPrefix, kPort, kConnect);
+    auto& db = s.db();
+    db.execute("CREATE TABLE versioned (id BIGINT NOT NULL, v VARCHAR(10) NOT NULL, "
+               "PRIMARY KEY (id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 WITH SYSTEM VERSIONING");
+
+    CHECK(schemata::read_schema(db).find("versioned") != nullptr);
+
+    schemata::Model m;
+    m.add<sch_test::mysql_family::Versioned>();
+
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    schemata::EnsureResult result;
+    CHECK_NOTHROW(result = schemata::ensure_schema(db, m, again));
+    CHECK(result.diff.empty());
+    CHECK(schemata::verify_schema(db, m).empty());
+}
 
 TEST(mariadb, reports_mariadb_dialect) {
     // The point of a separate archive: a MariaDB server must be recognised
@@ -119,6 +163,11 @@ MARIADB_SCHEMA_TEST(extra_tables_in_a_reference_cycle_are_dropped)
 MARIADB_SCHEMA_TEST(a_foreign_key_to_a_mixed_case_table_does_not_drift)
 MARIADB_SCHEMA_TEST(a_column_renamed_by_case_only_is_no_change)
 MARIADB_SCHEMA_TEST(a_table_renamed_by_case_only_is_no_change)
+MARIADB_SCHEMA_TEST(a_primary_key_moved_to_another_column_is_applied_only_on_opt_in)
+MARIADB_SCHEMA_TEST(a_key_column_a_foreign_key_references_can_be_widened)
+MARIADB_SCHEMA_TEST(a_text_key_a_foreign_key_references_can_be_lengthened)
+MARIADB_SCHEMA_TEST(a_table_renamed_by_case_only_keeps_its_foreign_keys)
+MARIADB_SCHEMA_TEST(a_first_build_reads_every_index_back_as_declared)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine
@@ -196,6 +245,7 @@ MARIADB_TRACKER_TEST(tracking_a_reloaded_row_again_takes_a_fresh_snapshot)
 MARIADB_TRACKER_TEST(a_key_changed_on_its_own_is_refused_like_any_other)
 MARIADB_TRACKER_TEST(a_save_with_nothing_pending_opens_no_transaction)
 MARIADB_TRACKER_TEST(an_unregistered_entity_is_refused)
+MARIADB_TRACKER_TEST(a_keyed_write_that_reaches_more_than_one_row_is_rolled_back)
 
 // ---------------------------------------------------------------------------
 // Context and transactions, run identically against every engine
