@@ -1353,4 +1353,123 @@ inline void a_history_table_from_before_bytewise_ids_is_upgraded(std::string_vie
     CHECK(schemata::migrate(db, list).applied.empty());
 }
 
+/// `en_parent` and `en_child`, without the key and with it.
+struct EngineParent {
+    std::int64_t id = 0;
+};
+
+struct EngineChild {
+    std::int64_t                id = 0;
+    std::optional<std::int64_t> pid;
+};
+
+struct EngineChildKeyed {
+    std::int64_t                id = 0;
+    std::optional<std::int64_t> pid;
+};
+
+} // namespace sch_test::mysql_family
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::EngineParent> {
+    static void describe(EntityBuilder<sch_test::mysql_family::EngineParent>& e) {
+        e.table("en_parent");
+        SCH_KEY(e, id).identity();
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::EngineChild> {
+    static void describe(EntityBuilder<sch_test::mysql_family::EngineChild>& e) {
+        e.table("en_child");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, pid);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::EngineChildKeyed> {
+    static void describe(EntityBuilder<sch_test::mysql_family::EngineChildKeyed>& e) {
+        e.table("en_child");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, pid);
+        e.belongs_to<sch_test::mysql_family::EngineParent>(
+            &sch_test::mysql_family::EngineChildKeyed::pid);
+    }
+};
+
+namespace sch_test::mysql_family {
+
+inline void a_foreign_key_on_a_table_that_cannot_enforce_one_is_refused(std::string_view p,
+                                                                        std::uint16_t    port,
+                                                                        const ConnectFn& c) {
+    // MyISAM parses FOREIGN KEY and keeps only an index. A key the model added
+    // to a table moved there out of band was reported applied, never existed,
+    // and drifted for ever while an orphan row went straight in. Refused now,
+    // on either end of the key and whatever the options, naming the table and
+    // its engine -- by verify_schema as well as ensure_schema.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    schemata::Model loose;
+    loose.add<EngineParent>().add<EngineChild>();
+    schemata::ensure_schema(db, loose);
+
+    schemata::Model keyed;
+    keyed.add<EngineParent>().add<EngineChildKeyed>();
+
+    schemata::DiffOptions everything;
+    everything.allow_destructive  = true;
+    everything.ignore_fingerprint = true;
+
+    for (const std::string_view moved : {"en_child", "en_parent"}) {
+        db.execute(std::format("ALTER TABLE {} ENGINE=MyISAM", moved));
+
+        // A table no model key touches is left to whatever engine it is on.
+        CHECK_NOTHROW(schemata::ensure_schema(db, loose, everything));
+
+        std::string said;
+        try {
+            (void)schemata::ensure_schema(db, keyed, everything);
+        } catch (const schemata::schema_error& e) {
+            said = e.what();
+        }
+        CHECK(said.find(moved) != std::string::npos);
+        CHECK(said.find("MyISAM") != std::string::npos);
+        CHECK_THROWS_AS(schemata::verify_schema(db, keyed), schemata::schema_error);
+
+        db.execute(std::format("ALTER TABLE {} ENGINE=InnoDB", moved));
+    }
+
+    // On InnoDB the same model applies, and the key is real. With the same
+    // options: adding a foreign key to a table that already has rows is
+    // destructive in its own right, whatever engine it is on.
+    CHECK_NOTHROW(schemata::ensure_schema(db, keyed, everything));
+    CHECK(schemata::verify_schema(db, keyed).empty());
+    CHECK_THROWS_AS(db.execute("INSERT INTO en_child (pid) VALUES (999)"),
+                    schemata::constraint_violation);
+}
+
+inline void a_table_named_like_sqlites_own_is_read(std::string_view p, std::uint16_t port,
+                                                   const ConnectFn& c) {
+    // `sqlite_` is SQLite's namespace alone, and the reader skipped it on every
+    // engine. A server table called that was invisible: a model naming it was
+    // built, then proposed again on every run and refused with 1050, and
+    // drop_extra_tables could never see it to drop it.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    db.execute("CREATE TABLE sqlite_x (id INT PRIMARY KEY) ENGINE=InnoDB");
+
+    schemata::Model m;
+    m.add<UnsignedKeyed>();
+    schemata::ensure_schema(db, m);
+
+    const auto snapshot = schemata::read_schema(db);
+    CHECK(snapshot.find("sqlite_x") != nullptr);
+    CHECK(snapshot.find("unsigned_keyed") != nullptr);
+    // The library's own tables are still nobody's business but its own.
+    CHECK(snapshot.find("__schemata_meta") == nullptr);
+}
+
 } // namespace sch_test::mysql_family
