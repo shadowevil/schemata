@@ -166,6 +166,30 @@ inline void a_boolean_survives_being_stored_as_a_number(const OpenFn& open) {
     CHECK(!inactive.front().active);
 }
 
+inline void a_boolean_column_holding_another_number_is_refused(const OpenFn& open) {
+    // A bool member read any non-zero number as true, so a TINYINT(1) holding
+    // 5 came back true and was written back as 1 by the next save -- a change
+    // to the application's data that nobody asked for. Refused instead, by
+    // column and value, so the member can be mapped as the integer it is.
+    auto db = open();
+    seed(*db);
+    (void)schemata::execute_sql(*db, "UPDATE users SET active = 5 WHERE id = 2");
+
+    std::string said;
+    try {
+        (void)schemata::from<User>(*db, users_model()).to_vector();
+    } catch (const schemata::query_build_error& e) {
+        said = e.what();
+    }
+    CHECK(!said.empty());
+    CHECK(said.find("users.active") != std::string::npos);
+    CHECK(said.find('5') != std::string::npos);
+
+    // The rows that hold what a bool can hold still read.
+    (void)schemata::execute_sql(*db, "UPDATE users SET active = 1 WHERE id = 2");
+    CHECK_EQ(schemata::from<User>(*db, users_model()).to_vector().size(), std::size_t{3});
+}
+
 inline void a_timestamp_keeps_its_microseconds(const OpenFn& open) {
     // The failure this guards is a silent truncation to whole seconds, which
     // looks right in every log and wrong in every comparison.

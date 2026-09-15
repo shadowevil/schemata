@@ -451,6 +451,138 @@ SQLITE_QUERY_TEST(raw_sql_asking_for_more_columns_than_it_returns_is_refused)
 SQLITE_QUERY_TEST(execute_sql_binds_its_parameters)
 SQLITE_QUERY_TEST(a_non_finite_value_compares_but_is_never_stored)
 SQLITE_QUERY_TEST(find_refuses_an_unsigned_key_its_column_cannot_hold)
+SQLITE_QUERY_TEST(a_boolean_column_holding_another_number_is_refused)
+
+// ---------------------------------------------------------------------------
+// Reading a database another application wrote
+//
+// SQLite keeps an affinity for each column beside the type the application
+// declared, and stores whatever it is handed. A scaffold maps the declared
+// type, so the model it writes has to agree with the schema it came from and
+// has to refuse a stored value it cannot hold rather than bend it.
+// ---------------------------------------------------------------------------
+
+namespace sqlite_adoption {
+
+/// A table an application created with its own DDL, mapped the way the
+/// scaffold now maps it.
+struct Customer {
+    std::int64_t                       id = 0;
+    std::optional<schemata::timestamp> created_at;
+    std::optional<schemata::date>      birthday;
+    std::optional<schemata::timestamp> paid_at;
+    bool                               is_active = false;
+    std::optional<std::string>         notes;
+    std::optional<std::string>         nickname;
+};
+
+struct Amount {
+    std::int64_t id     = 0;
+    double       amount = 0.0;
+};
+
+struct Flag {
+    std::int64_t id      = 0;
+    bool         enabled = false;
+};
+
+} // namespace sqlite_adoption
+
+template <>
+struct schemata::Entity<sqlite_adoption::Customer> {
+    static void describe(schemata::EntityBuilder<sqlite_adoption::Customer>& e) {
+        e.table("customers");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, created_at);
+        SCH_PROP(e, birthday);
+        SCH_PROP(e, paid_at);
+        SCH_PROP(e, is_active);
+        SCH_PROP(e, notes);
+        SCH_PROP(e, nickname);
+    }
+};
+
+template <>
+struct schemata::Entity<sqlite_adoption::Amount> {
+    static void describe(schemata::EntityBuilder<sqlite_adoption::Amount>& e) {
+        e.table("amounts");
+        SCH_KEY(e, id);
+        SCH_PROP(e, amount).decimal(10, 2);
+    }
+};
+
+template <>
+struct schemata::Entity<sqlite_adoption::Flag> {
+    static void describe(schemata::EntityBuilder<sqlite_adoption::Flag>& e) {
+        e.table("flags");
+        SCH_KEY(e, id);
+        SCH_PROP(e, enabled);
+    }
+};
+
+TEST(sqlite, a_column_mapped_by_its_declared_type_does_not_drift) {
+    // The scaffold maps DATETIME to a timestamp, which Schemata itself stores
+    // as TEXT. Compared by affinity alone, DATETIME is NUMERIC and TEXT is
+    // not, so verify_schema reported drift against the very database the
+    // model was read from -- and the heal it proposed was a table rebuild.
+    auto db = memory_db();
+    db->execute("CREATE TABLE customers (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "created_at DATETIME, birthday DATE, paid_at TIMESTAMP, "
+                "is_active BOOLEAN NOT NULL, notes, nickname STRING)");
+
+    Model model;
+    model.add<sqlite_adoption::Customer>();
+
+    const auto drift = schemata::verify_schema(*db, model);
+    if (!drift.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__, drift.report());
+    }
+}
+
+TEST(sqlite, a_decimal_column_holding_text_is_refused_rather_than_truncated) {
+    // parse_decimal checked that a number was found and not that the text was
+    // one, so '12abc' read as 12. Text with no number at the front threw
+    // std::invalid_argument instead, outside the library's own errors.
+    auto db = memory_db();
+    db->execute("CREATE TABLE amounts (id INTEGER PRIMARY KEY, amount NUMERIC(10,2) NOT NULL)");
+    db->execute("INSERT INTO amounts (id, amount) VALUES (1, '12abc')");
+
+    Model model;
+    model.add<sqlite_adoption::Amount>();
+
+    CHECK_THROWS_AS(schemata::from<sqlite_adoption::Amount>(*db, model).to_vector(),
+                    query_build_error);
+
+    db->execute("UPDATE amounts SET amount = 'abc'");
+    CHECK_THROWS_AS(schemata::from<sqlite_adoption::Amount>(*db, model).to_vector(),
+                    query_build_error);
+
+    // A number is still a number.
+    db->execute("UPDATE amounts SET amount = '12.50'");
+    const auto rows = schemata::from<sqlite_adoption::Amount>(*db, model).to_vector();
+    CHECK_EQ(rows.size(), std::size_t{1});
+    CHECK_EQ(rows.at(0).amount, 12.5);
+}
+
+TEST(sqlite, a_boolean_column_holding_text_is_refused_rather_than_read_as_false) {
+    // A BOOLEAN column scaffolds to bool now, and SQLite hands the integer
+    // reader a zero for any text at all -- so an application that stored
+    // 'true' and 'false', or Rails' 't' and 'f', read every row as false.
+    auto db = memory_db();
+    db->execute("CREATE TABLE flags (id INTEGER PRIMARY KEY, enabled BOOLEAN NOT NULL)");
+    db->execute("INSERT INTO flags (id, enabled) VALUES (1, 'true')");
+
+    Model model;
+    model.add<sqlite_adoption::Flag>();
+
+    CHECK_THROWS_AS(schemata::from<sqlite_adoption::Flag>(*db, model).to_vector(),
+                    query_build_error);
+
+    db->execute("UPDATE flags SET enabled = 1");
+    const auto rows = schemata::from<sqlite_adoption::Flag>(*db, model).to_vector();
+    CHECK_EQ(rows.size(), std::size_t{1});
+    CHECK(rows.at(0).enabled);
+}
 
 // ---------------------------------------------------------------------------
 // Writing through the change tracker, run identically against every engine

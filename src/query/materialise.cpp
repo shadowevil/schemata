@@ -24,16 +24,64 @@ namespace {
     const auto* first = text.data();
     const auto* last  = first + text.size();
 
+    // The whole text, not a number at the front of it. SQLite keeps whatever
+    // an application stored, and a DECIMAL column holding '12abc' read back
+    // as 12 -- a wrong value with nothing to say so.
+    //
+    // A query_build_error, like every other result that does not fit what the
+    // model maps: nothing went wrong at the server, the text simply is not
+    // what a decimal column is supposed to hand back. It used to be
+    // std::invalid_argument, which is the type D11 keeps for programmer
+    // errors, and which a caller catching schemata::error never saw.
     const auto result = std::from_chars(first, last, value);
-    if (result.ec != std::errc{}) {
-        // The same kind of failure parse_timestamp reports, and the same
-        // type: nothing went wrong at the server, the text simply is not what
-        // a decimal column is supposed to hand back.
-        throw std::invalid_argument(std::format(
+    if (result.ec != std::errc{} || result.ptr != last) {
+        throw query_build_error(std::format(
             "schemata: '{}' came back from a decimal column and is not a number",
             text));
     }
     return value;
+}
+
+/// Read the number a boolean column holds, refusing anything that is not one.
+///
+/// Through the text rather than the integer accessor, because SQLite answers
+/// that accessor with zero for any text at all: a BOOLEAN column an
+/// application filled with 'true' and 'false' -- or 't' and 'f', as Rails
+/// used to -- read as false on every row. Whether the number is one a bool can
+/// hold is the converter's question, not this one.
+[[nodiscard]] std::int64_t parse_boolean(std::string_view text) {
+    std::int64_t value = 0;
+    const auto*  first = text.data();
+    const auto*  last  = first + text.size();
+
+    const auto result = std::from_chars(first, last, value);
+    if (result.ec != std::errc{} || result.ptr != last) {
+        throw query_build_error(std::format(
+            "schemata: '{}' came back from a boolean column and is not a number", text));
+    }
+    return value;
+}
+
+/// Read one column into its member, naming the column when the value does not
+/// fit.
+///
+/// The parser and the converter know what went wrong and not where: a decimal
+/// holding 'abc' or a bool holding 5 is one column of one table among
+/// hundreds, and a message that does not say which leaves the caller searching
+/// the database for it.
+void read_into(const Table& table, const Column& column, const driver::Statement& row,
+               int index, void* entity) {
+    try {
+        column.set(entity, read_column(row, index, column.type));
+    } catch (const query_build_error& e) {
+        constexpr std::string_view prefix = "schemata: ";
+        std::string_view           said   = e.what();
+        if (said.starts_with(prefix)) {
+            said.remove_prefix(prefix.size());
+        }
+        throw query_build_error(
+            std::format("schemata: reading '{}.{}': {}", table.name, column.name, said));
+    }
 }
 
 /// Compare two names, folding ASCII letters and nothing else.
@@ -68,8 +116,9 @@ Value read_column(const driver::Statement& row, int index, ColumnType type) {
         case ColumnType::boolean:
             // Read as an integer rather than through get_bool: both engines
             // store a boolean as a number, and the converter is where the
-            // narrowing belongs.
-            return Value{row.get_int64(index)};
+            // narrowing belongs. Through its text, so a column holding
+            // something that is not a number says so -- see parse_boolean.
+            return Value{parse_boolean(row.get_string(index))};
 
         case ColumnType::int8:
         case ColumnType::int16:
@@ -138,7 +187,7 @@ void materialise(const Table& table, const driver::Statement& row, void* entity)
                 "schemata: column '{}.{}' has no accessor and cannot be materialised",
                 table.name, column.name));
         }
-        column.set(entity, read_column(row, static_cast<int>(i), column.type));
+        read_into(table, column, row, static_cast<int>(i), entity);
     }
 }
 
@@ -200,7 +249,7 @@ void materialise_by_name(const Table& table, const driver::Statement& row, void*
                 column.name, table.name));
         }
 
-        column.set(entity, read_column(row, found, column.type));
+        read_into(table, column, row, found, entity);
     }
 }
 

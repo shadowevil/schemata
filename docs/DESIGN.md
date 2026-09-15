@@ -238,6 +238,30 @@ Everything else is a standard type.
 Enums and user types go through `ValueConverter<T>` rather than becoming
 library types.
 
+**Reading a column Schemata did not declare.** The table above is what
+Schemata writes. A database it is pointed at, or scaffolded from, can declare
+more, and two cases have a rule of their own.
+
+`TINYINT(1)` is how both servers spell a boolean, and it holds any number from
+-128 to 127. It scaffolds to `bool`, because an integer member would make the
+model emit `TINYINT` and `MODIFY` the application's column. A stored value
+other than 0 or 1 is refused when read into a `bool`, with a
+`query_build_error` naming the column and the value, rather than read as
+`true` -- which the next save would write back as 1. A column that really
+holds other numbers is mapped as `std::int8_t`.
+
+SQLite keeps an affinity rather than a type, and `DATETIME`, `DATE`, `BOOLEAN`
+and `DECIMAL` all have the same one. The scaffolder maps what the column was
+declared as instead (`declared_column_type`): `DATETIME` and `TIMESTAMP` to
+`schemata::timestamp`, `DATE` to `schemata::date`, `BOOLEAN` and `BOOL` to
+`bool`, `DECIMAL` and `NUMERIC` to a `double` with `.decimal()`, and any other
+name -- `TIME`, `JSON`, `UUID`, `ANY`, or no type at all -- to `std::string`.
+The differ accepts either reading of such a column, so a scaffolded model does
+not drift against the database it came from. What is stored still has to be
+what the member reads: text in a `DECIMAL` or `BOOLEAN` column that is not a
+number, or in a `DATETIME` column that is not a timestamp, is refused when read
+rather than bent into one.
+
 ### D8 -- Identifiers are the injection surface
 
 SQL cannot parameterise a table or column name. Identifiers are therefore
@@ -304,7 +328,10 @@ inspecting message strings or native codes:
 a statement, where `query_error` is the server refusing one: a predicate over
 a member the model does not map, a grouped query the engines would answer
 differently, a comparand that does not fit its column, a transaction that is
-not open. It carries no native code because no engine was involved.
+not open. It carries no native code because no engine was involved. The same
+type refuses the reverse journey -- a stored value that does not fit the member
+it is read into, such as text in a `DECIMAL` column or a 5 in a `bool` -- and
+names the column it came from.
 
 `constraint_violation` and its subtypes are **normalised across engines**:
 the same logical violation raises the same C++ type from SQLite, MySQL and

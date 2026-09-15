@@ -1050,3 +1050,148 @@ TEST(core, names_that_differ_only_in_case_are_refused_as_one_file) {
         CHECK(refuse(tables({"users"}), options).empty());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Declared types
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// A column as the reader reports it: the engine's reading in `type`, and the
+/// text the schema declared in `declared_type`.
+SnapshotColumn declared(std::string name, std::string declared_type, ColumnType type,
+                        bool nullable = true) {
+    auto c          = column(std::move(name), type, nullable);
+    c.declared_type = std::move(declared_type);
+    return c;
+}
+
+/// Where `fragment` first appears in a generated file, or npos.
+std::size_t at(const GeneratedFile& f, std::string_view fragment) {
+    return f.content.find(fragment);
+}
+
+} // namespace
+
+TEST(core, a_sqlite_column_scaffolds_from_the_type_it_was_declared_with) {
+    // SQLite keeps an affinity rather than a type, and DATETIME, DATE,
+    // TIMESTAMP and BOOLEAN all have NUMERIC affinity -- the same as DECIMAL.
+    // The scaffold mapped the affinity, so every one of them became a double:
+    // a stored '2019-03-18 14:45:10' read back as 2019, and a stored 'true'
+    // failed the whole query. JSON, UUID, MONEY and the rest went the same way.
+    SchemaSnapshot snapshot;
+    snapshot.dialect = Dialect::sqlite;
+
+    SnapshotTable t;
+    t.name  = "customers";
+    auto id = declared("id", "INTEGER", ColumnType::int64, false);
+    id.primary_key = true;
+    t.columns.push_back(id);
+    t.columns.push_back(declared("created_at", "DATETIME", ColumnType::decimal));
+    t.columns.push_back(declared("paid_at", "TIMESTAMP", ColumnType::decimal));
+    t.columns.push_back(declared("birthday", "DATE", ColumnType::decimal));
+    t.columns.push_back(declared("is_active", "BOOLEAN", ColumnType::decimal, false));
+    t.columns.push_back(declared("verified", "bool", ColumnType::decimal));
+    auto price      = declared("price", "NUMERIC(10,2)", ColumnType::decimal, false);
+    price.precision = 10;
+    price.scale     = 2;
+    t.columns.push_back(price);
+    t.columns.push_back(declared("weight", "REAL", ColumnType::real));
+    t.columns.push_back(declared("visits", "BIGINT", ColumnType::int64));
+    t.columns.push_back(declared("name", "TEXT", ColumnType::text, false));
+    for (const char* other : {"TIME", "JSON", "UUID", "MONEY", "STRING"}) {
+        t.columns.push_back(declared(std::string("t_") + other, other, ColumnType::decimal));
+    }
+    snapshot.tables.push_back(t);
+
+    const auto  files  = emit(snapshot);
+    const auto& entity = file(files, "Customer.h");
+    const auto& ctx    = file(files, "Schema.h");
+
+    CHECK(has(entity, "std::optional<schemata::timestamp> created_at{};"));
+    CHECK(has(entity, "std::optional<schemata::timestamp> paid_at{};"));
+    CHECK(has(entity, "std::optional<schemata::date> birthday{};"));
+    CHECK(has(entity, "bool is_active{};"));
+    CHECK(has(entity, "std::optional<bool> verified{};"));
+    for (const char* other : {"TIME", "JSON", "UUID", "MONEY", "STRING"}) {
+        CHECK(has(entity, std::string("std::optional<std::string> t_") + other + "{};"));
+    }
+
+    // What was already right stays right: a declared decimal keeps its digits,
+    // and the types SQLite's own rules name exactly are read as before.
+    CHECK(has(entity, "double price{};"));
+    CHECK(has(ctx, "SCH_PROP(e, price).decimal(10, 2);"));
+    CHECK(has(entity, "std::optional<double> weight{};"));
+    CHECK(has(entity, "std::optional<std::int64_t> visits{};"));
+    CHECK(has(entity, "std::string name{};"));
+
+    // And nothing that is not a decimal claims to be one.
+    CHECK(!has(ctx, ".decimal(10, 0)"));
+}
+
+TEST(core, an_untyped_sqlite_column_scaffolds_to_text_and_says_why) {
+    // A column declared with no type has BLOB affinity, which only means
+    // SQLite converts nothing: an integer stays an integer and text stays
+    // text. Scaffolded as a Blob, 13316 came back as the bytes of "13316", and
+    // writing through the member changed a stored integer into a blob under
+    // the application that owned it. ANY, in a STRICT table, is the same.
+    SchemaSnapshot snapshot;
+    snapshot.dialect = Dialect::sqlite;
+
+    SnapshotTable t;
+    t.name   = "settings";
+    auto key = declared("key", "TEXT", ColumnType::text, false);
+    key.primary_key = true;
+    t.columns.push_back(key);
+    t.columns.push_back(declared("value", "", ColumnType::blob));
+    t.columns.push_back(declared("extra", "ANY", ColumnType::decimal));
+    t.columns.push_back(declared("payload", "BLOB", ColumnType::blob));
+    snapshot.tables.push_back(t);
+
+    const auto  files  = emit(snapshot);
+    const auto& entity = file(files, "Setting.h");
+
+    const auto value = at(entity, "std::optional<std::string> value{};");
+    const auto extra = at(entity, "std::optional<std::string> extra{};");
+    CHECK(value != std::string::npos);
+    CHECK(extra != std::string::npos);
+
+    // Said right above the member it explains, so whoever reads the struct
+    // knows the column can hold anything before trusting it to hold text.
+    const auto untyped = at(entity, "// 'value' has no declared type, so SQLite stores whatever");
+    const auto any     = at(entity, "// 'extra' is declared ANY, so SQLite stores whatever");
+    CHECK(untyped != std::string::npos && untyped < value);
+    CHECK(any != std::string::npos && value < any && any < extra);
+
+    // A column declared BLOB asked for bytes, and still gets them.
+    CHECK(has(entity, "std::optional<schemata::Blob> payload{};"));
+}
+
+TEST(core, a_tinyint1_column_stays_bool_and_says_what_it_refuses) {
+    // TINYINT(1) is how both servers spell a boolean, and also a column that
+    // can hold 5. Scaffolding an integer instead would make the model emit
+    // TINYINT and MODIFY the application's column; bool is right, provided
+    // whoever reads the header knows what it does with a 5.
+    SchemaSnapshot snapshot;
+    snapshot.dialect = Dialect::mysql;
+
+    SnapshotTable t;
+    t.name  = "flags";
+    auto id = declared("id", "int", ColumnType::int32, false);
+    id.primary_key = true;
+    t.columns.push_back(id);
+    t.columns.push_back(declared("flag", "tinyint(1)", ColumnType::boolean));
+    t.columns.push_back(declared("level", "tinyint", ColumnType::int8));
+    snapshot.tables.push_back(t);
+
+    const auto  files  = emit(snapshot);
+    const auto& entity = file(files, "Flag.h");
+
+    const auto flag = at(entity, "std::optional<bool> flag{};");
+    const auto note = at(entity, "// 'flag' is TINYINT(1)");
+    CHECK(flag != std::string::npos);
+    CHECK(note != std::string::npos && note < flag);
+
+    // Only on the column that is one.
+    CHECK(!has(entity, "'level' is"));
+}

@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cstdint>
+#include <format>
 #include <optional>
 #include <string>
 #include <type_traits>
 
+#include <schemata/core/error.h>
 #include <schemata/core/types.h>
 #include <schemata/core/value.h>
 
@@ -44,9 +46,28 @@ struct ValueConverter<bool> {
         // Engines disagree about how a boolean comes back: SQLite and MySQL
         // both store it as an integer, and a driver that fetched it as one
         // hands over an int64 rather than a bool.
-        out = v.is_null()                          ? false
-              : v.kind() == ColumnType::boolean    ? v.as_bool()
-                                                   : v.as_int64() != 0;
+        if (v.is_null()) {
+            out = false;
+            return;
+        }
+        if (v.kind() == ColumnType::boolean) {
+            out = v.as_bool();
+            return;
+        }
+
+        // Only 0 and 1, though. A TINYINT(1) holds anything from -128 to 127
+        // and a SQLite INTEGER anything at all, and reading 5 as true hands the
+        // next save a 1 to write over it -- a change to the data that nobody
+        // made. Refused, so the column can be mapped as the integer it holds.
+        const std::int64_t number = v.as_int64();
+        if (number != 0 && number != 1) {
+            throw query_build_error(std::format(
+                "schemata: {} came back for a bool, which holds only 0 and 1; reading it "
+                "as true would write 1 over it on the next save. Map the column as an "
+                "integer if it holds other numbers",
+                number));
+        }
+        out = number == 1;
     }
 };
 

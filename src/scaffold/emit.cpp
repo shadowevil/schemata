@@ -347,6 +347,79 @@ struct CodePoint {
     return out;
 }
 
+/// `name` with its ASCII letters folded to lower case. Defined below, beside
+/// the file-name guard it was written for.
+[[nodiscard]] std::string folded(std::string_view name);
+
+/// What the scaffold will write for one snapshot.
+///
+/// The snapshot says what the database holds; this says what the generated
+/// code says about it, which is not the same thing. A SQLite column is mapped
+/// by what it was declared as rather than by its affinity, and a mapping that
+/// would otherwise look like a mistake carries a comment saying why it is not
+/// one.
+struct Plan {
+    /// The tables to generate, each column typed as it will be mapped.
+    SchemaSnapshot snapshot;
+
+    /// Comment lines above each member, by table and then by column.
+    std::vector<std::vector<std::vector<std::string>>> member_notes;
+};
+
+[[nodiscard]] Plan plan_scaffold(const SchemaSnapshot& source) {
+    Plan plan;
+    plan.snapshot = source;
+    plan.member_notes.resize(plan.snapshot.tables.size());
+
+    const auto dialect = source.dialect;
+    for (std::size_t t = 0; t < plan.snapshot.tables.size(); ++t) {
+        auto& table = plan.snapshot.tables[t];
+        auto& notes = plan.member_notes[t];
+        notes.resize(table.columns.size());
+
+        for (std::size_t c = 0; c < table.columns.size(); ++c) {
+            auto&      column = table.columns[c];
+            const auto name   = comment_text(column.name);
+
+            // The affinity decides how SQLite stores a value, not what the
+            // application meant. Mapped by it, DATETIME, DATE and BOOLEAN all
+            // became doubles, and '2019-03-18 14:45:10' read back as 2019.
+            const auto type = declared_column_type(column, dialect);
+            if (type != column.type) {
+                const bool untyped = column.type == ColumnType::blob;
+                column.type        = type;
+                if (type != ColumnType::decimal) {
+                    // What the reader took for DECIMAL's digits. SQLite
+                    // compares none of it for any other type, and a scale
+                    // on a timestamp is a model validate() refuses.
+                    column.precision.reset();
+                    column.scale.reset();
+                }
+
+                // Text is the only type that holds everything such a column
+                // can, and even so it is not what the column holds: a stored
+                // integer reads as its digits and goes back as text.
+                if (untyped || folded(column.declared_type) == "any") {
+                    notes[c].push_back(std::format(
+                        "'{}' {}, so SQLite stores whatever is written to it as it was", name,
+                        untyped ? "has no declared type" : "is declared ANY"));
+                    notes[c].push_back("written. Mapped as text: a stored number reads back as "
+                                       "its digits, and is written back as text.");
+                }
+            }
+
+            if (is_mysql_family(dialect) && column.type == ColumnType::boolean &&
+                folded(column.declared_type).starts_with("tinyint(1)")) {
+                notes[c].push_back(std::format(
+                    "'{}' is TINYINT(1), which holds any number from -128 to 127. Read into", name));
+                notes[c].push_back(
+                    "a bool, a row holding anything but 0 or 1 is refused rather than read as true.");
+            }
+        }
+    }
+    return plan;
+}
+
 /// The struct's members, each value-initialised.
 ///
 /// The braces are not decoration. `std::int64_t id;` leaves the field
@@ -354,8 +427,13 @@ struct CodePoint {
 /// has a defaulted default constructor, so its representation is
 /// uninitialised too. An entity is a plain struct a caller declares on the
 /// stack, so reading one before assigning it has to be safe.
-void append_members(std::string& out, const SnapshotTable& table) {
-    for (const auto& column : table.columns) {
+void append_members(std::string& out, const SnapshotTable& table,
+                    const std::vector<std::vector<std::string>>& notes) {
+    for (std::size_t i = 0; i < table.columns.size(); ++i) {
+        const auto& column = table.columns[i];
+        for (const auto& line : notes[i]) {
+            out += std::format("    // {}\n", line);
+        }
         out += std::format("    {} {}{{}};\n", cpp_type(column), identifier(column.name));
     }
 }
@@ -867,7 +945,10 @@ std::string cpp_type(const SnapshotColumn& column) {
     return column.nullable ? std::format("std::optional<{}>", base) : base;
 }
 
-std::vector<GeneratedFile> emit(const SchemaSnapshot& snapshot, const Options& options) {
+std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& options) {
+    const auto  plan     = plan_scaffold(source);
+    const auto& snapshot = plan.snapshot;
+
     // Before anything is generated, so a caller is told what collides rather
     // than handed source that does not compile -- or worse, source that does.
     guard_generatable(snapshot, options);
@@ -885,8 +966,9 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& snapshot, const Options& o
 
     // -- one header per entity --------------------------------------------
 
-    for (const auto& table : snapshot.tables) {
-        const auto name = entity_name(table.name);
+    for (std::size_t t = 0; t < snapshot.tables.size(); ++t) {
+        const auto& table = snapshot.tables[t];
+        const auto  name  = entity_name(table.name);
 
         std::string out;
         out += std::format("// Generated by schemata scaffold from table '{}'.\n",
@@ -905,7 +987,7 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& snapshot, const Options& o
         }
 
         out += std::format("struct {} {{\n", name);
-        append_members(out, table);
+        append_members(out, table, plan.member_notes[t]);
 
         if (options.custom_hooks) {
             out += std::format("\n    // Hand-written members go in this file; the\n"

@@ -152,6 +152,7 @@ MYSQL_QUERY_TEST(raw_sql_asking_for_more_columns_than_it_returns_is_refused)
 MYSQL_QUERY_TEST(execute_sql_binds_its_parameters)
 MYSQL_QUERY_TEST(a_non_finite_value_compares_but_is_never_stored)
 MYSQL_QUERY_TEST(find_refuses_an_unsigned_key_its_column_cannot_hold)
+MYSQL_QUERY_TEST(a_boolean_column_holding_another_number_is_refused)
 
 // ---------------------------------------------------------------------------
 // Writing through the change tracker, run identically against every engine

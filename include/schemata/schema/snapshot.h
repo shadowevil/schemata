@@ -222,6 +222,36 @@ struct SchemaSnapshot {
 /// makes a no-change run produce an empty diff.
 [[nodiscard]] ColumnType comparable_type(ColumnType type, Dialect dialect);
 
+/// The type a column was declared as, where the engine keeps only an affinity.
+///
+/// On SQLite `SnapshotColumn::type` is the affinity SQLite derives from the
+/// declared type, which decides how a value is stored and not what the
+/// application meant by the column. DATETIME, DATE, BOOLEAN and DECIMAL all
+/// have NUMERIC affinity, and a column declared with no type at all has BLOB
+/// affinity, which only means that nothing is converted. This reads the
+/// declaration for what it says:
+///
+///     DATETIME, TIMESTAMP     timestamp
+///     DATE                    date
+///     BOOLEAN, BOOL           boolean
+///     DECIMAL, NUMERIC        decimal
+///     no declared type        text
+///     any other NUMERIC one   text     -- TIME, JSON, UUID, MONEY, STRING, ANY
+///
+/// and leaves every type SQLite's own rules already name -- the integers, the
+/// text types, BLOB, REAL, FLOAT and DOUBLE -- as the affinity says.
+///
+/// The scaffolder maps a column by this, and the differ accepts a model column
+/// of this type as matching the live one. Refusing that would report drift
+/// against the very database a model was scaffolded from, and the only heal on
+/// offer is rebuilding the application's table to change nothing but its
+/// declared types.
+///
+/// `column.type`, unchanged, on the MySQL family, which keeps the type itself,
+/// and for a column whose declared type is not the one its affinity came from
+/// -- a snapshot built by hand.
+[[nodiscard]] ColumnType declared_column_type(const SnapshotColumn& column, Dialect dialect);
+
 /// The granularity at which two referential actions can be told apart.
 ///
 /// The same argument as `comparable_type`, for the same reason. InnoDB

@@ -1458,6 +1458,52 @@ ColumnType comparable_type(ColumnType type, Dialect dialect) {
     }
 }
 
+ColumnType declared_column_type(const SnapshotColumn& column, Dialect dialect) {
+    // The affinity is recomputed rather than trusted, so a snapshot whose
+    // declared type did not produce its `type` -- one assembled by hand, with
+    // the declaration left empty -- keeps the type it was given.
+    if (is_mysql_family(dialect) || sqlite_affinity(column.declared_type) != column.type) {
+        return column.type;
+    }
+
+    // SQLite's first four rules name the storage exactly. What falls past them
+    // is the empty declaration, and NUMERIC -- the affinity SQLite gives
+    // anything it does not recognise, which is where every date and boolean an
+    // application declares ends up.
+    if (column.type == ColumnType::blob) {
+        return column.declared_type.empty() ? ColumnType::text : ColumnType::blob;
+    }
+    if (column.type != ColumnType::decimal) {
+        return column.type;
+    }
+
+    // The name without its arguments or the space around it: `DECIMAL(10,2)`
+    // is DECIMAL. Matched whole, so `TIMESTAMP WITH TIME ZONE` -- whose values
+    // are not the text a timestamp reads -- stays text rather than failing
+    // every read.
+    auto name = upper(column.declared_type);
+    name.erase(std::min(name.find('('), name.size()));
+    while (!name.empty() && is_space(name.back())) {
+        name.pop_back();
+    }
+    const auto first = name.find_first_not_of(" \t\r\n\f\v");
+    name.erase(0, std::min(first, name.size()));
+
+    if (name == "DATETIME" || name == "TIMESTAMP") {
+        return ColumnType::timestamp;
+    }
+    if (name == "DATE") {
+        return ColumnType::date;
+    }
+    if (name == "BOOLEAN" || name == "BOOL") {
+        return ColumnType::boolean;
+    }
+    if (name == "DECIMAL" || name == "NUMERIC") {
+        return ColumnType::decimal;
+    }
+    return ColumnType::text;
+}
+
 SchemaSnapshot read_schema(driver::Connection& connection) {
     return is_mysql_family(connection.dialect()) ? read_mysql(connection)
                                                  : read_sqlite(connection);

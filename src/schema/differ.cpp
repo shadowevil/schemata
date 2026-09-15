@@ -172,7 +172,14 @@ namespace {
 /// the engine cannot actually represent is not reported as drift.
 [[nodiscard]] bool column_matches(const Column& wanted, const SnapshotColumn& actual,
                                   Dialect dialect, std::string_view resolved_collation) {
-    if (comparable_type(wanted.type, dialect) != comparable_type(actual.type, dialect)) {
+    // Either reading of a SQLite column will do: its affinity, or what it was
+    // declared as. A column the application declared DATETIME has NUMERIC
+    // affinity, and the timestamp a scaffold maps it to is stored as TEXT --
+    // held to the affinity alone, a model read from this very database drifted
+    // against it, and the heal was a rebuild of somebody else's table.
+    const auto wanted_type = comparable_type(wanted.type, dialect);
+    if (wanted_type != comparable_type(actual.type, dialect) &&
+        wanted_type != comparable_type(declared_column_type(actual, dialect), dialect)) {
         return false;
     }
     if (wanted.nullable != actual.nullable) {

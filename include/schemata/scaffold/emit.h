@@ -85,6 +85,11 @@ struct GeneratedFile {
 [[nodiscard]] std::string identifier(std::string_view name);
 
 /// The C++ type for a column, including `std::optional` when nullable.
+///
+/// Maps `column.type` as given. On SQLite that is the column's affinity, which
+/// is not what `emit()` maps: it reads the declared type first, through
+/// `declared_column_type`, so a `DATETIME` column becomes a timestamp rather
+/// than the double its NUMERIC affinity would make it.
 [[nodiscard]] std::string cpp_type(const SnapshotColumn& column);
 
 } // namespace schemata::scaffold
