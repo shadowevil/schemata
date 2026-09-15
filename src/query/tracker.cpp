@@ -54,6 +54,49 @@ void run(driver::Connection& connection, const SqlFragment& fragment) {
     return out;
 }
 
+/// Whether the entity at `entity` holds the key `row` was stored under.
+[[nodiscard]] bool holds_key(const Table& table, const std::vector<Value>& row, void* entity) {
+    bool keyed = false;
+    for (std::size_t i = 0; i < table.columns.size(); ++i) {
+        const Column& column = table.columns[i];
+        if (!column.primary_key) {
+            continue;
+        }
+        if (!column.get || i >= row.size() || !(column.get(entity) == row[i])) {
+            return false;
+        }
+        keyed = true;
+    }
+    return keyed;
+}
+
+/// Whether `row` of `table` points through `fk` at `target_row` of `target`.
+///
+/// Both rows as stored, column for column: what the database would compare
+/// when one of them is deleted.
+[[nodiscard]] bool points_at(const Table& table, const std::vector<Value>& row,
+                             const ForeignKey& fk, const Table& target,
+                             const std::vector<Value>& target_row) {
+    if (fk.referenced_table != target.name || fk.columns.empty() ||
+        fk.columns.size() != fk.referenced_columns.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < fk.columns.size(); ++i) {
+        const Column* local  = table.find_column(fk.columns[i]);
+        const Column* remote = target.find_column(fk.referenced_columns[i]);
+        if (local == nullptr || remote == nullptr) {
+            return false;
+        }
+        const auto local_index  = static_cast<std::size_t>(local - table.columns.data());
+        const auto remote_index = static_cast<std::size_t>(remote - target.columns.data());
+        if (local_index >= row.size() || remote_index >= target_row.size() ||
+            !(row[local_index] == target_row[remote_index])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 void ChangeTracker::enter(void* entity, std::type_index type, EntityState state) {
@@ -236,11 +279,91 @@ std::vector<std::size_t> ChangeTracker::ordered_indices() const {
     return indices;
 }
 
-std::size_t ChangeTracker::apply_all(driver::Connection&     connection,
-                                    std::vector<WrittenKey>& written_keys) {
+std::vector<bool> ChangeTracker::deletes_before_inserts() const {
+    std::vector<bool> early(entries_.size(), false);
+
+    // A key removed and added again in the same save. Inserting first meets
+    // the old row's key, so its delete cannot wait for the rest.
+    bool any = false;
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        const Entry& removed = entries_[i];
+        if (removed.state != EntityState::removed) {
+            continue;
+        }
+        for (const Entry& added : entries_) {
+            if (added.state == EntityState::added && added.table == removed.table &&
+                holds_key(*removed.table, removed.snapshot, added.entity)) {
+                early[i] = true;
+                any      = true;
+                break;
+            }
+        }
+    }
+    if (!any) {
+        return early;
+    }
+
+    // What points at a row going first, going first itself. Among the removed
+    // that is simply more deletes, which the usual children-first order then
+    // lines up; among the updated there is no order at all.
+    const auto pointing_at_early = [&](const Entry& entry) -> const Entry* {
+        for (const ForeignKey& fk : entry.table->foreign_keys) {
+            for (std::size_t j = 0; j < entries_.size(); ++j) {
+                if (early[j] && points_at(*entry.table, entry.snapshot, fk, *entries_[j].table,
+                                          entries_[j].snapshot)) {
+                    return &entries_[j];
+                }
+            }
+        }
+        return nullptr;
+    };
+
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (!early[i] && entries_[i].state == EntityState::removed &&
+                pointing_at_early(entries_[i]) != nullptr) {
+                early[i] = true;
+                grew     = true;
+            }
+        }
+    }
+
+    for (const Entry& entry : entries_) {
+        if (entry.state != EntityState::unchanged || !has_work(entry)) {
+            continue;
+        }
+        if (const Entry* target = pointing_at_early(entry)) {
+            throw query_build_error(std::format(
+                "schemata: this save deletes the '{}' row with key {} before anything is "
+                "inserted, because it -- or a row it points at -- is removed and added again "
+                "under the same key. A pending update to the '{}' row with key {} still points "
+                "at it, and updates run after inserts: deleting first would meet the foreign "
+                "key, or on a cascading one take the updated row with it and leave its UPDATE "
+                "matching nothing. Save the update first, then the replacement.",
+                target->table->name, describe_row_key(*target->table, target->snapshot),
+                entry.table->name, describe_row_key(*entry.table, entry.snapshot)));
+        }
+    }
+    return early;
+}
+
+std::size_t ChangeTracker::apply_all(driver::Connection&      connection,
+                                    std::vector<WrittenKey>& written_keys,
+                                    const std::vector<bool>& early) {
     const auto  dialect = connection.dialect();
     const auto  order   = ordered_indices();
     std::size_t applied = 0;
+
+    // Deletes that cannot wait for the inserts, children first.
+    for (auto it = order.rbegin(); it != order.rend(); ++it) {
+        const Entry& entry = entries_[*it];
+        if (!early[*it]) {
+            continue;
+        }
+        run(connection, delete_statement(*entry.table, entry.snapshot, dialect));
+        ++applied;
+    }
 
     // Inserts, parents first.
     for (const std::size_t i : order) {
@@ -265,7 +388,7 @@ std::size_t ChangeTracker::apply_all(driver::Connection&     connection,
             written_keys.push_back(std::move(key));
         }
     }
-    return apply_rest(connection, order, applied);
+    return apply_rest(connection, order, applied, early);
 }
 
 void ChangeTracker::undo_written_keys(const std::vector<WrittenKey>& keys) noexcept {
@@ -339,7 +462,8 @@ void ChangeTracker::require_no_stale_foreign_keys() const {
 
 std::size_t ChangeTracker::apply_rest(driver::Connection&             connection,
                                       const std::vector<std::size_t>& order,
-                                      std::size_t                     applied) {
+                                      std::size_t                     applied,
+                                      const std::vector<bool>&        early) {
     const auto dialect = connection.dialect();
 
     // Updates. Order among them does not matter: every one addresses a row
@@ -358,10 +482,11 @@ std::size_t ChangeTracker::apply_rest(driver::Connection&             connection
         ++applied;
     }
 
-    // Deletes, children first: the reverse of the insert order.
+    // Deletes, children first: the reverse of the insert order. Those that
+    // could not wait for the inserts have already gone.
     for (auto it = order.rbegin(); it != order.rend(); ++it) {
         Entry& entry = entries_[*it];
-        if (entry.state != EntityState::removed) {
+        if (entry.state != EntityState::removed || early[*it]) {
             continue;
         }
         // By the snapshotted key, not the entity's current one: a key
@@ -410,12 +535,16 @@ std::size_t ChangeTracker::save_changes(driver::Connection& connection) {
         return 0;
     }
 
+    // Decided before the transaction opens, so an order that cannot be had is
+    // refused with nothing sent.
+    const auto early = deletes_before_inserts();
+
     std::size_t             applied = 0;
     std::vector<WrittenKey> written;
 
     connection.begin();
     try {
-        applied = apply_all(connection, written);
+        applied = apply_all(connection, written, early);
         connection.commit();
     } catch (...) {
         // Undone here rather than inside apply_all, so a commit that fails
@@ -477,6 +606,10 @@ std::size_t ChangeTracker::save_within(driver::Connection& connection) {
         return 0;
     }
 
+    // Before the savepoint, so an order that cannot be had is refused with
+    // nothing sent.
+    const auto early = deletes_before_inserts();
+
     // Every entity this save has work for, as it stands now. The caller's
     // transaction can still roll back after this returns, and then these
     // rows are gone and the entities have to go back to being pending.
@@ -502,7 +635,7 @@ std::size_t ChangeTracker::save_within(driver::Connection& connection) {
     std::vector<WrittenKey> written;
     std::size_t             applied = 0;
     try {
-        applied = apply_all(connection, written);
+        applied = apply_all(connection, written, early);
         connection.release_savepoint(save_within_savepoint);
     } catch (...) {
         undo_written_keys(written);

@@ -180,6 +180,9 @@ MYSQL_TRACKER_TEST(tracking_a_reloaded_row_again_takes_a_fresh_snapshot)
 MYSQL_TRACKER_TEST(a_key_changed_on_its_own_is_refused_like_any_other)
 MYSQL_TRACKER_TEST(a_save_with_nothing_pending_opens_no_transaction)
 MYSQL_TRACKER_TEST(an_unregistered_entity_is_refused)
+MYSQL_TRACKER_TEST(a_removed_key_can_be_added_again_in_the_same_save)
+MYSQL_TRACKER_TEST(a_re_added_key_still_deletes_the_rows_removed_beneath_it_first)
+MYSQL_TRACKER_TEST(a_re_added_key_beside_an_update_still_pointing_at_it_is_refused)
 
 // ---------------------------------------------------------------------------
 // Context and transactions, run identically against every engine

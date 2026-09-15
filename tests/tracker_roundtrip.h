@@ -26,6 +26,45 @@
 
 namespace sch_test::tracker_roundtrip {
 
+/// A row whose key the caller chooses rather than the engine.
+struct Region {
+    std::int64_t code = 0;
+    std::string  name;
+};
+
+/// A row that may not outlive the region it names.
+struct Office {
+    std::int64_t id          = 0;
+    std::int64_t region_code = 0;
+    std::string  city;
+};
+
+} // namespace sch_test::tracker_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::tracker_roundtrip::Region> {
+    static void describe(EntityBuilder<sch_test::tracker_roundtrip::Region>& e) {
+        e.table("regions");
+        SCH_KEY(e, code);
+        SCH_PROP(e, name).max_length(40);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::tracker_roundtrip::Office> {
+    static void describe(EntityBuilder<sch_test::tracker_roundtrip::Office>& e) {
+        e.table("offices");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, region_code).indexed();
+        SCH_PROP(e, city).max_length(40);
+        e.belongs_to<sch_test::tracker_roundtrip::Region>(
+             &sch_test::tracker_roundtrip::Office::region_code)
+            .on_delete(schemata::ReferentialAction::restrict_);
+    }
+};
+
+namespace sch_test::tracker_roundtrip {
+
 using schemata::ChangeTracker;
 using schemata::Model;
 using sample::Post;
@@ -555,6 +594,125 @@ inline void an_unregistered_entity_is_refused(const OpenFn& open) {
 
     Post p;
     CHECK_THROWS_AS(tracker.add(p), schemata::query_build_error);
+}
+
+// ---------------------------------------------------------------------------
+// A key removed and added again in one save
+// ---------------------------------------------------------------------------
+
+inline Model regions_model() {
+    Model m;
+    m.add<Region>().add<Office>();
+    return m;
+}
+
+inline std::int64_t count_of(schemata::driver::Connection& db, std::string_view table) {
+    auto stmt = db.prepare(std::format("SELECT COUNT(*) FROM {}", table));
+    CHECK(stmt->step());
+    return stmt->get_int64(0);
+}
+
+inline void a_removed_key_can_be_added_again_in_the_same_save(const OpenFn& open) {
+    // Replacing a row whose key the caller chooses is a remove() and an add()
+    // of the same key. Every insert ran before every delete, so the new row
+    // met the old one's key and the whole save was refused with a unique
+    // violation -- a replacement could only be written as two saves.
+    auto       db    = open();
+    const auto model = regions_model();
+    schemata::ensure_schema(*db, model);
+    ChangeTracker tracker(model);
+
+    Region old{7, "old"};
+    tracker.add(old);
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{1});
+
+    Region replacement{7, "new"};
+    tracker.remove(old);
+    tracker.add(replacement);
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{2});
+
+    const auto rows = schemata::from<Region>(*db, model).to_vector();
+    CHECK_EQ(rows.size(), std::size_t{1});
+    if (rows.size() == 1) {
+        CHECK_EQ(rows.front().code, std::int64_t{7});
+        CHECK_EQ(rows.front().name, std::string("new"));
+    }
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{0});
+}
+
+inline void a_re_added_key_still_deletes_the_rows_removed_beneath_it_first(const OpenFn& open) {
+    // The delete that has to go before the inserts takes the deletes of rows
+    // pointing at it along, children first -- otherwise moving it forward
+    // trades the unique violation for a foreign key one. Registered parent
+    // first, so only the ordering saves this.
+    auto       db    = open();
+    const auto model = regions_model();
+    schemata::ensure_schema(*db, model);
+    ChangeTracker tracker(model);
+
+    Region old{7, "old"};
+    tracker.add(old);
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{1});
+
+    Office office;
+    office.region_code = 7;
+    office.city        = "Leeds";
+    tracker.add(office);
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{1});
+
+    Region replacement{7, "new"};
+    tracker.remove(old);
+    tracker.add(replacement);
+    tracker.remove(office);
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{3});
+
+    CHECK_EQ(count_of(*db, "offices"), std::int64_t{0});
+    CHECK_EQ(count_of(*db, "regions"), std::int64_t{1});
+}
+
+inline void a_re_added_key_beside_an_update_still_pointing_at_it_is_refused(const OpenFn& open) {
+    // The one order that cannot be had: the old row has to be deleted before
+    // the inserts, and the update moving a row away from it runs after them.
+    // Deleting first would meet the foreign key -- or, on a cascading one,
+    // take the updated row with it and leave its UPDATE matching nothing.
+    auto       db    = open();
+    const auto model = regions_model();
+    schemata::ensure_schema(*db, model);
+    ChangeTracker tracker(model);
+
+    Region old{7, "old"};
+    Region other{8, "other"};
+    tracker.add(old);
+    tracker.add(other);
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{2});
+
+    Office office;
+    office.region_code = 7;
+    office.city        = "Leeds";
+    tracker.add(office);
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{1});
+
+    Region replacement{7, "new"};
+    tracker.remove(old);
+    tracker.add(replacement);
+    office.region_code = 8;
+    CHECK_THROWS_AS(tracker.save_changes(*db), schemata::query_build_error);
+
+    // Nothing was sent, and the office is still where it was.
+    CHECK_EQ(count_of(*db, "regions"), std::int64_t{2});
+    CHECK_EQ(schemata::from<Office>(*db, model)
+                 .where(schemata::col(&Office::region_code) == std::int64_t{7})
+                 .count(),
+             std::int64_t{1});
+
+    // Saved one after the other, both go through.
+    tracker.forget(old);
+    tracker.forget(replacement);
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{1});
+    tracker.remove(old);
+    tracker.add(replacement);
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{2});
+    CHECK_EQ(count_of(*db, "offices"), std::int64_t{1});
 }
 
 } // namespace sch_test::tracker_roundtrip

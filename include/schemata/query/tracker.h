@@ -139,6 +139,13 @@ public:
     /// Deletes have no such gap: the keys already exist, so parents and
     /// children can go in one call and the ordering here handles them.
     ///
+    /// A row removed and another added under the same key in one call is a
+    /// replacement, and the old row is deleted before anything is inserted --
+    /// taking with it, children first, the removed rows that point at it. The
+    /// one order that cannot be had is refused before anything is sent: an
+    /// update still pointing at a row that has to go early, since updates run
+    /// after inserts. Save that update first.
+    ///
     /// After a successful save every added and unchanged entity is tracked
     /// as unchanged with a fresh snapshot, and removed entities are
     /// forgotten -- so calling twice does not repeat the work.
@@ -315,8 +322,10 @@ private:
     /// Generated keys written into entities are appended to `written_keys`,
     /// including when this throws: whether they are put back depends on
     /// whether the caller's transaction survives, which only the caller
-    /// knows.
-    std::size_t apply_all(driver::Connection& connection, std::vector<WrittenKey>& written_keys);
+    /// knows. `early` is what `deletes_before_inserts()` returned.
+    std::size_t apply_all(driver::Connection&      connection,
+                          std::vector<WrittenKey>& written_keys,
+                          const std::vector<bool>& early);
 
     /// Put generated keys back, and remember what was taken away.
     ///
@@ -327,7 +336,20 @@ private:
     /// The updates and deletes, once the inserts have landed.
     std::size_t apply_rest(driver::Connection&             connection,
                            const std::vector<std::size_t>& order,
-                           std::size_t                     applied);
+                           std::size_t                     applied,
+                           const std::vector<bool>&        early);
+
+    /// Which removed entries have to be deleted before anything is inserted.
+    ///
+    /// Indexed like `entries_`. A row removed while another is added under
+    /// the same key goes first, or the insert meets its key; so does every
+    /// removed row pointing at one that goes first, or that delete meets its
+    /// foreign key. Called before anything is sent.
+    ///
+    /// \throws query_build_error when an update still points at a row that
+    ///         has to go first, which no order can serve: updates run after
+    ///         inserts.
+    [[nodiscard]] std::vector<bool> deletes_before_inserts() const;
 
     /// Mark what was applied as the new baseline and drop what was removed.
     void rebaseline();
