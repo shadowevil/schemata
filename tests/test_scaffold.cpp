@@ -45,7 +45,11 @@ SchemaSnapshot blog_snapshot() {
     users.columns.push_back(column("email", ColumnType::text));
     users.columns.back().max_length = 255;
     users.columns.push_back(column("display_name", ColumnType::text, true));
-    users.indexes.push_back(SnapshotIndex{"UX_users_email", {"email"}, true, false, false});
+    SnapshotIndex email_index;
+    email_index.name    = "UX_users_email";
+    email_index.columns = {"email"};
+    email_index.unique  = true;
+    users.indexes.push_back(email_index);
 
     SnapshotTable posts;
     posts.name = "posts";

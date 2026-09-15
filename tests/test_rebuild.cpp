@@ -413,7 +413,10 @@ TEST(core, a_matching_table_proposes_nothing) {
     label.nullable = true;
     live.columns.push_back(label);
 
-    live.indexes.push_back(SnapshotIndex{"IX_widgets_label", {"label"}, false, false, false});
+    SnapshotIndex label_index;
+    label_index.name    = "IX_widgets_label";
+    label_index.columns = {"label"};
+    live.indexes.push_back(label_index);
 
     CHECK(diff_schema(widget_model(), snapshot_of(std::move(live)), Dialect::sqlite).empty());
 }
