@@ -588,6 +588,7 @@ SQLITE_CONTEXT_TEST(a_forgotten_entity_is_not_written_by_a_rollback)
 SQLITE_CONTEXT_TEST(a_withdrawn_key_is_only_refused_where_it_would_be_written)
 SQLITE_CONTEXT_TEST(clear_lets_go_of_withdrawn_keys)
 SQLITE_CONTEXT_TEST(a_commit_issued_as_raw_sql_inside_a_scope_is_reported)
+SQLITE_CONTEXT_TEST(transaction_control_sent_as_raw_sql_inside_a_transaction_is_refused_unsent)
 
 TEST(sqlite, a_transaction_the_engine_rolled_back_is_not_joined_afterwards) {
     // RAISE(ROLLBACK) in a trigger rolls the whole transaction back as part of

@@ -56,6 +56,15 @@ template <typename Row, std::size_t... I>
     return out;
 }
 
+/// Refuse a statement that would end or restart the caller's transaction.
+///
+/// Called by every raw-SQL entry point before it prepares anything. Does
+/// nothing when no transaction opened through Schemata is open: outside one,
+/// transaction control is the caller's own business.
+///
+/// \throws query_build_error, and nothing is sent.
+void require_no_transaction_control(driver::Connection& connection, std::string_view sql);
+
 } // namespace detail
 
 /// Bind a fragment's parameters to a prepared statement, in order.
@@ -546,9 +555,31 @@ Query<T> from(driver::Connection&, const Model&&) = delete;
 /// affected-row count, with the caveat `Query::update()` documents: SQLite
 /// counts rows matched and the MySQL family counts rows changed.
 ///
-/// The SQL is the caller's and is not inspected. Parameters are bound, so the
-/// values in them are closed the same way every other value here is; what the
-/// statement *does* is the caller's to get right.
+/// The SQL is the caller's and is read no further than its first keyword.
+/// Parameters are bound, so the values in them are closed the same way every
+/// other value here is; what the statement *does* is the caller's to get
+/// right.
+///
+/// With one exception. While a transaction opened through Schemata is open,
+/// transaction control is refused unsent with `query_build_error`: `COMMIT`,
+/// `ROLLBACK`, `BEGIN`, `START TRANSACTION`, `END`, `XA`, and a `SET` of this
+/// session's `autocommit`. Each of those ends or restarts the transaction
+/// where the connection's count, the change tracker and the RAII guard cannot
+/// follow, and the next `commit()` would then report as saved work the server
+/// had already committed or thrown away. Use `Context::transaction()`, or
+/// `begin()`, `commit()` and `rollback()`. `ROLLBACK TO SAVEPOINT` is not
+/// transaction control and is allowed; `Context::savepoint()` is the version
+/// that keeps the tracker in step.
+///
+/// What no amount of reading the statement can cover is a `CALL`. A procedure
+/// that commits, rolls back or starts a transaction of its own does it out of
+/// the client's sight: the server's transaction session-tracking reports only
+/// which state the transaction is now in, so a procedure that committed and
+/// wrote again is indistinguishable from one that did nothing. A procedure
+/// like that is outside what Schemata can see -- where it ends the transaction
+/// and a later statement notices, the outcome is reported as unknown for the
+/// caller to resolve, and where it commits and opens another, nothing here
+/// will notice at all.
 std::int64_t execute_sql(driver::Connection& connection, std::string_view sql,
                          const std::vector<Value>& params = {});
 
@@ -571,6 +602,10 @@ std::int64_t execute_sql(driver::Connection& connection, std::string_view sql,
 ///
 /// Nothing here is tracked: these are plain entities, like everything
 /// `to_vector()` returns. Pass one to `Context::track()` to make it writable.
+///
+/// Transaction control is refused here as it is in `execute_sql()`, and for
+/// the same reason; see that function for what is refused and what a `CALL`
+/// can still do unseen.
 template <typename T>
 [[nodiscard]] std::vector<T> from_sql(driver::Connection& connection, const Model& model,
                                       std::string_view          sql,
@@ -580,6 +615,8 @@ template <typename T>
         throw query_build_error(
             "schemata: this entity is not registered in the model; call add<T>() first");
     }
+
+    detail::require_no_transaction_control(connection, sql);
 
     auto stmt = connection.prepare(sql);
     bind_params(*stmt, params);
@@ -605,6 +642,10 @@ template <typename T>
 ///
 /// One type comes back as a plain vector rather than a vector of
 /// one-element tuples, matching `Query::select()`.
+///
+/// Transaction control is refused here as it is in `execute_sql()`, and for
+/// the same reason; see that function for what is refused and what a `CALL`
+/// can still do unseen.
 template <typename... Ts>
     requires(sizeof...(Ts) > 0)
 [[nodiscard]] auto rows_from_sql(driver::Connection& connection, std::string_view sql,
@@ -612,6 +653,8 @@ template <typename... Ts>
     using Row = std::tuple<Ts...>;
 
     const std::vector<ColumnType> types{ValueConverter<Ts>::column_type()...};
+
+    detail::require_no_transaction_control(connection, sql);
 
     auto stmt = connection.prepare(sql);
     bind_params(*stmt, params);

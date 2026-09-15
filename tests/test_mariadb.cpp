@@ -243,6 +243,7 @@ MARIADB_CONTEXT_TEST(a_forgotten_entity_is_not_written_by_a_rollback)
 MARIADB_CONTEXT_TEST(a_withdrawn_key_is_only_refused_where_it_would_be_written)
 MARIADB_CONTEXT_TEST(clear_lets_go_of_withdrawn_keys)
 MARIADB_CONTEXT_TEST(a_commit_issued_as_raw_sql_inside_a_scope_is_reported)
+MARIADB_CONTEXT_TEST(transaction_control_sent_as_raw_sql_inside_a_transaction_is_refused_unsent)
 
 // Where the server and the connection's count can disagree. MySQL family only:
 // the lock wait, the deadlock and the implicit commit are all InnoDB's.

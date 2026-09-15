@@ -199,12 +199,20 @@ public:
     /// `Query::remove()` do, and with the same consequence: a tracked entity
     /// whose row this writes keeps the values it had.
     ///
-    /// Inside a transaction, a statement that ends it raises `query_error`
-    /// once the engine has run it -- DDL on the MySQL family, which commits
-    /// implicitly, or a `COMMIT` or `ROLLBACK` written out by hand -- and
-    /// every statement after it is refused unsent, as is the commit. What it
-    /// ended cannot be taken back, so the error is there to stop the rest of
-    /// the transaction running outside it.
+    /// Inside a transaction, transaction control written out by hand is
+    /// refused before anything is sent: `COMMIT`, `ROLLBACK`, `BEGIN`, `START
+    /// TRANSACTION`, `XA` and a `SET` of this session's `autocommit` raise
+    /// `query_build_error`. Use `transaction()`, or `begin()`, `commit()` and
+    /// `rollback()`, and `savepoint()` for a partial rollback.
+    ///
+    /// What still gets through is a statement that ends the transaction
+    /// without being about transactions at all: DDL on the MySQL family,
+    /// which commits implicitly, and a `CALL` whose procedure commits or
+    /// rolls back inside itself. Those raise `query_error` once the engine has
+    /// run them, and every statement after is refused unsent, as is the
+    /// commit. What they ended cannot be taken back, so the error is there to
+    /// stop the rest of the transaction running outside it. See
+    /// `schemata::execute_sql()` for what a procedure can still do unseen.
     std::int64_t execute_sql(std::string_view          sql,
                              const std::vector<Value>& params = {}) const {
         return schemata::execute_sql(*connection_, sql, params);

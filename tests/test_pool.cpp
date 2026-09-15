@@ -500,6 +500,65 @@ TEST(core, a_commit_refused_with_the_transaction_still_open_rolls_it_back) {
     CHECK_EQ(f.rollbacks, 1);
 }
 
+TEST(core, transaction_control_is_refused_inside_a_transaction_before_it_is_sent) {
+    // The fake cannot prepare anything, so a statement that reaches the driver
+    // fails with logic_error and one refused beforehand with query_build_error.
+    Ledger         ledger;
+    FakeConnection f(ledger);
+
+    const auto refused = [&](std::string_view sql) {
+        try {
+            (void)schemata::execute_sql(f, sql);
+        } catch (const query_build_error&) {
+            return true;
+        } catch (const std::logic_error&) {
+            return false;
+        }
+        return false;
+    };
+
+    // Outside a transaction it is the caller's own business, as it always was.
+    CHECK(!refused("COMMIT"));
+    CHECK(!refused("BEGIN"));
+
+    f.begin();
+    for (const std::string_view sql :
+         {"COMMIT", "commit work", "COMMIT AND CHAIN", "ROLLBACK", "  rollback\n",
+          "ROLLBACK WORK", "BEGIN", "begin immediate transaction", "START TRANSACTION",
+          "start transaction read only", "END", "end transaction", "XA START 'x'",
+          "xa commit 'x'", "SET autocommit = 0", "set session autocommit=1",
+          "SET LOCAL autocommit = 1", "SET @@autocommit = 0", "SET @@session.autocommit = 0",
+          "SET sql_mode = '', autocommit = 0", "-- why\nCOMMIT", "# why\nCOMMIT",
+          "/* why */ COMMIT", "/* one */ /* two */\n\tCOMMIT", "/*!40101 SET autocommit = 0 */",
+          "COMMIT;"}) {
+        if (!refused(sql)) {
+            CHECK_EQ(std::string("refused: ") + std::string(sql), std::string("not refused"));
+        }
+    }
+
+    for (const std::string_view sql :
+         {"ROLLBACK TO sp", "ROLLBACK TO SAVEPOINT sp", "rollback transaction to savepoint sp",
+          "ROLLBACK WORK TO SAVEPOINT sp", "SAVEPOINT sp", "RELEASE SAVEPOINT sp",
+          "SELECT 'COMMIT'", "UPDATE t SET committed = 1", "COMMITTED", "SET @autocommit = 0",
+          "SET sql_mode = ''", "SET @@global.autocommit = 0", "CALL p()",
+          "BEGIN NOT ATOMIC SELECT 1; END", "-- COMMIT\nSELECT 1", "/* COMMIT */ SELECT 1",
+          "INSERT INTO t (v) VALUES ('BEGIN')"}) {
+        if (refused(sql)) {
+            CHECK_EQ(std::string("not refused: ") + std::string(sql), std::string("refused"));
+        }
+    }
+
+    // Every raw reader refuses it too, before anything is prepared.
+    CHECK_THROWS_AS(schemata::rows_from_sql<std::int64_t>(f, "COMMIT"), query_build_error);
+    Model model;
+    model.add<sample::User>().add<sample::Post>();
+    CHECK_THROWS_AS(schemata::from_sql<sample::User>(f, model, "ROLLBACK"), query_build_error);
+
+    // Refused, not ended: the transaction is still there to finish properly.
+    CHECK(f.in_transaction());
+    CHECK_NOTHROW(f.commit());
+}
+
 // ---------------------------------------------------------------------------
 // Lifetimes at the front door
 // ---------------------------------------------------------------------------

@@ -550,6 +550,32 @@ way a transaction can be rolled back therefore came back to the caller as work
 that might have been committed -- the one answer no retry can be written
 against.
 
+### A procedure that ends the transaction is outside what the library can see
+
+Raw SQL that would end or restart the caller's transaction is refused unsent
+while one is open -- `COMMIT`, `ROLLBACK`, `BEGIN`, `START TRANSACTION`, `END`,
+`XA`, a `SET` of the session's `autocommit` -- because everything that watches
+a transaction here (the connection's count, the change tracker, the RAII
+guard) would go on describing one the server no longer has.
+
+`CALL` is not refused, and cannot be covered. A procedure that runs `COMMIT;
+START TRANSACTION` and writes again leaves the session in exactly the state it
+was in before, and no client-side question distinguishes the two:
+
+- `session_track_transaction_info` reports the state the transaction is now
+  in, not what it has been through, so a restart looks like no change at all.
+- `information_schema.innodb_trx` carries a transaction id that would change,
+  but reading it needs the `PROCESS` privilege, which an application account
+  is not given.
+- GTID tracking would show the committed transaction, and needs `gtid_mode`
+  on, which is a server-wide setting and off by default.
+
+None of those is both reliable and privilege-free, so none is used. Where the
+procedure ends the transaction and something afterwards notices, the outcome
+is reported as unknown and left to the caller; where it commits and opens
+another, nothing notices. A procedure that manages transactions is the
+caller's to call outside one.
+
 ### `take()` and `skip()` do not apply to `remove()`
 
 MySQL accepts `DELETE ... ORDER BY ... LIMIT n`; a stock SQLite build does
