@@ -249,6 +249,48 @@ inline void a_null_number_reads_back_as_zero(std::string_view p,
     CHECK_EQ(sel->get_double(1), 0.0);
 }
 
+inline void a_double_no_int64_can_hold_is_refused(std::string_view p,
+                                                  std::uint16_t    port,
+                                                  const ConnectFn& c) {
+    // A DOUBLE arrives in the binary slot, and reading it as an integer cast
+    // it there and then without asking whether it fit. Outside the int64
+    // range that cast is undefined: 1e300 came back as an ordinary-looking
+    // whole number nobody stored. The text path was given the same check when
+    // a total past the range read as 0.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, d DOUBLE)");
+    db.execute("INSERT INTO t (id, d) VALUES (1, 1e300), (2, 2.75)");
+
+    auto sel = db.prepare("SELECT d AS measured FROM t WHERE id = 1");
+    CHECK(sel->step());
+    const auto as_an_integer = [&] { (void)sel->get_int64(0); };
+    CHECK_THROWS_AS(as_an_integer(), schemata::query_error);
+
+    // Named, so a log holds the column and what the server actually sent.
+    try {
+        as_an_integer();
+        CHECK(false);
+    } catch (const schemata::query_error& e) {
+        const std::string_view said = e.what();
+        CHECK(said.find("measured") != std::string_view::npos);
+        CHECK(said.find("1e+300") != std::string_view::npos);
+    }
+
+    // A double the range does hold still reads, truncating towards zero as it
+    // always has.
+    auto small = db.prepare("SELECT d FROM t WHERE id = 2");
+    CHECK(small->step());
+    CHECK_EQ(small->get_int64(0), std::int64_t{2});
+
+    // And the same through the reader a caller would write.
+    const auto through_a_query = [&] {
+        (void)schemata::rows_from_sql<std::int64_t>(db,
+                                                    "SELECT d AS measured FROM t WHERE id = 1");
+    };
+    CHECK_THROWS_AS(through_a_query(), schemata::query_error);
+}
+
 inline void round_trips_a_long_string(std::string_view p,
                                       std::uint16_t    port,
                                       const ConnectFn& c) {

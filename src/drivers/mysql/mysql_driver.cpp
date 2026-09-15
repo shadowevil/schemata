@@ -245,6 +245,12 @@ struct Slot {
     return value;
 }
 
+/// The first double past the int64 range, which is 2^63 and so is exact in a
+/// double. A value belongs to the range when it is at least -kInt64Bound and
+/// below kInt64Bound; every comparison against a NaN is false, which puts one
+/// outside without a test of its own.
+constexpr double kInt64Bound = 9223372036854775808.0;
+
 /// Refuse a column whose text is not the number it is being read as.
 ///
 /// A `query_error`, as SQLite's own "integer overflow" is for the same total,
@@ -463,8 +469,18 @@ public:
         }
         switch (storage_.at(i)) {
             case Storage::integer: return slot.integer;
-            case Storage::real:    return static_cast<std::int64_t>(slot.real);
-            case Storage::text:    break;
+            case Storage::real:
+                // A double outside the int64 range has no integer to be cast
+                // to: the conversion is undefined, and what came back was
+                // whatever the instruction happened to leave behind -- a
+                // whole-looking number nobody stored. 2^63 is exact in a
+                // double, so the bound is exact; a NaN fails it as well.
+                if (!(slot.real >= -kInt64Bound && slot.real < kInt64Bound)) {
+                    raise_unreadable_number(dialect_, column_names_.at(i),
+                                            std::format("{}", slot.real), "a 64-bit integer");
+                }
+                return static_cast<std::int64_t>(slot.real);
+            case Storage::text: break;
         }
         const std::string_view text(slot.buffer.data(), slot.buffer.size());
         const char* const      last   = text.data() + text.size();
