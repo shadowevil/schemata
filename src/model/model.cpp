@@ -355,6 +355,25 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
         if (const auto bad = identifier_problem(table.name, dialect)) {
             problems.push_back(std::format("table '{}': {}", table.name, *bad));
         }
+
+        // Prefixes somebody else owns. SQLite refuses to create a table whose
+        // name starts `sqlite_`, in any case. `__schemata_` is this library's
+        // own, and the reader leaves such tables out of every snapshot: a
+        // model table there was created once and then never found again, so
+        // every later run proposed a CREATE the engine refused. Both on every
+        // dialect, so that a model does not pass on one engine and fail on the
+        // next.
+        if (const auto lowered = folded(table.name); lowered.starts_with("sqlite_")) {
+            problems.push_back(std::format(
+                "table '{}': the prefix 'sqlite_' is reserved -- SQLite keeps it for its own "
+                "tables and refuses to create one, whatever the case",
+                table.name));
+        } else if (lowered.starts_with("__schemata_")) {
+            problems.push_back(std::format(
+                "table '{}': the prefix '__schemata_' is reserved -- Schemata keeps its own "
+                "tables there and never reads such a table back as part of the schema",
+                table.name));
+        }
         if (const auto [claimed, fresh] = seen_tables.emplace(folded(table.name), table.name);
             !fresh) {
             if (claimed->second == table.name) {
