@@ -407,6 +407,7 @@ SQLITE_SCHEMA_TEST(a_key_column_a_foreign_key_references_can_be_widened)
 SQLITE_SCHEMA_TEST(a_text_key_a_foreign_key_references_can_be_lengthened)
 SQLITE_SCHEMA_TEST(a_table_renamed_by_case_only_keeps_its_foreign_keys)
 SQLITE_SCHEMA_TEST(a_first_build_reads_every_index_back_as_declared)
+SQLITE_SCHEMA_TEST(a_new_table_can_reference_a_key_the_same_run_widens)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine
@@ -435,6 +436,7 @@ SQLITE_QUERY_TEST(aggregates_agree_with_the_rows)
 SQLITE_QUERY_TEST(an_aggregate_respects_the_filter)
 SQLITE_QUERY_TEST(an_aggregate_over_no_rows_is_null_and_not_zero)
 SQLITE_QUERY_TEST(an_average_reads_the_same_under_a_comma_decimal_locale)
+SQLITE_QUERY_TEST(a_decimal_reads_the_same_under_a_comma_decimal_locale)
 SQLITE_QUERY_TEST(an_average_of_whole_numbers_reads_the_same_on_every_engine)
 SQLITE_QUERY_TEST(a_projection_returns_only_what_it_names)
 SQLITE_QUERY_TEST(a_grouped_query_returns_one_row_per_group)
@@ -651,6 +653,9 @@ SQLITE_TRACKER_TEST(tracking_a_reloaded_row_again_takes_a_fresh_snapshot)
 SQLITE_TRACKER_TEST(a_key_changed_on_its_own_is_refused_like_any_other)
 SQLITE_TRACKER_TEST(a_save_with_nothing_pending_opens_no_transaction)
 SQLITE_TRACKER_TEST(an_unregistered_entity_is_refused)
+SQLITE_TRACKER_TEST(a_removed_key_can_be_added_again_in_the_same_save)
+SQLITE_TRACKER_TEST(a_re_added_key_still_deletes_the_rows_removed_beneath_it_first)
+SQLITE_TRACKER_TEST(a_re_added_key_beside_an_update_still_pointing_at_it_is_refused)
 SQLITE_TRACKER_TEST(a_keyed_write_that_reaches_more_than_one_row_is_rolled_back)
 
 // ---------------------------------------------------------------------------
@@ -759,7 +764,38 @@ SQLITE_CONTEXT_TEST(a_forgotten_entity_is_not_written_by_a_rollback)
 SQLITE_CONTEXT_TEST(a_withdrawn_key_is_only_refused_where_it_would_be_written)
 SQLITE_CONTEXT_TEST(clear_lets_go_of_withdrawn_keys)
 SQLITE_CONTEXT_TEST(a_commit_issued_as_raw_sql_inside_a_scope_is_reported)
+SQLITE_CONTEXT_TEST(transaction_control_sent_as_raw_sql_inside_a_transaction_is_refused_unsent)
 SQLITE_CONTEXT_TEST(a_default_applies_only_to_rows_other_code_inserts)
+
+TEST(sqlite, a_pooled_connection_gets_back_the_settings_it_was_opened_with) {
+    // The pool rolled back a returned connection's transaction and left every
+    // other setting as the last borrower made it. One that switched foreign
+    // keys off for a bulk fix handed every later borrower a connection that
+    // enforced none, and nothing said so.
+    PoolOptions options;
+    options.max_size = 1;
+    ConnectionPool pool([] { return sqlite(":memory:"); }, options);
+
+    const auto pragma = [](driver::Connection& db, std::string_view name) {
+        auto stmt = db.prepare(std::format("PRAGMA {}", name));
+        CHECK(stmt->step());
+        return stmt->get_int64(0);
+    };
+
+    const driver::Connection* first = nullptr;
+    {
+        auto lease = pool.acquire();
+        first      = &lease.get();
+        lease->execute("PRAGMA foreign_keys = OFF");
+        lease->execute("PRAGMA busy_timeout = 0");
+        CHECK_EQ(pragma(*lease, "foreign_keys"), std::int64_t{0});
+    }
+
+    auto lease = pool.acquire();
+    CHECK(&lease.get() == first);
+    CHECK_EQ(pragma(*lease, "foreign_keys"), std::int64_t{1});
+    CHECK_EQ(pragma(*lease, "busy_timeout"), std::int64_t{5000});
+}
 
 TEST(sqlite, a_transaction_the_engine_rolled_back_is_not_joined_afterwards) {
     // RAISE(ROLLBACK) in a trigger rolls the whole transaction back as part of

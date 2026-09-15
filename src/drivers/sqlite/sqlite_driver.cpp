@@ -219,7 +219,7 @@ public:
         // RAISE(ROLLBACK), or the disk-full, I/O and out-of-memory errors that
         // SQLite answers by abandoning the transaction.
         const int  code = sqlite3_extended_errcode(db_);
-        const auto note = after_failed_statement(*owner_, true);
+        const auto note = after_failed_statement(*owner_, driver::TransactionEnding::rolled_back);
         raise(db_, code, "step", note);
     }
 
@@ -315,7 +315,10 @@ private:
 
 class SqliteConnection final : public driver::Connection {
 public:
-    explicit SqliteConnection(sqlite3* handle) noexcept : handle_(handle) {}
+    SqliteConnection(sqlite3*                  handle,
+                     std::chrono::milliseconds busy_timeout,
+                     bool                      foreign_keys) noexcept
+        : handle_(handle), busy_timeout_(busy_timeout), foreign_keys_(foreign_keys) {}
 
     ~SqliteConnection() override {
         // close_v2 rather than close: it succeeds even with unfinalised
@@ -370,7 +373,7 @@ public:
             // among them -- have already run, so which way the transaction
             // went cannot be told from here.
             const int  code = sqlite3_extended_errcode(handle_);
-            const auto note = after_failed_statement(false);
+            const auto note = after_failed_statement(driver::TransactionEnding::unknown);
             raise(handle_, code, std::format("executing '{}'", sql), note);
         }
 
@@ -432,8 +435,27 @@ public:
         return handle_ != nullptr;
     }
 
+protected:
+    /// Put back what this driver set when it opened the handle.
+    ///
+    /// SQLite has no session for a server to reset. There is no server: a
+    /// PRAGMA a borrower changed stays changed on the handle, and nothing can
+    /// enumerate what was changed. So what the driver itself applied is
+    /// applied again -- the busy timeout and `foreign_keys` -- and what a
+    /// borrower can still leave behind is documented on
+    /// `ConnectionPool::Lease::release()`.
+    void do_reset_session() override {
+        sqlite3_busy_timeout(handle_, static_cast<int>(busy_timeout_.count()));
+        execute(foreign_keys_ ? "PRAGMA foreign_keys=ON" : "PRAGMA foreign_keys=OFF");
+    }
+
 private:
     sqlite3* handle_;
+
+    /// What the driver applied at open, so a connection changing hands can be
+    /// given it back.
+    std::chrono::milliseconds busy_timeout_{};
+    bool                      foreign_keys_ = false;
 };
 
 /// Run a connect-time statement, before a Connection exists to route through.
@@ -526,7 +548,8 @@ std::unique_ptr<driver::Connection> sqlite(SqliteOptions options) {
     // SQLITE_CONSTRAINT and cannot be mapped to a specific exception type.
     sqlite3_extended_result_codes(handle, 1);
 
-    auto connection = std::make_unique<SqliteConnection>(handle);
+    auto connection =
+        std::make_unique<SqliteConnection>(handle, options.busy_timeout, options.foreign_keys);
 
     // Ordering matters: the busy timeout goes first so the pragmas below
     // wait for a competing writer rather than failing outright on a

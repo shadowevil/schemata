@@ -45,7 +45,11 @@ SchemaSnapshot blog_snapshot() {
     users.columns.push_back(column("email", ColumnType::text));
     users.columns.back().max_length = 255;
     users.columns.push_back(column("display_name", ColumnType::text, true));
-    users.indexes.push_back(SnapshotIndex{"UX_users_email", {"email"}, true, false, false});
+    SnapshotIndex email_index;
+    email_index.name    = "UX_users_email";
+    email_index.columns = {"email"};
+    email_index.unique  = true;
+    users.indexes.push_back(email_index);
 
     SnapshotTable posts;
     posts.name = "posts";
@@ -1396,9 +1400,20 @@ TEST(core, an_index_the_model_cannot_express_is_left_as_a_comment) {
     id.primary_key = true;
     t.columns.push_back(id);
     t.columns.push_back(column("email", ColumnType::text, true));
-    t.indexes.push_back(SnapshotIndex{"ix_customers_email_lower", {""}, false, false, false});
-    t.indexes.push_back(SnapshotIndex{"ix_customers_domain", {"email_domain"}, false, false, false});
-    t.indexes.push_back(SnapshotIndex{"ix_customers_email", {"email"}, false, false, false});
+    // Named rather than positional: SnapshotIndex has grown fields, and the
+    // positional form both moves silently under it and is one GCC refuses
+    // under -Werror=missing-field-initializers.
+    const auto index = [](std::string name, std::vector<std::string> columns) {
+        SnapshotIndex ix;
+        ix.name    = std::move(name);
+        ix.columns = std::move(columns);
+        return ix;
+    };
+    // An expression reads back as a column with no name, which is how the
+    // scaffolder sees one whatever the reader also flags.
+    t.indexes.push_back(index("ix_customers_email_lower", {""}));
+    t.indexes.push_back(index("ix_customers_domain", {"email_domain"}));
+    t.indexes.push_back(index("ix_customers_email", {"email"}));
     snapshot.tables.push_back(t);
 
     {

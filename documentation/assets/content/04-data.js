@@ -1292,6 +1292,11 @@ template &lt;typename... Ts&gt;
     matching <a href="#/queries/projection">select()</a>. Asking for more columns than the
     statement returns throws <code>query_build_error</code>.
     <span class="pill pill-throws">throws</span></p>
+    <p>A value the requested type cannot hold &mdash; a <code>DECIMAL</code> total past the
+    64-bit range asked for as <code>std::int64_t</code>, or a <code>DOUBLE</code> of 1e300
+    asked for the same way &mdash; throws <code>query_error</code> naming the column and what
+    the server sent, rather than answering with a number nobody stored.
+    <span class="pill pill-throws">throws</span></p>
   </div>
 </div>
 

@@ -24,6 +24,7 @@ MARIADB_TEST(rebinding_over_a_null_sends_the_new_value)
 MARIADB_TEST(an_unbound_parameter_is_null)
 MARIADB_TEST(booleans_round_trip_through_a_reused_statement)
 MARIADB_TEST(a_null_number_reads_back_as_zero)
+MARIADB_TEST(a_double_no_int64_can_hold_is_refused)
 MARIADB_TEST(round_trips_a_long_string)
 MARIADB_TEST(round_trips_utf8mb4)
 MARIADB_TEST(handles_binary_blob)
@@ -91,6 +92,123 @@ TEST(mariadb, a_system_versioned_table_is_a_table) {
 
     schemata::Model m;
     m.add<sch_test::mysql_family::Versioned>();
+
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    schemata::EnsureResult result;
+    CHECK_NOTHROW(result = schemata::ensure_schema(db, m, again));
+    CHECK(result.diff.empty());
+    CHECK(schemata::verify_schema(db, m).empty());
+}
+
+namespace sch_test::mysql_family {
+
+/// The same `versioned` table, with the model asking for a longer column.
+struct VersionedWider {
+    std::int64_t id = 0;
+    std::string  v;
+};
+
+/// `versioned_x`, whose period columns are declared by name rather than left
+/// implicit.
+struct VersionedExplicit {
+    std::int64_t id = 0;
+    std::string  v;
+};
+
+} // namespace sch_test::mysql_family
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::VersionedWider> {
+    static void describe(schemata::EntityBuilder<sch_test::mysql_family::VersionedWider>& e) {
+        e.table("versioned");
+        SCH_KEY(e, id);
+        SCH_PROP(e, v).max_length(40);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::VersionedExplicit> {
+    static void describe(schemata::EntityBuilder<sch_test::mysql_family::VersionedExplicit>& e) {
+        e.table("versioned_x");
+        SCH_KEY(e, id);
+        SCH_PROP(e, v).max_length(10);
+    }
+};
+
+TEST(mariadb, a_change_to_a_system_versioned_table_is_refused_before_the_server_refuses_it) {
+    // The server will not add, change or drop a column on a system-versioned
+    // table, move its primary key, or create a unique index over it, unless
+    // @@system_versioning_alter_history says what becomes of the history
+    // (4119). Now that such a table is read, the differ proposes exactly those
+    // ALTERs -- and they were sent, to be refused partway through a plan with a
+    // message about a variable and nothing about the model.
+    auto  s  = sch_test::mysql_family::scratch(kPrefix, kPort, kConnect);
+    auto& db = s.db();
+    db.execute("CREATE TABLE versioned (id BIGINT NOT NULL, v VARCHAR(10) NOT NULL, "
+               "PRIMARY KEY (id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 WITH SYSTEM VERSIONING");
+
+    schemata::Model wider;
+    wider.add<sch_test::mysql_family::VersionedWider>();
+
+    schemata::DiffOptions everything;
+    everything.allow_destructive  = true;
+    everything.ignore_fingerprint = true;
+
+    std::string said;
+    try {
+        (void)schemata::ensure_schema(db, wider, everything);
+    } catch (const schemata::schema_error& e) {
+        said = e.what();
+    }
+    CHECK(said.find("versioned") != std::string::npos);
+    CHECK(said.find("system_versioning_alter_history") != std::string::npos);
+    CHECK(said.find("4119") != std::string::npos);
+    // The way through is a session's to take, never the server's.
+    CHECK(said.find("GLOBAL") == std::string::npos);
+
+    // The deploy gate says the same thing rather than reporting drift that
+    // ensure_schema() would refuse.
+    CHECK_THROWS_AS(schemata::verify_schema(db, wider), schemata::schema_error);
+
+    // And nothing was sent: the column is as it was.
+    const auto  snapshot = schemata::read_schema(db);
+    const auto* table    = snapshot.find("versioned");
+    CHECK(table != nullptr);
+    if (table != nullptr) {
+        const auto* column = table->find_column("v");
+        CHECK(column != nullptr);
+        if (column != nullptr) {
+            CHECK(column->max_length == 10);
+        }
+    }
+}
+
+TEST(mariadb, the_period_columns_of_a_system_versioned_table_are_left_to_the_server) {
+    // Declared by name, a table's period columns are listed like any other
+    // column. The differ read them as columns no model declares and proposed
+    // dropping them: destructive drift on every run, and a drop the server
+    // refuses anyway. Left implicit they are invisible, so only one of the two
+    // spellings ever drifted.
+    auto  s  = sch_test::mysql_family::scratch(kPrefix, kPort, kConnect);
+    auto& db = s.db();
+    db.execute("CREATE TABLE versioned_x (id BIGINT NOT NULL, v VARCHAR(10) NOT NULL, "
+               "rs TIMESTAMP(6) GENERATED ALWAYS AS ROW START, "
+               "re TIMESTAMP(6) GENERATED ALWAYS AS ROW END, "
+               "PERIOD FOR SYSTEM_TIME(rs, re), PRIMARY KEY (id)) "
+               "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 WITH SYSTEM VERSIONING");
+
+    const auto  snapshot = schemata::read_schema(db);
+    const auto* table    = snapshot.find("versioned_x");
+    CHECK(table != nullptr);
+    if (table != nullptr) {
+        CHECK_EQ(table->columns.size(), std::size_t{2});
+        CHECK(table->find_column("rs") == nullptr);
+        CHECK(table->find_column("re") == nullptr);
+    }
+
+    schemata::Model m;
+    m.add<sch_test::mysql_family::VersionedExplicit>();
 
     schemata::DiffOptions again;
     again.ignore_fingerprint = true;
@@ -171,6 +289,7 @@ MARIADB_SCHEMA_TEST(a_key_column_a_foreign_key_references_can_be_widened)
 MARIADB_SCHEMA_TEST(a_text_key_a_foreign_key_references_can_be_lengthened)
 MARIADB_SCHEMA_TEST(a_table_renamed_by_case_only_keeps_its_foreign_keys)
 MARIADB_SCHEMA_TEST(a_first_build_reads_every_index_back_as_declared)
+MARIADB_SCHEMA_TEST(a_new_table_can_reference_a_key_the_same_run_widens)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine
@@ -199,6 +318,7 @@ MARIADB_QUERY_TEST(aggregates_agree_with_the_rows)
 MARIADB_QUERY_TEST(an_aggregate_respects_the_filter)
 MARIADB_QUERY_TEST(an_aggregate_over_no_rows_is_null_and_not_zero)
 MARIADB_QUERY_TEST(an_average_reads_the_same_under_a_comma_decimal_locale)
+MARIADB_QUERY_TEST(a_decimal_reads_the_same_under_a_comma_decimal_locale)
 MARIADB_QUERY_TEST(an_average_of_whole_numbers_reads_the_same_on_every_engine)
 MARIADB_QUERY_TEST(a_projection_returns_only_what_it_names)
 MARIADB_QUERY_TEST(a_grouped_query_returns_one_row_per_group)
@@ -251,6 +371,9 @@ MARIADB_TRACKER_TEST(tracking_a_reloaded_row_again_takes_a_fresh_snapshot)
 MARIADB_TRACKER_TEST(a_key_changed_on_its_own_is_refused_like_any_other)
 MARIADB_TRACKER_TEST(a_save_with_nothing_pending_opens_no_transaction)
 MARIADB_TRACKER_TEST(an_unregistered_entity_is_refused)
+MARIADB_TRACKER_TEST(a_removed_key_can_be_added_again_in_the_same_save)
+MARIADB_TRACKER_TEST(a_re_added_key_still_deletes_the_rows_removed_beneath_it_first)
+MARIADB_TRACKER_TEST(a_re_added_key_beside_an_update_still_pointing_at_it_is_refused)
 MARIADB_TRACKER_TEST(a_keyed_write_that_reaches_more_than_one_row_is_rolled_back)
 
 // ---------------------------------------------------------------------------
@@ -297,6 +420,7 @@ MARIADB_CONTEXT_TEST(a_forgotten_entity_is_not_written_by_a_rollback)
 MARIADB_CONTEXT_TEST(a_withdrawn_key_is_only_refused_where_it_would_be_written)
 MARIADB_CONTEXT_TEST(clear_lets_go_of_withdrawn_keys)
 MARIADB_CONTEXT_TEST(a_commit_issued_as_raw_sql_inside_a_scope_is_reported)
+MARIADB_CONTEXT_TEST(transaction_control_sent_as_raw_sql_inside_a_transaction_is_refused_unsent)
 MARIADB_CONTEXT_TEST(a_default_applies_only_to_rows_other_code_inserts)
 
 // Where the server and the connection's count can disagree. MySQL family only:
@@ -306,6 +430,13 @@ MARIADB_TEST(a_lock_wait_timeout_caught_inside_a_scope_can_be_retried)
 MARIADB_TEST(a_lock_wait_timeout_is_a_lock_timeout)
 MARIADB_TEST(a_deadlock_victim_does_not_carry_on_outside_its_transaction)
 MARIADB_TEST(ddl_through_execute_sql_inside_a_scope_is_reported)
+MARIADB_TEST(a_commit_whose_reply_is_lost_is_left_for_the_caller_to_resolve)
+MARIADB_TEST(a_procedure_that_ends_the_transaction_is_not_reported_as_ddl)
+MARIADB_TEST(from_sql_reads_the_rows_a_procedure_returns)
+MARIADB_TEST(a_pooled_connection_does_not_hand_its_session_on)
+
+// MariaDB's own: MySQL has no snapshot-isolation write conflict.
+MARIADB_TEST(a_write_conflict_under_snapshot_isolation_is_retried_by_the_transaction_loop)
 
 // ---------------------------------------------------------------------------
 // Loading navigations with include(), run identically against every engine

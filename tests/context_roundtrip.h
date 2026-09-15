@@ -1148,6 +1148,10 @@ inline void a_commit_issued_as_raw_sql_inside_a_scope_is_reported(const OpenFn& 
     // roll them back -- and the rollback put already-committed work back as
     // pending, so the retry wrote it twice.
     //
+    // Sent straight to the connection: the Context's own execute_sql() now
+    // refuses a COMMIT inside a transaction before it goes, which is the
+    // better answer where there is a Context to give it.
+    //
     // The statement that ended the transaction is the one that raises now,
     // and nothing afterwards joins a transaction that is not there. What it
     // did to the work before it cannot be known from the outside -- it could
@@ -1164,7 +1168,7 @@ inline void a_commit_issued_as_raw_sql_inside_a_scope_is_reported(const OpenFn& 
         ctx.add(u);
         CHECK_EQ(ctx.save_changes(), std::size_t{1});
 
-        CHECK_THROWS_AS(ctx.execute_sql("COMMIT"), schemata::query_error);
+        CHECK_THROWS_AS(db->execute("COMMIT"), schemata::query_error);
 
         User late = make_user("late@example.com");
         ctx.add(late);
@@ -1187,6 +1191,68 @@ inline void a_commit_issued_as_raw_sql_inside_a_scope_is_reported(const OpenFn& 
     ctx.tracker().commit_within();
     CHECK_EQ(ctx.save_changes(), std::size_t{0});
     CHECK_EQ(ctx.query<User>().count(), std::int64_t{1});
+}
+
+inline void transaction_control_sent_as_raw_sql_inside_a_transaction_is_refused_unsent(
+    const OpenFn& open) {
+    // A statement that ends the transaction and opens another -- a COMMIT
+    // followed by START TRANSACTION, or MariaDB's START TRANSACTION on its own,
+    // which commits first -- leaves the server reporting a transaction open,
+    // so nothing afterwards could see the first one had gone. The Scope then
+    // rolled back only the second, put the committed work back as pending,
+    // and the retry wrote it twice. Whatever ends or opens a transaction has
+    // no business being sent inside one, so it is refused before it goes.
+    auto       db    = open();
+    const auto model = blog_model();
+    Context    ctx(*db, model);
+    ctx.ensure_schema();
+
+    const auto refused = [&](std::string_view sql) {
+        try {
+            (void)ctx.execute_sql(sql);
+        } catch (const schemata::query_build_error&) {
+            return true;
+        } catch (const std::exception&) {
+            return false;
+        }
+        return false;
+    };
+
+    User u = make_user("control@example.com");
+    {
+        auto scope = ctx.begin();
+        ctx.add(u);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+        CHECK(refused("COMMIT"));
+        CHECK(refused("  rollback"));
+        CHECK(refused("-- a comment first\nBEGIN"));
+        CHECK(refused("/* a block comment */ START TRANSACTION"));
+        CHECK(refused("END TRANSACTION"));
+        CHECK(refused("SET autocommit = 0"));
+        CHECK(refused("SET SESSION autocommit = 1"));
+        CHECK(refused("XA START 'x'"));
+        CHECK_THROWS_AS(ctx.rows_from_sql<std::int64_t>("COMMIT"), schemata::query_build_error);
+        CHECK_THROWS_AS(ctx.from_sql<User>("ROLLBACK"), schemata::query_build_error);
+
+        // Named, with the call that does it without losing track.
+        try {
+            (void)ctx.execute_sql("COMMIT");
+            CHECK(false);
+        } catch (const schemata::query_build_error& e) {
+            const std::string_view what = e.what();
+            CHECK(what.find("COMMIT") != std::string_view::npos);
+            CHECK(what.find("commit()") != std::string_view::npos);
+        }
+
+        // Nothing was sent, so the transaction is still the caller's.
+        CHECK(db->in_transaction());
+        User later = make_user("later@example.com");
+        ctx.add(later);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        CHECK_NOTHROW(scope.commit());
+    }
+    CHECK_EQ(ctx.query<User>().count(), std::int64_t{2});
 }
 
 inline void a_default_applies_only_to_rows_other_code_inserts(const OpenFn& open) {

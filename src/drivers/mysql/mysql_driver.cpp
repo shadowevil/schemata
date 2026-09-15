@@ -137,15 +137,45 @@ constexpr unsigned kLockWaitTimeout      = 1205;  // ER_LOCK_WAIT_TIMEOUT
 /// before it applied -- and a connection that believed it gone sent no
 /// ROLLBACK, so the next START TRANSACTION committed the orphan.
 ///
-/// A deadlock always takes the transaction with it, and a timeout does under
-/// `innodb_rollback_on_timeout=1`; where the flag says one of those ended it,
-/// it was a rollback. Any other error that ends a transaction is a DDL
-/// statement failing after the implicit commit it performs first, which
-/// rolled nothing back.
+/// A deadlock always takes the transaction with it, a timeout does under
+/// `innodb_rollback_on_timeout=1`, and MariaDB's snapshot isolation aborts the
+/// transaction whose write lost the race; where the flag says one of those
+/// ended it, it was a rollback. Every other code is left to the statement it
+/// came from -- see `failure_ending` below.
 [[nodiscard]] bool rolls_back_the_transaction(unsigned int code) noexcept {
     constexpr unsigned int deadlock          = 1213;
     constexpr unsigned int lock_wait_timeout = 1205;
-    return code == deadlock || code == lock_wait_timeout;
+    constexpr unsigned int record_changed    = 1020;  // MariaDB, under innodb_snapshot_isolation
+    return code == deadlock || code == lock_wait_timeout || code == record_changed;
+}
+
+/// Which way a failed statement ended the transaction it ran in.
+///
+/// The code alone cannot say. The list above is the set of errors that roll a
+/// transaction back whatever ran into them, and treating everything else as
+/// DDL's implicit commit made every other rollback -- a foreign key failing
+/// inside a transaction InnoDB had already abandoned, a killed query, a
+/// statement refused while the server was rolling back around it -- look like
+/// work that might have been committed, which is not something a caller can
+/// retry.
+///
+/// So the statement decides. Nothing in a SELECT or a DML statement can
+/// commit, so when one of those ends a transaction the engine rolled it back.
+/// DDL commits implicitly before it runs. A routine runs statements nobody
+/// here saw, and only there is the outcome genuinely unknown.
+[[nodiscard]] driver::TransactionEnding failure_ending(unsigned int    code,
+                                                       std::string_view sql) noexcept {
+    if (rolls_back_the_transaction(code)) {
+        return driver::TransactionEnding::rolled_back;
+    }
+    switch (driver::statement_kind(sql)) {
+        case driver::StatementKind::rows:
+            return driver::TransactionEnding::rolled_back;
+        case driver::StatementKind::schema:
+            return driver::TransactionEnding::implicit_commit;
+        default:
+            return driver::TransactionEnding::unknown;
+    }
 }
 
 [[noreturn]] void raise_stmt(MYSQL_STMT* stmt, Dialect dialect, std::string_view context) {
@@ -245,6 +275,12 @@ struct Slot {
     return value;
 }
 
+/// The first double past the int64 range, which is 2^63 and so is exact in a
+/// double. A value belongs to the range when it is at least -kInt64Bound and
+/// below kInt64Bound; every comparison against a NaN is false, which puts one
+/// outside without a test of its own.
+constexpr double kInt64Bound = 9223372036854775808.0;
+
 /// Refuse a column whose text is not the number it is being read as.
 ///
 /// A `query_error`, as SQLite's own "integer overflow" is for the same total,
@@ -318,13 +354,15 @@ enum class Storage { integer, real, text, bits };
 
 class MySqlStatement final : public driver::Statement {
 public:
-    MySqlStatement(MYSQL_STMT*         stmt,
+    MySqlStatement(MYSQL*              handle,
+                   MYSQL_STMT*         stmt,
                    Dialect             dialect,
                    std::int64_t*       affected,
                    driver::Connection& owner,
                    StatusFreshness*    status,
                    std::string         sql)
-        : stmt_(stmt),
+        : handle_(handle),
+          stmt_(stmt),
           dialect_(dialect),
           affected_(affected),
           owner_(&owner),
@@ -335,29 +373,18 @@ public:
         param_binds_.resize(params);
         clear_parameters();
 
-        // Result metadata is absent for statements that return no rows, and
-        // that is not an error -- INSERT and DDL land here.
-        if (MYSQL_RES* meta = mysql_stmt_result_metadata(stmt_)) {
-            const unsigned count  = mysql_num_fields(meta);
-            MYSQL_FIELD*   fields = mysql_fetch_fields(meta);
-
-            column_names_.reserve(count);
-            storage_.reserve(count);
-            unsigned_.reserve(count);
-            for (unsigned i = 0; i < count; ++i) {
-                column_names_.emplace_back(fields[i].name, fields[i].name_length);
-                storage_.push_back(storage_for(fields[i].type));
-                unsigned_.push_back((fields[i].flags & UNSIGNED_FLAG) != 0);
-            }
-            mysql_free_result(meta);
-
-            result_slots_.resize(count);
-            result_binds_.resize(count);
-            std::memset(result_binds_.data(), 0, result_binds_.size() * sizeof(MYSQL_BIND));
-        }
+        // Absent for a statement that returns no rows, which is not an error:
+        // INSERT and DDL land here. Absent too for a CALL, whose result sets
+        // the server cannot describe until the procedure has run -- so this is
+        // asked again after execute rather than only here, which is why
+        // from_sql() over a procedure used to come back empty.
+        read_metadata();
     }
 
-    ~MySqlStatement() override { mysql_stmt_close(stmt_); }
+    ~MySqlStatement() override {
+        drain_results();
+        mysql_stmt_close(stmt_);
+    }
 
     // -- binding ---------------------------------------------------------
 
@@ -443,11 +470,18 @@ public:
             // No result set: one step runs the statement and reports done.
             return false;
         }
-        return fetch_row();
+        if (fetch_row()) {
+            return true;
+        }
+        // The rows are read, so anything the statement has left to send is
+        // taken now, while there is still a caller to report a failure to.
+        report_drained();
+        return false;
     }
 
     void reset() override {
         if (executed_) {
+            drain_results();
             mysql_stmt_free_result(stmt_);
             mysql_stmt_reset(stmt_);
             executed_ = false;
@@ -482,12 +516,24 @@ public:
         }
         switch (storage_.at(i)) {
             case Storage::integer: return slot.integer;
-            case Storage::real:    return static_cast<std::int64_t>(slot.real);
+            case Storage::real:
+                // A double outside the int64 range has no integer to be cast
+                // to: the conversion is undefined, and what came back was
+                // whatever the instruction happened to leave behind -- a
+                // whole-looking number nobody stored. 2^63 is exact in a
+                // double, so the bound is exact; a NaN fails it as well.
+                if (!(slot.real >= -kInt64Bound && slot.real < kInt64Bound)) {
+                    raise_unreadable_number(dialect_, column_names_.at(i),
+                                            std::format("{}", slot.real), "a 64-bit integer");
+                }
+                return static_cast<std::int64_t>(slot.real);
             case Storage::bits:
                 // The bit pattern, as a uint64 column's value reaches the
                 // caller: BIT(64) of all ones is -1 here and 2^64 - 1 there.
+                // No range check: n is at most 64 bits, which is what this
+                // returns, and every one of them is a value that was stored.
                 return static_cast<std::int64_t>(bits_of(i));
-            case Storage::text:    break;
+            case Storage::text: break;
         }
         const std::string_view text(slot.buffer.data(), slot.buffer.size());
         const char* const      last   = text.data() + text.size();
@@ -625,7 +671,7 @@ private:
         const std::string message = mysql_stmt_error(stmt_);
 
         status_->note_error();
-        const auto note = after_failed_statement(*owner_, rolls_back_the_transaction(code));
+        const auto note = after_failed_statement(*owner_, failure_ending(code, sql_));
         raise(dialect_, code, state, message, context, note);
     }
 
@@ -648,7 +694,16 @@ private:
                              : static_cast<std::int64_t>(rows);
         }
 
+        // A CALL is described only once it has run, so this is the first place
+        // its columns can be read.
+        if (result_slots_.empty() && mysql_stmt_field_count(stmt_) > 0) {
+            read_metadata();
+        }
+
         if (result_slots_.empty()) {
+            // Nothing to read, but a procedure still has a final packet of its
+            // own to send, and the connection is busy until it arrives.
+            drain_results();
             finished();
             return;
         }
@@ -709,6 +764,77 @@ private:
         after_statement(*owner_, sql_);
     }
 
+    /// Read the columns of the result set the statement has now.
+    ///
+    /// Called at prepare, where an ordinary SELECT is already described, and
+    /// again after execute for a statement that was not: a CALL's result sets
+    /// exist only once the procedure has run.
+    void read_metadata() {
+        MYSQL_RES* meta = mysql_stmt_result_metadata(stmt_);
+        if (meta == nullptr) {
+            return;
+        }
+        const unsigned count  = mysql_num_fields(meta);
+        MYSQL_FIELD*   fields = mysql_fetch_fields(meta);
+
+        column_names_.clear();
+        storage_.clear();
+        unsigned_.clear();
+        column_names_.reserve(count);
+        storage_.reserve(count);
+        unsigned_.reserve(count);
+        for (unsigned i = 0; i < count; ++i) {
+            column_names_.emplace_back(fields[i].name, fields[i].name_length);
+            storage_.push_back(storage_for(fields[i].type));
+            unsigned_.push_back((fields[i].flags & UNSIGNED_FLAG) != 0);
+        }
+        mysql_free_result(meta);
+
+        result_slots_.clear();
+        result_slots_.resize(count);
+        result_binds_.clear();
+        result_binds_.resize(count);
+        std::memset(result_binds_.data(), 0, result_binds_.size() * sizeof(MYSQL_BIND));
+    }
+
+    /// Read past whatever the statement has still to send.
+    ///
+    /// A procedure sends one result set per SELECT it runs and then a final
+    /// packet of its own. A Statement is one result set, so only the first is
+    /// exposed -- but the rest have to be read off the wire regardless, or the
+    /// next statement on this connection fails with "commands out of sync".
+    ///
+    /// Never throws: the destructor calls it too, and a connection that cannot
+    /// be drained is reported by whatever asks it for something next.
+    ///
+    /// \returns whether there was anything to drain.
+    bool drain_results() noexcept {
+        if (!executed_) {
+            return false;
+        }
+        bool drained = false;
+        while (mysql_more_results(handle_) != 0) {
+            drained = true;
+            if (mysql_stmt_next_result(stmt_) != 0) {
+                break;
+            }
+            mysql_stmt_free_result(stmt_);
+        }
+        return drained;
+    }
+
+    /// Drain, and where there was something to drain, check the transaction.
+    ///
+    /// The status flags that came with the first result set were the ones the
+    /// procedure had partway through itself; the ones worth reading arrive
+    /// with its last packet.
+    void report_drained() {
+        if (drain_results()) {
+            status_->note_success();
+            after_statement(*owner_, sql_);
+        }
+    }
+
     [[nodiscard]] bool fetch_row() {
         const int rc = mysql_stmt_fetch(stmt_);
 
@@ -751,6 +877,9 @@ private:
         return true;
     }
 
+    /// The connection's handle, for the questions only it can answer -- which
+    /// is whether more result sets are waiting.
+    MYSQL*        handle_;
     MYSQL_STMT*   stmt_;
     Dialect       dialect_;
     std::int64_t* affected_;
@@ -782,8 +911,8 @@ private:
 
 class MySqlConnection final : public driver::Connection {
 public:
-    explicit MySqlConnection(MYSQL* handle) noexcept
-        : handle_(handle), dialect_(detect_dialect(handle)) {}
+    MySqlConnection(MYSQL* handle, std::string charset)
+        : handle_(handle), dialect_(detect_dialect(handle)), charset_(std::move(charset)) {}
 
     ~MySqlConnection() override { mysql_close(handle_); }
 
@@ -807,8 +936,8 @@ public:
             mysql_stmt_close(stmt);
             raise(dialect_, code, state, message, std::format("preparing '{}'", sql));
         }
-        return std::make_unique<MySqlStatement>(stmt, dialect_, &affected_, *this, &status_,
-                                                std::string(sql));
+        return std::make_unique<MySqlStatement>(handle_, stmt, dialect_, &affected_, *this,
+                                                &status_, std::string(sql));
     }
 
     void execute(std::string_view sql) override {
@@ -822,7 +951,7 @@ public:
             const std::string message = mysql_error(handle_);
 
             status_.note_error();
-            const auto note = after_failed_statement(rolls_back_the_transaction(code));
+            const auto note = after_failed_statement(failure_ending(code, sql));
             raise(dialect_, code, state, message, std::format("executing '{}'", sql), note);
         }
 
@@ -879,6 +1008,30 @@ public:
     void do_begin() override { execute("START TRANSACTION"); }
     void do_commit() override { execute("COMMIT"); }
     void do_rollback() override { execute("ROLLBACK"); }
+
+    /// Hand the session back as this driver opened it.
+    ///
+    /// `mysql_reset_connection` is the server's own "as if you had just
+    /// connected": temporary tables, user variables, prepared statements,
+    /// table locks and session variables -- `autocommit` among them -- all go,
+    /// in one round trip, with no privilege required and without
+    /// re-authenticating. What it does not restore is the character set, which
+    /// is negotiated during the handshake rather than set by a statement, so
+    /// that is applied again here; without it a connection that had been
+    /// through the pool came back speaking the server's default.
+    void do_reset_session() override {
+        if (mysql_reset_connection(handle_) != 0) {
+            status_.note_error();
+            raise_conn(handle_, dialect_, "resetting the session");
+        }
+        if (!charset_.empty() && mysql_set_character_set(handle_, charset_.c_str()) != 0) {
+            status_.note_error();
+            raise_conn(handle_, dialect_, "restoring the character set");
+        }
+        // The reset's own OK packet is the last word on the status flags, and
+        // what it says is that no transaction is open.
+        status_.note_success();
+    }
 
     /// Read straight from the status flags the server sends with every OK
     /// and EOF packet.
@@ -965,6 +1118,11 @@ private:
 
     Dialect      dialect_;
     std::int64_t affected_ = 0;
+
+    /// The character set the options asked for. Negotiated in the handshake
+    /// rather than set by a statement, so a session reset loses it and it has
+    /// to be applied again.
+    std::string charset_;
 };
 
 /// What to report on a failure that happens before the server has spoken.
@@ -1019,7 +1177,7 @@ constexpr Dialect connect_time_dialect =
               std::format("connecting to {} as '{}'", endpoint, options.user));
     }
 
-    return std::make_unique<MySqlConnection>(handle);
+    return std::make_unique<MySqlConnection>(handle, options.charset);
 }
 
 } // namespace

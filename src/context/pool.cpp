@@ -104,16 +104,18 @@ void ConnectionPool::Lease::release() {
     auto owned    = std::move(connection_);
     bool poisoned = std::exchange(poisoned_, false);
 
-    // A transaction left open goes no further than this lease. The next
-    // borrower would otherwise join it without a word: its saves report
-    // success and are never committed, and ensure_schema() tells it about "a
-    // transaction you opened" that it never opened. Rolled back here, with
-    // the lock not yet taken because it may talk to the server -- and a
-    // connection that cannot even be rolled back is in no state to hand to
-    // anybody, so it is closed instead.
+    // This lease's session goes no further than this lease. A transaction left
+    // open would otherwise be joined by the next borrower without a word --
+    // its saves report success and are never committed, and ensure_schema()
+    // tells it about "a transaction you opened" that it never opened -- and
+    // the rest of the session is no better: an autocommit somebody switched
+    // off, a temporary table, a user variable, a session sql_mode. Shed here,
+    // with the lock not yet taken because it talks to the server, and a
+    // connection that cannot be cleaned is in no state to hand to anybody, so
+    // it is closed instead.
     if (owned != nullptr && !poisoned) {
         try {
-            owned->reset_transaction();
+            owned->reset_session();
         } catch (...) {
             poisoned = true;
         }

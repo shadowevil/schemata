@@ -202,12 +202,20 @@ public:
     /// `Query::remove()` do, and with the same consequence: a tracked entity
     /// whose row this writes keeps the values it had.
     ///
-    /// Inside a transaction, a statement that ends it raises `query_error`
-    /// once the engine has run it -- DDL on the MySQL family, which commits
-    /// implicitly, or a `COMMIT` or `ROLLBACK` written out by hand -- and
-    /// every statement after it is refused unsent, as is the commit. What it
-    /// ended cannot be taken back, so the error is there to stop the rest of
-    /// the transaction running outside it.
+    /// Inside a transaction, transaction control written out by hand is
+    /// refused before anything is sent: `COMMIT`, `ROLLBACK`, `BEGIN`, `START
+    /// TRANSACTION`, `XA` and a `SET` of this session's `autocommit` raise
+    /// `query_build_error`. Use `transaction()`, or `begin()`, `commit()` and
+    /// `rollback()`, and `savepoint()` for a partial rollback.
+    ///
+    /// What still gets through is a statement that ends the transaction
+    /// without being about transactions at all: DDL on the MySQL family,
+    /// which commits implicitly, and a `CALL` whose procedure commits or
+    /// rolls back inside itself. Those raise `query_error` once the engine has
+    /// run them, and every statement after is refused unsent, as is the
+    /// commit. What they ended cannot be taken back, so the error is there to
+    /// stop the rest of the transaction running outside it. See
+    /// `schemata::execute_sql()` for what a procedure can still do unseen.
     std::int64_t execute_sql(std::string_view          sql,
                              const std::vector<Value>& params = {}) const {
         return schemata::execute_sql(*connection_, sql, params);
@@ -382,12 +390,13 @@ public:
         /// Called after the connection's own rollback, so what the connection
         /// learned while ending it is known first. Usually the work is gone
         /// and goes back to pending. But a transaction ended by a statement
-        /// inside it -- DDL's implicit commit, a COMMIT sent as raw SQL -- may
-        /// just as well have committed, and putting that work back as pending
-        /// is exactly how a retry writes it twice. Nothing here can tell
-        /// which, so the staging is left unresolved: the tracker refuses the
-        /// next save until the caller says, with commit_within() or
-        /// rollback_within().
+        /// inside it -- DDL's implicit commit, a stored procedure's own COMMIT
+        /// -- or one whose commit was sent and whose reply was lost with the
+        /// connection may just as well have committed, and putting that work
+        /// back as pending is exactly how a retry writes it twice. Nothing
+        /// here can tell which, so the staging is left unresolved: the tracker
+        /// refuses the next save until the caller says, with commit_within()
+        /// or rollback_within().
         void resolve_without_commit() noexcept {
             if (context_->connection_->transaction_loss() ==
                 driver::Connection::TransactionLoss::outcome_unknown) {

@@ -219,6 +219,17 @@ struct SnapshotTable {
     /// extend, so an application's `notes_fts_archive` is not taken for one.
     std::string shadow_of;
 
+    /// True for a MariaDB table `WITH SYSTEM VERSIONING`.
+    ///
+    /// Such a table keeps its own history, and the server refuses to add,
+    /// change or drop a column on it, to move its primary key, or to create a
+    /// unique index over it, unless `@@system_versioning_alter_history` says
+    /// what should become of the history (4119). A plain index, a foreign key,
+    /// a rename and a drop it allows. Read so that `ensure_schema()` and
+    /// `verify_schema()` can say that before the server does. False everywhere
+    /// else, MySQL included, which has no such table.
+    bool system_versioned = false;
+
     /// The storage engine, as the server names it. MySQL family only.
     ///
     /// Read because engines are not alike to a foreign key: InnoDB enforces

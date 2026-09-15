@@ -139,6 +139,13 @@ public:
     /// Deletes have no such gap: the keys already exist, so parents and
     /// children can go in one call and the ordering here handles them.
     ///
+    /// A row removed and another added under the same key in one call is a
+    /// replacement, and the old row is deleted before anything is inserted --
+    /// taking with it, children first, the removed rows that point at it. The
+    /// one order that cannot be had is refused before anything is sent: an
+    /// update still pointing at a row that has to go early, since updates run
+    /// after inserts. Save that update first.
+    ///
     /// After a successful save every added and unchanged entity is tracked
     /// as unchanged with a fresh snapshot, and removed entities are
     /// forgotten -- so calling twice does not repeat the work.
@@ -152,8 +159,17 @@ public:
     /// no row at all is not an error.
     ///
     /// \returns the number of statements executed.
-    /// \throws  anything the driver raises. The transaction is rolled back
-    ///          first, so a failed save leaves the database as it was.
+    /// \throws  anything the driver raises. A statement that fails is rolled
+    ///          back first, so a failed save leaves the database as it was.
+    ///
+    /// The exception is a commit whose outcome is unknown, which on MySQL and
+    /// MariaDB is what a connection lost under the `COMMIT` leaves: the server
+    /// may have committed it and died before the reply. Nothing is withdrawn
+    /// then -- the rows may be there, with the keys these entities were given
+    /// -- and the work is staged as `save_within()` stages it instead.
+    /// `has_staged_work()` reports that, every later save is refused, and
+    /// `commit_within()` or `rollback_within()` says which way it went once
+    /// the data has been checked.
     std::size_t save_changes(driver::Connection& connection);
 
     /// Apply every pending change without opening a transaction.
@@ -323,8 +339,10 @@ private:
     /// Generated keys written into entities are appended to `written_keys`,
     /// including when this throws: whether they are put back depends on
     /// whether the caller's transaction survives, which only the caller
-    /// knows.
-    std::size_t apply_all(driver::Connection& connection, std::vector<WrittenKey>& written_keys);
+    /// knows. `early` is what `deletes_before_inserts()` returned.
+    std::size_t apply_all(driver::Connection&      connection,
+                          std::vector<WrittenKey>& written_keys,
+                          const std::vector<bool>& early);
 
     /// Put generated keys back, and remember what was taken away.
     ///
@@ -335,10 +353,32 @@ private:
     /// The updates and deletes, once the inserts have landed.
     std::size_t apply_rest(driver::Connection&             connection,
                            const std::vector<std::size_t>& order,
-                           std::size_t                     applied);
+                           std::size_t                     applied,
+                           const std::vector<bool>&        early);
+
+    /// Which removed entries have to be deleted before anything is inserted.
+    ///
+    /// Indexed like `entries_`. A row removed while another is added under
+    /// the same key goes first, or the insert meets its key; so does every
+    /// removed row pointing at one that goes first, or that delete meets its
+    /// foreign key. Called before anything is sent.
+    ///
+    /// \throws query_build_error when an update still points at a row that
+    ///         has to go first, which no order can serve: updates run after
+    ///         inserts.
+    [[nodiscard]] std::vector<bool> deletes_before_inserts() const;
 
     /// Mark what was applied as the new baseline and drop what was removed.
     void rebaseline();
+
+    /// Record applied work whose transaction has not resolved yet.
+    ///
+    /// Merged into whatever is staged already, which is what a second
+    /// `save_within()` inside the same transaction wants. `generation` is the
+    /// transaction the work was applied in, so staging left behind by one that
+    /// has since ended can be told from staging that is still live.
+    void stage(std::uint64_t generation, std::vector<Entry> entries,
+               std::vector<WrittenKey> keys);
 
     /// Put back everything staged from these positions onward.
     ///
