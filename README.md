@@ -228,6 +228,14 @@ result does not carry is an error naming it rather than a silent null.
 Going through the `Context` rather than reaching for `connection()` is what
 keeps a raw statement inside the transaction the surrounding code is in.
 
+Which is also why, inside a transaction, all three refuse transaction control
+written out by hand -- `COMMIT`, `ROLLBACK`, `BEGIN`, `START TRANSACTION`,
+`XA`, `SET autocommit` -- before it is sent. Use `transaction()`, or `begin()`,
+`commit()` and `rollback()`, and `savepoint()` for a partial rollback;
+`ROLLBACK TO SAVEPOINT` leaves the transaction open and is allowed. The one
+thing raw SQL can still do unseen is `CALL` a procedure that commits or
+restarts the transaction inside itself, which no client can observe.
+
 ### Schema management
 
 Three front doors onto one differ:

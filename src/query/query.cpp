@@ -15,8 +15,32 @@
 
 namespace schemata {
 
+namespace detail {
+
+void require_no_transaction_control(driver::Connection& connection, std::string_view sql) {
+    if (!connection.in_transaction() ||
+        driver::statement_kind(sql) != driver::StatementKind::transaction_control) {
+        return;
+    }
+    throw query_build_error(std::format(
+        "schemata: '{}' was not sent, because a transaction opened through Schemata is open "
+        "on this connection and this statement would end or restart it. Nothing here would "
+        "see that happen: the connection's count, the change tracker and any RAII guard would "
+        "go on describing a transaction the server no longer has, and the commit that followed "
+        "would report work as saved that had already been committed -- or thrown away -- by "
+        "this statement. Use Context::transaction(), or begin(), commit() and rollback(), "
+        "which the rest of the library is watching. For a partial rollback use "
+        "Context::savepoint(); ROLLBACK TO SAVEPOINT leaves the transaction open and is "
+        "allowed here.",
+        sql));
+}
+
+} // namespace detail
+
 std::int64_t execute_sql(driver::Connection& connection, std::string_view sql,
                          const std::vector<Value>& params) {
+    detail::require_no_transaction_control(connection, sql);
+
     // The statement is the caller's and is not parsed, so nothing here can
     // tell a parameter being written from one being compared. This is the
     // path for statements that write -- reads have from_sql() and

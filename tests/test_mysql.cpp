@@ -192,6 +192,9 @@ MYSQL_TRACKER_TEST(tracking_a_reloaded_row_again_takes_a_fresh_snapshot)
 MYSQL_TRACKER_TEST(a_key_changed_on_its_own_is_refused_like_any_other)
 MYSQL_TRACKER_TEST(a_save_with_nothing_pending_opens_no_transaction)
 MYSQL_TRACKER_TEST(an_unregistered_entity_is_refused)
+MYSQL_TRACKER_TEST(a_removed_key_can_be_added_again_in_the_same_save)
+MYSQL_TRACKER_TEST(a_re_added_key_still_deletes_the_rows_removed_beneath_it_first)
+MYSQL_TRACKER_TEST(a_re_added_key_beside_an_update_still_pointing_at_it_is_refused)
 MYSQL_TRACKER_TEST(a_keyed_write_that_reaches_more_than_one_row_is_rolled_back)
 
 // ---------------------------------------------------------------------------
@@ -238,6 +241,7 @@ MYSQL_CONTEXT_TEST(a_forgotten_entity_is_not_written_by_a_rollback)
 MYSQL_CONTEXT_TEST(a_withdrawn_key_is_only_refused_where_it_would_be_written)
 MYSQL_CONTEXT_TEST(clear_lets_go_of_withdrawn_keys)
 MYSQL_CONTEXT_TEST(a_commit_issued_as_raw_sql_inside_a_scope_is_reported)
+MYSQL_CONTEXT_TEST(transaction_control_sent_as_raw_sql_inside_a_transaction_is_refused_unsent)
 MYSQL_CONTEXT_TEST(a_default_applies_only_to_rows_other_code_inserts)
 
 // Where the server and the connection's count can disagree. MySQL family only:
@@ -247,6 +251,10 @@ MYSQL_TEST(a_lock_wait_timeout_caught_inside_a_scope_can_be_retried)
 MYSQL_TEST(a_lock_wait_timeout_is_a_lock_timeout)
 MYSQL_TEST(a_deadlock_victim_does_not_carry_on_outside_its_transaction)
 MYSQL_TEST(ddl_through_execute_sql_inside_a_scope_is_reported)
+MYSQL_TEST(a_commit_whose_reply_is_lost_is_left_for_the_caller_to_resolve)
+MYSQL_TEST(a_procedure_that_ends_the_transaction_is_not_reported_as_ddl)
+MYSQL_TEST(from_sql_reads_the_rows_a_procedure_returns)
+MYSQL_TEST(a_pooled_connection_does_not_hand_its_session_on)
 
 // ---------------------------------------------------------------------------
 // Loading navigations with include(), run identically against every engine

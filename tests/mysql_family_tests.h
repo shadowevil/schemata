@@ -900,9 +900,19 @@ inline std::int64_t count_rows(schemata::driver::Connection& db, std::string_vie
 }
 
 /// Whether this session has a transaction open, asked of the server.
+///
+/// Not through `information_schema.innodb_trx`. InnoDB fills that from a
+/// cache it refreshes only when nobody has read it in the last tenth of a
+/// second, so on a server where anybody else is watching transactions it goes
+/// on describing one for a while after it has ended -- and on a loaded server
+/// it is read constantly. Each server can answer for its own session without
+/// a cache: MariaDB in `@@in_transaction`, MySQL in the performance schema's
+/// current transaction event for this thread.
 inline bool server_has_a_transaction(schemata::driver::Connection& db) {
-    auto stmt = db.prepare("SELECT COUNT(*) FROM information_schema.innodb_trx "
-                           "WHERE trx_mysql_thread_id = CONNECTION_ID()");
+    auto stmt = db.prepare(db.dialect() == Dialect::mariadb
+                               ? "SELECT @@in_transaction"
+                               : "SELECT COUNT(*) FROM performance_schema.events_transactions_current "
+                                 "WHERE THREAD_ID = PS_CURRENT_THREAD_ID() AND STATE = 'ACTIVE'");
     CHECK(stmt->step());
     return stmt->get_int64(0) != 0;
 }
@@ -925,6 +935,12 @@ inline void a_lock_wait_timeout_does_not_abandon_the_transaction(std::string_vie
     schemata::Context ctx(db, model);
     ctx.ensure_schema();
     db.execute("SET SESSION innodb_lock_wait_timeout = 1");
+
+    // The question below has to be able to say yes, or its no proves nothing.
+    db.begin();
+    CHECK(server_has_a_transaction(db));
+    db.rollback();
+    CHECK(!server_has_a_transaction(db));
 
     auto held = transaction_user("held@example.com");
     ctx.add(held);
@@ -1584,6 +1600,385 @@ inline void a_table_named_like_sqlites_own_is_read(std::string_view p, std::uint
     CHECK(snapshot.find("unsigned_keyed") != nullptr);
     // The library's own tables are still nobody's business but its own.
     CHECK(snapshot.find("__schemata_meta") == nullptr);
+}
+
+} // namespace sch_test::mysql_family
+
+// ---------------------------------------------------------------------------
+// Round 4: how a transaction ended, and what a session carries
+// ---------------------------------------------------------------------------
+
+#include "lost_reply_proxy.h"
+
+#include <optional>
+
+namespace sch_test::mysql_family {
+
+inline std::int64_t scalar_of(schemata::driver::Connection& db, const std::string& sql) {
+    auto stmt = db.prepare(sql);
+    CHECK(stmt->step());
+    return stmt->get_int64(0);
+}
+
+inline void a_commit_whose_reply_is_lost_is_left_for_the_caller_to_resolve(std::string_view p,
+                                                                          std::uint16_t    port,
+                                                                          const ConnectFn& c) {
+    // The server ran the COMMIT and the connection died before its reply
+    // arrived. Nothing on the client can tell that from a COMMIT that never
+    // got there, and the connection took it for the second: the committed
+    // rows went back to pending with their keys withdrawn, so the retry wrote
+    // every one of them again.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    schemata::Model model;
+    model.add<sample::User>().add<sample::Post>();
+    {
+        schemata::Context setup(db, model);
+        setup.ensure_schema();
+    }
+
+    auto options = server_options(p, port);
+    CHECK(options.has_value());
+    options->database             = s.name();
+    const std::string   upstream  = options->host;
+    const std::uint16_t upstream_port = options->port;
+    options->host                 = "127.0.0.1";
+
+    // Inside a Scope: the reply lost is the commit's own.
+    auto lost = transaction_user("lost@example.com");
+    {
+        LostReplyProxy relay(upstream, upstream_port);
+        options->port = relay.port();
+        auto              victim = c(*options);
+        schemata::Context ctx(*victim, model);
+        {
+            auto scope = ctx.begin();
+            ctx.add(lost);
+            CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+            relay.lose_next_reply();
+            try {
+                scope.commit();
+                CHECK(false);
+            } catch (const schemata::connection_error& e) {
+                CHECK(std::string_view(e.what()).find("unknown") != std::string_view::npos);
+            }
+        }
+        CHECK(relay.fired());
+        CHECK(victim->transaction_loss() ==
+              schemata::driver::Connection::TransactionLoss::outcome_unknown);
+
+        // The row may well exist, so the key it was given stays, and the
+        // staging waits for somebody who can look.
+        CHECK(lost.id != 0);
+        CHECK(ctx.tracker().has_staged_work());
+        CHECK_THROWS_AS(ctx.save_changes(), schemata::query_build_error);
+
+        // It did commit. Said so, nothing is pending and nothing is written twice.
+        CHECK_EQ(count_rows(db, "users"), std::int64_t{1});
+        ctx.tracker().commit_within();
+        ctx.forget(lost);
+    }
+
+    // Through save_changes(), which commits a transaction of its own, so the
+    // reply lost has to be the one to the COMMIT after its last statement.
+    // That statement is held on a row lock until the relay is armed, which
+    // makes the next request the client sends the COMMIT.
+    auto held = transaction_user("held@example.com");
+    {
+        schemata::Context plain(db, model);
+        plain.add(held);
+        CHECK_EQ(plain.save_changes(), std::size_t{1});
+        plain.forget(held);
+    }
+
+    LostReplyProxy relay(upstream, upstream_port);
+    options->port          = relay.port();
+    auto              victim    = c(*options);
+    const auto        victim_id = scalar_of(*victim, "SELECT CONNECTION_ID()");
+    schemata::Context ctx(*victim, model);
+    ctx.track(held);
+    held.display_name = "saved";
+    auto fresh        = transaction_user("fresh@example.com");
+    ctx.add(fresh);
+
+    auto blocker = s.connect();
+    auto watcher = s.connect();
+    blocker->begin();
+    blocker->execute(
+        std::format("UPDATE users SET display_name = 'blocker' WHERE id = {}", held.id));
+
+    std::string outcome = "save_changes() returned normally";
+    std::thread saver([&] {
+        try {
+            (void)ctx.save_changes();
+        } catch (const std::exception& e) {
+            outcome = e.what();
+        }
+    });
+
+    // Recorded rather than checked until the thread is joined: a failed CHECK
+    // throws, and leaving with the thread still joinable would end the suite.
+    bool held_up = false;
+    try {
+        const auto waiting = std::format("SELECT COUNT(*) FROM information_schema.PROCESSLIST "
+                                         "WHERE ID = {} AND INFO LIKE 'UPDATE%'",
+                                         victim_id);
+        for (int i = 0; i < 2000 && !held_up; ++i) {
+            auto stmt = watcher->prepare(waiting);
+            held_up   = stmt->step() && stmt->get_int64(0) != 0;
+            if (!held_up) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{10});
+            }
+        }
+    } catch (const std::exception&) {
+        held_up = false;
+    }
+    if (held_up) {
+        relay.lose_next_reply();
+    }
+    blocker->rollback();
+    saver.join();
+
+    CHECK(held_up);
+    CHECK(relay.fired());
+    CHECK(outcome.find("unknown") != std::string::npos);
+    CHECK(fresh.id != 0);
+    CHECK(ctx.tracker().has_staged_work());
+    CHECK_THROWS_AS(ctx.save_changes(), schemata::query_build_error);
+    CHECK_EQ(count_rows(db, "users"), std::int64_t{3});
+    ctx.tracker().commit_within();
+    ctx.forget(held);
+    ctx.forget(fresh);
+}
+
+inline void a_procedure_that_ends_the_transaction_is_not_reported_as_ddl(std::string_view p,
+                                                                        std::uint16_t    port,
+                                                                        const ConnectFn& c) {
+    // A handler that rolls back and re-raises ends the transaction with the
+    // error of whatever failed inside it. Only a deadlock or a lock-wait
+    // timeout was known to roll back; anything else ending a transaction was
+    // described as DDL committing implicitly, which a CALL is not. What a
+    // procedure did is not visible from outside it, so the outcome is still
+    // unknown -- but it is not called DDL.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    schemata::Model model;
+    model.add<sample::User>().add<sample::Post>();
+    schemata::Context ctx(db, model);
+    ctx.ensure_schema();
+
+    auto held = transaction_user("held@example.com");
+    ctx.add(held);
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+    db.execute("CREATE PROCEDURE insert_duplicate() BEGIN "
+               "DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END; "
+               "INSERT INTO users (email, display_name, active, created_at) "
+               "VALUES ('held@example.com', 'twice', 1, NOW()); END");
+
+    auto inside = transaction_user("inside@example.com");
+    {
+        auto scope = ctx.begin();
+        ctx.add(inside);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+
+        try {
+            (void)ctx.execute_sql("CALL insert_duplicate()");
+            CHECK(false);
+        } catch (const schemata::unique_violation& e) {
+            const std::string_view what = e.what();
+            CHECK(what.find("ended along with it") != std::string_view::npos);
+            CHECK(what.find("DDL") == std::string_view::npos);
+        }
+        CHECK(db.transaction_loss() ==
+              schemata::driver::Connection::TransactionLoss::outcome_unknown);
+        CHECK_THROWS_AS(scope.commit(), schemata::query_build_error);
+    }
+
+    // The handler rolled it back, which only the procedure knew.
+    CHECK_EQ(count_rows(db, "users"), std::int64_t{1});
+    CHECK_THROWS_AS(ctx.save_changes(), schemata::query_build_error);
+    ctx.tracker().rollback_within();
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+    CHECK_EQ(count_rows(db, "users"), std::int64_t{2});
+}
+
+inline void a_write_conflict_under_snapshot_isolation_is_retried_by_the_transaction_loop(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    // Under innodb_snapshot_isolation MariaDB refuses to write a row another
+    // session changed after this transaction read it, with 1020, and rolls the
+    // whole transaction back. That was taken for DDL's implicit commit: the
+    // Scope left the first save's staging unresolved, and the retry loop the
+    // documentation recommends was refused on its second attempt.
+    auto  s     = scratch(p, port, c);
+    auto& db    = s.db();
+    auto  other = s.connect();
+
+    schemata::Model model;
+    model.add<sample::User>().add<sample::Post>();
+    schemata::Context ctx(db, model);
+    ctx.ensure_schema();
+    try {
+        db.execute("SET SESSION innodb_snapshot_isolation = ON");
+    } catch (const schemata::query_error&) {
+        SKIP("this server has no innodb_snapshot_isolation");
+    }
+
+    auto account = transaction_user("account@example.com");
+    ctx.add(account);
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+    ctx.forget(account);
+
+    auto                        audit = transaction_user("audit@example.com");
+    std::optional<sample::User> copy;
+    int                         attempts  = 0;
+    bool                        committed = false;
+    while (!committed && attempts < 3) {
+        ++attempts;
+        try {
+            ctx.transaction([&] {
+                ctx.add(audit);
+                (void)ctx.save_changes();
+
+                // The read the snapshot is taken at, then somebody else's write.
+                copy = ctx.find<sample::User>(account.id);
+                if (!copy.has_value()) {
+                    throw std::logic_error("the account row is missing");
+                }
+                if (attempts == 1) {
+                    other->execute(std::format(
+                        "UPDATE users SET display_name = 'raced' WHERE id = {}", account.id));
+                }
+                ctx.track(*copy);
+                copy->display_name = "mine";
+                (void)ctx.save_changes();
+            });
+            committed = true;
+        } catch (const schemata::query_error& e) {
+            CHECK_EQ(e.native_code(), 1020);
+        }
+        if (copy.has_value()) {
+            ctx.forget(*copy);
+        }
+    }
+
+    CHECK(committed);
+    CHECK_EQ(attempts, 2);
+    CHECK(audit.id != 0);
+    auto reader = s.connect();
+    CHECK_EQ(count_rows(*reader, "users"), std::int64_t{2});
+    CHECK_EQ(scalar_of(*reader, std::format("SELECT COUNT(*) FROM users "
+                                            "WHERE id = {} AND display_name = 'mine'",
+                                            account.id)),
+             std::int64_t{1});
+}
+
+inline void from_sql_reads_the_rows_a_procedure_returns(std::string_view p,
+                                                        std::uint16_t    port,
+                                                        const ConnectFn& c) {
+    // Result metadata was read when the statement was prepared, and a CALL
+    // has none then: what it returns is only known once it has run. from_sql()
+    // came back empty with nothing said, and rows_from_sql() claimed the
+    // statement returned no columns.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    schemata::Model model;
+    model.add<sample::User>().add<sample::Post>();
+    schemata::Context ctx(db, model);
+    ctx.ensure_schema();
+
+    auto first  = transaction_user("first@example.com");
+    auto second = transaction_user("second@example.com");
+    ctx.add(first);
+    ctx.add(second);
+    CHECK_EQ(ctx.save_changes(), std::size_t{2});
+
+    // Two result sets: the first is the one read, the second is drained.
+    db.execute("CREATE PROCEDURE list_users() BEGIN "
+               "SELECT * FROM users ORDER BY id; SELECT COUNT(*) FROM posts; END");
+    db.execute("CREATE PROCEDURE touch_users() BEGIN UPDATE users SET active = 1; END");
+
+    const auto users = ctx.from_sql<sample::User>("CALL list_users()");
+    CHECK_EQ(users.size(), std::size_t{2});
+    if (users.size() == 2) {
+        CHECK_EQ(users[0].email, first.email);
+        CHECK_EQ(users[1].email, second.email);
+    }
+
+    const auto pairs = [&] {
+        return ctx.rows_from_sql<std::int64_t, std::string>("CALL list_users()");
+    }();
+    CHECK_EQ(pairs.size(), std::size_t{2});
+    if (pairs.size() == 2) {
+        CHECK_EQ(std::get<0>(pairs[1]), second.id);
+        CHECK_EQ(std::get<1>(pairs[1]), second.email);
+    }
+
+    // A procedure that returns nothing still has nothing to read, and says so.
+    CHECK_THROWS_AS(ctx.rows_from_sql<std::int64_t>("CALL touch_users()"),
+                    schemata::query_build_error);
+
+    // The connection is left usable, and a CALL inside a Scope is still allowed.
+    CHECK_EQ(count_rows(db, "users"), std::int64_t{2});
+    auto third = transaction_user("third@example.com");
+    {
+        auto scope = ctx.begin();
+        CHECK_EQ(ctx.from_sql<sample::User>("CALL list_users()").size(), std::size_t{2});
+        ctx.add(third);
+        CHECK_EQ(ctx.save_changes(), std::size_t{1});
+        CHECK_NOTHROW(ctx.execute_sql("CALL touch_users()"));
+        CHECK_NOTHROW(scope.commit());
+    }
+    CHECK_EQ(count_rows(db, "users"), std::int64_t{3});
+}
+
+inline void a_pooled_connection_does_not_hand_its_session_on(std::string_view p,
+                                                             std::uint16_t    port,
+                                                             const ConnectFn& c) {
+    // The pool rolled back a returned connection's transaction and left the
+    // rest of its session as the last borrower made it. One that turned
+    // autocommit off handed the next a session where every write opened a
+    // transaction nobody committed: its statements reported success, and the
+    // rollback on its own return took them away.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE ledger (id INT PRIMARY KEY, v INT NOT NULL) ENGINE=InnoDB");
+    db.execute("INSERT INTO ledger (id, v) VALUES (1, 0)");
+
+    auto options = server_options(p, port);
+    CHECK(options.has_value());
+    options->database = s.name();
+    // Not the server's default, so whether it survives the reset shows.
+    options->charset = "latin1";
+
+    schemata::PoolOptions pool_options;
+    pool_options.max_size = 1;
+    schemata::ConnectionPool pool([&] { return c(*options); }, pool_options);
+
+    std::int64_t session = 0;
+    {
+        auto lease = pool.acquire();
+        session    = scalar_of(*lease, "SELECT CONNECTION_ID()");
+        (void)schemata::execute_sql(*lease, "SET SESSION autocommit = 0");
+        (void)schemata::execute_sql(*lease, "SET @left_behind = 1");
+    }
+    {
+        auto lease = pool.acquire();
+        CHECK_EQ(scalar_of(*lease, "SELECT CONNECTION_ID()"), session);
+        CHECK_EQ(schemata::execute_sql(*lease, "UPDATE ledger SET v = 7 WHERE id = 1"),
+                 std::int64_t{1});
+    }
+    CHECK_EQ(scalar_of(db, "SELECT v FROM ledger WHERE id = 1"), std::int64_t{7});
+
+    auto lease = pool.acquire();
+    CHECK_EQ(scalar_of(*lease, "SELECT CONNECTION_ID()"), session);
+    CHECK_EQ(scalar_of(*lease, "SELECT @@autocommit"), std::int64_t{1});
+    CHECK_EQ(scalar_of(*lease, "SELECT @left_behind IS NULL"), std::int64_t{1});
+    CHECK_EQ(scalar_of(*lease, "SELECT @@character_set_client = 'latin1'"), std::int64_t{1});
 }
 
 } // namespace sch_test::mysql_family

@@ -691,6 +691,89 @@ table's default is not making a claim and is scaffolded silently; a column
 that deviates from it was chosen on purpose and keeps its collation. On a
 real 114-table schema that is seven columns out of 279 text ones.
 
+### When a statement ends the transaction, which way it went
+
+Neither engine announces that a transaction has ended. The connection finds
+out by asking after each statement -- the MySQL family's status flags,
+SQLite's autocommit -- and the answer is only that it is gone. Which way it
+went is what the caller needs: a rollback is theirs to retry, a commit is not.
+So it is read from the statement that was running when it went.
+
+Nothing in a SELECT or a DML statement can commit. A transaction that ends
+under one was rolled back by the engine -- a deadlock, a lock-wait timeout
+under `innodb_rollback_on_timeout`, MariaDB's snapshot-isolation write
+conflict (1020), or a rollback already under way for some other reason -- and
+is reported as rolled back, which a retry loop can act on.
+
+DDL on MySQL and MariaDB commits implicitly *before* it runs, so the work in
+front of it is committed whether the DDL itself then succeeded or not.
+
+A `CALL` is the case where the outcome genuinely cannot be told. What the
+procedure did to the transaction -- committed it, rolled it back, or started
+another -- is not visible to the client, so that is recorded as unknown and
+left to the caller to resolve with `ChangeTracker::commit_within()` or
+`rollback_within()`. SQLite's `execute()` is treated the same way, because it
+takes a script and the statements before the failing one have already run.
+
+This used to be decided from the error code alone: 1213 and 1205 were a
+rollback, and everything else was taken for DDL's implicit commit. Every other
+way a transaction can be rolled back therefore came back to the caller as work
+that might have been committed -- the one answer no retry can be written
+against.
+
+### A procedure that ends the transaction is outside what the library can see
+
+Raw SQL that would end or restart the caller's transaction is refused unsent
+while one is open -- `COMMIT`, `ROLLBACK`, `BEGIN`, `START TRANSACTION`, `END`,
+`XA`, a `SET` of the session's `autocommit` -- because everything that watches
+a transaction here (the connection's count, the change tracker, the RAII
+guard) would go on describing one the server no longer has.
+
+`CALL` is not refused, and cannot be covered. A procedure that runs `COMMIT;
+START TRANSACTION` and writes again leaves the session in exactly the state it
+was in before, and no client-side question distinguishes the two:
+
+- `session_track_transaction_info` reports the state the transaction is now
+  in, not what it has been through, so a restart looks like no change at all.
+- `information_schema.innodb_trx` carries a transaction id that would change,
+  but reading it needs the `PROCESS` privilege, which an application account
+  is not given.
+- GTID tracking would show the committed transaction, and needs `gtid_mode`
+  on, which is a server-wide setting and off by default.
+
+None of those is both reliable and privilege-free, so none is used. Where the
+procedure ends the transaction and something afterwards notices, the outcome
+is reported as unknown and left to the caller; where it commits and opens
+another, nothing notices. A procedure that manages transactions is the
+caller's to call outside one.
+
+### What a pooled connection sheds, and what SQLite keeps
+
+A connection returned to the pool is rolled back and then reset, so the next
+borrower starts from what the factory opened rather than from what the last
+borrower left behind.
+
+On MySQL and MariaDB the reset is `mysql_reset_connection`: one round trip, no
+privilege, no re-authentication, and it clears temporary tables, user
+variables, prepared statements, table locks, `GET_LOCK()` locks and session
+variables. `autocommit` is the one that matters most -- a session left at
+`autocommit = 0` turns the next borrower's ordinary writes into a transaction
+nobody commits, and the borrower after that rolls them back. The character set
+is applied again afterwards, because it is negotiated during the handshake
+rather than set by a statement, so the reset drops it.
+
+The rollback goes first for the same reason: a session at `autocommit = 0` has
+a transaction open whether or not anybody said `BEGIN`, and it has to be ended
+while that setting still stands.
+
+SQLite has no session, and no server to ask. The driver puts back what it set
+itself -- the busy timeout and `foreign_keys` -- and that is the whole of the
+promise there. A `PRAGMA` a borrower changed (`journal_mode`, `synchronous`,
+`case_sensitive_like`, `recursive_triggers`), a database it `ATTACH`ed, and a
+`TEMP` table it created all stay on the handle, because nothing can enumerate
+what was changed in order to undo it. Code that changes those on a pooled
+connection has to change them back.
+
 ### `take()` and `skip()` do not apply to `remove()`
 
 MySQL accepts `DELETE ... ORDER BY ... LIMIT n`; a stock SQLite build does
