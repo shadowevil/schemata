@@ -241,6 +241,15 @@ constraint -- becomes a table rebuild: the table is built again beside the
 old one, the rows copied across and the two swapped over, with the triggers
 put back and a `foreign_key_check` before it commits.
 
+Because the new table is regenerated from the model, a rebuild of a table
+Schemata did not write can only keep what a model can say. It carries what it
+can -- the database's own spelling of a type, an index's `COLLATE` and `DESC`,
+a collation the model never knew -- and refuses rather than lose the rest: a
+CHECK of the application's own, a UNIQUE constraint, a generated column,
+`DEFERRABLE`, `WITHOUT ROWID`, `STRICT`, an index over an expression. The
+refusal names each one, so `allow_destructive` is a decision about something
+specific.
+
 ### Collations
 
 A collation is the one column property with no portable vocabulary. The three
