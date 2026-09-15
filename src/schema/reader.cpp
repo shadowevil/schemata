@@ -38,8 +38,15 @@ namespace {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
 }
 
-[[nodiscard]] bool is_internal(std::string_view table) {
-    return table.starts_with(internal_table_prefix) || table.starts_with("sqlite_");
+/// Tables the reader leaves out: the library's own on every engine, and
+/// SQLite's own on SQLite.
+///
+/// `sqlite_` is SQLite's namespace and nobody else's. Filtered on the servers
+/// too, it hid a real table of that name there: a model declaring one built it
+/// and then proposed building it again on every run, refused with 1050.
+[[nodiscard]] bool is_internal(std::string_view table, Dialect dialect) {
+    return table.starts_with(internal_table_prefix) ||
+           (!is_mysql_family(dialect) && table.starts_with("sqlite_"));
 }
 
 /// Report what the engine said, faithfully.
@@ -215,38 +222,6 @@ namespace {
     }
 
     return values;
-}
-
-/// The values of a SQLite enumeration, recovered from the table's own DDL.
-///
-/// SQLite has no enumeration, so `one_of` renders as a `CHECK (c IN (...))`
-/// that `pragma_table_info` does not report -- only the stored CREATE TABLE
-/// text has it. Matched on the exact shape Schemata emits: a CHECK written
-/// some other way reads as no enumeration rather than as a wrong one, which
-/// is the safe direction. The cost is that a hand-written schema does not get
-/// its CHECK recognised; the alternative is parsing arbitrary SQL to decide
-/// whether an expression happens to mean the same thing.
-[[nodiscard]] std::string blank_quoted(std::string_view text);
-
-[[nodiscard]] std::vector<std::string> sqlite_allowed_values(std::string_view ddl,
-                                                             std::string_view column) {
-    const auto needle = std::format("CHECK (\"{}\" IN (", column);
-    const auto at     = ddl.find(needle);
-    if (at == std::string_view::npos) {
-        return {};
-    }
-
-    // The list ends at the first `)` outside a quoted value. A value may hold
-    // one -- `'q)'` is a perfectly good enumeration member -- and ending the
-    // list at the first `)` anywhere read back part of the values, with a
-    // table rebuild to "heal" it on every run.
-    const auto from  = at + needle.size();
-    const auto close = blank_quoted(ddl).find(')', from);
-    if (close == std::string_view::npos) {
-        return {};
-    }
-
-    return parse_quoted_list(ddl.substr(from, close - from), false);
 }
 
 /// A copy of `text` with the *contents* of every quoted run and comment
@@ -562,17 +537,14 @@ namespace {
                           "ORDER BY name");
     while (stmt->step()) {
         auto name = stmt->get_string(0);
-        if (!is_internal(name)) {
+        if (!is_internal(name, Dialect::sqlite)) {
             names.push_back(std::move(name));
         }
     }
     return names;
 }
 
-/// The original CREATE TABLE text, used only to detect AUTOINCREMENT.
-///
-/// SQLite exposes no other way to tell a declared AUTOINCREMENT from a plain
-/// INTEGER PRIMARY KEY, which is a rowid alias and behaves almost the same.
+/// The CREATE TABLE text exactly as SQLite stored it.
 [[nodiscard]] std::string sqlite_table_ddl(driver::Connection& c, const std::string& table) {
     auto stmt = c.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?");
     stmt->bind(0, std::string_view{table});
@@ -582,34 +554,451 @@ namespace {
     return {};
 }
 
-/// True when the DDL declares an AUTOINCREMENT primary key.
+// ---------------------------------------------------------------------------
+// SQLite: the stored CREATE TABLE, read as tokens
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] bool same_identifier(std::string_view a, std::string_view b);
+
+/// One token of a statement SQLite stored.
 ///
-/// Searching the whole CREATE TABLE text for the bare keyword would also
-/// match a column named `autoincrement_mode`, a default, or a CHECK
-/// expression -- and a false positive marks the key as identity, which the
-/// model then disagrees with, which on SQLite produces a table rebuild that
-/// is not implemented. AUTOINCREMENT is only legal directly after PRIMARY
-/// KEY, so that is what is matched.
-[[nodiscard]] bool declares_autoincrement(std::string_view ddl) {
-    const auto text = upper(ddl);
-    for (std::size_t at = text.find("AUTOINCREMENT"); at != std::string::npos;
-         at            = text.find("AUTOINCREMENT", at + 1)) {
-        // Walk back over whitespace and check the token before it.
-        std::size_t end = at;
-        while (end > 0 && is_space(text[end - 1])) {
-            --end;
-        }
-        static constexpr std::string_view key = "KEY";
-        if (end >= key.size() && text.compare(end - key.size(), key.size(), key) == 0) {
-            return true;
-        }
-    }
-    return false;
+/// `pragma_table_info` reports a column's name, declared type, nullability,
+/// default and key position, and nothing more. Everything else a table says --
+/// a CHECK, DEFERRABLE, AUTOINCREMENT, WITHOUT ROWID -- is only in the
+/// `CREATE TABLE` text SQLite keeps verbatim, so that text is read. As tokens,
+/// not searched: the search for the library's own CHECK built its needle from
+/// the raw column name, which the statement quotes, and ran over string
+/// literals, which can say anything. Here a literal is one token whatever it
+/// holds, a quoted identifier arrives unquoted, and comments are gone.
+struct SqlToken {
+    enum class Kind {
+        word,        ///< a keyword or a bare identifier
+        identifier,  ///< a quoted identifier, its quotes removed
+        string,      ///< a string literal, its quotes removed
+        blob,        ///< a blob literal, `x'...'`
+        number,
+        symbol,      ///< punctuation or an operator
+    };
+
+    Kind        kind = Kind::symbol;
+    std::string text;
+
+    /// Where the token lies in the statement, so that a clause can be quoted
+    /// back exactly as it was written.
+    std::size_t begin = 0;
+    std::size_t end   = 0;
+};
+
+[[nodiscard]] constexpr bool is_word_start(char c) noexcept {
+    // Any byte past ASCII as well: SQLite takes UTF-8 in a bare identifier.
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
+           static_cast<unsigned char>(c) >= 0x80;
 }
 
-void read_sqlite_columns(driver::Connection& c, SnapshotTable& table) {
-    const std::string ddl         = sqlite_table_ddl(c, table.name);
-    const bool        has_autoinc = declares_autoincrement(ddl);
+[[nodiscard]] constexpr bool is_digit(char c) noexcept {
+    return c >= '0' && c <= '9';
+}
+
+[[nodiscard]] std::vector<SqlToken> tokenize(std::string_view sql) {
+    std::vector<SqlToken> tokens;
+
+    std::size_t i = 0;
+    while (i < sql.size()) {
+        const char c = sql[i];
+
+        if (is_space(c)) {
+            ++i;
+            continue;
+        }
+
+        // Comments are no part of the statement, and SQLite keeps them. An
+        // unterminated block comment is accepted at the end of one.
+        if (c == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
+            while (i < sql.size() && sql[i] != '\n') {
+                ++i;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < sql.size() && !(sql[i] == '*' && sql[i + 1] == '/')) {
+                ++i;
+            }
+            i = i + 1 < sql.size() ? i + 2 : sql.size();
+            continue;
+        }
+
+        SqlToken token;
+        token.begin = i;
+
+        if (c == '\'' || c == '"' || c == '`' || c == '[') {
+            // A doubled delimiter is one character of the content. `[` has no
+            // doubled form.
+            const char close = c == '[' ? ']' : c;
+            token.kind       = c == '\'' ? SqlToken::Kind::string : SqlToken::Kind::identifier;
+            ++i;
+            while (i < sql.size()) {
+                if (sql[i] == close) {
+                    if (close != ']' && i + 1 < sql.size() && sql[i + 1] == close) {
+                        token.text += close;
+                        i += 2;
+                        continue;
+                    }
+                    ++i;
+                    break;
+                }
+                token.text += sql[i];
+                ++i;
+            }
+        } else if ((c == 'x' || c == 'X') && i + 1 < sql.size() && sql[i + 1] == '\'') {
+            token.kind = SqlToken::Kind::blob;
+            i += 2;
+            while (i < sql.size() && sql[i] != '\'') {
+                token.text += sql[i];
+                ++i;
+            }
+            i = std::min(i + 1, sql.size());
+        } else if (is_word_start(c)) {
+            token.kind = SqlToken::Kind::word;
+            while (i < sql.size() && (is_word_start(sql[i]) || is_digit(sql[i]) || sql[i] == '$')) {
+                token.text += sql[i];
+                ++i;
+            }
+        } else if (is_digit(c) || (c == '.' && i + 1 < sql.size() && is_digit(sql[i + 1]))) {
+            token.kind = SqlToken::Kind::number;
+            while (i < sql.size()) {
+                const char d = sql[i];
+                const bool exponent_sign =
+                    (d == '+' || d == '-') && (sql[i - 1] == 'e' || sql[i - 1] == 'E');
+                if (!is_word_start(d) && !is_digit(d) && d != '.' && !exponent_sign) {
+                    break;
+                }
+                token.text += d;
+                ++i;
+            }
+        } else {
+            token.kind = SqlToken::Kind::symbol;
+            token.text = std::string(1, c);
+            ++i;
+            static constexpr std::string_view pairs[] = {">=", "<=", "<>", "!=", "==",
+                                                         "||", "<<", ">>", "->"};
+            for (const auto pair : pairs) {
+                if (sql.substr(token.begin, 2) == pair) {
+                    token.text = std::string(pair);
+                    i          = token.begin + 2;
+                    break;
+                }
+            }
+        }
+
+        token.end = i;
+        tokens.push_back(std::move(token));
+    }
+    return tokens;
+}
+
+[[nodiscard]] bool is_keyword(const SqlToken& token, std::string_view keyword) {
+    return token.kind == SqlToken::Kind::word && upper(token.text) == keyword;
+}
+
+[[nodiscard]] bool is_symbol(const SqlToken& token, std::string_view symbol) {
+    return token.kind == SqlToken::Kind::symbol && token.text == symbol;
+}
+
+/// Whether a token names this identifier, however it was quoted.
+[[nodiscard]] bool names(const SqlToken& token, std::string_view identifier) {
+    return (token.kind == SqlToken::Kind::word || token.kind == SqlToken::Kind::identifier) &&
+           same_identifier(token.text, identifier);
+}
+
+/// The token closing the parenthesis at `open`, or the end when nothing does.
+[[nodiscard]] std::size_t closing(const std::vector<SqlToken>& tokens, std::size_t open) {
+    std::size_t depth = 0;
+    for (std::size_t i = open; i < tokens.size(); ++i) {
+        if (is_symbol(tokens[i], "(")) {
+            ++depth;
+        } else if (is_symbol(tokens[i], ")") && depth > 0 && --depth == 0) {
+            return i;
+        }
+    }
+    return tokens.size();
+}
+
+/// A CHECK constraint, as the table declares it.
+struct SqliteCheck {
+    /// `CHECK (...)` exactly as written, so that it can be named.
+    std::string text;
+
+    /// The column it is declared on, or empty for a table constraint.
+    std::string column;
+
+    /// The two shapes Schemata writes itself, recognised on the tokens:
+    /// `one_of` as `CHECK (<column> IN ('a', 'b'))` and an unsigned integer
+    /// as `CHECK (<column> >= 0)`, each on the column it constrains. However
+    /// the name is quoted and however the list is spaced, those say exactly
+    /// what the model's clause says. Anything else is somebody else's CHECK.
+    std::optional<std::vector<std::string>> one_of;
+    bool                                    not_negative = false;
+};
+
+/// What one column definition says that `pragma_table_info` does not.
+struct SqliteColumnDdl {
+    std::string name;
+
+    /// PRIMARY KEY DESC on the column itself: SQLite's one spelling of an
+    /// INTEGER PRIMARY KEY that is not the rowid alias.
+    bool primary_key_descending = false;
+
+    bool autoincrement = false;
+};
+
+/// What a stored CREATE TABLE says beyond each column's name and type.
+struct SqliteTableDdl {
+    std::vector<SqliteColumnDdl> columns;
+    std::vector<SqliteCheck>     checks;
+
+    /// The columns of each foreign key declared DEFERRABLE INITIALLY DEFERRED,
+    /// the one spelling that actually defers it.
+    std::vector<std::vector<std::string>> deferred_keys;
+
+    /// Every ON CONFLICT clause but the default ABORT, with what it is on.
+    std::vector<std::string> conflict_clauses;
+
+    /// AUTOINCREMENT inside a table constraint: `PRIMARY KEY (id AUTOINCREMENT)`.
+    bool key_autoincrement = false;
+
+    bool without_rowid = false;
+    bool strict        = false;
+
+    [[nodiscard]] const SqliteColumnDdl* find_column(std::string_view wanted) const {
+        for (const auto& column : columns) {
+            if (same_identifier(column.name, wanted)) {
+                return &column;
+            }
+        }
+        return nullptr;
+    }
+};
+
+/// One CHECK, from its keyword to its closing parenthesis.
+[[nodiscard]] SqliteCheck read_check(std::string_view ddl, const std::vector<SqlToken>& tokens,
+                                     std::size_t keyword, std::size_t shut,
+                                     std::string_view column) {
+    SqliteCheck check;
+    check.column = std::string(column);
+
+    const std::size_t stop = shut < tokens.size() ? tokens[shut].end : ddl.size();
+    check.text = std::string(ddl.substr(tokens[keyword].begin, stop - tokens[keyword].begin));
+
+    // Only on the column: the library never writes its own at table level.
+    if (column.empty() || shut >= tokens.size()) {
+        return check;
+    }
+
+    const std::size_t first = keyword + 2;  // past CHECK and its parenthesis
+    const std::size_t count = shut - first;
+
+    if (count == 3 && names(tokens[first], column) && is_symbol(tokens[first + 1], ">=") &&
+        tokens[first + 2].kind == SqlToken::Kind::number && tokens[first + 2].text == "0") {
+        check.not_negative = true;
+    }
+
+    // `<column> IN ( 'a' , 'b' )`, the list closing just before the CHECK does.
+    if (count >= 5 && names(tokens[first], column) && is_keyword(tokens[first + 1], "IN") &&
+        is_symbol(tokens[first + 2], "(") && closing(tokens, first + 2) == shut - 1) {
+        const std::size_t from = first + 3;
+        const std::size_t to   = shut - 1;
+
+        std::vector<std::string> values;
+        bool                     literal = (to - from) % 2 == 1;
+        for (std::size_t k = from; literal && k < to; ++k) {
+            if ((k - from) % 2 == 0) {
+                literal = tokens[k].kind == SqlToken::Kind::string;
+                if (literal) {
+                    values.push_back(tokens[k].text);
+                }
+            } else {
+                literal = is_symbol(tokens[k], ",");
+            }
+        }
+        if (literal) {
+            check.one_of = std::move(values);
+        }
+    }
+    return check;
+}
+
+/// One column definition or table constraint: the tokens between two
+/// top-level commas of the column list.
+void read_definition(std::string_view ddl, const std::vector<SqlToken>& tokens,
+                     std::size_t begin, std::size_t end, SqliteTableDdl& table) {
+    const SqlToken& first = tokens[begin];
+
+    // A table constraint is not a column, and these words cannot name one
+    // unquoted, so a quoted `"primary"` is still a column.
+    const bool constraint =
+        is_keyword(first, "CONSTRAINT") || is_keyword(first, "PRIMARY") ||
+        is_keyword(first, "UNIQUE") || is_keyword(first, "CHECK") || is_keyword(first, "FOREIGN");
+
+    std::optional<std::size_t> column;
+    std::size_t                at = begin;
+    if (!constraint) {
+        table.columns.push_back(SqliteColumnDdl{first.text});
+        column = table.columns.size() - 1;
+        ++at;
+    }
+    const auto column_name = [&]() -> std::string {
+        return column ? table.columns[*column].name : std::string{};
+    };
+
+    std::vector<std::string> key_columns;  // FOREIGN KEY (...) of a table constraint
+
+    while (at < end) {
+        const SqlToken& token = tokens[at];
+
+        if (is_keyword(token, "CHECK") && at + 1 < end && is_symbol(tokens[at + 1], "(")) {
+            const std::size_t shut = closing(tokens, at + 1);
+            table.checks.push_back(read_check(ddl, tokens, at, shut, column_name()));
+            at = shut + 1;
+            continue;
+        }
+
+        if (!column && is_keyword(token, "FOREIGN") && at + 2 < end &&
+            is_keyword(tokens[at + 1], "KEY") && is_symbol(tokens[at + 2], "(")) {
+            const std::size_t shut = closing(tokens, at + 2);
+            for (std::size_t k = at + 3; k < shut && k < end; ++k) {
+                if (tokens[k].kind == SqlToken::Kind::word ||
+                    tokens[k].kind == SqlToken::Kind::identifier) {
+                    key_columns.push_back(tokens[k].text);
+                }
+            }
+            at = shut + 1;
+            continue;
+        }
+
+        if (is_keyword(token, "PRIMARY") && at + 1 < end && is_keyword(tokens[at + 1], "KEY")) {
+            at += 2;
+            if (column) {
+                table.columns[*column].primary_key_descending =
+                    at < end && is_keyword(tokens[at], "DESC");
+            } else if (at < end && is_symbol(tokens[at], "(")) {
+                const std::size_t shut = closing(tokens, at);
+                for (std::size_t k = at + 1; k < shut && k < end; ++k) {
+                    table.key_autoincrement =
+                        table.key_autoincrement || is_keyword(tokens[k], "AUTOINCREMENT");
+                }
+                at = shut + 1;
+            }
+            continue;
+        }
+
+        if (is_keyword(token, "AUTOINCREMENT")) {
+            if (column) {
+                table.columns[*column].autoincrement = true;
+            }
+            ++at;
+            continue;
+        }
+
+        if (is_keyword(token, "ON") && at + 2 < end && is_keyword(tokens[at + 1], "CONFLICT")) {
+            const auto action = upper(tokens[at + 2].text);
+            if (action != "ABORT") {
+                table.conflict_clauses.push_back(
+                    column ? std::format("ON CONFLICT {} on '{}'", action, column_name())
+                           : std::format("ON CONFLICT {} on a table constraint", action));
+            }
+            at += 3;
+            continue;
+        }
+
+        if (is_keyword(token, "DEFERRABLE")) {
+            const bool negated  = at > begin && is_keyword(tokens[at - 1], "NOT");
+            const bool deferred = at + 2 < end && is_keyword(tokens[at + 1], "INITIALLY") &&
+                                  is_keyword(tokens[at + 2], "DEFERRED");
+            if (deferred && !negated) {
+                table.deferred_keys.push_back(column ? std::vector<std::string>{column_name()}
+                                                     : key_columns);
+            }
+            ++at;
+            continue;
+        }
+
+        // A type's arguments, a default or generated expression, a column
+        // list: nothing inside says anything more about the table.
+        if (is_symbol(token, "(")) {
+            at = closing(tokens, at) + 1;
+            continue;
+        }
+        ++at;
+    }
+}
+
+/// Everything a stored CREATE TABLE says that the pragmas do not.
+[[nodiscard]] SqliteTableDdl parse_sqlite_table(std::string_view ddl) {
+    SqliteTableDdl table;
+    const auto     tokens = tokenize(ddl);
+
+    // The column list is the first parenthesis: nothing before it -- CREATE,
+    // TEMP, TABLE, IF NOT EXISTS, the name -- opens one.
+    std::size_t open = 0;
+    while (open < tokens.size() && !is_symbol(tokens[open], "(")) {
+        ++open;
+    }
+    if (open == tokens.size()) {
+        return table;
+    }
+    const std::size_t shut = closing(tokens, open);
+
+    std::size_t begin = open + 1;
+    std::size_t depth = 0;
+    for (std::size_t i = open + 1; i <= shut && i <= tokens.size(); ++i) {
+        const bool last = i == shut || i == tokens.size();
+        if (last || (depth == 0 && is_symbol(tokens[i], ","))) {
+            if (i > begin) {
+                read_definition(ddl, tokens, begin, i, table);
+            }
+            begin = i + 1;
+            if (last) {
+                break;
+            }
+            continue;
+        }
+        if (is_symbol(tokens[i], "(")) {
+            ++depth;
+        } else if (is_symbol(tokens[i], ")") && depth > 0) {
+            --depth;
+        }
+    }
+
+    // Table options follow the list, separated by commas.
+    for (std::size_t i = shut + 1; i < tokens.size(); ++i) {
+        if (is_keyword(tokens[i], "WITHOUT") && i + 1 < tokens.size() &&
+            is_keyword(tokens[i + 1], "ROWID")) {
+            table.without_rowid = true;
+        }
+        if (is_keyword(tokens[i], "STRICT")) {
+            table.strict = true;
+        }
+    }
+    return table;
+}
+
+void read_sqlite_columns(driver::Connection& c, SnapshotTable& table, std::string_view ddl,
+                         const SqliteTableDdl& shape) {
+    // Each CHECK the library wrote belongs to one column, and a second of the
+    // same shape on that column is somebody else's.
+    std::vector<bool> claimed(shape.checks.size(), false);
+    const auto        claim = [&](std::string_view column, const auto& shaped) {
+        for (std::size_t i = 0; i < shape.checks.size(); ++i) {
+            const auto& check = shape.checks[i];
+            if (!claimed[i] && !check.column.empty() && same_identifier(check.column, column) &&
+                shaped(check)) {
+                claimed[i] = true;
+                return &check;
+            }
+        }
+        return static_cast<const SqliteCheck*>(nullptr);
+    };
 
     auto stmt = c.prepare("SELECT name, type, \"notnull\", dflt_value, pk "
                           "FROM pragma_table_info(?) ORDER BY cid");
@@ -633,7 +1022,21 @@ void read_sqlite_columns(driver::Connection& c, SnapshotTable& table) {
         // 5 as a maximum length would have every decimal column drift against
         // a model that never declared one.
         if (column.type == ColumnType::text) {
-            column.allowed = sqlite_allowed_values(ddl, column.name);
+            const auto* check =
+                claim(column.name, [](const SqliteCheck& shaped) { return shaped.one_of.has_value(); });
+            if (check != nullptr) {
+                column.allowed = *check->one_of;
+            }
+        }
+
+        // SQLite has no unsigned integer, so an unsigned column is an INTEGER
+        // with the CHECK beside it -- and a CHECK nobody reads back is a
+        // signedness nobody compares. It says nothing about width, and no
+        // width is stored, so it reads as the widest unsigned type.
+        if (column.type == ColumnType::int64 &&
+            claim(column.name, [](const SqliteCheck& shaped) { return shaped.not_negative; }) !=
+                nullptr) {
+            column.type = ColumnType::uint64;
         }
 
         // Read for any type rather than only text. The model can only ask for
@@ -660,14 +1063,61 @@ void read_sqlite_columns(driver::Connection& c, SnapshotTable& table) {
         table.columns.push_back(std::move(column));
     }
 
-    // AUTOINCREMENT is only legal on a single INTEGER PRIMARY KEY, so the
-    // keyword in the DDL identifies exactly one column.
-    if (has_autoinc && table.key_columns().size() == 1) {
+    // The rowid alias: a rowid table's single-column primary key declared
+    // exactly INTEGER. SQLite hands it a key on every insert that leaves it
+    // out, AUTOINCREMENT or not -- the keyword only stops a key being handed
+    // out twice. Read off the keyword alone, a plain `INTEGER PRIMARY KEY` was
+    // no identity: a scaffolded model sent the key as 0, the row was stored
+    // under 0, and the next insert was refused as a duplicate.
+    //
+    // Not INT or BIGINT, which are ordinary columns; not WITHOUT ROWID, which
+    // has no rowid to alias; and not a column-constraint PRIMARY KEY DESC,
+    // which SQLite keeps as an ordinary column for compatibility.
+    if (!shape.without_rowid) {
+        SnapshotColumn* key  = nullptr;
+        std::size_t     keys = 0;
         for (auto& column : table.columns) {
             if (column.primary_key) {
-                column.identity = true;
+                key = &column;
+                ++keys;
             }
         }
+        if (keys == 1 && upper(key->declared_type) == "INTEGER") {
+            const auto* declared = shape.find_column(key->name);
+            if (declared == nullptr || !declared->primary_key_descending) {
+                key->identity      = true;
+                key->autoincrement = shape.key_autoincrement ||
+                                     (declared != nullptr && declared->autoincrement);
+            }
+        }
+    }
+
+    // Whatever CHECK is left over is somebody else's: a rule this model has no
+    // words for, and one a rebuild would drop on the floor.
+    for (std::size_t i = 0; i < shape.checks.size(); ++i) {
+        if (!claimed[i]) {
+            table.checks.push_back(shape.checks[i].text);
+        }
+    }
+}
+
+/// The generated columns of a table, which `pragma_table_info` leaves out.
+///
+/// Invisible everywhere else in the snapshot, and therefore invisible to the
+/// differ: a rebuild that regenerates the table from the model takes them with
+/// it, and nothing said so.
+void read_sqlite_generated_columns(driver::Connection& c, SnapshotTable& table) {
+    try {
+        // hidden 2 is a VIRTUAL generated column and 3 a STORED one; 1 is a
+        // virtual table's own hidden column, which is not this.
+        auto stmt = c.prepare("SELECT name FROM pragma_table_xinfo(?) "
+                              "WHERE hidden IN (2, 3) ORDER BY cid");
+        stmt->bind(0, std::string_view{table.name});
+        while (stmt->step()) {
+            table.generated_columns.push_back(stmt->get_string(0));
+        }
+    } catch (const database_error&) {
+        // A SQLite without table_xinfo is a SQLite without generated columns.
     }
 }
 
@@ -676,15 +1126,17 @@ void read_sqlite_indexes(driver::Connection& c, SnapshotTable& table) {
         std::string name;
         bool        unique;
         std::string origin;
+        bool        partial;
     };
     std::vector<Listed> listed;
 
     {
-        auto stmt = c.prepare("SELECT name, \"unique\", origin FROM pragma_index_list(?)");
+        auto stmt =
+            c.prepare("SELECT name, \"unique\", origin, partial FROM pragma_index_list(?)");
         stmt->bind(0, std::string_view{table.name});
         while (stmt->step()) {
             listed.push_back({stmt->get_string(0), stmt->get_int64(1) != 0,
-                              stmt->get_string(2)});
+                              stmt->get_string(2), stmt->get_int64(3) != 0});
         }
     }
 
@@ -700,11 +1152,38 @@ void read_sqlite_indexes(driver::Connection& c, SnapshotTable& table) {
         // cannot be dropped while the constraint stands.
         index.primary           = entry.origin == "pk";
         index.constraint_backed = entry.origin != "c";
+        // `CREATE INDEX ... WHERE`: only some rows are in it, which no model
+        // can say.
+        index.partial           = entry.partial;
 
-        auto stmt = c.prepare("SELECT name FROM pragma_index_info(?) ORDER BY seqno");
+        // index_xinfo rather than index_info, for three things index_info does
+        // not report: which entries are expressions rather than columns, the
+        // sort order, and the collation. Without them an index over an
+        // expression read as an ordinary index over a column with no name, and
+        // a rebuild put every index back ascending and BINARY.
+        auto stmt = c.prepare("SELECT name, cid, \"desc\", coll FROM pragma_index_xinfo(?) "
+                              "WHERE key = 1 ORDER BY seqno");
         stmt->bind(0, std::string_view{entry.name});
         while (stmt->step()) {
-            index.columns.push_back(stmt->get_string(0));
+            // cid -2 is an expression, -1 the rowid; neither has a name.
+            const bool expression = stmt->get_int64(1) == -2;
+            auto       name = stmt->is_null(0) ? std::string{} : stmt->get_string(0);
+
+            index.expression = index.expression || expression;
+            index.descending.push_back(stmt->get_int64(2) != 0);
+
+            // The collation only where it is not the column's own: that is
+            // what the index adds, and the rest is what it would have had
+            // anyway.
+            const auto* column = name.empty() ? nullptr : table.find_column(name);
+            const auto  own    = column != nullptr ? column->collation : std::string{};
+            auto        coll   = stmt->is_null(3) ? std::string{} : stmt->get_string(3);
+            index.collations.push_back(comparable_collation(coll, Dialect::sqlite) ==
+                                               comparable_collation(own, Dialect::sqlite)
+                                           ? std::string{}
+                                           : std::move(coll));
+
+            index.columns.push_back(std::move(name));
         }
         table.indexes.push_back(std::move(index));
     }
@@ -735,7 +1214,8 @@ void read_sqlite_indexes(driver::Connection& c, SnapshotTable& table) {
     return names;
 }
 
-void read_sqlite_foreign_keys(driver::Connection& c, SnapshotTable& table) {
+void read_sqlite_foreign_keys(driver::Connection& c, SnapshotTable& table,
+                              const SqliteTableDdl& shape) {
     struct Row {
         std::int64_t id;
         std::string  referenced_table;
@@ -786,6 +1266,19 @@ void read_sqlite_foreign_keys(driver::Connection& c, SnapshotTable& table) {
         // it created rather than proposing to drop and recreate it forever.
         fk.name = std::format("FK_{}_{}_{}", table.name, fk.referenced_table,
                               fk.columns.empty() ? "" : fk.columns.front());
+
+        // pragma_foreign_key_list does not report DEFERRABLE, so it comes from
+        // the stored statement, matched on the columns -- the only identity a
+        // SQLite foreign key has.
+        fk.deferred = std::any_of(
+            shape.deferred_keys.begin(), shape.deferred_keys.end(),
+            [&](const std::vector<std::string>& columns) {
+                return columns.size() == fk.columns.size() &&
+                       std::equal(columns.begin(), columns.end(), fk.columns.begin(),
+                                  [](const std::string& a, const std::string& b) {
+                                      return same_identifier(a, b);
+                                  });
+            });
 
         table.foreign_keys.push_back(std::move(fk));
     }
@@ -871,6 +1364,52 @@ void read_sqlite_sequence(driver::Connection& c, SnapshotTable& table) {
     return same_statement(generated.substr(a), stored.substr(b));
 }
 
+/// The `on_update_now` trigger as a release before this one wrote it.
+///
+/// Kept, rather than forgotten with the code that generated it, because the
+/// reader recognises this library's trigger by its text: an old one has to go
+/// on reading as the library's, or a rebuild replays it beside the new one and
+/// removing the clause removes only one of the two. The text is frozen -- it
+/// describes what is in databases already, not what anything writes now.
+///
+/// It differs from the current text in the two ways that were wrong with it:
+/// `=` in the WHEN, which is NULL rather than true for a column holding NULL,
+/// and the rowid it finds its row by, which a WITHOUT ROWID table does not
+/// have and a column called `rowid` hides.
+[[nodiscard]] std::string legacy_on_update_trigger_sql(std::string_view table,
+                                                       std::string_view column) {
+    const auto name = quote_identifier(on_update_trigger_name(table, column), Dialect::sqlite);
+    const auto tbl  = quote_identifier(table, Dialect::sqlite);
+    const auto col  = quote_identifier(column, Dialect::sqlite);
+
+    return std::format("CREATE TRIGGER {} AFTER UPDATE ON {} FOR EACH ROW "
+                       "WHEN NEW.{} = OLD.{} "
+                       "BEGIN UPDATE {} SET {} = strftime('%Y-%m-%d %H:%M:%f', 'now') "
+                       "WHERE rowid = NEW.rowid; END",
+                       name, tbl, col, col, tbl, col);
+}
+
+/// Every view in the database, with the identifiers each one names.
+///
+/// Not part of any diff: see `SnapshotView`.
+void read_sqlite_views(driver::Connection& c, SchemaSnapshot& snapshot) {
+    auto stmt = c.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'view' "
+                          "AND sql IS NOT NULL ORDER BY name");
+    while (stmt->step()) {
+        SnapshotView view;
+        view.name = stmt->get_string(0);
+        view.sql  = stmt->get_string(1);
+
+        for (const auto& token : tokenize(view.sql)) {
+            if (token.kind == SqlToken::Kind::word ||
+                token.kind == SqlToken::Kind::identifier) {
+                view.identifiers.push_back(token.text);
+            }
+        }
+        snapshot.views.push_back(std::move(view));
+    }
+}
+
 /// The CREATE TRIGGER text of every trigger on a table Schemata does not
 /// model, and `on_update_now` for the one it does.
 ///
@@ -905,26 +1444,46 @@ void read_sqlite_sequence(driver::Connection& c, SnapshotTable& table) {
 /// the right one if the column still declares the clause. Only the right name
 /// *and* the right body say the clause is present.
 ///
+/// The text itself has changed once, and the old one is still recognised --
+/// see `legacy_on_update_trigger_sql`. A database an older release built is
+/// full of triggers in that text, and reading them as somebody else's would
+/// have the differ leave them alone while creating a second trigger beside
+/// each of them, both stamping the same column.
+///
 /// Every trigger is recorded either way. The unmodelled ones are read so the
 /// rebuild can put them back -- DROP TABLE takes its triggers with it and
 /// nothing else would -- and a modelled one is recorded because its name is
 /// database-scoped: another table holding that name is the one thing that
 /// stops `CREATE TRIGGER` from ever succeeding.
 void read_sqlite_triggers(driver::Connection& c, SnapshotTable& table) {
-    // The statement the library would generate for each column, under the
-    // names the database has now.
+    // The statement the library would generate for each column under the names
+    // the database has now, and the one an older release generated for it.
     std::vector<std::string> generated;
+    std::vector<std::string> legacy;
     generated.reserve(table.columns.size());
+    legacy.reserve(table.columns.size());
+
     for (const auto& live : table.columns) {
-        Table  one;
+        // The key columns travel with the stamped one, in declaration order:
+        // the trigger finds its row by primary key, and this text only matches
+        // the one the differ generates if both are built the same way.
+        Table one;
         one.name = table.name;
-        Column column;
-        column.name          = live.name;
-        column.on_update_now = true;
-        one.columns.push_back(std::move(column));
+        for (const auto& other : table.columns) {
+            const bool stamped = same_identifier(other.name, live.name);
+            if (!other.primary_key && !stamped) {
+                continue;
+            }
+            Column column;
+            column.name          = other.name;
+            column.primary_key   = other.primary_key;
+            column.on_update_now = stamped;
+            one.columns.push_back(std::move(column));
+        }
 
         auto statements = table_trigger_statements(one, Dialect::sqlite);
         generated.push_back(statements.empty() ? std::string{} : std::move(statements.front()));
+        legacy.push_back(legacy_on_update_trigger_sql(table.name, live.name));
     }
 
     auto stmt = c.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
@@ -948,15 +1507,27 @@ void read_sqlite_triggers(driver::Connection& c, SnapshotTable& table) {
             // what the clause means. A body that is not the generated one is
             // reported as no clause at all, and the differ replaces it.
             column.on_update_now = same_statement(generated[i], trigger.sql);
+
+            // Unless it is what this library used to write, which is the same
+            // clause said an older way. Still the library's -- so a rebuild
+            // regenerates it rather than replaying it -- but not the text the
+            // model means now, so the column reads as not carrying the clause
+            // and the differ replaces it as a heal.
+            trigger.outdated =
+                !column.on_update_now && same_statement(legacy[i], trigger.sql);
             break;
         }
 
         if (!trigger.modelled) {
             // Not the name, but perhaps the body: carried here by a rename.
+            // Either text, for the same reason -- an old one under a stray
+            // name is still this library's trigger.
+            const auto is_generated_body = [&](const std::string& body) {
+                return same_trigger_body(body, trigger.sql);
+            };
             trigger.modelled =
-                std::any_of(generated.begin(), generated.end(), [&](const std::string& body) {
-                    return same_trigger_body(body, trigger.sql);
-                });
+                std::any_of(generated.begin(), generated.end(), is_generated_body) ||
+                std::any_of(legacy.begin(), legacy.end(), is_generated_body);
         }
 
         table.triggers.push_back(std::move(trigger));
@@ -982,13 +1553,24 @@ void read_sqlite_triggers(driver::Connection& c, SnapshotTable& table) {
     for (const auto& name : sqlite_table_names(c)) {
         SnapshotTable table;
         table.name = name;
-        read_sqlite_columns(c, table);
+
+        const std::string    ddl   = sqlite_table_ddl(c, name);
+        const SqliteTableDdl shape = parse_sqlite_table(ddl);
+
+        table.without_rowid    = shape.without_rowid;
+        table.strict           = shape.strict;
+        table.conflict_clauses = shape.conflict_clauses;
+
+        read_sqlite_columns(c, table, ddl, shape);
+        read_sqlite_generated_columns(c, table);
         read_sqlite_indexes(c, table);
-        read_sqlite_foreign_keys(c, table);
+        read_sqlite_foreign_keys(c, table, shape);
         read_sqlite_triggers(c, table);
         read_sqlite_sequence(c, table);
         snapshot.tables.push_back(std::move(table));
     }
+
+    read_sqlite_views(c, snapshot);
     return snapshot;
 }
 
@@ -1206,8 +1788,12 @@ void mark_constraint_backed_indexes(SnapshotTable& table) {
 }
 
 void read_mysql_indexes(driver::Connection& c, SnapshotTable& table) {
+    // SUB_PART is the prefix length, and COLUMN_NAME is NULL for a functional
+    // index -- MySQL's `((lower(email)))`. A model can declare neither, and
+    // reporting one as an ordinary index had the differ propose dropping it on
+    // every run, which took every other change to the table down with it.
     auto stmt = c.prepare(
-        "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME "
+        "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, SUB_PART "
         "FROM information_schema.STATISTICS "
         "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? "
         "ORDER BY INDEX_NAME, SEQ_IN_INDEX");
@@ -1216,9 +1802,11 @@ void read_mysql_indexes(driver::Connection& c, SnapshotTable& table) {
     // STATISTICS reports one row per index *column*, so a composite index
     // arrives spread across several rows in SEQ_IN_INDEX order.
     while (stmt->step()) {
-        const auto name   = stmt->get_string(0);
-        const bool unique = stmt->get_int64(1) == 0;
-        const auto column = stmt->get_string(2);
+        const auto name       = stmt->get_string(0);
+        const bool unique     = stmt->get_int64(1) == 0;
+        const bool expression = stmt->is_null(2);
+        const bool prefix     = !stmt->is_null(3);
+        const auto column     = expression ? std::string{} : stmt->get_string(2);
 
         auto it = std::find_if(table.indexes.begin(), table.indexes.end(),
                                [&](const SnapshotIndex& i) { return i.name == name; });
@@ -1230,6 +1818,8 @@ void read_mysql_indexes(driver::Connection& c, SnapshotTable& table) {
             table.indexes.push_back(std::move(index));
             it = std::prev(table.indexes.end());
         }
+        it->expression = it->expression || expression;
+        it->prefix     = it->prefix || prefix;
         it->columns.push_back(column);
     }
 
@@ -1296,28 +1886,43 @@ void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
 
     // The table's own default collation travels with its name, because the
     // scaffolder needs to know which columns deviate from it and which merely
-    // inherit it.
-    std::vector<std::pair<std::string, std::string>> defaults;
+    // inherit it. So does its storage engine, which decides whether a foreign
+    // key declared on it exists at all.
+    struct Listed {
+        std::string name;
+        std::string collation;
+        std::string engine;
+    };
+    std::vector<Listed> listed;
     {
         // DATABASE() rather than a configured name: Schemata manages the
         // tables in the schema it is connected to, not the server.
-        auto stmt = c.prepare("SELECT TABLE_NAME, TABLE_COLLATION "
+        //
+        // MariaDB lists a system-versioned table as 'SYSTEM VERSIONED' rather
+        // than 'BASE TABLE', and it is a table. Left out, it was not there as
+        // far as anything in the library could tell: a model declaring it
+        // proposed a CREATE the server refuses, and the scaffolder passed over
+        // it without a word. Views and MariaDB's sequences stay out.
+        auto stmt = c.prepare("SELECT TABLE_NAME, TABLE_COLLATION, ENGINE "
                               "FROM information_schema.TABLES "
-                              "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' "
+                              "WHERE TABLE_SCHEMA = DATABASE() "
+                              "AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') "
                               "ORDER BY TABLE_NAME");
         while (stmt->step()) {
             auto name = stmt->get_string(0);
-            if (!is_internal(name)) {
-                defaults.push_back({std::move(name),
-                                    stmt->is_null(1) ? std::string{} : stmt->get_string(1)});
+            if (!is_internal(name, c.dialect())) {
+                listed.push_back({std::move(name),
+                                  stmt->is_null(1) ? std::string{} : stmt->get_string(1),
+                                  stmt->is_null(2) ? std::string{} : stmt->get_string(2)});
             }
         }
     }
 
-    for (auto& [name, table_collation] : defaults) {
+    for (auto& entry : listed) {
         SnapshotTable table;
-        table.name      = name;
-        table.collation = std::move(table_collation);
+        table.name      = std::move(entry.name);
+        table.collation = std::move(entry.collation);
+        table.engine    = std::move(entry.engine);
         read_mysql_columns(c, table);
         read_mysql_indexes(c, table);
         read_mysql_foreign_keys(c, table);
@@ -1355,6 +1960,13 @@ const SnapshotForeignKey* SnapshotTable::find_foreign_key(std::string_view wante
         std::find_if(foreign_keys.begin(), foreign_keys.end(),
                      [&](const SnapshotForeignKey& f) { return f.name == wanted; });
     return it == foreign_keys.end() ? nullptr : &*it;
+}
+
+bool SnapshotView::mentions(std::string_view identifier) const {
+    return std::any_of(identifiers.begin(), identifiers.end(),
+                       [&](const std::string& name) {
+                           return same_identifier(name, identifier);
+                       });
 }
 
 std::vector<const SnapshotColumn*> SnapshotTable::key_columns() const {

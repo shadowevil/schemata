@@ -195,7 +195,14 @@ std::string Model::fingerprint() const {
             h.add(c.fixed_length ? "fixed" : "");
             h.add(c.precision ? std::to_string(*c.precision) : "");
             h.add(c.scale ? std::to_string(*c.scale) : "");
-            h.add(c.on_update_now ? "onupdate" : "");
+            // Not just "onupdate". The text of the SQLite trigger standing in
+            // for this clause changed -- keyed on the primary key rather than
+            // on rowid, and moving a column that holds NULL -- and a database
+            // an older release built carries the old one. Hashing the same
+            // string as that release did would have ensure_schema trust the
+            // recorded fingerprint, never read the schema, and never replace
+            // it. Changing it costs one read of the live schema, once.
+            h.add(c.on_update_now ? "onupdate-keyed" : "");
             h.add(c.collation);
             for (const auto& value : c.allowed) {
                 h.add("V");
@@ -354,6 +361,25 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
     for (const auto& table : tables_) {
         if (const auto bad = identifier_problem(table.name, dialect)) {
             problems.push_back(std::format("table '{}': {}", table.name, *bad));
+        }
+
+        // Prefixes somebody else owns. SQLite refuses to create a table whose
+        // name starts `sqlite_`, in any case. `__schemata_` is this library's
+        // own, and the reader leaves such tables out of every snapshot: a
+        // model table there was created once and then never found again, so
+        // every later run proposed a CREATE the engine refused. Both on every
+        // dialect, so that a model does not pass on one engine and fail on the
+        // next.
+        if (const auto lowered = folded(table.name); lowered.starts_with("sqlite_")) {
+            problems.push_back(std::format(
+                "table '{}': the prefix 'sqlite_' is reserved -- SQLite keeps it for its own "
+                "tables and refuses to create one, whatever the case",
+                table.name));
+        } else if (lowered.starts_with("__schemata_")) {
+            problems.push_back(std::format(
+                "table '{}': the prefix '__schemata_' is reserved -- Schemata keeps its own "
+                "tables there and never reads such a table back as part of the schema",
+                table.name));
         }
         if (const auto [claimed, fresh] = seen_tables.emplace(folded(table.name), table.name);
             !fresh) {

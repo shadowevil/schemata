@@ -76,6 +76,12 @@ namespace {
     switch (code & 0xFF) {
         case SQLITE_CONSTRAINT:
             throw constraint_violation(what, d, code);
+        case SQLITE_BUSY:
+        case SQLITE_LOCKED:
+            // Every extended form alike. BUSY_RECOVERY, BUSY_SNAPSHOT and
+            // LOCKED_SHAREDCACHE are each a lock somebody else holds, met at a
+            // different moment, and each is cured the same way: try again.
+            throw lock_timeout(what, d, code);
         case SQLITE_CANTOPEN:
         case SQLITE_NOTADB:
         case SQLITE_PERM:

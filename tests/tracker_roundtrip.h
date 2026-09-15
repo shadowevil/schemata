@@ -715,4 +715,96 @@ inline void a_re_added_key_beside_an_update_still_pointing_at_it_is_refused(cons
     CHECK_EQ(count_of(*db, "offices"), std::int64_t{1});
 }
 
+/// `pk_row` as the database keys it, on `id`.
+struct RowById {
+    std::int64_t id = 0;
+    std::string  code;
+    std::string  name;
+};
+
+/// The same table as a model keyed on `code` describes it.
+struct RowByCode {
+    std::int64_t id = 0;
+    std::string  code;
+    std::string  name;
+};
+
+} // namespace sch_test::tracker_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::tracker_roundtrip::RowById> {
+    static void describe(schemata::EntityBuilder<sch_test::tracker_roundtrip::RowById>& e) {
+        e.table("pk_row");
+        SCH_KEY(e, id);
+        SCH_PROP(e, code).max_length(20);
+        SCH_PROP(e, name).max_length(20);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::tracker_roundtrip::RowByCode> {
+    static void describe(schemata::EntityBuilder<sch_test::tracker_roundtrip::RowByCode>& e) {
+        e.table("pk_row");
+        SCH_PROP(e, id);
+        SCH_KEY(e, code).max_length(20);
+        SCH_PROP(e, name).max_length(20);
+    }
+};
+
+namespace sch_test::tracker_roundtrip {
+
+inline void a_keyed_write_that_reaches_more_than_one_row_is_rolled_back(const OpenFn& open) {
+    // A model whose key the database does not enforce -- keyed on `code` over
+    // a table keyed on `id` -- addresses every row sharing the code. Removing
+    // one entity deleted both rows, and save_changes() reported one statement
+    // and success.
+    auto db = open();
+
+    Model by_id;
+    by_id.add<RowById>();
+    schemata::ensure_schema(*db, by_id);
+    db->execute("INSERT INTO pk_row (id, code, name) VALUES (1, 'A', 'first')");
+    db->execute("INSERT INTO pk_row (id, code, name) VALUES (2, 'B', 'second')");
+    db->execute("INSERT INTO pk_row (id, code, name) VALUES (3, 'A', 'dup of A')");
+
+    const auto rows_named = [&](std::string_view name) {
+        return schemata::from<RowById>(*db, by_id)
+            .where(schemata::col(&RowById::name) == std::string(name))
+            .count();
+    };
+
+    Model     by_code;
+    by_code.add<RowByCode>();
+    RowByCode renamed{1, "A", "first"};
+    RowByCode doomed{1, "A", "first"};
+    RowByCode lone{2, "B", "second"};
+    ChangeTracker tracker(by_code);
+
+    // An UPDATE. Both rows change, so the MySQL family counts both too.
+    tracker.track(renamed);
+    renamed.name = "renamed";
+    CHECK_THROWS_AS(tracker.save_changes(*db), schemata::schema_error);
+    CHECK_EQ(rows_named("renamed"), std::int64_t{0});
+    tracker.forget(renamed);
+
+    // A DELETE, which names the table and what the key failed to single out.
+    tracker.track(doomed);
+    tracker.remove(doomed);
+    std::string said;
+    try {
+        (void)tracker.save_changes(*db);
+    } catch (const schemata::schema_error& e) {
+        said = e.what();
+    }
+    CHECK(said.find("pk_row") != std::string::npos);
+    CHECK_EQ(schemata::from<RowById>(*db, by_id).count(), std::int64_t{3});
+    tracker.forget(doomed);
+
+    // A key that does single out one row is written exactly as before.
+    tracker.track(lone);
+    tracker.remove(lone);
+    CHECK_EQ(tracker.save_changes(*db), std::size_t{1});
+    CHECK_EQ(schemata::from<RowById>(*db, by_id).count(), std::int64_t{2});
+}
+
 } // namespace sch_test::tracker_roundtrip

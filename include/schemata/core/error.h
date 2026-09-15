@@ -75,6 +75,28 @@ public:
     using database_error::database_error;
 };
 
+/// A statement waited for a lock another connection held, and gave up.
+///
+/// SQLite's `SQLITE_BUSY` and `SQLITE_LOCKED`, in every extended form -- the
+/// first once the connection's busy timeout has run out, the second at once,
+/// since no timeout applies to it -- and error 1205 on MySQL and MariaDB, once
+/// `innodb_lock_wait_timeout` has. The statement did not run, so this is the
+/// one failure that trying again unchanged can cure, which is why it has a
+/// type of its own.
+///
+/// A subclass of `query_error`, which is what these were raised as before, so
+/// a handler catching that still catches them. It says why the statement
+/// failed and nothing about the transaction around it: under the MySQL
+/// family's default `innodb_rollback_on_timeout=0` a 1205 leaves the
+/// transaction open with its earlier work in it, under `=1` it rolls the
+/// transaction back, and `Connection::transaction_loss()` is what tells the
+/// two apart. A deadlock (1213) is not one of these. It always takes the
+/// transaction with it, and stays a plain `query_error`.
+class lock_timeout : public query_error {
+public:
+    using query_error::query_error;
+};
+
 /// A write was rejected by a constraint.
 ///
 /// Normalised across engines: the same logical violation raises the same
@@ -113,6 +135,24 @@ public:
 /// reach, or the entity was never registered. It carries no native code
 /// because no engine was involved.
 class query_build_error : public error {
+public:
+    using error::error;
+};
+
+/// A value read from the database is not one the C++ type it maps to can
+/// hold.
+///
+/// Not the query's fault, which ran, nor the server's, which returned what
+/// it holds: the stored value itself cannot be read as asked -- a date column
+/// holding `0000-00-00`, or a timestamp past the year 9999 that something
+/// other than Schemata wrote. Raised by `parse_timestamp()` and `parse_date()`
+/// on text that is not one, and by the materialiser, which adds the column
+/// it was reading.
+///
+/// Its own type rather than `query_build_error`, because something did reach
+/// the server, and rather than a `database_error`, because nothing there went
+/// wrong. It carries no native code for the same reason.
+class conversion_error : public error {
 public:
     using error::error;
 };

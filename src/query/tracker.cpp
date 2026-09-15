@@ -23,6 +23,36 @@ void run(driver::Connection& connection, const SqlFragment& fragment) {
     (void)stmt->step();
 }
 
+/// Run an UPDATE or DELETE addressed by key, and refuse one that reached more
+/// than one row.
+///
+/// The WHERE clause names the model's key, and only the database can make
+/// that key unique. A model keyed on columns the table is not keyed on -- a
+/// key moved in the model and not yet in the database -- addresses every row
+/// sharing the value, and saving one entity rewrote or deleted all of them
+/// while reporting one statement. Raised inside the save's own transaction or
+/// savepoint, so the rows are put back rather than reported as saved.
+///
+/// More than one, and not "anything but one": a statement that reaches no row
+/// is not an error, as `Context::save_changes` documents. The MySQL family
+/// counts the rows an UPDATE changed rather than the rows it matched, so there
+/// a second row already holding the new values goes uncounted -- which is also
+/// the one case where reaching it wrote nothing.
+void run_keyed(driver::Connection& connection, const SqlFragment& fragment, const Table& table,
+               std::string_view what) {
+    run(connection, fragment);
+    const auto reached = connection.affected_rows();
+    if (reached <= 1) {
+        return;
+    }
+    throw schema_error(std::format(
+        "schemata: {} one '{}' entity reached {} rows, so the columns the model keys that "
+        "table on do not single out a row in the database -- its primary key is not the "
+        "model's. Nothing was saved. verify_schema() reports the difference, and "
+        "ensure_schema() with allow_destructive moves the key once the rows allow it.",
+        what, table.name, reached));
+}
+
 /// A key as it would read in a message. Keys are integers or text in
 /// practice, and anything else is not worth a special case here.
 [[nodiscard]] std::string describe_key(const Value& value) {
@@ -361,7 +391,11 @@ std::size_t ChangeTracker::apply_all(driver::Connection&      connection,
         if (!early[*it]) {
             continue;
         }
-        run(connection, delete_statement(*entry.table, entry.snapshot, dialect));
+        // Keyed like every other delete: going first is about order, not about
+        // being trusted, and a model key the database does not enforce would
+        // take the rows sharing it here as readily as anywhere else.
+        run_keyed(connection, delete_statement(*entry.table, entry.snapshot, dialect),
+                  *entry.table, "deleting");
         ++applied;
     }
 
@@ -478,7 +512,7 @@ std::size_t ChangeTracker::apply_rest(driver::Connection&             connection
         if (!statement) {
             continue;  // nothing changed, so nothing is sent
         }
-        run(connection, *statement);
+        run_keyed(connection, *statement, *entry.table, "updating");
         ++applied;
     }
 
@@ -492,7 +526,8 @@ std::size_t ChangeTracker::apply_rest(driver::Connection&             connection
         // By the snapshotted key, not the entity's current one: a key
         // changed on a tracked entity would otherwise address a different
         // row entirely, and delete it.
-        run(connection, delete_statement(*entry.table, entry.snapshot, dialect));
+        run_keyed(connection, delete_statement(*entry.table, entry.snapshot, dialect),
+                  *entry.table, "deleting");
         ++applied;
     }
 

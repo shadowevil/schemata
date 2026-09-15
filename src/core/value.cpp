@@ -2,23 +2,29 @@
 
 #include <charconv>
 #include <format>
-#include <stdexcept>
+
+#include <schemata/core/error.h>
 
 namespace schemata {
 namespace {
+
+// Every refusal below is a conversion_error. These read what an engine hands
+// back, so text that is not a date is stored data somebody else wrote, and a
+// caller has to be able to catch it as a schemata::error -- not a programmer's
+// mistake to be reported outside the hierarchy.
 
 /// Read exactly `count` decimal digits starting at `pos`, advancing it.
 [[nodiscard]] int take_digits(std::string_view text, std::size_t& pos, std::size_t count,
                               std::string_view what) {
     if (pos + count > text.size()) {
-        throw std::invalid_argument(
+        throw conversion_error(
             std::format("schemata: '{}' is not a valid timestamp: {} is truncated", text, what));
     }
     int        value = 0;
     const auto first = text.data() + pos;
     const auto result = std::from_chars(first, first + count, value);
     if (result.ec != std::errc{} || result.ptr != first + count) {
-        throw std::invalid_argument(
+        throw conversion_error(
             std::format("schemata: '{}' is not a valid timestamp: {} is not numeric", text, what));
     }
     pos += count;
@@ -27,7 +33,7 @@ namespace {
 
 void expect(std::string_view text, std::size_t& pos, char wanted) {
     if (pos >= text.size() || text[pos] != wanted) {
-        throw std::invalid_argument(std::format(
+        throw conversion_error(std::format(
             "schemata: '{}' is not a valid timestamp: expected '{}' at offset {}",
             text, wanted, pos));
     }
@@ -45,7 +51,7 @@ void expect(std::string_view text, std::size_t& pos, char wanted) {
                                           std::chrono::month{mo},
                                           std::chrono::day{d}};
     if (!ymd.ok()) {
-        throw std::invalid_argument(
+        throw conversion_error(
             std::format("schemata: '{}' is not a valid date", text));
     }
     return std::chrono::sys_days{ymd};
@@ -126,7 +132,7 @@ timestamp parse_timestamp(std::string_view text) {
     if (text[pos] == ' ' || text[pos] == 'T') {
         ++pos;
     } else {
-        throw std::invalid_argument(std::format(
+        throw conversion_error(std::format(
             "schemata: '{}' is not a valid timestamp: expected a date/time separator", text));
     }
 
@@ -157,13 +163,13 @@ timestamp parse_timestamp(std::string_view text) {
     }
 
     if (pos != text.size()) {
-        throw std::invalid_argument(std::format(
+        throw conversion_error(std::format(
             "schemata: '{}' is not a valid timestamp: trailing text at offset {}", text, pos));
     }
 
     if (h > 23 || mi > 59 || s > 60) {
         // 60 is tolerated for a leap second, which some sources emit.
-        throw std::invalid_argument(
+        throw conversion_error(
             std::format("schemata: '{}' is not a valid time of day", text));
     }
 

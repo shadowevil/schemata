@@ -106,12 +106,12 @@ private:
 /// length or none, because that is the range of what the three engines
 /// actually hand back.
 ///
-/// \throws std::invalid_argument when the text is not a timestamp.
+/// \throws conversion_error when the text is not a timestamp.
 [[nodiscard]] timestamp parse_timestamp(std::string_view text);
 
 /// Parse `YYYY-MM-DD`, ignoring any time part that follows.
 ///
-/// \throws std::invalid_argument when the text is not a date.
+/// \throws conversion_error when the text is not a date.
 [[nodiscard]] date parse_date(std::string_view text);
 
 } // namespace schemata

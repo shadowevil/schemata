@@ -59,6 +59,31 @@ namespace {
 
 } // namespace
 
+namespace {
+
+/// Set one column of an entity from the row, naming the column when its
+/// value cannot be read.
+///
+/// The converters see a value and not where it came from, so a stored
+/// `0000-00-00` said only that it was not a valid date -- half an answer in a
+/// table with a dozen date columns, and none at all in a log.
+void read_into(const Table& table, const Column& column, const driver::Statement& row,
+               int index, void* entity) {
+    try {
+        column.set(entity, read_column(row, index, column.type));
+    } catch (const conversion_error& e) {
+        std::string_view            said   = e.what();
+        constexpr std::string_view prefix = "schemata: ";
+        if (said.starts_with(prefix)) {
+            said.remove_prefix(prefix.size());
+        }
+        throw conversion_error(
+            std::format("schemata: reading '{}.{}': {}", table.name, column.name, said));
+    }
+}
+
+} // namespace
+
 Value read_column(const driver::Statement& row, int index, ColumnType type) {
     if (row.is_null(index)) {
         return Value{};
@@ -138,7 +163,7 @@ void materialise(const Table& table, const driver::Statement& row, void* entity)
                 "schemata: column '{}.{}' has no accessor and cannot be materialised",
                 table.name, column.name));
         }
-        column.set(entity, read_column(row, static_cast<int>(i), column.type));
+        read_into(table, column, row, static_cast<int>(i), entity);
     }
 }
 
@@ -200,7 +225,7 @@ void materialise_by_name(const Table& table, const driver::Statement& row, void*
                 column.name, table.name));
         }
 
-        column.set(entity, read_column(row, found, column.type));
+        read_into(table, column, row, found, entity);
     }
 }
 

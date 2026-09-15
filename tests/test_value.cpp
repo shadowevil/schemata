@@ -1,6 +1,7 @@
 #include "harness.h"
 
 #include <schemata/core/converter.h>
+#include <schemata/core/error.h>
 #include <schemata/core/value.h>
 
 #include <optional>
@@ -119,12 +120,24 @@ TEST(core, parses_a_bare_date_as_midnight) {
 }
 
 TEST(core, rejects_malformed_timestamps) {
-    CHECK_THROWS_AS(parse_timestamp(""), std::invalid_argument);
-    CHECK_THROWS_AS(parse_timestamp("not a date"), std::invalid_argument);
-    CHECK_THROWS_AS(parse_timestamp("2026-13-01 00:00:00"), std::invalid_argument);
-    CHECK_THROWS_AS(parse_timestamp("2026-02-30 00:00:00"), std::invalid_argument);
-    CHECK_THROWS_AS(parse_timestamp("2026-09-11 25:00:00"), std::invalid_argument);
-    CHECK_THROWS_AS(parse_timestamp("2026-09-11 14:30:05 trailing"), std::invalid_argument);
+    CHECK_THROWS_AS(parse_timestamp(""), conversion_error);
+    CHECK_THROWS_AS(parse_timestamp("not a date"), conversion_error);
+    CHECK_THROWS_AS(parse_timestamp("2026-13-01 00:00:00"), conversion_error);
+    CHECK_THROWS_AS(parse_timestamp("2026-02-30 00:00:00"), conversion_error);
+    CHECK_THROWS_AS(parse_timestamp("2026-09-11 25:00:00"), conversion_error);
+    CHECK_THROWS_AS(parse_timestamp("2026-09-11 14:30:05 trailing"), conversion_error);
+}
+
+TEST(core, a_stored_value_that_is_not_a_date_raises_a_schemata_error) {
+    // These are what the materialiser meets in a row somebody else wrote, so
+    // the failure has to be one a caller catching schemata::error sees.
+    // std::invalid_argument went past every such handler, and one bad row
+    // took the whole query down with an exception from outside the hierarchy.
+    CHECK_THROWS_AS(parse_date("0000-00-00"), conversion_error);
+    CHECK_THROWS_AS(parse_date("2024-02-30"), conversion_error);
+    CHECK_THROWS_AS(parse_date("10000-01-01"), conversion_error);
+    CHECK_THROWS_AS(parse_timestamp("10000-01-01 00:00:00.000000"), conversion_error);
+    CHECK_THROWS_AS(parse_timestamp("0000-00-00 00:00:00"), conversion_error);
 }
 
 TEST(core, formats_and_parses_date) {

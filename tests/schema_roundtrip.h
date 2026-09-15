@@ -360,8 +360,19 @@ inline void a_column_is_dropped_even_when_a_trigger_names_it(const OpenFn& open)
     extra.on_update_now = true;
     db->execute(schemata::add_column_sql("users", extra, db->dialect(), ""));
 
+    // The trigger finds the row it stamps by primary key, so the table it is
+    // generated from has to carry the key column as well as the stamped one --
+    // in declaration order, which is the shape the reader regenerates to
+    // recognise the trigger as the library's own.
+    schemata::Column key;
+    key.name        = "id";
+    key.type        = schemata::ColumnType::int64;
+    key.primary_key = true;
+    key.identity    = true;
+
     schemata::Table one;
     one.name = "users";
+    one.columns.push_back(std::move(key));
     one.columns.push_back(extra);
     for (const auto& statement : schemata::table_trigger_statements(one, db->dialect())) {
         db->execute(statement);
@@ -1183,6 +1194,445 @@ inline void a_table_renamed_by_case_only_is_no_change(const OpenFn& open) {
     CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM ord_case "
                              "WHERE touched = '2000-01-01 00:00:00.000000'"),
              std::int64_t{0});
+}
+
+} // namespace sch_test::schema_roundtrip
+
+// ---------------------------------------------------------------------------
+// Round 4: keys, the columns under them, and a table built in one statement
+// ---------------------------------------------------------------------------
+
+namespace sch_test::schema_roundtrip {
+
+/// `pk_row`, keyed on `id` and then on `code`.
+struct KeyedById {
+    std::int64_t id = 0;
+    std::string  code;
+    std::string  name;
+};
+
+struct KeyedByCode {
+    std::int64_t id = 0;
+    std::string  code;
+    std::string  name;
+};
+
+/// `rt_parent` and `rt_child`, keyed on INT and then on BIGINT.
+struct NarrowKeyParent {
+    std::int32_t id = 0;
+    std::string  name;
+};
+
+struct NarrowKeyChild {
+    std::int32_t id        = 0;
+    std::int32_t parent_id = 0;
+};
+
+struct WideKeyParent {
+    std::int64_t id = 0;
+    std::string  name;
+};
+
+struct WideKeyChild {
+    std::int64_t id        = 0;
+    std::int64_t parent_id = 0;
+};
+
+/// `tl_parent` and `tl_child`, keyed on VARCHAR(20) and then on VARCHAR(40).
+struct ShortCodeParent {
+    std::string code;
+    std::string name;
+};
+
+struct ShortCodeChild {
+    std::int64_t id = 0;
+    std::string  code;
+};
+
+struct LongCodeParent {
+    std::string code;
+    std::string name;
+};
+
+struct LongCodeChild {
+    std::int64_t id = 0;
+    std::string  code;
+};
+
+/// `ct_parent` and `ct_child`, and the same two renamed by case only.
+struct CaseFkParentBefore {
+    std::int64_t id = 0;
+    std::string  v;
+};
+
+struct CaseFkChildBefore {
+    std::int64_t id  = 0;
+    std::int64_t pid = 0;
+};
+
+struct CaseFkParentAfter {
+    std::int64_t id = 0;
+    std::string  v;
+};
+
+struct CaseFkChildAfter {
+    std::int64_t id  = 0;
+    std::int64_t pid = 0;
+};
+
+/// `ix_parent` and `ix_child`: a unique column, a composite unique index in an
+/// order of its own, an index covering one foreign key and none covering
+/// another.
+struct IndexedParent {
+    std::int64_t id = 0;
+    std::string  code;
+};
+
+struct IndexedChild {
+    std::int64_t                id        = 0;
+    std::int64_t                parent_id = 0;
+    std::optional<std::int64_t> other_id;
+    std::string                 a;
+    std::string                 b;
+    std::int32_t                sort_order = 0;
+};
+
+} // namespace sch_test::schema_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::KeyedById> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::KeyedById>& e) {
+        e.table("pk_row");
+        SCH_KEY(e, id);
+        SCH_PROP(e, code).max_length(20);
+        SCH_PROP(e, name).max_length(20);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::KeyedByCode> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::KeyedByCode>& e) {
+        e.table("pk_row");
+        SCH_PROP(e, id);
+        SCH_KEY(e, code).max_length(20);
+        SCH_PROP(e, name).max_length(20);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::NarrowKeyParent> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::NarrowKeyParent>& e) {
+        e.table("rt_parent");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, name).max_length(20);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::NarrowKeyChild> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::NarrowKeyChild>& e) {
+        using sch_test::schema_roundtrip::NarrowKeyChild;
+        e.table("rt_child");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, parent_id);
+        e.belongs_to<sch_test::schema_roundtrip::NarrowKeyParent>(&NarrowKeyChild::parent_id);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::WideKeyParent> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::WideKeyParent>& e) {
+        e.table("rt_parent");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, name).max_length(20);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::WideKeyChild> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::WideKeyChild>& e) {
+        using sch_test::schema_roundtrip::WideKeyChild;
+        e.table("rt_child");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, parent_id);
+        e.belongs_to<sch_test::schema_roundtrip::WideKeyParent>(&WideKeyChild::parent_id);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::ShortCodeParent> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::ShortCodeParent>& e) {
+        e.table("tl_parent");
+        SCH_KEY(e, code).max_length(20);
+        SCH_PROP(e, name).max_length(20);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::ShortCodeChild> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::ShortCodeChild>& e) {
+        using sch_test::schema_roundtrip::ShortCodeChild;
+        e.table("tl_child");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, code).max_length(20);
+        e.belongs_to<sch_test::schema_roundtrip::ShortCodeParent>(&ShortCodeChild::code);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::LongCodeParent> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::LongCodeParent>& e) {
+        e.table("tl_parent");
+        SCH_KEY(e, code).max_length(40);
+        SCH_PROP(e, name).max_length(20);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::LongCodeChild> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::LongCodeChild>& e) {
+        using sch_test::schema_roundtrip::LongCodeChild;
+        e.table("tl_child");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, code).max_length(40);
+        e.belongs_to<sch_test::schema_roundtrip::LongCodeParent>(&LongCodeChild::code);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::CaseFkParentBefore> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::CaseFkParentBefore>& e) {
+        e.table("ct_parent");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, v).max_length(10);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::CaseFkChildBefore> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::CaseFkChildBefore>& e) {
+        using sch_test::schema_roundtrip::CaseFkChildBefore;
+        e.table("ct_child");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, pid);
+        e.belongs_to<sch_test::schema_roundtrip::CaseFkParentBefore>(&CaseFkChildBefore::pid);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::CaseFkParentAfter> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::CaseFkParentAfter>& e) {
+        e.table("CT_Parent");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, v).max_length(10);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::CaseFkChildAfter> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::CaseFkChildAfter>& e) {
+        using sch_test::schema_roundtrip::CaseFkChildAfter;
+        e.table("CT_Child");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, pid);
+        e.belongs_to<sch_test::schema_roundtrip::CaseFkParentAfter>(&CaseFkChildAfter::pid);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::IndexedParent> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::IndexedParent>& e) {
+        e.table("ix_parent");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, code).max_length(20).unique();
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::IndexedChild> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::IndexedChild>& e) {
+        using sch_test::schema_roundtrip::IndexedChild;
+        using sch_test::schema_roundtrip::IndexedParent;
+        e.table("ix_child");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, parent_id).indexed();
+        SCH_PROP(e, other_id);
+        SCH_PROP(e, a).max_length(20);
+        SCH_PROP(e, b).max_length(20);
+        SCH_PROP(e, sort_order);
+        e.index({"b", "a", "sort_order"}, true, "UX_ix_child_ba");
+        e.belongs_to<IndexedParent>(&IndexedChild::parent_id);
+        e.belongs_to<IndexedParent>(&IndexedChild::other_id);
+    }
+};
+
+namespace sch_test::schema_roundtrip {
+
+inline void a_primary_key_moved_to_another_column_is_applied_only_on_opt_in(const OpenFn& open) {
+    // Which columns make the key was never compared. The model moved its key
+    // from `id` to `code`, verify_schema attested a table still keyed on `id`,
+    // and the database went on accepting two rows the model calls one.
+    auto db = open();
+
+    Model by_id;
+    by_id.add<KeyedById>();
+    schemata::ensure_schema(*db, by_id);
+    db->execute("INSERT INTO pk_row (id, code, name) VALUES (1, 'A', 'first')");
+    db->execute("INSERT INTO pk_row (id, code, name) VALUES (2, 'B', 'second')");
+
+    Model by_code;
+    by_code.add<KeyedByCode>();
+
+    const auto drift = schemata::verify_schema(*db, by_code);
+    CHECK(drift.has_destructive());
+    CHECK(drift.report().find("primary key") != std::string::npos);
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, by_code), schemata::schema_error);
+
+    schemata::DiffOptions destructive;
+    destructive.allow_destructive = true;
+    CHECK_NOTHROW(schemata::ensure_schema(*db, by_code, destructive));
+
+    const auto  snapshot = schemata::read_schema(*db);
+    const auto* table    = snapshot.find("pk_row");
+    CHECK(table != nullptr);
+    if (table != nullptr) {
+        const auto keys = table->key_columns();
+        CHECK_EQ(keys.size(), std::size_t{1});
+        if (!keys.empty()) {
+            CHECK_EQ(keys.front()->name, std::string("code"));
+        }
+    }
+    CHECK(schemata::verify_schema(*db, by_code).empty());
+    CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM pk_row"), std::int64_t{2});
+
+    // And the database now holds the model's key to what the model says.
+    CHECK_THROWS_AS(db->execute("INSERT INTO pk_row (id, code, name) VALUES (3, 'A', 'dup')"),
+                    schemata::constraint_violation);
+}
+
+inline void a_key_column_a_foreign_key_references_can_be_widened(const OpenFn& open) {
+    // Both key columns widened from INT to BIGINT. MySQL refused the first
+    // MODIFY (3780) and MariaDB refused it too (1833) -- on every run, with
+    // every option, because the key stood through the column work.
+    auto db = open();
+
+    Model narrow;
+    narrow.add<NarrowKeyParent>().add<NarrowKeyChild>();
+    schemata::ensure_schema(*db, narrow);
+    db->execute("INSERT INTO rt_parent (name) VALUES ('p1')");
+    db->execute("INSERT INTO rt_child (parent_id) VALUES (1)");
+
+    Model wide;
+    wide.add<WideKeyParent>().add<WideKeyChild>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, wide));
+
+    const auto drift = schemata::verify_schema(*db, wide);
+    if (!drift.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__,
+                         "expected the widened keys to settle, got:\n" + drift.report());
+    }
+    CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM rt_child"), std::int64_t{1});
+    CHECK_THROWS_AS(db->execute("INSERT INTO rt_child (parent_id) VALUES (999)"),
+                    schemata::constraint_violation);
+}
+
+inline void a_text_key_a_foreign_key_references_can_be_lengthened(const OpenFn& open) {
+    // MySQL lengthens a VARCHAR under a foreign key in place. MariaDB refused
+    // (1833), on every run.
+    auto db = open();
+
+    Model shorter;
+    shorter.add<ShortCodeParent>().add<ShortCodeChild>();
+    schemata::ensure_schema(*db, shorter);
+    db->execute("INSERT INTO tl_parent (code, name) VALUES ('a', 'x')");
+    db->execute("INSERT INTO tl_child (code) VALUES ('a')");
+
+    Model longer;
+    longer.add<LongCodeParent>().add<LongCodeChild>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, longer));
+
+    const auto drift = schemata::verify_schema(*db, longer);
+    if (!drift.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__,
+                         "expected the lengthened key to settle, got:\n" + drift.report());
+    }
+    CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM tl_child"), std::int64_t{1});
+    CHECK_THROWS_AS(db->execute("INSERT INTO tl_child (code) VALUES ('nope')"),
+                    schemata::constraint_violation);
+}
+
+inline void a_table_renamed_by_case_only_keeps_its_foreign_keys(const OpenFn& open) {
+    // A foreign key's default name carries its tables as they were declared,
+    // and on the MySQL family it was found and claimed byte for byte. Renaming
+    // both tables by case alone dropped the key and added it back --
+    // destructive, so every default run was refused.
+    auto db = open();
+    if (!schemata::read_schema(*db).folds_table_names) {
+        SKIP("this server keeps table names as written, so a change of case names "
+             "different tables");
+    }
+
+    Model before;
+    before.add<CaseFkParentBefore>().add<CaseFkChildBefore>();
+    schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO ct_parent (v) VALUES ('x')");
+    db->execute("INSERT INTO ct_child (pid) VALUES (1)");
+
+    Model after;
+    after.add<CaseFkParentAfter>().add<CaseFkChildAfter>();
+
+    schemata::EnsureResult result;
+    CHECK_NOTHROW(result = schemata::ensure_schema(*db, after));
+    CHECK(result.diff.empty());
+    for (const auto& op : result.diff.operations) {
+        CHECK_EQ(op.description, std::string("<no drift expected>"));
+    }
+    CHECK(schemata::verify_schema(*db, after).empty());
+    CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM ct_child"), std::int64_t{1});
+}
+
+inline void a_first_build_reads_every_index_back_as_declared(const OpenFn& open) {
+    // On the MySQL family a new table's indexes are declared inside its
+    // CREATE TABLE, so a build cut off partway cannot leave the table without
+    // them. What reads back has to be what separate CREATE INDEX statements
+    // left: the same names, uniqueness and column order, and InnoDB's own
+    // index for the key no declared index covers.
+    auto db = open();
+
+    Model m;
+    m.add<IndexedParent>().add<IndexedChild>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, m));
+
+    const auto drift = schemata::verify_schema(*db, m);
+    if (!drift.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__,
+                         "expected a first build to read back clean, got:\n" + drift.report());
+    }
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK(schemata::ensure_schema(*db, m, again).diff.empty());
+
+    const auto  snapshot = schemata::read_schema(*db);
+    const auto* child    = snapshot.find("ix_child");
+    CHECK(child != nullptr);
+    if (child == nullptr) {
+        return;
+    }
+    const auto* composite = child->find_index("UX_ix_child_ba");
+    CHECK(composite != nullptr);
+    if (composite != nullptr) {
+        CHECK(composite->unique);
+        CHECK(composite->columns == (std::vector<std::string>{"b", "a", "sort_order"}));
+    }
+    const auto* covering = child->find_index("IX_ix_child_parent_id");
+    CHECK(covering != nullptr);
+    if (covering != nullptr) {
+        CHECK(!covering->unique);
+    }
+
+    db->execute("INSERT INTO ix_parent (code) VALUES ('p')");
+    CHECK_THROWS_AS(db->execute("INSERT INTO ix_parent (code) VALUES ('p')"),
+                    schemata::constraint_violation);
 }
 
 } // namespace sch_test::schema_roundtrip

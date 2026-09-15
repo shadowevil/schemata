@@ -162,6 +162,44 @@ TEST(core, a_rebuild_is_as_destructive_as_the_worst_thing_it_absorbs) {
     CHECK_EQ(to_string(op.severity), std::string_view("destructive"));
 }
 
+TEST(core, a_rebuild_that_would_lose_what_no_model_can_declare_is_destructive) {
+    // The sharp case: every reason for this rebuild is widening, so without
+    // this it applied on a run nobody opted into -- and the table's own rules
+    // went with it, after which verify_schema() said the result was correct.
+    SnapshotTable live = live_table();
+    live.columns.pop_back();  // no dropped column, so the only change is widening
+
+    const auto plain = diff_schema(widget_model(), snapshot_of(live), Dialect::sqlite, {});
+    CHECK_EQ(plain.operations.size(), std::size_t{1});
+    CHECK_EQ(to_string(plain.operations.front().severity), std::string_view("widening"));
+
+    // The same rebuild over a table that says three things the model cannot.
+    live.checks.push_back("CHECK (\"label\" <> '')");
+    live.generated_columns.push_back("upper_label");
+    live.without_rowid = true;
+
+    const auto  guarded = diff_schema(widget_model(), snapshot_of(live), Dialect::sqlite, {});
+    const auto& op      = guarded.operations.front();
+
+    CHECK_EQ(to_string(op.severity), std::string_view("destructive"));
+    CHECK(op.description.find("CHECK (\"label\" <> '')") != std::string::npos);
+    CHECK(op.description.find("generated column 'upper_label'") != std::string::npos);
+    CHECK(op.description.find("WITHOUT ROWID") != std::string::npos);
+}
+
+TEST(core, a_rebuild_keeps_the_type_the_database_spells_where_the_two_agree) {
+    // SQLite hands a declared type back as the text it was given, and other
+    // readers go by it -- Python's PARSE_DECLTYPES turns DATE into a date. The
+    // rebuild regenerated the model's spelling for a type both sides already
+    // agreed on, which changed nothing here and everything there.
+    SnapshotTable live = live_table();
+    live.columns.pop_back();
+    live.columns[1].declared_type = "CLOB";  // label: the same type, another name
+
+    const auto diff = diff_schema(widget_model(), snapshot_of(live), Dialect::sqlite, {});
+    CHECK(mentions(diff.operations.front().statements, "\"label\" CLOB"));
+}
+
 TEST(core, a_rebuild_runs_its_steps_in_the_order_that_keeps_the_data) {
     const auto  diff       = rebuild_diff();
     const auto& statements = diff.operations.front().statements;

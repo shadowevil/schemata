@@ -287,6 +287,33 @@ struct ServerTarget {
     return nullptr;
 }
 
+/// Say on stderr what the database holds that the scaffold leaves out.
+///
+/// The reader reads tables. A view is not one, and neither is a MariaDB
+/// sequence, which the server lists among its tables; neither gets an entity.
+/// Printing "scaffolded 7 table(s)" and nothing about the eighth object is how
+/// a MariaDB system-versioned table once went missing from a scaffold without
+/// a word, so everything left out is named.
+void report_skipped_objects(schemata::driver::Connection& db) {
+    const bool server = schemata::is_mysql_family(db.dialect());
+    auto       stmt   = db.prepare(
+        server ? "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES "
+                         "WHERE TABLE_SCHEMA = DATABASE() "
+                         "AND TABLE_TYPE NOT IN ('BASE TABLE', 'SYSTEM VERSIONED') "
+                         "ORDER BY TABLE_NAME"
+                       : "SELECT name, type FROM sqlite_master WHERE type = 'view' ORDER BY name");
+    while (stmt->step()) {
+        std::string kind = stmt->get_string(1);
+        for (char& c : kind) {
+            if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+        }
+        std::fprintf(stderr, "schemata: skipped %s '%s': only tables are scaffolded\n",
+                     kind.c_str(), stmt->get_string(0).c_str());
+    }
+}
+
 /// True when this path may be written: absent, or previously generated.
 [[nodiscard]] bool safe_to_write(const std::filesystem::path& path) {
     std::ifstream existing(path);
@@ -362,6 +389,7 @@ int main(int argc, char** argv) {
         }
 
         const auto snapshot = schemata::read_schema(*db);
+        report_skipped_objects(*db);
         if (snapshot.tables.empty()) {
             std::fprintf(stderr, "schemata: the database has no tables to scaffold\n");
             return 1;

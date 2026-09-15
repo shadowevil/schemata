@@ -47,6 +47,37 @@ private:
     std::vector<std::pair<std::string, std::string>> entries_;
 };
 
+/// The type to declare for a column, where the database's own spelling is to
+/// be kept rather than the model's, by column name.
+///
+/// The same argument as `ColumnCollations`, one level along, and the reason it
+/// is a second class rather than a second use of that one: a collation entry
+/// says what a column is collated as, and a type entry says how to spell a
+/// type the model and the database already agree on.
+///
+/// SQLite keeps a column's declared type as the text it was given, and other
+/// readers go by that text: Python's `PARSE_DECLTYPES` turns a `DATE` column
+/// into a `date` object and a `TIMESTAMP` into a `datetime`. `NUMERIC(10,2)`,
+/// `DATE` and `NVARCHAR(30)` all mean exactly what the model means, so a
+/// rebuild that regenerated `DECIMAL(10,2)`, `DECIMAL(10,0)` and `VARCHAR(30)`
+/// changed no schema Schemata can see and every schema those readers can.
+///
+/// Only ever filled in with a spelling that compares equal to the model's own
+/// -- see `carried_declared_type` in the differ. A type the model has actually
+/// changed is written the model's way.
+class ColumnTypes {
+public:
+    void set(std::string_view column, std::string_view declared_type);
+
+    /// The type for a column, or empty to render the model's own.
+    [[nodiscard]] std::string_view get(std::string_view column) const noexcept;
+
+    [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
+
+private:
+    std::vector<std::pair<std::string, std::string>> entries_;
+};
+
 /// Render one column's definition as it appears inside CREATE TABLE.
 ///
 /// `inline_primary_key` asks for SQLite's special form, where a single
@@ -62,20 +93,39 @@ private:
 /// when the model says nothing: a `MODIFY` that omits the collation resets the
 /// column to the table default, and a rebuild regenerates the table without
 /// it. `collation_for()` in the differ is what works out which value that is.
+///
+/// `declared_type` overrides the type this column would otherwise render as.
+/// Empty -- the usual case -- renders the model's own; see `ColumnTypes` for
+/// the one caller that passes anything else and why.
 [[nodiscard]] std::string column_definition_sql(const Column&    column,
                                                 Dialect          dialect,
                                                 bool             inline_primary_key,
-                                                std::string_view collation = {});
+                                                std::string_view collation     = {},
+                                                std::string_view declared_type = {});
 
 /// `CREATE TABLE`, including primary key and foreign key clauses.
 ///
-/// Unique constraints are *not* emitted here. They are emitted as unique
-/// indexes by `table_index_statements`, because that is how both engines
-/// report them when read back: MySQL lists them in `STATISTICS` and SQLite
-/// in `pragma_index_list`. Emitting them the way they are read keeps the
-/// differ from seeing drift that is not there.
+/// Unique constraints are *not* emitted as constraints. They are unique
+/// indexes, because that is how both engines report them when read back:
+/// MySQL lists them in `STATISTICS` and SQLite in `pragma_index_list`.
+/// Emitting them the way they are read keeps the differ from seeing drift that
+/// is not there.
+///
+/// By default every index is left to `table_index_statements`. With
+/// `with_indexes` on the MySQL family they are declared inside this statement
+/// instead -- `UNIQUE KEY` and `KEY` under the same names and columns, which
+/// read back identically -- so that a new table and its indexes arrive in one
+/// statement where every statement commits on its own. SQLite has no inline
+/// index syntax, and `with_indexes` changes nothing there.
+///
+/// `types` names the columns whose declared type is to be written as the
+/// database already spells it rather than as the model would -- see
+/// `ColumnTypes`. Only the SQLite rebuild fills it in, and only for a type
+/// both sides already agree on.
 [[nodiscard]] std::string create_table_sql(const Table& table, Dialect dialect,
-                                           const ColumnCollations& collations = {});
+                                           const ColumnCollations& collations   = {},
+                                           const ColumnTypes&      types        = {},
+                                           bool                    with_indexes = false);
 
 /// The triggers a table needs that its column definitions could not express.
 ///
@@ -83,6 +133,12 @@ private:
 /// column itself. SQLite has no such clause, so a column that asks for it
 /// gets an `AFTER UPDATE` trigger instead -- one per column, named after it,
 /// so that adding or dropping one touches nothing else.
+///
+/// The trigger finds the row to stamp by the table's primary key, so `table`
+/// must carry its key columns as well as the column being stamped -- the
+/// reader regenerates this same text to recognise the trigger as the
+/// library's, and a statement generated without them does not match one
+/// generated with them.
 [[nodiscard]] std::vector<std::string> table_trigger_statements(const Table& table,
                                                                 Dialect     dialect);
 
