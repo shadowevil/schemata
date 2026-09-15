@@ -254,6 +254,7 @@ MARIADB_TEST(ddl_through_execute_sql_inside_a_scope_is_reported)
 MARIADB_TEST(a_commit_whose_reply_is_lost_is_left_for_the_caller_to_resolve)
 MARIADB_TEST(a_procedure_that_ends_the_transaction_is_not_reported_as_ddl)
 MARIADB_TEST(from_sql_reads_the_rows_a_procedure_returns)
+MARIADB_TEST(a_pooled_connection_does_not_hand_its_session_on)
 
 // MariaDB's own: MySQL has no snapshot-isolation write conflict.
 MARIADB_TEST(a_write_conflict_under_snapshot_isolation_is_retried_by_the_transaction_loop)

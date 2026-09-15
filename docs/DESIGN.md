@@ -576,6 +576,33 @@ is reported as unknown and left to the caller; where it commits and opens
 another, nothing notices. A procedure that manages transactions is the
 caller's to call outside one.
 
+### What a pooled connection sheds, and what SQLite keeps
+
+A connection returned to the pool is rolled back and then reset, so the next
+borrower starts from what the factory opened rather than from what the last
+borrower left behind.
+
+On MySQL and MariaDB the reset is `mysql_reset_connection`: one round trip, no
+privilege, no re-authentication, and it clears temporary tables, user
+variables, prepared statements, table locks, `GET_LOCK()` locks and session
+variables. `autocommit` is the one that matters most -- a session left at
+`autocommit = 0` turns the next borrower's ordinary writes into a transaction
+nobody commits, and the borrower after that rolls them back. The character set
+is applied again afterwards, because it is negotiated during the handshake
+rather than set by a statement, so the reset drops it.
+
+The rollback goes first for the same reason: a session at `autocommit = 0` has
+a transaction open whether or not anybody said `BEGIN`, and it has to be ended
+while that setting still stands.
+
+SQLite has no session, and no server to ask. The driver puts back what it set
+itself -- the busy timeout and `foreign_keys` -- and that is the whole of the
+promise there. A `PRAGMA` a borrower changed (`journal_mode`, `synchronous`,
+`case_sensitive_like`, `recursive_triggers`), a database it `ATTACH`ed, and a
+`TEMP` table it created all stay on the handle, because nothing can enumerate
+what was changed in order to undo it. Code that changes those on a pooled
+connection has to change them back.
+
 ### `take()` and `skip()` do not apply to `remove()`
 
 MySQL accepts `DELETE ... ORDER BY ... LIMIT n`; a stock SQLite build does

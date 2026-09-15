@@ -320,6 +320,26 @@ public:
     ///         be rolled back is not one to hand to anybody else.
     void reset_transaction();
 
+    /// Shed this session's state, so the next borrower inherits none of it.
+    ///
+    /// What the pool calls on every return. It rolls back first, exactly as
+    /// `reset_transaction()` does -- an `autocommit = 0` left behind by this
+    /// borrower would otherwise make the next borrower's ordinary writes part
+    /// of a transaction nobody commits -- and then puts the session back the
+    /// way this driver opened it.
+    ///
+    /// On the MySQL family that is the server's own connection reset, which
+    /// drops temporary tables, user variables, prepared statements, table
+    /// locks and session variables in one round trip and needs no privilege,
+    /// followed by the character set the options asked for. On SQLite, which
+    /// has no session to reset, it is the settings the driver applied at open:
+    /// the busy timeout and `foreign_keys`. What that leaves behind is
+    /// documented on `ConnectionPool::Lease::release()`.
+    ///
+    /// \throws whatever the reset raises; a connection that cannot be cleaned
+    ///         is not one to hand to anybody else.
+    void reset_session();
+
     /// Raw savepoints.
     ///
     /// Two things these do not do, both of which `Context::savepoint()` does.
@@ -381,6 +401,12 @@ protected:
     /// For a driver that has just reconnected, or otherwise knows the
     /// server-side transaction is gone.
     void forget_transaction() noexcept { in_transaction_ = false; }
+
+    /// Put the session back the way this driver opened it.
+    ///
+    /// Called by `reset_session()`, once the transaction is gone. The default
+    /// does nothing, for a driver whose sessions carry nothing to shed.
+    virtual void do_reset_session() {}
 
     // The transaction's watch over the statements run inside it. A driver
     // calls these around every statement it executes -- its Statement

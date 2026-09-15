@@ -590,6 +590,36 @@ SQLITE_CONTEXT_TEST(clear_lets_go_of_withdrawn_keys)
 SQLITE_CONTEXT_TEST(a_commit_issued_as_raw_sql_inside_a_scope_is_reported)
 SQLITE_CONTEXT_TEST(transaction_control_sent_as_raw_sql_inside_a_transaction_is_refused_unsent)
 
+TEST(sqlite, a_pooled_connection_gets_back_the_settings_it_was_opened_with) {
+    // The pool rolled back a returned connection's transaction and left every
+    // other setting as the last borrower made it. One that switched foreign
+    // keys off for a bulk fix handed every later borrower a connection that
+    // enforced none, and nothing said so.
+    PoolOptions options;
+    options.max_size = 1;
+    ConnectionPool pool([] { return sqlite(":memory:"); }, options);
+
+    const auto pragma = [](driver::Connection& db, std::string_view name) {
+        auto stmt = db.prepare(std::format("PRAGMA {}", name));
+        CHECK(stmt->step());
+        return stmt->get_int64(0);
+    };
+
+    const driver::Connection* first = nullptr;
+    {
+        auto lease = pool.acquire();
+        first      = &lease.get();
+        lease->execute("PRAGMA foreign_keys = OFF");
+        lease->execute("PRAGMA busy_timeout = 0");
+        CHECK_EQ(pragma(*lease, "foreign_keys"), std::int64_t{0});
+    }
+
+    auto lease = pool.acquire();
+    CHECK(&lease.get() == first);
+    CHECK_EQ(pragma(*lease, "foreign_keys"), std::int64_t{1});
+    CHECK_EQ(pragma(*lease, "busy_timeout"), std::int64_t{5000});
+}
+
 TEST(sqlite, a_transaction_the_engine_rolled_back_is_not_joined_afterwards) {
     // RAISE(ROLLBACK) in a trigger rolls the whole transaction back as part of
     // refusing the statement. The count on the connection still said open, so

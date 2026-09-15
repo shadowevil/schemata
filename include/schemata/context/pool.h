@@ -88,10 +88,24 @@ public:
 
         /// Return the connection now rather than at end of scope.
         ///
-        /// A transaction still open on it -- by the count, or by the server
-        /// where the driver can say -- is rolled back first, so the next
-        /// borrower never inherits one. A connection whose rollback fails is
-        /// closed rather than returned.
+        /// The session is shed, so the next borrower inherits none of it. A
+        /// transaction still open -- by the count, or by the server where the
+        /// driver can say -- is rolled back first, and then the session itself
+        /// is reset. On MySQL and MariaDB that is the server's own connection
+        /// reset: temporary tables, user variables, prepared statements, table
+        /// locks, `GET_LOCK()` locks and session variables -- `autocommit`
+        /// among them -- all go, and the character set the options asked for
+        /// is applied again afterwards.
+        ///
+        /// SQLite has no session to reset, and there the promise stops at what
+        /// the driver itself set: the busy timeout and `foreign_keys`. A
+        /// `PRAGMA` a borrower changed (`journal_mode`, `synchronous`,
+        /// `case_sensitive_like`), a database it `ATTACH`ed and a `TEMP` table
+        /// it created stay on the handle, because nothing can enumerate them
+        /// in order to undo them. Code that changes those on a pooled
+        /// connection has to change them back itself.
+        ///
+        /// A connection whose reset fails is closed rather than returned.
         void release();
 
         /// Give the connection back closed rather than reusable.

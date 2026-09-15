@@ -196,6 +196,15 @@ void Connection::reset_transaction() {
     }
 }
 
+void Connection::reset_session() {
+    // The rollback goes first. Rolling back is what the previous borrower's
+    // transaction needs, and it has to happen while that borrower's settings
+    // are still in force: a session left in autocommit = 0 has an open
+    // transaction whether or not anybody said BEGIN.
+    reset_transaction();
+    do_reset_session();
+}
+
 void Connection::require_live_transaction(std::string_view what) const {
     if (!in_transaction_) {
         return;

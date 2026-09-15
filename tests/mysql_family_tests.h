@@ -1703,4 +1703,49 @@ inline void from_sql_reads_the_rows_a_procedure_returns(std::string_view p,
     CHECK_EQ(count_rows(db, "users"), std::int64_t{3});
 }
 
+inline void a_pooled_connection_does_not_hand_its_session_on(std::string_view p,
+                                                             std::uint16_t    port,
+                                                             const ConnectFn& c) {
+    // The pool rolled back a returned connection's transaction and left the
+    // rest of its session as the last borrower made it. One that turned
+    // autocommit off handed the next a session where every write opened a
+    // transaction nobody committed: its statements reported success, and the
+    // rollback on its own return took them away.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE ledger (id INT PRIMARY KEY, v INT NOT NULL) ENGINE=InnoDB");
+    db.execute("INSERT INTO ledger (id, v) VALUES (1, 0)");
+
+    auto options = server_options(p, port);
+    CHECK(options.has_value());
+    options->database = s.name();
+    // Not the server's default, so whether it survives the reset shows.
+    options->charset = "latin1";
+
+    schemata::PoolOptions pool_options;
+    pool_options.max_size = 1;
+    schemata::ConnectionPool pool([&] { return c(*options); }, pool_options);
+
+    std::int64_t session = 0;
+    {
+        auto lease = pool.acquire();
+        session    = scalar_of(*lease, "SELECT CONNECTION_ID()");
+        (void)schemata::execute_sql(*lease, "SET SESSION autocommit = 0");
+        (void)schemata::execute_sql(*lease, "SET @left_behind = 1");
+    }
+    {
+        auto lease = pool.acquire();
+        CHECK_EQ(scalar_of(*lease, "SELECT CONNECTION_ID()"), session);
+        CHECK_EQ(schemata::execute_sql(*lease, "UPDATE ledger SET v = 7 WHERE id = 1"),
+                 std::int64_t{1});
+    }
+    CHECK_EQ(scalar_of(db, "SELECT v FROM ledger WHERE id = 1"), std::int64_t{7});
+
+    auto lease = pool.acquire();
+    CHECK_EQ(scalar_of(*lease, "SELECT CONNECTION_ID()"), session);
+    CHECK_EQ(scalar_of(*lease, "SELECT @@autocommit"), std::int64_t{1});
+    CHECK_EQ(scalar_of(*lease, "SELECT @left_behind IS NULL"), std::int64_t{1});
+    CHECK_EQ(scalar_of(*lease, "SELECT @@character_set_client = 'latin1'"), std::int64_t{1});
+}
+
 } // namespace sch_test::mysql_family

@@ -817,8 +817,8 @@ private:
 
 class MySqlConnection final : public driver::Connection {
 public:
-    explicit MySqlConnection(MYSQL* handle) noexcept
-        : handle_(handle), dialect_(detect_dialect(handle)) {}
+    MySqlConnection(MYSQL* handle, std::string charset)
+        : handle_(handle), dialect_(detect_dialect(handle)), charset_(std::move(charset)) {}
 
     ~MySqlConnection() override { mysql_close(handle_); }
 
@@ -915,6 +915,30 @@ public:
     void do_commit() override { execute("COMMIT"); }
     void do_rollback() override { execute("ROLLBACK"); }
 
+    /// Hand the session back as this driver opened it.
+    ///
+    /// `mysql_reset_connection` is the server's own "as if you had just
+    /// connected": temporary tables, user variables, prepared statements,
+    /// table locks and session variables -- `autocommit` among them -- all go,
+    /// in one round trip, with no privilege required and without
+    /// re-authenticating. What it does not restore is the character set, which
+    /// is negotiated during the handshake rather than set by a statement, so
+    /// that is applied again here; without it a connection that had been
+    /// through the pool came back speaking the server's default.
+    void do_reset_session() override {
+        if (mysql_reset_connection(handle_) != 0) {
+            status_.note_error();
+            raise_conn(handle_, dialect_, "resetting the session");
+        }
+        if (!charset_.empty() && mysql_set_character_set(handle_, charset_.c_str()) != 0) {
+            status_.note_error();
+            raise_conn(handle_, dialect_, "restoring the character set");
+        }
+        // The reset's own OK packet is the last word on the status flags, and
+        // what it says is that no transaction is open.
+        status_.note_success();
+    }
+
     /// Read straight from the status flags the server sends with every OK
     /// and EOF packet.
     ///
@@ -1000,6 +1024,11 @@ private:
 
     Dialect      dialect_;
     std::int64_t affected_ = 0;
+
+    /// The character set the options asked for. Negotiated in the handshake
+    /// rather than set by a statement, so a session reset loses it and it has
+    /// to be applied again.
+    std::string charset_;
 };
 
 /// What to report on a failure that happens before the server has spoken.
@@ -1054,7 +1083,7 @@ constexpr Dialect connect_time_dialect =
               std::format("connecting to {} as '{}'", endpoint, options.user));
     }
 
-    return std::make_unique<MySqlConnection>(handle);
+    return std::make_unique<MySqlConnection>(handle, options.charset);
 }
 
 } // namespace
