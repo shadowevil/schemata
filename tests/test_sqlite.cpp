@@ -3914,3 +3914,384 @@ TEST(sqlite, a_run_that_changes_nothing_writes_nothing) {
     CHECK(!result.skipped_by_fingerprint);
     CHECK_EQ(count_of(*db, "SELECT total_changes()"), before);
 }
+
+// ---------------------------------------------------------------------------
+// STRICT tables
+// ---------------------------------------------------------------------------
+
+namespace strict_tables {
+
+/// Every kind of member there is, in a table held to its types.
+struct Reading {
+    std::int64_t               id     = 0;
+    std::int32_t               count  = 0;
+    std::uint32_t              level  = 0;
+    bool                       active = false;
+    double                     ratio  = 0;
+    double                     price  = 0;
+    std::string                code;
+    std::string                name;
+    std::string                status;
+    schemata::timestamp        taken_at{};
+    schemata::date             taken_on{};
+    schemata::Blob             payload;
+    std::optional<std::string> note;
+};
+
+/// The same table, with nothing said about STRICT.
+struct ReadingLoose {
+    std::int64_t               id     = 0;
+    std::int32_t               count  = 0;
+    std::uint32_t              level  = 0;
+    bool                       active = false;
+    double                     ratio  = 0;
+    double                     price  = 0;
+    std::string                code;
+    std::string                name;
+    std::string                status;
+    schemata::timestamp        taken_at{};
+    schemata::date             taken_on{};
+    schemata::Blob             payload;
+    std::optional<std::string> note;
+};
+
+/// The loose one again, grown two columns SQLite would refuse on a STRICT
+/// table if they were spelled the way a loose one spells them.
+struct ReadingWider {
+    std::int64_t                id     = 0;
+    std::int32_t                count  = 0;
+    std::uint32_t               level  = 0;
+    bool                        active = false;
+    double                      ratio  = 0;
+    double                      price  = 0;
+    std::string                 code;
+    std::string                 name;
+    std::string                 status;
+    schemata::timestamp         taken_at{};
+    schemata::date              taken_on{};
+    schemata::Blob              payload;
+    std::optional<std::string>  note;
+    std::optional<std::string>  label;
+    std::optional<double>       tax;
+};
+
+template <typename R>
+void describe_reading(schemata::EntityBuilder<R>& e) {
+    e.table("readings");
+    e.key("id", &R::id).identity();
+    e.prop("count", &R::count);
+    e.prop("level", &R::level);
+    e.prop("active", &R::active);
+    e.prop("ratio", &R::ratio);
+    e.prop("price", &R::price).decimal(10, 2);
+    e.prop("code", &R::code).max_length(3).fixed_length();
+    e.prop("name", &R::name).max_length(32);
+    e.prop("status", &R::status).one_of({"open", "closed"});
+    e.prop("taken_at", &R::taken_at);
+    e.prop("taken_on", &R::taken_on);
+    e.prop("payload", &R::payload);
+    e.prop("note", &R::note);
+}
+
+} // namespace strict_tables
+
+template <>
+struct schemata::Entity<strict_tables::Reading> {
+    static void describe(schemata::EntityBuilder<strict_tables::Reading>& e) {
+        strict_tables::describe_reading(e);
+        e.strict();
+    }
+};
+
+template <>
+struct schemata::Entity<strict_tables::ReadingLoose> {
+    static void describe(schemata::EntityBuilder<strict_tables::ReadingLoose>& e) {
+        strict_tables::describe_reading(e);
+    }
+};
+
+template <>
+struct schemata::Entity<strict_tables::ReadingWider> {
+    static void describe(schemata::EntityBuilder<strict_tables::ReadingWider>& e) {
+        strict_tables::describe_reading(e);
+        e.prop("label", &strict_tables::ReadingWider::label).max_length(16);
+        e.prop("tax", &strict_tables::ReadingWider::tax).decimal(8, 2);
+    }
+};
+
+namespace {
+
+template <typename T>
+[[nodiscard]] Model model_of() {
+    Model model;
+    model.add<T>();
+    return model;
+}
+
+template <typename R>
+[[nodiscard]] R sample_reading() {
+    R r;
+    r.count    = -7;
+    r.level    = 3;
+    r.active   = true;
+    r.ratio    = 0.25;
+    r.price    = 1234.5;
+    r.code     = "EUR";
+    r.name     = "north gauge";
+    r.status   = "open";
+    r.taken_at = schemata::timestamp{std::chrono::microseconds{1'700'000'000'123'456LL}};
+    r.taken_on = std::chrono::year{2026} / 9 / 16;
+    r.payload  = bytes_of({0, 1, 254, 255});
+    r.note     = "calibrated";
+    return r;
+}
+
+template <typename A, typename B>
+void same_reading(const char* file, int line, const A& a, const B& b) {
+    const bool same = a.count == b.count && a.level == b.level && a.active == b.active &&
+                      a.ratio == b.ratio && a.price == b.price && a.code == b.code &&
+                      a.name == b.name && a.status == b.status && a.taken_at == b.taken_at &&
+                      a.taken_on == b.taken_on && a.payload == b.payload && a.note == b.note;
+    if (!same) {
+        sch_test::fail(file, line, "the reading did not come back as it was saved");
+    }
+}
+
+/// Skip where this SQLite cannot make a STRICT table. The floor legs run
+/// below 3.37, and `strict_is_refused_where_sqlite_cannot_create_it` is what
+/// they test instead.
+void needs_strict(driver::Connection& db) {
+    if (parse_server_version(db.server_version()) < ServerVersion{3, 37, 0}) {
+        SKIP("STRICT needs SQLite 3.37; this is " + db.server_version());
+    }
+}
+
+[[nodiscard]] std::string table_sql(driver::Connection& db, std::string_view table) {
+    auto stmt = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?");
+    stmt->bind(0, table);
+    return stmt->step() ? stmt->get_string(0) : std::string{};
+}
+
+[[nodiscard]] bool is_strict(driver::Connection& db, std::string_view table) {
+    const auto  snapshot = schemata::read_schema(db);
+    const auto* found    = snapshot.find(table);
+    return found != nullptr && found->strict;
+}
+
+} // namespace
+
+TEST(sqlite, a_strict_table_is_written_strict_and_reads_back_as_the_model) {
+    auto db = memory_db();
+    needs_strict(*db);
+    const auto model = model_of<strict_tables::Reading>();
+
+    schemata::ensure_schema(*db, model);
+    const auto sql = table_sql(*db, "readings");
+    CHECK(sql.ends_with(") STRICT"));
+    // Six type names are all a STRICT table takes.
+    for (const auto* refused : {"VARCHAR", "CHAR(", "DECIMAL"}) {
+        if (sql.find(refused) != std::string::npos) {
+            sch_test::fail(__FILE__, __LINE__, std::format("{} in: {}", refused, sql));
+        }
+    }
+    CHECK(is_strict(*db, "readings"));
+
+    // The table the model built is the table the model describes, including
+    // where STRICT made it spell a decimal as REAL.
+    const auto drift = schemata::verify_schema(*db, model);
+    if (!drift.empty()) {
+        sch_test::fail(__FILE__, __LINE__, "unexpected drift: " + drift.report());
+    }
+    schemata::DiffOptions reread;
+    reread.ignore_fingerprint = true;
+    CHECK_EQ(schemata::ensure_schema(*db, model, reread).applied, std::size_t{0});
+
+    // Every kind of value goes in and comes out through a table that checks.
+    Context ctx(*db, model);
+    auto    saved = sample_reading<strict_tables::Reading>();
+    ctx.add(saved);
+    CHECK_EQ(ctx.save_changes(), std::size_t{1});
+    const auto rows = schemata::from<strict_tables::Reading>(*db, model).to_vector();
+    CHECK_EQ(rows.size(), std::size_t{1});
+    same_reading(__FILE__, __LINE__, rows.front(), saved);
+
+    // And what it is there for: a writer that is not this library.
+    CHECK_THROWS_AS(db->execute("UPDATE readings SET count = 'many'"),
+                    schemata::constraint_violation);
+    CHECK_THROWS_AS(db->execute("UPDATE readings SET payload = 'text'"),
+                    schemata::constraint_violation);
+}
+
+TEST(sqlite, a_table_made_strict_is_rebuilt_and_keeps_its_rows) {
+    auto db = memory_db();
+    needs_strict(*db);
+
+    const auto loose = model_of<strict_tables::ReadingLoose>();
+    schemata::ensure_schema(*db, loose);
+    Context before(*db, loose);
+    auto    saved = sample_reading<strict_tables::ReadingLoose>();
+    before.add(saved);
+    CHECK_EQ(before.save_changes(), std::size_t{1});
+
+    const auto model = model_of<strict_tables::Reading>();
+    const auto drift = schemata::verify_schema(*db, model);
+    CHECK_EQ(drift.operations.size(), std::size_t{1});
+    // A row already there may hold what the column's type now refuses.
+    CHECK(drift.has_destructive());
+    CHECK(drift.report().find("make the table STRICT") != std::string::npos);
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, model), schemata::schema_error);
+    CHECK(!is_strict(*db, "readings"));
+
+    schemata::DiffOptions options;
+    options.allow_destructive = true;
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model, options));
+    CHECK(is_strict(*db, "readings"));
+    CHECK(schemata::verify_schema(*db, model).empty());
+
+    // VARCHAR(32), CHAR(3) and DECIMAL(10,2) were the loose table's words for
+    // these columns, and a STRICT table refuses every one of them.
+    const auto sql = table_sql(*db, "readings");
+    CHECK(sql.find("VARCHAR") == std::string::npos);
+    CHECK(sql.find("DECIMAL") == std::string::npos);
+
+    const auto rows = schemata::from<strict_tables::Reading>(*db, model).to_vector();
+    CHECK_EQ(rows.size(), std::size_t{1});
+    same_reading(__FILE__, __LINE__, rows.front(), saved);
+}
+
+TEST(sqlite, a_row_a_strict_table_would_refuse_fails_the_rebuild_and_changes_nothing) {
+    auto db = memory_db();
+    needs_strict(*db);
+
+    schemata::ensure_schema(*db, model_of<strict_tables::ReadingLoose>());
+    // Text in an INTEGER column, which a loose table keeps as text.
+    db->execute("INSERT INTO readings (count, level, active, ratio, price, code, name, status, "
+                "taken_at, taken_on, payload) VALUES ('many', 1, 0, 0.5, 1.5, 'EUR', 'n', "
+                "'open', '2026-09-16 00:00:00.000000', '2026-09-16', x'00')");
+
+    schemata::DiffOptions options;
+    options.allow_destructive = true;
+    CHECK_THROWS_AS(
+        schemata::ensure_schema(*db, model_of<strict_tables::Reading>(), options),
+        schemata::constraint_violation);
+
+    CHECK(!is_strict(*db, "readings"));
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM readings WHERE count = 'many'"),
+             std::int64_t{1});
+    CHECK(schemata::verify_schema(*db, model_of<strict_tables::ReadingLoose>()).empty());
+}
+
+TEST(sqlite, a_strict_table_the_model_does_not_declare_stays_strict) {
+    // A model that says nothing about STRICT says nothing against it: the
+    // table is not rebuilt to take it away, and a column added to it is one
+    // it accepts -- which VARCHAR(16) and DECIMAL(8,2), the loose spellings of
+    // these two, are not.
+    auto db = memory_db();
+    needs_strict(*db);
+    schemata::ensure_schema(*db, model_of<strict_tables::Reading>());
+
+    const auto loose = schemata::verify_schema(*db, model_of<strict_tables::ReadingLoose>());
+    if (!loose.empty()) {
+        sch_test::fail(__FILE__, __LINE__, "unexpected drift: " + loose.report());
+    }
+
+    const auto wider  = model_of<strict_tables::ReadingWider>();
+    const auto result = schemata::ensure_schema(*db, wider);
+    CHECK_EQ(result.diff.operations.size(), std::size_t{2});
+    for (const auto& op : result.diff.operations) {
+        CHECK(op.kind == schemata::OperationKind::add_column);
+    }
+    CHECK(is_strict(*db, "readings"));
+    const auto drift = schemata::verify_schema(*db, wider);
+    if (!drift.empty()) {
+        sch_test::fail(__FILE__, __LINE__, "unexpected drift: " + drift.report());
+    }
+}
+
+TEST(sqlite, a_rebuild_keeps_a_table_strict_that_the_model_declares_strict) {
+    // The rebuild regenerates the table from the model, and a model that asks
+    // for STRICT gets it back -- so STRICT is not something the rebuild loses,
+    // and a widening one needs no opt-in.
+    const auto model = model_of<strict_tables::Reading>();
+    auto       built = memory_db();
+    needs_strict(*built);
+    schemata::ensure_schema(*built, model);
+
+    // The same table with `note` held to NOT NULL, which the model relaxes.
+    auto sql = table_sql(*built, "readings");
+    const auto note = sql.find("\"note\" TEXT");
+    CHECK(note != std::string::npos);
+    sql.insert(note + std::string_view("\"note\" TEXT").size(), " NOT NULL");
+
+    auto db = memory_db();
+    db->execute(sql);
+    CHECK(is_strict(*db, "readings"));
+
+    const auto drift = schemata::verify_schema(*db, model);
+    CHECK_EQ(drift.operations.size(), std::size_t{1});
+    CHECK(!drift.has_destructive());
+    CHECK(drift.report().find("STRICT") == std::string::npos);
+
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model));
+    CHECK(is_strict(*db, "readings"));
+    CHECK(schemata::verify_schema(*db, model).empty());
+}
+
+TEST(sqlite, a_rebuild_names_a_strict_the_model_does_not_declare) {
+    // The other side: regenerated from a model that never mentions it, the
+    // table would come back loose, and that is a loss to be asked about.
+    auto built = memory_db();
+    needs_strict(*built);
+    schemata::ensure_schema(*built, model_of<strict_tables::Reading>());
+    auto sql = table_sql(*built, "readings");
+    const auto note = sql.find("\"note\" TEXT");
+    CHECK(note != std::string::npos);
+    sql.insert(note + std::string_view("\"note\" TEXT").size(), " NOT NULL");
+
+    auto db = memory_db();
+    db->execute(sql);
+
+    const auto loose = model_of<strict_tables::ReadingLoose>();
+    const auto drift = schemata::verify_schema(*db, loose);
+    CHECK_EQ(drift.operations.size(), std::size_t{1});
+    CHECK(drift.has_destructive());
+    CHECK(drift.report().find("STRICT") != std::string::npos);
+
+    // Taken, the table is loose, and says DECIMAL again: REAL was only ever
+    // how a STRICT table could hold one.
+    schemata::DiffOptions options;
+    options.allow_destructive = true;
+    CHECK_NOTHROW(schemata::ensure_schema(*db, loose, options));
+    CHECK(!is_strict(*db, "readings"));
+    CHECK(table_sql(*db, "readings").find("\"price\" DECIMAL(10,2)") != std::string::npos);
+    const auto after = schemata::verify_schema(*db, loose);
+    if (!after.empty()) {
+        sch_test::fail(__FILE__, __LINE__, "unexpected drift: " + after.report());
+    }
+}
+
+TEST(sqlite, a_strict_table_scaffolds_strict) {
+    auto db = memory_db();
+    needs_strict(*db);
+    schemata::ensure_schema(*db, model_of<strict_tables::Reading>());
+
+    bool strict = false;
+    for (const auto& file : schemata::scaffold::emit(schemata::read_schema(*db))) {
+        strict = strict || file.content.find("e.strict();") != std::string::npos;
+    }
+    CHECK(strict);
+}
+
+TEST(sqlite, strict_is_refused_where_sqlite_cannot_create_it) {
+    auto db = memory_db();
+    if (parse_server_version(db->server_version()) >= ServerVersion{3, 37, 0}) {
+        SKIP("this SQLite has STRICT; the floor legs below 3.37 run this");
+    }
+    const auto model = model_of<strict_tables::Reading>();
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, model), schemata::schema_error);
+    CHECK_THROWS_AS(schemata::verify_schema(*db, model), schemata::schema_error);
+    CHECK(table_sql(*db, "readings").empty());
+
+    // A model that asks for nothing new is unaffected.
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model_of<strict_tables::ReadingLoose>()));
+}

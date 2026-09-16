@@ -1473,6 +1473,7 @@ void read_sqlite_triggers(driver::Connection& c, SnapshotTable& table) {
     // not say is taken as having it, which is every SQLite built this decade.
     const auto version = parse_server_version(c.server_version());
     snapshot.drops_columns_in_place = !version.known() || version >= ServerVersion{3, 35, 0};
+    snapshot.strict_tables          = !version.known() || version >= ServerVersion{3, 37, 0};
 
     // Read once for the whole database, because whether a table is a shadow
     // depends on what other tables are there.

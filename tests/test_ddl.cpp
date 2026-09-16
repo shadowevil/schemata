@@ -928,3 +928,87 @@ TEST(core, sqlite_refuses_to_alter_a_check_rather_than_emitting_something_that_f
     CHECK_THROWS_AS(add_check_sql("t", "ck", "a > 0", Dialect::sqlite), schema_error);
     CHECK_THROWS_AS(drop_check_sql("t", "ck", Dialect::sqlite), schema_error);
 }
+
+// ---------------------------------------------------------------------------
+// STRICT
+// ---------------------------------------------------------------------------
+
+TEST(core, a_strict_table_is_spelled_the_way_strict_requires) {
+    Table table;
+    table.name   = "readings";
+    table.strict = true;
+    table.columns.push_back(make_column("n", ColumnType::int16));
+    table.columns.push_back(make_column("flag", ColumnType::boolean));
+    auto price      = make_column("price", ColumnType::decimal);
+    price.precision = 10;
+    price.scale     = 2;
+    table.columns.push_back(price);
+    table.columns.push_back(make_column("ratio", ColumnType::real32));
+    auto name       = make_column("name", ColumnType::text);
+    name.max_length = 32;
+    table.columns.push_back(name);
+    auto code         = make_column("code", ColumnType::text);
+    code.max_length   = 3;
+    code.fixed_length = true;
+    table.columns.push_back(code);
+    table.columns.push_back(make_column("at", ColumnType::timestamp));
+    table.columns.push_back(make_column("on", ColumnType::date));
+    table.columns.push_back(make_column("raw", ColumnType::blob));
+
+    const auto sql = create_table_sql(table, Dialect::sqlite);
+    CHECK(sql.ends_with("\n) STRICT"));
+    CHECK(contains(sql, "\"n\" INTEGER"));
+    CHECK(contains(sql, "\"flag\" INTEGER"));
+    CHECK(contains(sql, "\"price\" REAL"));
+    CHECK(contains(sql, "\"ratio\" REAL"));
+    CHECK(contains(sql, "\"name\" TEXT"));
+    CHECK(contains(sql, "\"code\" TEXT"));
+    CHECK(contains(sql, "\"at\" TEXT"));
+    CHECK(contains(sql, "\"on\" TEXT"));
+    CHECK(contains(sql, "\"raw\" BLOB"));
+    CHECK(!contains(sql, "VARCHAR"));
+    CHECK(!contains(sql, "CHAR("));
+    CHECK(!contains(sql, "DECIMAL"));
+
+    // Nothing of it on a server, whose columns are typed already.
+    const auto mysql = create_table_sql(table, Dialect::mysql);
+    CHECK(!contains(mysql, "STRICT"));
+    CHECK(contains(mysql, "`price` DECIMAL(10,2)"));
+    CHECK(contains(mysql, "`name` VARCHAR(32)"));
+}
+
+TEST(core, a_loose_table_says_nothing_about_strict) {
+    Table table;
+    table.name = "t";
+    auto name       = make_column("name", ColumnType::text);
+    name.max_length = 32;
+    table.columns.push_back(name);
+    const auto sql = create_table_sql(table, Dialect::sqlite);
+    CHECK(!contains(sql, "STRICT"));
+    CHECK(contains(sql, "\"name\" VARCHAR(32)"));
+}
+
+TEST(core, a_column_added_to_a_strict_table_is_spelled_for_it) {
+    auto label       = make_column("label", ColumnType::text);
+    label.max_length = 16;
+    label.nullable   = true;
+    CHECK_EQ(add_column_sql("t", label, Dialect::sqlite, {}, true),
+             std::string("ALTER TABLE \"t\" ADD COLUMN \"label\" TEXT"));
+    CHECK_EQ(add_column_sql("t", label, Dialect::sqlite),
+             std::string("ALTER TABLE \"t\" ADD COLUMN \"label\" VARCHAR(16)"));
+    // A server has no STRICT to be spelled for.
+    CHECK_EQ(add_column_sql("t", label, Dialect::mysql, {}, true),
+             std::string("ALTER TABLE `t` ADD COLUMN `label` VARCHAR(16)"));
+}
+
+TEST(core, a_declared_type_a_strict_table_refuses_is_not_carried_into_one) {
+    auto name       = make_column("name", ColumnType::text);
+    name.max_length = 32;
+    CHECK_EQ(column_definition_sql(name, Dialect::sqlite, false, {}, "NVARCHAR(32)", true),
+             std::string("\"name\" TEXT NOT NULL"));
+    // ANY is a STRICT table's own word, and is kept.
+    CHECK_EQ(column_definition_sql(name, Dialect::sqlite, false, {}, "any", true),
+             std::string("\"name\" any NOT NULL"));
+    CHECK_EQ(column_definition_sql(name, Dialect::sqlite, false, {}, "NVARCHAR(32)"),
+             std::string("\"name\" NVARCHAR(32) NOT NULL"));
+}

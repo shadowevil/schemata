@@ -341,6 +341,7 @@ struct schemata::Entity<Shaped> {
             case 5: at.on_update_now(); break;
             case 6: label.one_of({"a", "b"}); break;
             case 7: label.collation("ci"); break;
+            case 8: e.strict(); break;
             default: break;
         }
     }
@@ -365,8 +366,26 @@ TEST(core, fingerprint_covers_every_shape_a_column_can_have) {
     };
 
     const auto base = hash(0);
-    for (int variant = 1; variant <= 7; ++variant) {
+    for (int variant = 1; variant <= 8; ++variant) {
         CHECK(hash(variant) != base);
+    }
+}
+
+TEST(core, a_model_that_asks_for_nothing_new_hashes_as_it_did) {
+    // A changed fingerprint costs every database a read of its live schema,
+    // and on the release that changed the comparison rules that read is the
+    // point. A feature a model does not use is not such a change -- adding
+    // STRICT left this hash alone, and whatever comes next should too, or say
+    // why it does not.
+    shaped_variant = 0;
+    Model m;
+    m.add<Shaped>();
+    m.collation("ci", Dialect::mysql, "utf8mb4_bin");
+    const auto fingerprint = m.fingerprint();
+    if (fingerprint != "2f9e4d616a7f66e6") {
+        sch_test::fail(__FILE__, __LINE__,
+                       "the fingerprint is " + fingerprint +
+                           ", and v0.1.0-rc.4 made it 2f9e4d616a7f66e6");
     }
 }
 

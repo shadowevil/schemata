@@ -45,6 +45,13 @@ struct UnsignedKeyed {
     std::string   label;
 };
 
+/// A table the model makes STRICT, which on a server is simply a table.
+struct StrictPrice {
+    std::int32_t id    = 0;
+    double       price = 0;
+    std::string  name;
+};
+
 /// One column held to a range by one conjunction.
 struct CheckedRange {
     std::int32_t id = 0;
@@ -91,6 +98,17 @@ struct GenAndBits {
 };
 
 } // namespace sch_test::mysql_family
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::StrictPrice> {
+    static void describe(schemata::EntityBuilder<sch_test::mysql_family::StrictPrice>& e) {
+        e.table("strict_prices");
+        e.strict();
+        e.key("id", &sch_test::mysql_family::StrictPrice::id).identity();
+        e.prop("price", &sch_test::mysql_family::StrictPrice::price).decimal(10, 2);
+        e.prop("name", &sch_test::mysql_family::StrictPrice::name).max_length(32);
+    }
+};
 
 template <>
 struct schemata::Entity<sch_test::mysql_family::CheckedRange> {
@@ -2353,6 +2371,35 @@ inline void two_checks_match_one_conjunction(std::string_view p, std::uint16_t p
     if (!drift.empty()) {
         ::sch_test::fail(__FILE__, __LINE__, "unexpected drift: " + drift.report());
     }
+}
+
+/// STRICT is SQLite's. A server's columns hold their types already, so a
+/// model that asks for it gets the table it would have got anyway -- DECIMAL
+/// and VARCHAR as ever, not the storage classes a STRICT table is limited to.
+inline void a_strict_table_is_an_ordinary_table_on_the_server(std::string_view p,
+                                                              std::uint16_t port,
+                                                              const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    schemata::Model model;
+    model.add<StrictPrice>();
+    schemata::ensure_schema(db, model);
+
+    const auto drift = schemata::verify_schema(db, model);
+    if (!drift.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__, "unexpected drift: " + drift.report());
+    }
+
+    auto types = db.prepare("SELECT COLUMN_TYPE FROM information_schema.COLUMNS "
+                            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'strict_prices' "
+                            "ORDER BY ORDINAL_POSITION");
+    std::string seen;
+    while (types->step()) {
+        seen += types->get_string(0) + ";";
+    }
+    CHECK(seen.find("decimal(10,2);") != std::string::npos);
+    CHECK(seen.find("varchar(32);") != std::string::npos);
 }
 
 } // namespace sch_test::mysql_family

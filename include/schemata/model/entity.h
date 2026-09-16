@@ -328,6 +328,14 @@ public:
     /// Set the table name. Defaults to the entity's type name when unset.
     void table(std::string name) { table_->name = std::move(name); }
 
+    /// Make the table `STRICT` on SQLite, so a value of the wrong type is
+    /// refused rather than stored. See `Table::strict`.
+    ///
+    /// A STRICT column may only be declared INTEGER, REAL, TEXT, BLOB or ANY,
+    /// so a length or a DECIMAL's digits are not written into the table:
+    /// SQLite enforced neither anyway, and the model still carries both.
+    void strict() { table_->strict = true; }
+
     /// Map a member to a column.
     template <typename M>
         requires Storable<M>

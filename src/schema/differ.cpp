@@ -756,7 +756,10 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
             // that already has rows.
             op.severity = (!column.nullable && !column.default_sql) ? Severity::destructive
                                                                    : Severity::additive;
-            op.statements.push_back(add_column_sql(wanted.name, column, dialect, collation));
+            // Spelled for the table as it is. A STRICT one refuses VARCHAR(n)
+            // outright, whether or not the model knows the table is STRICT.
+            op.statements.push_back(
+                add_column_sql(wanted.name, column, dialect, collation, actual.strict));
             op.description = std::format("add column '{}.{}'", wanted.name, column.name);
             diff.operations.push_back(std::move(op));
             continue;
@@ -1565,9 +1568,9 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
 /// cannot express is gone when it finishes -- and the model cannot express
 /// most of what a table Schemata did not write says. A CHECK of the
 /// application's own, a UNIQUE constraint, a generated column, DEFERRABLE,
-/// WITHOUT ROWID, STRICT, ON CONFLICT, an index no model can declare: all of
-/// it went quietly, on a run whose only column change was widening, and
-/// verify_schema() then attested the result.
+/// WITHOUT ROWID, a STRICT the model does not ask for, ON CONFLICT, an index
+/// no model can declare: all of it went quietly, on a run whose only column
+/// change was widening, and verify_schema() then attested the result.
 ///
 /// Naming them is what turns that into a decision. A rebuild that would lose
 /// any of this is destructive whatever the column changes were, so it takes
@@ -1612,7 +1615,7 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
     if (actual.without_rowid) {
         lost.push_back("WITHOUT ROWID");
     }
-    if (actual.strict) {
+    if (actual.strict && !wanted.strict) {
         lost.push_back("STRICT");
     }
     for (const auto& fk : actual.foreign_keys) {
@@ -1778,10 +1781,14 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
     // agree about the type, so a column written as NUMERIC(10,2), DATE or
     // TIMESTAMP goes back as that -- SQLite keeps the text, and other readers
     // go by it.
+    //
+    // Not across a change of STRICT. Into a STRICT table, VARCHAR(32) and
+    // DATETIME are refused; out of one, REAL is what a decimal was stored as
+    // there and not what it should be declared as anywhere else.
     ColumnTypes types;
     for (const auto& column : wanted.columns) {
         const SnapshotColumn* live = actual.find_column(column.name);
-        if (live == nullptr) {
+        if (live == nullptr || wanted.strict != actual.strict) {
             continue;
         }
         auto declared = carried_declared_type(column, *live, dialect);
@@ -2716,14 +2723,49 @@ namespace {
     return snapshot;
 }
 
+/// The SQLite snapshot, with a STRICT table's REAL read as the model's
+/// DECIMAL.
+///
+/// A STRICT table cannot declare `DECIMAL(p,s)`, so REAL is what this library
+/// writes for a decimal member there -- the storage class the value is bound
+/// as. Read back, it is a REAL column, and a decimal member would drift
+/// against the very table built for it. The digits are the model's: nothing
+/// in the table records them, and nothing in SQLite enforced them.
+[[nodiscard]] SchemaSnapshot with_strict_decimals(SchemaSnapshot snapshot,
+                                                  const Model&   desired) {
+    for (const auto& wanted : desired.tables()) {
+        const SnapshotTable* found = snapshot.find(wanted.name);
+        if (found == nullptr || !found->strict) {
+            continue;
+        }
+        auto& table = snapshot.tables[static_cast<std::size_t>(found - snapshot.tables.data())];
+        for (const auto& member : wanted.columns) {
+            const SnapshotColumn* seen = table.find_column(member.name);
+            if (seen == nullptr || member.type != ColumnType::decimal ||
+                seen->type != ColumnType::real) {
+                continue;
+            }
+            auto& column =
+                table.columns[static_cast<std::size_t>(seen - table.columns.data())];
+            column.type      = ColumnType::decimal;
+            column.precision = member.precision;
+            column.scale     = member.scale;
+        }
+    }
+    return snapshot;
+}
+
 } // namespace
 
 SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& snapshot, Dialect dialect,
                        const DiffOptions& options) {
-    // A copy, and on SQLite only: the servers have a real UNSIGNED and read it.
+    // A copy, and on SQLite only: the servers have a real UNSIGNED and DECIMAL,
+    // and read them.
     const SchemaSnapshot  adjusted = is_mysql_family(dialect)
                                          ? SchemaSnapshot{}
-                                         : with_model_signedness(snapshot, desired);
+                                         : with_strict_decimals(
+                                               with_model_signedness(snapshot, desired),
+                                               desired);
     const SchemaSnapshot& actual   = is_mysql_family(dialect) ? snapshot : adjusted;
 
     SchemaDiff diff;
@@ -2827,6 +2869,16 @@ SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& snapshot, Dia
         diff_checks(table_diff, table, *live, dialect, rebuild);
         diff_triggers(table_diff, table, *live, dialect);
         diff_foreign_keys(table_diff, table, *live, actual, dialect, rebuild);
+
+        // Only towards STRICT. A model that does not declare it says nothing
+        // about it, and a STRICT table is left STRICT -- until a rebuild for
+        // some other reason, which names it as a loss.
+        if (rebuild != nullptr && table.strict && !live->strict) {
+            reasons.push_back(RebuildReason{
+                "make the table STRICT, which refuses any row already holding a value "
+                "its column's type does not allow",
+                Severity::destructive});
+        }
 
         const auto key_change = primary_key_change(table, *live);
         if (key_change && rebuild != nullptr) {

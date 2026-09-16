@@ -261,9 +261,24 @@ Schemata did not write can only keep what a model can say. It carries what it
 can -- the database's own spelling of a type, an index's `COLLATE` and `DESC`,
 a collation the model never knew -- and refuses rather than lose the rest: a
 CHECK of the application's own, a UNIQUE constraint, a generated column,
-`DEFERRABLE`, `WITHOUT ROWID`, `STRICT`, an index over an expression. The
-refusal names each one, so `allow_destructive` is a decision about something
-specific.
+`DEFERRABLE`, `WITHOUT ROWID`, a `STRICT` the model does not ask for, an index
+over an expression. The refusal names each one, so `allow_destructive` is a
+decision about something specific.
+
+A model can make a SQLite table `STRICT`, so that a value of the wrong type is
+refused from any writer rather than kept as whatever it was:
+
+```cpp
+e.table("readings");
+e.strict();
+```
+
+A `STRICT` column can only be declared as a storage class, so the table says
+`TEXT` for a `max_length(32)` string and `REAL` for a `.decimal(10, 2)` --
+neither of which SQLite enforced in any other table either. Making an existing
+table `STRICT` is a rebuild, and destructive, because a row already holding the
+wrong type fails the copy. On MySQL and MariaDB, whose columns are typed
+already, it changes nothing.
 
 ### Collations
 
@@ -502,7 +517,8 @@ and at 1, the Windows and macOS one.
 
 SQLite before 3.35 has no `ALTER TABLE ... DROP COLUMN`, so there a column
 leaving the model is dropped by rebuilding its table. The result, and the
-`allow_destructive` opt-in it needs, are the same either way. Older than 3.34
+`allow_destructive` opt-in it needs, are the same either way. `STRICT` tables
+need 3.37, and a model declaring one is refused below it. Older than 3.34
 is not supported: 3.31, the last release tested below it, refuses other
 statements the library emits.
 

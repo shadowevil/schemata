@@ -868,6 +868,34 @@ The scaffolder writes such a key as a plain member, not an optional, and says
 in the generated comment that `verify_schema()` will report the table until it
 is rebuilt.
 
+### A STRICT table declares storage classes
+
+`e.strict()` makes a SQLite table `STRICT`: every value is held to its
+column's type, from every writer, where an ordinary table keeps 'abc' in an
+INTEGER column as text. The servers already hold a column to its type, so
+there it changes nothing.
+
+A `STRICT` column may be declared only INT, INTEGER, REAL, TEXT, BLOB or ANY.
+So a `STRICT` table spells a bounded string and a fixed one TEXT, a decimal
+REAL -- the double it is bound as, whose precision `validate()` has already
+held to what a double carries -- and a date or a timestamp TEXT, as SQLite
+always does. Nothing SQLite enforced is lost: it never held a string to its
+length or a decimal to its digits. What is lost is the declaration. A `STRICT`
+table scaffolds its storage rather than its intent -- a timestamp column comes
+back as text, a decimal as a double -- and the differ reads a `STRICT` table's
+REAL as the model's decimal rather than report a difference no DDL could
+remove.
+
+Making a table `STRICT` is a rebuild, and destructive: a row already holding a
+value of the wrong type fails the copy, and the run rolls back whole. A model
+that says nothing about `STRICT` says nothing against it. The table is left
+`STRICT`, a column added to it is spelled the way it accepts, and only a
+rebuild for some other reason would lose it -- which that rebuild names.
+
+`STRICT` arrived in SQLite 3.37. Below it, `ensure_schema()` and
+`verify_schema()` both refuse a model declaring a `STRICT` table, and name the
+tables.
+
 ### A view is never broken to make a schema change
 
 SQLite refuses `ALTER TABLE ... DROP COLUMN` when a view names the column --

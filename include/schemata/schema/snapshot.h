@@ -385,6 +385,11 @@ struct SchemaSnapshot {
     /// without the same opt-in. True for a snapshot built by hand.
     bool drops_columns_in_place = true;
 
+    /// Whether this SQLite can create a `STRICT` table, which arrived in
+    /// 3.37. Where it cannot, a model declaring one is refused rather than
+    /// created without it. True for a snapshot built by hand.
+    bool strict_tables = true;
+
     /// Find a table, under whatever name-folding this server does.
     [[nodiscard]] const SnapshotTable* find(std::string_view wanted) const;
 

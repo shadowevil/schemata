@@ -64,6 +64,7 @@ MYSQL_TEST(a_check_is_created_enforced_and_read_back)
 MYSQL_TEST(a_check_is_matched_however_spelled_and_added_where_missing)
 MYSQL_TEST(a_check_the_rows_already_break_fails_the_alter)
 MYSQL_TEST(two_checks_match_one_conjunction)
+MYSQL_TEST(a_strict_table_is_an_ordinary_table_on_the_server)
 
 TEST(mysql, reports_mysql_dialect) {
     sch_test::mysql_family::reports_expected_dialect(

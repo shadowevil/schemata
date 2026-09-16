@@ -214,6 +214,33 @@ void guard_server(driver::Connection& c, const Model& model,
     throw schema_error(detail);
 }
 
+/// Refuse a STRICT table the SQLite in use cannot create.
+///
+/// STRICT arrived in 3.37; before it, `) STRICT` is a syntax error, and a
+/// model asking for one could only ever drift. Every table is named, whether
+/// or not this run touches it, because on such a SQLite none of them can be
+/// what the model says. Needs the snapshot, which carries the version, so it
+/// runs after the read -- in `verify_schema()` as well.
+void guard_strict_tables(driver::Connection& c, const SchemaSnapshot& snapshot,
+                         const Model& model) {
+    if (is_mysql_family(c.dialect()) || snapshot.strict_tables) {
+        return;
+    }
+    std::string names;
+    for (const auto& table : model.tables()) {
+        if (table.strict) {
+            names += std::format("{}'{}'", names.empty() ? "" : ", ", table.name);
+        }
+    }
+    if (names.empty()) {
+        return;
+    }
+    throw schema_error(std::format(
+        "schemata: the model declares {} STRICT, which SQLite added in 3.37.0; this "
+        "connection reports SQLite {}",
+        names, c.server_version()));
+}
+
 /// Refuse a model foreign key on or to a table whose storage engine does not
 /// enforce foreign keys.
 ///
@@ -830,6 +857,7 @@ EnsureResult ensure_sqlite(driver::Connection& connection, const Model& model,
                 }
 
                 const auto snapshot = read_schema(connection);
+                guard_strict_tables(connection, snapshot, model);
                 result.diff         = diff_schema(model, snapshot, Dialect::sqlite, options);
 
                 // Before the destructive guard, because this one is not about
@@ -924,6 +952,7 @@ SchemaDiff verify_schema(driver::Connection& connection, const Model& model) {
 
     const auto snapshot = read_schema(connection);
     guard_storage_engines(snapshot, model);
+    guard_strict_tables(connection, snapshot, model);
 
     const auto diff = diff_schema(model, snapshot, connection.dialect());
 

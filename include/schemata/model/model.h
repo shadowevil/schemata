@@ -276,6 +276,14 @@ struct Table {
     std::vector<Index>      indexes;
     std::vector<TableCheck> checks;
 
+    /// A SQLite `STRICT` table: every value is held to its column's type.
+    ///
+    /// Without it SQLite takes 'abc' in an INTEGER column and keeps it as
+    /// text, from any writer that is not this library. Needs SQLite 3.37;
+    /// `ensure_schema()` refuses the model on anything older. Nothing on the
+    /// MySQL family, whose columns are typed already.
+    bool strict = false;
+
     /// Related entities reachable from this one. Not part of the schema.
     std::vector<Navigation> navigations;
 

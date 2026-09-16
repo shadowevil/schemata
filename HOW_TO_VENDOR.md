@@ -28,7 +28,8 @@ Engine floors are separate and apply to the **server**, not the build:
 **SQLite 3.34**, **MySQL 8.0**, **MariaDB 10.6**. Below SQLite 3.35 there is no
 `DROP COLUMN`, so dropping a column is planned as a table rebuild and is
 destructive there -- the library detects the running version and says so rather
-than finding out at the ALTER.
+than finding out at the ALTER. Below 3.37 there is no `STRICT`, and a model
+that declares a `STRICT` table is refused there by name.
 
 ## The four archives
 

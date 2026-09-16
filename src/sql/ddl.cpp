@@ -5,6 +5,8 @@
 #include <schemata/core/error.h>
 #include <schemata/core/identifier.h>
 
+#include "sql/tokens.h"
+
 namespace schemata {
 namespace {
 
@@ -237,7 +239,7 @@ struct CurrentTimeDefault {
     return "LONGBLOB";
 }
 
-std::string column_type_sql(const Column& column, Dialect dialect) {
+std::string column_type_sql(const Column& column, Dialect dialect, bool strict) {
     if (is_mysql_family(dialect)) {
         switch (column.type) {
             case ColumnType::boolean:
@@ -282,6 +284,27 @@ std::string column_type_sql(const Column& column, Dialect dialect) {
                 return mysql_blob_sql(column);
         }
         return "TEXT";
+    }
+
+    // A STRICT table takes six type names and nothing else, not even
+    // VARCHAR(n). Each is the storage class the value is bound as: a decimal
+    // is a double by the time it reaches the driver, and `validate()` has
+    // held its precision to what a double carries, so REAL loses nothing. A
+    // date and a timestamp are text in SQLite's own format.
+    if (strict) {
+        if (is_integer(column.type) || column.type == ColumnType::boolean) {
+            return "INTEGER";
+        }
+        switch (column.type) {
+            case ColumnType::real32:
+            case ColumnType::real:
+            case ColumnType::decimal:
+                return "REAL";
+            case ColumnType::blob:
+                return "BLOB";
+            default:
+                return "TEXT";
+        }
     }
 
     // SQLite has affinities rather than types. These spellings are chosen so
@@ -405,9 +428,25 @@ std::string_view ColumnTypes::get(std::string_view column) const noexcept {
     return {};
 }
 
+namespace {
+
+/// Whether a SQLite `STRICT` table accepts this declared type.
+[[nodiscard]] bool strict_type_name(std::string_view declared) {
+    const auto name = detail::upper(declared);
+    return name == "INT" || name == "INTEGER" || name == "REAL" || name == "TEXT" ||
+           name == "BLOB" || name == "ANY";
+}
+
+} // namespace
+
 std::string column_definition_sql(const Column& column, Dialect dialect,
                                   bool inline_primary_key, std::string_view collation,
-                                  std::string_view declared_type) {
+                                  std::string_view declared_type, bool strict) {
+    strict = strict && dialect == Dialect::sqlite;
+    if (strict && !strict_type_name(declared_type)) {
+        declared_type = {};
+    }
+
     std::string sql = quote(column.name, dialect);
 
     if (inline_primary_key) {
@@ -436,7 +475,7 @@ std::string column_definition_sql(const Column& column, Dialect dialect,
     sql += " ";
     // The database's own spelling where the caller kept one, and it is only
     // ever kept where it means what the model means.
-    sql += declared_type.empty() ? column_type_sql(column, dialect)
+    sql += declared_type.empty() ? column_type_sql(column, dialect, strict)
                                  : std::string{declared_type};
 
     if (!collation.empty()) {
@@ -583,7 +622,7 @@ std::string create_table_sql(const Table& table, Dialect dialect,
         const bool is_the_inline_key = inline_key && column.primary_key;
         sql += "  " + column_definition_sql(column, dialect, is_the_inline_key,
                                             collations.get(column.name),
-                                            types.get(column.name));
+                                            types.get(column.name), table.strict);
     }
 
     if (!inline_key) {
@@ -640,6 +679,8 @@ std::string create_table_sql(const Table& table, Dialect dialect,
         // "utf8" cannot represent anything outside the basic multilingual
         // plane.
         sql += " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+    } else if (table.strict) {
+        sql += " STRICT";
     }
 
     return sql;
@@ -697,9 +738,9 @@ std::vector<std::string> table_index_statements(const Table& table, Dialect dial
 // ---------------------------------------------------------------------------
 
 std::string add_column_sql(std::string_view table, const Column& column, Dialect dialect,
-                           std::string_view collation) {
+                           std::string_view collation, bool strict) {
     return std::format("ALTER TABLE {} ADD COLUMN {}", quote(table, dialect),
-                       column_definition_sql(column, dialect, false, collation));
+                       column_definition_sql(column, dialect, false, collation, {}, strict));
 }
 
 std::string drop_column_sql(std::string_view table, std::string_view column,

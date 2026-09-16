@@ -258,6 +258,11 @@ std::string Model::fingerprint() const {
     for (const Table* table : ordered) {
         h.add("T");
         h.add(table->name);
+        // Only when set, so a model that never says it hashes as it always
+        // did and no database is read again for a feature it does not use.
+        if (table->strict) {
+            h.add("strict");
+        }
 
         // Columns keep declaration order, because that is the order they are
         // created in and is visible in the database.

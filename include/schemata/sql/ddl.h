@@ -21,7 +21,12 @@ namespace schemata {
 ///
 /// The pivot of the type system. `ColumnType` is engine-neutral; this is the
 /// only place that knows what each engine calls it.
-[[nodiscard]] std::string column_type_sql(const Column& column, Dialect dialect);
+///
+/// `strict` asks for the spelling a SQLite `STRICT` table accepts, which is
+/// one of INTEGER, REAL, TEXT and BLOB: no length, no `DECIMAL(p,s)`, and a
+/// decimal stored as the REAL it is bound as. Nothing on the MySQL family.
+[[nodiscard]] std::string column_type_sql(const Column& column, Dialect dialect,
+                                          bool strict = false);
 
 /// The engine's own collation for each column of one table, by column name.
 ///
@@ -97,11 +102,16 @@ private:
 /// `declared_type` overrides the type this column would otherwise render as.
 /// Empty -- the usual case -- renders the model's own; see `ColumnTypes` for
 /// the one caller that passes anything else and why.
+///
+/// `strict` is for a column of a SQLite `STRICT` table -- see
+/// `column_type_sql`. A `declared_type` such a table would refuse is not
+/// used.
 [[nodiscard]] std::string column_definition_sql(const Column&    column,
                                                 Dialect          dialect,
                                                 bool             inline_primary_key,
                                                 std::string_view collation     = {},
-                                                std::string_view declared_type = {});
+                                                std::string_view declared_type = {},
+                                                bool             strict        = false);
 
 /// `CREATE TABLE`, including primary key and foreign key clauses.
 ///
@@ -122,6 +132,9 @@ private:
 /// database already spells it rather than as the model would -- see
 /// `ColumnTypes`. Only the SQLite rebuild fills it in, and only for a type
 /// both sides already agree on.
+///
+/// A `Table::strict` table ends `STRICT` on SQLite, with its columns spelled
+/// the way that requires.
 [[nodiscard]] std::string create_table_sql(const Table& table, Dialect dialect,
                                            const ColumnCollations& collations   = {},
                                            const ColumnTypes&      types        = {},
@@ -178,8 +191,12 @@ private:
 /// SQLite restricts this more than MySQL does: the column cannot be a
 /// primary key or unique, and cannot be NOT NULL without a default. Callers
 /// that need those must rebuild the table instead.
+///
+/// `strict` says the live table is a SQLite `STRICT` one, which refuses a
+/// column declared any other way -- whatever the model says about it.
 [[nodiscard]] std::string add_column_sql(std::string_view table, const Column& column,
-                                         Dialect dialect, std::string_view collation = {});
+                                         Dialect dialect, std::string_view collation = {},
+                                         bool strict = false);
 
 [[nodiscard]] std::string drop_column_sql(std::string_view table, std::string_view column,
                                           Dialect dialect);

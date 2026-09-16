@@ -62,6 +62,7 @@ MARIADB_TEST(a_check_is_created_enforced_and_read_back)
 MARIADB_TEST(a_check_is_matched_however_spelled_and_added_where_missing)
 MARIADB_TEST(a_check_the_rows_already_break_fails_the_alter)
 MARIADB_TEST(two_checks_match_one_conjunction)
+MARIADB_TEST(a_strict_table_is_an_ordinary_table_on_the_server)
 
 namespace sch_test::mysql_family {
 

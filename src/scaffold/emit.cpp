@@ -1602,6 +1602,9 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
         ctx += std::format("    static void describe(schemata::EntityBuilder<{}>& e) {{\n",
                            full);
         ctx += std::format("        e.table(\"{}\");\n", cpp_literal(table.name));
+        if (table.strict) {
+            ctx += "        e.strict();\n";
+        }
 
         for (const auto& column : table.columns) {
             const auto member  = identifier(column.name);
