@@ -3,6 +3,85 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## v0.1.0-rc.4 -- 2026-09-16
+
+The findings of the rc.3 pilot, which passed on all three of its databases.
+
+### Upgrading from rc.3
+
+- **The first run of this release reads every database once.** The model
+  fingerprint now starts with a number for the rules a live schema is read and
+  compared by, and this release changes them. A recorded fingerprint meant
+  "in line, as the release that wrote it saw things", and a model that had not
+  changed hashed the same -- so `ensure_schema()` trusted rc.3's record and
+  skipped exactly the drift `verify_schema()` now reports. The fingerprint
+  also changed between rc.1 and rc.3, as a side effect of hashing CHECKs; from
+  here on a change is deliberate and listed.
+- **That read can refuse to start.** A SQLite table keyed by text without
+  `NOT NULL` is now drift, and destructive (below), so `ensure_schema()`
+  refuses it until told otherwise. Check that the key holds no NULL, run once
+  with `DiffOptions::allow_destructive`, and later runs are quiet again.
+
+### Schema comparison
+
+- **Two CHECKs match one conjunction, and one matches two.**
+  `CHECK (x >= 0) CHECK (x <= 10)` and `CHECK (x >= 0 AND x <= 10)` refuse the
+  same rows, so on every engine a table's CHECKs are now split at top-level
+  `AND` and a declared CHECK is present when all its terms are. On SQLite the
+  two spellings used to propose a destructive rebuild on every run; on MySQL
+  and MariaDB, an `ADD CONSTRAINT` for a rule already enforced. A rebuild now
+  names a constraint as lost only when one of its terms is enforced by nothing
+  in the model. `OR`, `NOT` and `BETWEEN ... AND` are not split.
+- **On SQLite, the model decides what `x >= 0` means wherever it appears.**
+  rc.3 let a signed member declare it on the column; it may now declare it
+  over the row as well, and an unsigned member matches a table that refuses
+  negatives inside a larger rule. A signed member the model says nothing
+  about is not reinterpreted, so a conjunction nobody declared is left
+  alone, as any undeclared CHECK is.
+- **A SQLite key is read as nullable when the table allows NULL.** A rowid
+  table's `PRIMARY KEY` does not imply `NOT NULL`, and every key was read as
+  NOT NULL whatever the table said -- so `name TEXT PRIMARY KEY` stored a NULL
+  key, twice, while `verify_schema()` attested it as the model's. It is now
+  drift. The rowid alias and `WITHOUT ROWID` tables do refuse a NULL, and read
+  as they always did.
+- **A unique index under another collation is drift.**
+  `UNIQUE (name COLLATE BINARY)` over a `NOCASE` column let `Map` in beside
+  `map` and matched the model all the same. An ordinary index's collation is
+  still carried rather than compared.
+
+### Names
+
+- **A generated name that does not fit is shortened instead of refused.**
+  `FK_`, `IX_`, `UX_` and `CK_` names, and the index `.unique()` implies, are
+  built from table and column names and could pass 64 characters -- a
+  65-character foreign key name made the pilot's model invalid on every
+  engine. One that is too long now keeps 55 characters and gains `_` and eight
+  hex digits of a hash of the whole. A name that fits is unchanged, so no
+  existing database sees a rename. A name the model spells out is still
+  refused when too long.
+
+### Also
+
+- **A run with nothing to do writes nothing.** The fingerprint row was
+  rewritten on every run that read the schema -- with `ignore_fingerprint`,
+  say -- so an `ensure_schema()` reporting nothing applied had still written to
+  the database. It is now written only when it changes, which the first run of
+  a release that changed it still does, operations or none. The `-wal` and
+  `-shm` files are a different matter: they belong to the connection, which
+  switches the file to WAL unless `SqliteOptions::wal` is off or `read_only`
+  is on.
+- **The SQLite amalgamation built here waits in milliseconds on Linux and
+  macOS.** Compiled without `HAVE_USLEEP`, its busy handler slept a whole
+  second at a time: a busy timeout under a second never retried at all, and
+  the default five seconds bought five tries. Eight processes starting on one
+  file could exhaust them between them, and now and then did, on the floor
+  build. Windows and a distribution's SQLite were never affected.
+- **The scaffolder writes a nullable SQLite key as a plain member** and says, in
+  the comment it leaves, that `verify_schema()` reports the table until it is
+  rebuilt. No model can declare a nullable key.
+- **The upgrade tests take over a database rc.3 built**, as well as the three
+  earlier baselines.
+
 ## v0.1.0-rc.3 -- 2026-09-16
 
 - **`.check("x >= 0")` on a signed integer no longer drifts on SQLite.**
