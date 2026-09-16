@@ -1515,3 +1515,52 @@ TEST(core, a_generated_server_column_is_left_out_of_the_entity_with_a_comment) {
     CHECK(has(entity, "std::optional<std::string> code{};"));
     CHECK_EQ(omissions(snapshot).size(), std::size_t{2});
 }
+
+TEST(core, a_check_is_scaffolded_back_onto_the_column_it_was_declared_on) {
+    // SQLite is the only engine that records which column a CHECK was written
+    // beside, and where it did, the generated model says so the same way.
+    SchemaSnapshot snapshot;
+    snapshot.dialect = Dialect::sqlite;
+
+    SnapshotTable characters;
+    characters.name = "characters";
+    characters.columns.push_back(column("id", ColumnType::int64));
+    characters.columns.front().primary_key = true;
+    characters.columns.front().identity    = true;
+    characters.columns.push_back(column("level", ColumnType::int64));
+    characters.checks.push_back(SnapshotCheck{"", "level", "level >= 1"});
+    snapshot.tables.push_back(std::move(characters));
+
+    const auto  files = emit(snapshot);
+    const auto& ctx   = file(files, "Schema.h");
+
+    CHECK(has(ctx, ".check(\"level >= 1\")"));
+    CHECK(!has(ctx, "e.check("));
+}
+
+TEST(core, a_check_over_the_row_is_scaffolded_with_a_name_to_change) {
+    // A table constraint, and one the database never named -- which is every
+    // one SQLite holds unless the migration that wrote it said CONSTRAINT. It
+    // has to be given a name to be emitted at all, and the name it is given
+    // says nothing, on purpose: it is not what the constraint is recognised
+    // by, so it is safe to rename and worth renaming.
+    SchemaSnapshot snapshot;
+    snapshot.dialect = Dialect::sqlite;
+
+    SnapshotTable bookings;
+    bookings.name = "bookings";
+    bookings.columns.push_back(column("id", ColumnType::int64));
+    bookings.columns.front().primary_key = true;
+    bookings.columns.push_back(column("starts_at", ColumnType::int64));
+    bookings.columns.push_back(column("ends_at", ColumnType::int64, true));
+    bookings.checks.push_back(SnapshotCheck{"", "", "ends_at IS NULL OR ends_at >= starts_at"});
+    bookings.checks.push_back(SnapshotCheck{"ck_named", "", "starts_at > 0"});
+    snapshot.tables.push_back(std::move(bookings));
+
+    const auto  files = emit(snapshot);
+    const auto& ctx   = file(files, "Schema.h");
+
+    CHECK(has(ctx, "e.check(\"CK_bookings_1\", \"ends_at IS NULL OR ends_at >= starts_at\")"));
+    // A name the database did have is kept.
+    CHECK(has(ctx, "e.check(\"ck_named\", \"starts_at > 0\")"));
+}

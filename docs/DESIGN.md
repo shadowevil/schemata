@@ -346,6 +346,40 @@ obvious reading -- MySQL's client leaves the buffer untouched and every value
 comes back as zero, while MariaDB's copies the bytes in as they are, so
 `BIT(12)`'s `0x0F 0xFF` became 65295 on a little-endian host rather than 4095.
 
+**A CHECK is raw SQL, and is compared on what it means.** `.check("level >= 1")`
+on a column, `e.check(name, "ends_at IS NULL OR ends_at >= starts_at")` over the
+row. Raw for the reason `default_sql()` is raw, and under the same rule: it is
+part of the schema, so it comes from the model and never from input. There is
+no expression type behind it because the one this library has renders every
+value as a bound parameter, and DDL takes no parameters -- a CHECK has to say
+`>= 1`, not `>= ?`.
+
+Which makes comparison the hard half. No engine keeps the expression it was
+given: MySQL and MariaDB store the parse tree printed back out -- their own
+quoting, their own keyword case, a `_utf8mb4` introducer before every string
+literal, brackets around every operator -- and SQLite keeps the text verbatim,
+which means it keeps whatever a hand-written migration happened to type. So
+`level >= 1` is stored three ways by three engines and none of them is the way
+it was written. Comparing that text would have the differ propose adding a
+constraint the table already has, on every run, for ever; on SQLite that means
+copying the whole table each time. Both sides are therefore parsed and printed
+again in one canonical form -- identifiers unquoted and folded, keywords
+folded, introducers dropped, every operator parenthesised whether it needed it
+or not -- and the canonical forms are compared. That is also what lets a model
+adopt a database whose CHECKs somebody else wrote, in somebody else's style,
+without proposing to restate them.
+
+An expression the parser does not know -- `CASE`, a subquery, a cast -- falls
+back to its flat token stream. That direction costs a rebuild nothing needed
+and says so out loud; the other direction, two different rules reducing to one,
+would be a wrong answer from `verify_schema()` and is never taken.
+
+Adding one is destructive, because rows already there may break it. A CHECK the
+model does not declare is never proposed for dropping: rule 3 below, the same
+stance taken towards an index no model could declare. MySQL before 8.0.16 is
+refused outright rather than trusted, because it parses a CHECK and enforces
+nothing -- silently, which is the worst way for a feature to be missing.
+
 **An insert writes every mapped column**, bar a generated key, so a column's
 `default_sql()` never applies to a row Schemata inserts. An empty
 `std::optional` is written as NULL and a plain member as whatever it holds;
@@ -559,7 +593,7 @@ e.prop("account_name", &A::account_name).max_length(64).collation("ci");
 ```
 
 **What a rebuild does about the rest of the statement.** A table Schemata did
-not write says things no model can: a CHECK of the application's own, a
+not write says things no model can: a CHECK the model does not declare, a
 UNIQUE constraint, a generated column, `DEFERRABLE INITIALLY DEFERRED`, an
 `ON CONFLICT` clause, `WITHOUT ROWID`, `STRICT`, an index over an expression
 or over some of the rows. The same three rules, in the same order:
@@ -574,7 +608,8 @@ or over some of the rows. The same three rules, in the same order:
    the model's.
 2. **Refused, naming what would be lost.** Everything else on that list. The
    rebuild is `destructive` however harmless its reasons were -- relaxing one
-   `NOT NULL` is widening, and losing the table's own CHECK with it is not --
+   `NOT NULL` is widening, and losing a CHECK nothing in the model accounts
+   for is not --
    and its description names each clause, so `allow_destructive` is a decision
    about a named loss rather than a blanket one.
 3. **Left alone where the model cannot see it at all.** An index no model

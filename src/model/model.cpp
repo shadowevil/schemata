@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <format>
 #include <map>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -12,9 +13,64 @@
 #include <schemata/core/identifier.h>
 #include <schemata/sql/ddl.h>
 
+#include "sql/tokens.h"
+
 namespace schemata {
 
 namespace {
+
+/// What is wrong with a CHECK expression, if anything.
+///
+/// Deliberately thin. A CHECK is raw SQL that reaches the server as syntax,
+/// and there is no dialect-independent grammar to hold it to: what MariaDB
+/// accepts in one is not what SQLite does. What is checked here is only what
+/// is wrong under every grammar, and the reason to check it here rather than
+/// let the server say so is the same reason `identifier_problem` exists --
+/// the model is where it can still be fixed, and a CREATE TABLE that fails on
+/// an unbalanced bracket reports the bracket rather than the column.
+///
+/// This is not a sanitiser and must not be read as one. The expression comes
+/// from the model, the same as a column default does, and a model that takes
+/// one from user input has already lost -- see `Column::check`.
+[[nodiscard]] std::optional<std::string> check_expression_problem(std::string_view expression) {
+    const auto tokens = detail::tokenize(expression);
+    if (tokens.empty()) {
+        return "the expression is empty";
+    }
+
+    int depth = 0;
+    for (const auto& token : tokens) {
+        if (token.kind != detail::SqlToken::Kind::symbol) {
+            continue;
+        }
+        if (token.text == "(") {
+            ++depth;
+        } else if (token.text == ")" && --depth < 0) {
+            return "the expression closes a parenthesis it never opened";
+        } else if (token.text == ";") {
+            // Not a security boundary -- see above -- but a semicolon is
+            // never part of an expression, and one here means the clause was
+            // pasted from a statement.
+            return "a CHECK is one expression and cannot contain a semicolon";
+        }
+    }
+    if (depth > 0) {
+        return "the expression leaves a parenthesis open";
+    }
+
+    // The tokeniser ends a quoted run at the end of the text whether or not
+    // the closing delimiter was there, so an unterminated one is only visible
+    // as the last token reaching the end without it.
+    const auto& last = tokens.back();
+    const bool  quoted = last.kind == detail::SqlToken::Kind::string ||
+                        last.kind == detail::SqlToken::Kind::identifier ||
+                        last.kind == detail::SqlToken::Kind::blob;
+    if (quoted && last.end == expression.size() &&
+        (last.end - last.begin) <= last.text.size() + 1) {
+        return "the expression leaves a quote open";
+    }
+    return std::nullopt;
+}
 
 /// InnoDB's ceiling on one index entry, in bytes.
 ///
@@ -216,10 +272,21 @@ std::string Model::fingerprint() const {
             // it. Changing it costs one read of the live schema, once.
             h.add(c.on_update_now ? "onupdate-keyed" : "");
             h.add(c.collation);
+            h.add(c.check.value_or(""));
             for (const auto& value : c.allowed) {
                 h.add("V");
                 h.add(value);
             }
+        }
+
+        // Table CHECKs keep declaration order, which is also the order they
+        // are emitted in. They are hashed as written rather than normalised:
+        // the fingerprint asks whether the model changed, and a model whose
+        // CHECK was respelled did change even where the rule did not.
+        for (const auto& check : table->checks) {
+            h.add("K");
+            h.add(check.name);
+            h.add(check.expression);
         }
 
         // Indexes and foreign keys are hashed in name order: unlike columns,
@@ -418,6 +485,12 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
         for (const auto& c : table.columns) {
             if (const auto bad = identifier_problem(c.name, dialect)) {
                 problems.push_back(std::format("{}.{}: {}", table.name, c.name, *bad));
+            }
+            if (c.check) {
+                if (const auto bad = check_expression_problem(*c.check)) {
+                    problems.push_back(
+                        std::format("CHECK on {}.{}: {}", table.name, c.name, *bad));
+                }
             }
             if (!seen_columns.insert(folded(c.name)).second) {
                 // Named rather than counted, because the two spellings are
@@ -807,6 +880,16 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
         for (const auto& c : table.columns) {
             if (c.unique) {
                 check_key_length(implicit_unique_index_name(table.name, c.name), {c.name});
+            }
+        }
+
+        for (const auto& check : table.checks) {
+            if (const auto bad = identifier_problem(check.name, dialect)) {
+                problems.push_back(std::format("CHECK on '{}': {}", table.name, *bad));
+            }
+            if (const auto bad = check_expression_problem(check.expression)) {
+                problems.push_back(
+                    std::format("CHECK '{}' on '{}': {}", check.name, table.name, *bad));
             }
         }
 

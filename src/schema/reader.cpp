@@ -2,40 +2,30 @@
 #include <schemata/sql/ddl.h>
 
 #include <algorithm>
+#include <utility>
 #include <cctype>
 #include <format>
 
 #include <schemata/core/error.h>
 #include <schemata/core/identifier.h>
 
+#include "sql/tokens.h"
+
 namespace schemata {
 namespace {
 
-/// Uppercase the ASCII letters and nothing else.
-///
-/// Deliberately not std::toupper, which follows the host program's global C
-/// locale -- something a library has no control over. Under tr_TR on glibc
-/// it leaves 'i' alone, so a SQLite column declared `int` would stop
-/// matching "INT", fall through the affinity rules to NUMERIC, and produce a
-/// destructive rebuild proposal for a database that is perfectly correct.
-/// Every keyword compared here is ASCII, so nothing else is wanted.
-[[nodiscard]] std::string upper(std::string_view text) {
-    std::string out(text);
-    for (char& c : out) {
-        if (c >= 'a' && c <= 'z') {
-            c = static_cast<char>(c - 'a' + 'A');
-        }
-    }
-    return out;
-}
+// The tokeniser and its predicates are shared with the differ, which has to
+// read a CHECK expression back the same way this does.
+using detail::closing;
+using detail::is_keyword;
+using detail::is_space;
+using detail::is_symbol;
+using detail::SqlToken;
+using detail::tokenize;
+using detail::upper;
 
 [[nodiscard]] bool contains(std::string_view haystack, std::string_view needle) {
     return haystack.find(needle) != std::string_view::npos;
-}
-
-/// ASCII whitespace, for the same locale reason as `upper`.
-[[nodiscard]] constexpr bool is_space(char c) noexcept {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
 }
 
 /// Tables the reader leaves out: the library's own on every engine, and
@@ -605,174 +595,24 @@ namespace {
 
 [[nodiscard]] bool same_identifier(std::string_view a, std::string_view b);
 
-/// One token of a statement SQLite stored.
-///
-/// `pragma_table_info` reports a column's name, declared type, nullability,
-/// default and key position, and nothing more. Everything else a table says --
-/// a CHECK, DEFERRABLE, AUTOINCREMENT, WITHOUT ROWID -- is only in the
-/// `CREATE TABLE` text SQLite keeps verbatim, so that text is read. As tokens,
-/// not searched: the search for the library's own CHECK built its needle from
-/// the raw column name, which the statement quotes, and ran over string
-/// literals, which can say anything. Here a literal is one token whatever it
-/// holds, a quoted identifier arrives unquoted, and comments are gone.
-struct SqlToken {
-    enum class Kind {
-        word,        ///< a keyword or a bare identifier
-        identifier,  ///< a quoted identifier, its quotes removed
-        string,      ///< a string literal, its quotes removed
-        blob,        ///< a blob literal, `x'...'`
-        number,
-        symbol,      ///< punctuation or an operator
-    };
-
-    Kind        kind = Kind::symbol;
-    std::string text;
-
-    /// Where the token lies in the statement, so that a clause can be quoted
-    /// back exactly as it was written.
-    std::size_t begin = 0;
-    std::size_t end   = 0;
-};
-
-[[nodiscard]] constexpr bool is_word_start(char c) noexcept {
-    // Any byte past ASCII as well: SQLite takes UTF-8 in a bare identifier.
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
-           static_cast<unsigned char>(c) >= 0x80;
-}
-
-[[nodiscard]] constexpr bool is_digit(char c) noexcept {
-    return c >= '0' && c <= '9';
-}
-
-[[nodiscard]] std::vector<SqlToken> tokenize(std::string_view sql) {
-    std::vector<SqlToken> tokens;
-
-    std::size_t i = 0;
-    while (i < sql.size()) {
-        const char c = sql[i];
-
-        if (is_space(c)) {
-            ++i;
-            continue;
-        }
-
-        // Comments are no part of the statement, and SQLite keeps them. An
-        // unterminated block comment is accepted at the end of one.
-        if (c == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
-            while (i < sql.size() && sql[i] != '\n') {
-                ++i;
-            }
-            continue;
-        }
-        if (c == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
-            i += 2;
-            while (i + 1 < sql.size() && !(sql[i] == '*' && sql[i + 1] == '/')) {
-                ++i;
-            }
-            i = i + 1 < sql.size() ? i + 2 : sql.size();
-            continue;
-        }
-
-        SqlToken token;
-        token.begin = i;
-
-        if (c == '\'' || c == '"' || c == '`' || c == '[') {
-            // A doubled delimiter is one character of the content. `[` has no
-            // doubled form.
-            const char close = c == '[' ? ']' : c;
-            token.kind       = c == '\'' ? SqlToken::Kind::string : SqlToken::Kind::identifier;
-            ++i;
-            while (i < sql.size()) {
-                if (sql[i] == close) {
-                    if (close != ']' && i + 1 < sql.size() && sql[i + 1] == close) {
-                        token.text += close;
-                        i += 2;
-                        continue;
-                    }
-                    ++i;
-                    break;
-                }
-                token.text += sql[i];
-                ++i;
-            }
-        } else if ((c == 'x' || c == 'X') && i + 1 < sql.size() && sql[i + 1] == '\'') {
-            token.kind = SqlToken::Kind::blob;
-            i += 2;
-            while (i < sql.size() && sql[i] != '\'') {
-                token.text += sql[i];
-                ++i;
-            }
-            i = std::min(i + 1, sql.size());
-        } else if (is_word_start(c)) {
-            token.kind = SqlToken::Kind::word;
-            while (i < sql.size() && (is_word_start(sql[i]) || is_digit(sql[i]) || sql[i] == '$')) {
-                token.text += sql[i];
-                ++i;
-            }
-        } else if (is_digit(c) || (c == '.' && i + 1 < sql.size() && is_digit(sql[i + 1]))) {
-            token.kind = SqlToken::Kind::number;
-            while (i < sql.size()) {
-                const char d = sql[i];
-                const bool exponent_sign =
-                    (d == '+' || d == '-') && (sql[i - 1] == 'e' || sql[i - 1] == 'E');
-                if (!is_word_start(d) && !is_digit(d) && d != '.' && !exponent_sign) {
-                    break;
-                }
-                token.text += d;
-                ++i;
-            }
-        } else {
-            token.kind = SqlToken::Kind::symbol;
-            token.text = std::string(1, c);
-            ++i;
-            static constexpr std::string_view pairs[] = {">=", "<=", "<>", "!=", "==",
-                                                         "||", "<<", ">>", "->"};
-            for (const auto pair : pairs) {
-                if (sql.substr(token.begin, 2) == pair) {
-                    token.text = std::string(pair);
-                    i          = token.begin + 2;
-                    break;
-                }
-            }
-        }
-
-        token.end = i;
-        tokens.push_back(std::move(token));
-    }
-    return tokens;
-}
-
-[[nodiscard]] bool is_keyword(const SqlToken& token, std::string_view keyword) {
-    return token.kind == SqlToken::Kind::word && upper(token.text) == keyword;
-}
-
-[[nodiscard]] bool is_symbol(const SqlToken& token, std::string_view symbol) {
-    return token.kind == SqlToken::Kind::symbol && token.text == symbol;
-}
-
 /// Whether a token names this identifier, however it was quoted.
 [[nodiscard]] bool names(const SqlToken& token, std::string_view identifier) {
     return (token.kind == SqlToken::Kind::word || token.kind == SqlToken::Kind::identifier) &&
            same_identifier(token.text, identifier);
 }
 
-/// The token closing the parenthesis at `open`, or the end when nothing does.
-[[nodiscard]] std::size_t closing(const std::vector<SqlToken>& tokens, std::size_t open) {
-    std::size_t depth = 0;
-    for (std::size_t i = open; i < tokens.size(); ++i) {
-        if (is_symbol(tokens[i], "(")) {
-            ++depth;
-        } else if (is_symbol(tokens[i], ")") && depth > 0 && --depth == 0) {
-            return i;
-        }
-    }
-    return tokens.size();
-}
-
 /// A CHECK constraint, as the table declares it.
 struct SqliteCheck {
     /// `CHECK (...)` exactly as written, so that it can be named.
     std::string text;
+
+    /// What is inside the parentheses, which is what a model declares and
+    /// therefore what two of these are compared by.
+    std::string expression;
+
+    /// From `CONSTRAINT <name> CHECK (...)`, and empty otherwise -- which is
+    /// what a hand-written migration almost always leaves it.
+    std::string name;
 
     /// The column it is declared on, or empty for a table constraint.
     std::string column;
@@ -834,6 +674,20 @@ struct SqliteTableDdl {
 
     const std::size_t stop = shut < tokens.size() ? tokens[shut].end : ddl.size();
     check.text = std::string(ddl.substr(tokens[keyword].begin, stop - tokens[keyword].begin));
+
+    // The expression alone, between the parentheses. Taken from the statement
+    // rather than rebuilt from the tokens, so that what is compared is what
+    // SQLite actually stored.
+    if (shut < tokens.size() && keyword + 2 <= shut) {
+        const std::size_t from = tokens[keyword + 2].begin;
+        const std::size_t to   = tokens[shut].begin;
+        if (keyword + 2 < shut && to > from) {
+            check.expression = std::string(ddl.substr(from, to - from));
+            while (!check.expression.empty() && is_space(check.expression.back())) {
+                check.expression.pop_back();
+            }
+        }
+    }
 
     // Only on the column: the library never writes its own at table level.
     if (column.empty() || shut >= tokens.size()) {
@@ -897,13 +751,24 @@ void read_definition(std::string_view ddl, const std::vector<SqlToken>& tokens,
     };
 
     std::vector<std::string> key_columns;  // FOREIGN KEY (...) of a table constraint
+    std::string constraint_name;  // the CONSTRAINT <name> the next clause carries
 
     while (at < end) {
         const SqlToken& token = tokens[at];
 
+        // `CONSTRAINT <name>` names whatever constraint comes next, on a
+        // column definition as well as on a table constraint.
+        if (is_keyword(token, "CONSTRAINT") && at + 1 < end) {
+            constraint_name = tokens[at + 1].text;
+            at += 2;
+            continue;
+        }
+
         if (is_keyword(token, "CHECK") && at + 1 < end && is_symbol(tokens[at + 1], "(")) {
             const std::size_t shut = closing(tokens, at + 1);
-            table.checks.push_back(read_check(ddl, tokens, at, shut, column_name()));
+            auto check = read_check(ddl, tokens, at, shut, column_name());
+            check.name = std::exchange(constraint_name, std::string{});
+            table.checks.push_back(std::move(check));
             at = shut + 1;
             continue;
         }
@@ -1137,11 +1002,14 @@ void read_sqlite_columns(driver::Connection& c, SnapshotTable& table, std::strin
         }
     }
 
-    // Whatever CHECK is left over is somebody else's: a rule this model has no
-    // words for, and one a rebuild would drop on the floor.
+    // Whatever CHECK is left over is either one the model declares -- the
+    // differ will recognise it by what it says -- or somebody else's, which a
+    // rebuild would drop on the floor.
     for (std::size_t i = 0; i < shape.checks.size(); ++i) {
         if (!claimed[i]) {
-            table.checks.push_back(shape.checks[i].text);
+            table.checks.push_back(SnapshotCheck{shape.checks[i].name,
+                                                 shape.checks[i].column,
+                                                 shape.checks[i].expression});
         }
     }
 }
@@ -2005,6 +1873,48 @@ void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
     }
 }
 
+/// The CHECK constraints a server holds.
+///
+/// Every one of them belongs to the application or to the model: unlike
+/// SQLite, neither server is ever given a CHECK by this library. `one_of`
+/// renders as ENUM here and an unsigned column as UNSIGNED, so there is
+/// nothing to recognise and claim back the way the SQLite reader has to.
+///
+/// Which column a constraint was declared on is not recorded by either
+/// server -- `CHECK_CONSTRAINTS` has the clause and the name and nothing
+/// else -- so `SnapshotCheck::column` stays empty here. The differ matches on
+/// the table's whole set for exactly that reason.
+///
+/// The two spell the query differently. MariaDB's `CHECK_CONSTRAINTS` carries
+/// `TABLE_NAME`; MySQL's does not, and has to be joined back through
+/// `TABLE_CONSTRAINTS` to find out which table a constraint is on.
+void read_mysql_checks(driver::Connection& c, SnapshotTable& table, Dialect dialect) {
+    try {
+        auto stmt = c.prepare(
+            dialect == Dialect::mariadb
+                ? "SELECT CONSTRAINT_NAME, CHECK_CLAUSE "
+                  "FROM information_schema.CHECK_CONSTRAINTS "
+                  "WHERE CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME = ? "
+                  "ORDER BY CONSTRAINT_NAME"
+                : "SELECT c.CONSTRAINT_NAME, c.CHECK_CLAUSE "
+                  "FROM information_schema.CHECK_CONSTRAINTS c "
+                  "JOIN information_schema.TABLE_CONSTRAINTS t "
+                  "  ON t.CONSTRAINT_SCHEMA = c.CONSTRAINT_SCHEMA "
+                  " AND t.CONSTRAINT_NAME = c.CONSTRAINT_NAME "
+                  "WHERE t.TABLE_SCHEMA = DATABASE() AND t.TABLE_NAME = ? "
+                  "ORDER BY c.CONSTRAINT_NAME");
+        stmt->bind(0, std::string_view{table.name});
+        while (stmt->step()) {
+            table.checks.push_back(SnapshotCheck{stmt->get_string(0), {}, stmt->get_string(1)});
+        }
+    } catch (const database_error&) {
+        // A MySQL before 8.0.16 has no CHECK_CONSTRAINTS, because it has no
+        // CHECK: it parses one and throws it away. Reading no constraints is
+        // the truth there. `guard_server` refuses to write one in the first
+        // place, so nothing is silently unenforced.
+    }
+}
+
 [[nodiscard]] SchemaSnapshot read_mysql(driver::Connection& c) {
     SchemaSnapshot snapshot;
     snapshot.dialect = c.dialect();
@@ -2064,6 +1974,7 @@ void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
         read_mysql_columns(c, table, snapshot.dialect);
         read_mysql_indexes(c, table);
         read_mysql_foreign_keys(c, table);
+        read_mysql_checks(c, table, snapshot.dialect);
         mark_constraint_backed_indexes(table);
         snapshot.tables.push_back(std::move(table));
     }

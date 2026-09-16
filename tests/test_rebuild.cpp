@@ -174,7 +174,7 @@ TEST(core, a_rebuild_that_would_lose_what_no_model_can_declare_is_destructive) {
     CHECK_EQ(to_string(plain.operations.front().severity), std::string_view("widening"));
 
     // The same rebuild over a table that says three things the model cannot.
-    live.checks.push_back("CHECK (\"label\" <> '')");
+    live.checks.push_back(SnapshotCheck{"", "label", "\"label\" <> ''"});
     live.generated_columns.push_back("upper_label");
     live.without_rowid = true;
 

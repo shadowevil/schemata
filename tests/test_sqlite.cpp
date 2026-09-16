@@ -1796,6 +1796,29 @@ struct Counter {
     std::string  label;
 };
 
+/// A table whose rules a hand-written schema spells as CHECKs: two on their
+/// own columns, one over the row.
+struct Character {
+    std::int64_t id     = 0;
+    std::int64_t level  = 1;
+    std::int64_t gender = 0;
+};
+
+/// The same table with nothing said about what it may hold.
+struct CharacterUnchecked {
+    std::int64_t id     = 0;
+    std::int64_t level  = 1;
+    std::int64_t gender = 0;
+};
+
+/// A column with an enumeration, which writes a CHECK of the library's own on
+/// SQLite, beside a column the model constrains itself.
+struct Ticket {
+    std::int64_t id     = 0;
+    std::string  state;
+    std::int64_t weight = 1;
+};
+
 } // namespace ddl_reader
 
 template <>
@@ -1870,6 +1893,39 @@ struct schemata::Entity<ddl_reader::Counter> {
         e.table("counters");
         e.key("id", &ddl_reader::Counter::id).autoincrement();
         e.prop("label", &ddl_reader::Counter::label).max_length(32);
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::Character> {
+    static void describe(schemata::EntityBuilder<ddl_reader::Character>& e) {
+        e.table("hb_characters");
+        e.key("id", &ddl_reader::Character::id).identity();
+        e.prop("level", &ddl_reader::Character::level).check("level >= 1");
+        e.prop("gender", &ddl_reader::Character::gender).check("gender IN (0, 1)");
+        e.check("CK_hb_characters_starter", "gender = 0 OR level >= 10");
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::CharacterUnchecked> {
+    static void describe(schemata::EntityBuilder<ddl_reader::CharacterUnchecked>& e) {
+        e.table("hb_characters");
+        e.key("id", &ddl_reader::CharacterUnchecked::id).identity();
+        e.prop("level", &ddl_reader::CharacterUnchecked::level);
+        e.prop("gender", &ddl_reader::CharacterUnchecked::gender);
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::Ticket> {
+    static void describe(schemata::EntityBuilder<ddl_reader::Ticket>& e) {
+        e.table("tickets");
+        e.key("id", &ddl_reader::Ticket::id).identity();
+        e.prop("state", &ddl_reader::Ticket::state)
+            .max_length(16)
+            .one_of({"open", "held", "closed"});
+        e.prop("weight", &ddl_reader::Ticket::weight).check("weight >= 1");
     }
 };
 
@@ -3048,3 +3104,173 @@ TEST(sqlite, the_cli_refuses_a_database_that_is_not_there) {
 }
 
 #endif // SCH_SCAFFOLD_CLI
+
+// ---------------------------------------------------------------------------
+// CHECK constraints
+//
+// The rule a model could not say before: 85 of the checks in the schema that
+// drove this work are inside a CREATE TABLE, and without a word for them a
+// model that adopted such a table proposed a rebuild that would have thrown
+// every one of them away.
+// ---------------------------------------------------------------------------
+
+TEST(sqlite, a_model_check_is_written_into_the_table_and_enforced) {
+    auto db = memory_db();
+
+    Model model;
+    model.add<ddl_reader::Character>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model));
+
+    // Enforced, which is the only part that matters to the database. A model
+    // that emitted the clause somewhere the engine ignored it would pass every
+    // text comparison in this file and protect nothing.
+    CHECK_NOTHROW(db->execute("INSERT INTO hb_characters (level, gender) VALUES (10, 1)"));
+    CHECK_THROWS_AS(db->execute("INSERT INTO hb_characters (level, gender) VALUES (0, 0)"),
+                    schemata::check_violation);
+    CHECK_THROWS_AS(db->execute("INSERT INTO hb_characters (level, gender) VALUES (10, 7)"),
+                    schemata::check_violation);
+    // The table constraint, which names two columns and so belongs to neither.
+    CHECK_THROWS_AS(db->execute("INSERT INTO hb_characters (level, gender) VALUES (5, 1)"),
+                    schemata::check_violation);
+}
+
+TEST(sqlite, a_model_check_reads_back_as_itself) {
+    // The round trip: what the model wrote, through SQLite's stored CREATE
+    // TABLE, back through the reader, and recognised. Without this every run
+    // would propose adding a constraint the table already had -- and on SQLite
+    // adding one means rebuilding the table, so the cost would be the whole
+    // table copied, every start, for ever.
+    auto db = memory_db();
+
+    Model model;
+    model.add<ddl_reader::Character>();
+    schemata::ensure_schema(*db, model);
+
+    const auto drift = schemata::verify_schema(*db, model);
+    if (!drift.empty()) {
+        sch_test::fail(__FILE__, __LINE__,
+                       "a CHECK this library wrote read back as drift: " + drift.report());
+    }
+    CHECK_EQ(schemata::ensure_schema(*db, model).applied, std::size_t{0});
+}
+
+TEST(sqlite, a_model_check_is_satisfied_by_one_a_migration_spelled_differently) {
+    // The adoption case, and the reason the comparison is on tokens. Nothing
+    // here is spelled the way the model spells it: the identifiers are quoted,
+    // the keywords are the other case, the operands of IN are packed, and the
+    // whole of each expression carries brackets it does not need. It is the
+    // same schema.
+    auto db = memory_db();
+    db->execute("CREATE TABLE hb_characters ("
+                "  id INTEGER PRIMARY KEY,"
+                "  level INTEGER NOT NULL CHECK ((\"level\" >= 1)),"
+                "  gender INTEGER NOT NULL check(`gender` in(0,1)),"
+                "  CONSTRAINT whatever_they_called_it "
+                "    CHECK (\"gender\" = 0 or \"level\" >= 10))");
+
+    Model model;
+    model.add<ddl_reader::Character>();
+
+    const auto drift = schemata::verify_schema(*db, model);
+    if (!drift.empty()) {
+        sch_test::fail(__FILE__, __LINE__,
+                       "a CHECK spelled another way read as drift: " + drift.report());
+    }
+    CHECK_EQ(schemata::ensure_schema(*db, model).applied, std::size_t{0});
+}
+
+TEST(sqlite, a_check_the_table_does_not_have_is_drift_and_takes_a_rebuild) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE hb_characters ("
+                "  id INTEGER PRIMARY KEY,"
+                "  level INTEGER NOT NULL,"
+                "  gender INTEGER NOT NULL)");
+
+    Model model;
+    model.add<ddl_reader::Character>();
+
+    const auto drift = schemata::verify_schema(*db, model);
+    CHECK(!drift.empty());
+    CHECK_EQ(drift.operations.size(), std::size_t{1});
+    CHECK_EQ(to_string(drift.operations.front().kind), std::string_view("rebuild_table"));
+
+    // Destructive, and rightly: the rows already there may break the rule, and
+    // on SQLite the whole table is copied to find out.
+    CHECK_EQ(to_string(drift.operations.front().severity), std::string_view("destructive"));
+    CHECK(drift.report().find("level >= 1") != std::string::npos);
+
+    // So it is refused until somebody says otherwise.
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, model), schemata::schema_error);
+
+    schemata::DiffOptions options;
+    options.allow_destructive = true;
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model, options));
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_THROWS_AS(db->execute("INSERT INTO hb_characters (level, gender) VALUES (0, 0)"),
+                    schemata::check_violation);
+}
+
+TEST(sqlite, a_check_the_model_does_not_declare_is_left_alone) {
+    // The other direction, and the stance this library takes everywhere else:
+    // a database may enforce more than the model says. Proposing to drop what
+    // the model has no words for is how a differ makes an application's own
+    // rules its business.
+    //
+    // `gender <> 9` rather than `gender >= 0` on purpose: the second is the
+    // library's own spelling for an unsigned column, and the reader claims it
+    // as one -- which is a statement about the column's type rather than a
+    // constraint left over for anybody to keep.
+    auto db = memory_db();
+    db->execute("CREATE TABLE hb_characters ("
+                "  id INTEGER PRIMARY KEY,"
+                "  level INTEGER NOT NULL,"
+                "  gender INTEGER NOT NULL CHECK (gender <> 9))");
+
+    Model model;
+    model.add<ddl_reader::CharacterUnchecked>();
+
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_EQ(schemata::ensure_schema(*db, model).applied, std::size_t{0});
+    CHECK_THROWS_AS(db->execute("INSERT INTO hb_characters (level, gender) VALUES (1, 9)"),
+                    schemata::check_violation);
+}
+
+TEST(sqlite, a_rebuild_says_which_check_it_would_take_away) {
+    // And when something else does force the table to be rebuilt, the rule
+    // nobody modelled is named rather than quietly regenerated away.
+    auto db = memory_db();
+    db->execute("CREATE TABLE hb_characters ("
+                "  id INTEGER PRIMARY KEY,"
+                "  level INTEGER NOT NULL,"
+                "  gender INTEGER NOT NULL CHECK (gender <> 9))");
+
+    Model model;
+    model.add<ddl_reader::Character>();
+
+    const auto drift = schemata::verify_schema(*db, model);
+    CHECK_EQ(drift.operations.size(), std::size_t{1});
+    const auto& report = drift.operations.front().description;
+
+    // The model's own three are being added, and are not losses.
+    CHECK(report.find("add CHECK (level >= 1)") != std::string::npos);
+    // The application's is, and is named.
+    CHECK(report.find("CHECK (gender <> 9)") != std::string::npos);
+}
+
+TEST(sqlite, a_check_on_a_column_with_an_enumeration_keeps_both) {
+    // `one_of` already writes a CHECK of its own on SQLite. A model that also
+    // declares one has to end up with both, and the reader has to hand both
+    // back -- the derived one into `allowed`, the model's into the diff.
+    auto db = memory_db();
+
+    Model model;
+    model.add<ddl_reader::Ticket>();
+    schemata::ensure_schema(*db, model);
+
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_THROWS_AS(db->execute("INSERT INTO tickets (state, weight) VALUES ('nope', 1)"),
+                    schemata::check_violation);
+    CHECK_THROWS_AS(db->execute("INSERT INTO tickets (state, weight) VALUES ('open', 0)"),
+                    schemata::check_violation);
+    CHECK_NOTHROW(db->execute("INSERT INTO tickets (state, weight) VALUES ('open', 1)"));
+}

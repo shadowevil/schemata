@@ -14,6 +14,8 @@
 #include <schemata/core/identifier.h>
 #include <schemata/sql/ddl.h>
 
+#include "sql/check_expr.h"
+
 namespace schemata {
 namespace {
 
@@ -808,6 +810,91 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
     }
 }
 
+/// One CHECK the model asks for, with everything needed to place it.
+struct DesiredCheck {
+    /// What to call it when it has to be added by ALTER. A column's own is
+    /// unnamed inside a CREATE TABLE -- which is how a hand-written migration
+    /// writes one, and so what an adopted table will match against -- but
+    /// `ADD CONSTRAINT` has to say something, and a name somebody can read
+    /// beats `t_chk_2`.
+    std::string name;
+
+    /// As the model wrote it, which is what gets emitted.
+    std::string expression;
+
+    /// And as it is compared. See `detail::normalise_check`.
+    std::string normalised;
+};
+
+[[nodiscard]] std::vector<DesiredCheck> desired_checks(const Table& table) {
+    std::vector<DesiredCheck> out;
+    for (const auto& column : table.columns) {
+        if (column.check) {
+            out.push_back(DesiredCheck{std::format("CK_{}_{}", table.name, column.name),
+                                       *column.check,
+                                       detail::normalise_check(*column.check)});
+        }
+    }
+    for (const auto& check : table.checks) {
+        out.push_back(DesiredCheck{check.name, check.expression,
+                                   detail::normalise_check(check.expression)});
+    }
+    return out;
+}
+
+/// Whether the table already enforces this rule, under any name.
+///
+/// The whole table's CHECKs, rather than the ones on the column the model
+/// declared it against: neither server records which column a constraint was
+/// written beside, so `status >= 0` read back off MySQL belongs to no column
+/// at all and would never be found by looking under one.
+[[nodiscard]] bool already_checked(const SnapshotTable& actual, const DesiredCheck& wanted) {
+    return std::any_of(actual.checks.begin(), actual.checks.end(),
+                       [&](const SnapshotCheck& live) {
+                           return detail::normalise_check(live.expression) ==
+                                  wanted.normalised;
+                       });
+}
+
+/// The CHECKs the model declares and the table does not have.
+///
+/// Only that direction. A CHECK the database has and the model does not is
+/// left exactly where it is and never proposed for dropping -- the same
+/// stance the differ takes towards a trigger, a view or a table it did not
+/// write, and the reason a model may adopt a database that enforces more than
+/// it says. Where a rebuild would destroy one anyway, `rebuild_losses` names
+/// it, which is the only place one of these ever goes quietly.
+void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
+                 Dialect dialect, std::vector<RebuildReason>* rebuild) {
+    for (const auto& check : desired_checks(wanted)) {
+        if (already_checked(actual, check)) {
+            continue;
+        }
+
+        auto description =
+            std::format("add CHECK ({}) to '{}'", check.expression, wanted.name);
+
+        if (rebuild != nullptr) {
+            // SQLite has no ALTER for a constraint: the table is built again
+            // with the CHECK in its CREATE TABLE.
+            rebuild->push_back(RebuildReason{std::move(description), Severity::destructive});
+            continue;
+        }
+
+        SchemaOperation op;
+        op.kind  = OperationKind::add_check;
+        // Rows already there may break the rule, and then the ALTER fails
+        // with the table unchanged. That is a decision, not a detail.
+        op.severity = Severity::destructive;
+        op.table    = wanted.name;
+        op.object   = check.name;
+        op.statements.push_back(
+            add_check_sql(wanted.name, check.name, check.expression, dialect));
+        op.description = std::move(description);
+        diff.operations.push_back(std::move(op));
+    }
+}
+
 void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
                   Dialect dialect) {
     const auto indexes = desired_indexes(wanted);
@@ -1411,8 +1498,18 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
                                                       const SnapshotTable& actual) {
     std::vector<std::string> lost;
 
+    // A CHECK the model declares is not a loss: the regenerated CREATE TABLE
+    // carries it. Only the ones nothing in the model accounts for are.
+    const auto declared = desired_checks(wanted);
     for (const auto& check : actual.checks) {
-        lost.push_back(check);
+        const auto normalised = detail::normalise_check(check.expression);
+        const bool kept =
+            std::any_of(declared.begin(), declared.end(), [&](const DesiredCheck& d) {
+                return d.normalised == normalised;
+            });
+        if (!kept) {
+            lost.push_back(std::format("CHECK ({})", check.expression));
+        }
     }
     for (const auto& column : actual.generated_columns) {
         lost.push_back(std::format("generated column '{}'", column));
@@ -1706,6 +1803,7 @@ std::string_view to_string(OperationKind kind) noexcept {
         case OperationKind::drop_index:       return "drop_index";
         case OperationKind::add_foreign_key:  return "add_foreign_key";
         case OperationKind::drop_foreign_key: return "drop_foreign_key";
+        case OperationKind::add_check:        return "add_check";
         case OperationKind::create_trigger:   return "create_trigger";
         case OperationKind::drop_trigger:     return "drop_trigger";
         case OperationKind::rebuild_table:    return "rebuild_table";
@@ -1881,6 +1979,7 @@ std::vector<const Table*> creation_order(const Model&              model,
         // Buildup, mirroring the teardown: a new index may well cover a
         // column added moments earlier.
         case OperationKind::create_index:
+        case OperationKind::add_check:
             return 4;
         case OperationKind::add_foreign_key:
             return 5;
@@ -2565,6 +2664,7 @@ SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Diale
         diff_columns(table_diff, table, *live, dialect, desired.collations(), rebuild,
                      actual.drops_columns_in_place);
         diff_indexes(table_diff, table, *live, dialect);
+        diff_checks(table_diff, table, *live, dialect, rebuild);
         diff_triggers(table_diff, table, *live, dialect);
         diff_foreign_keys(table_diff, table, *live, actual, dialect, rebuild);
 

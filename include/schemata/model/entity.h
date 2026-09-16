@@ -250,6 +250,25 @@ public:
         return *this;
     }
 
+    /// Constrain what this column may hold, as raw SQL.
+    ///
+    /// The expression alone, without the keyword or its parentheses, and
+    /// naming the column unquoted so that it reads the same on all three
+    /// engines:
+    ///
+    ///     b.property(&Character::level, "level").check("level >= 1");
+    ///
+    /// One per column. Anything needing two is one expression with `AND`,
+    /// and anything naming a second column is `EntityBuilder::check`.
+    ///
+    /// Not a substitute for `one_of`, which says the same thing about a
+    /// string column and says it as an `ENUM` where an engine has one. This
+    /// is for what no other clause here can express.
+    ColumnBuilder& check(std::string expression) {
+        col().check = std::move(expression);
+        return *this;
+    }
+
     /// Create a non-unique index over this column alone.
     ColumnBuilder& indexed(std::string name = {}) {
         if (name.empty()) {
@@ -422,6 +441,20 @@ public:
         };
 
         add_navigation(std::move(nav));
+    }
+
+    /// Constrain the row rather than one column, as raw SQL.
+    ///
+    /// For what a column's own `check` cannot say, which is anything naming
+    /// a second column:
+    ///
+    ///     b.check("ck_booking_span", "ends_at IS NULL OR ends_at >= starts_at");
+    ///
+    /// The name is emitted so a server can report the constraint back under
+    /// it. It is not how the constraint is recognised -- see `Column::check`
+    /// -- so renaming one does not rebuild the table.
+    void check(std::string name, std::string expression) {
+        table_->checks.push_back(TableCheck{std::move(name), std::move(expression)});
     }
 
     /// Create an index over one or more columns, named automatically when no

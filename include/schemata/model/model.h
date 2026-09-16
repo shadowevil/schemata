@@ -132,6 +132,32 @@ struct Column {
     /// carries over whatever the database already had.
     std::string collation;
 
+    /// A CHECK constraint on this column, as raw SQL.
+    ///
+    /// The expression alone, without the keyword or its parentheses:
+    /// `"level >= 1"`, never `"CHECK (level >= 1)"`.
+    ///
+    /// Raw for the reason `default_sql` below is raw, and under the same
+    /// rule: it is part of the schema, so it comes from the model and never
+    /// from input. There is no expression type behind it because the one
+    /// this library has turns every value into a bound parameter, and DDL
+    /// takes no parameters -- a CHECK has to say `>= 1`, not `>= ?`.
+    ///
+    /// Portable if it has to be. A bare column name works on all three
+    /// engines; a quoted one does not, because the three spell the quotes
+    /// three ways. Functions are the caller's problem in the same way.
+    ///
+    /// **Compared on tokens, never on text.** A server does not keep the
+    /// expression as it was given: MySQL restores it with its own quoting
+    /// and a charset introducer before every string literal, MariaDB
+    /// lowercases the keywords, and both add parentheses. Nothing that
+    /// comes back would equal what went in, so the differ compares a
+    /// normalised token stream instead and a live constraint that says the
+    /// same thing matches however the server chose to write it down. That
+    /// is also what lets a database being adopted keep the unnamed CHECK it
+    /// already had rather than be rebuilt to restate it.
+    std::optional<std::string> check;
+
     /// Raw SQL for the column default, emitted verbatim into DDL. Not a
     /// bound parameter, because a default is part of the schema rather than
     /// a value -- so it must come from the model and never from input.
@@ -164,6 +190,25 @@ struct Index {
     std::string              name;
     std::vector<std::string> columns;
     bool                     unique = false;
+};
+
+/// A CHECK constraint over the table rather than over one column.
+///
+/// What a column's own `check` cannot say: anything naming a second column.
+/// `"ends_at IS NULL OR ends_at >= starts_at"` is one rule about two columns
+/// and belongs to neither of them.
+struct TableCheck {
+    /// Emitted as `CONSTRAINT <name> CHECK (...)`, so that a server reports
+    /// it back under a name somebody chose rather than under `t_chk_2`.
+    ///
+    /// It takes no part in deciding whether a live constraint matches. That
+    /// is done on the expression -- see `Column::check` -- because a name is
+    /// exactly what a constraint an existing database already has will not
+    /// have in common with the model that adopts it.
+    std::string name;
+
+    /// The expression alone, without the keyword or its parentheses.
+    std::string expression;
 };
 
 struct Table;
@@ -229,6 +274,7 @@ struct Table {
     std::vector<Column>     columns;
     std::vector<ForeignKey> foreign_keys;
     std::vector<Index>      indexes;
+    std::vector<TableCheck> checks;
 
     /// Related entities reachable from this one. Not part of the schema.
     std::vector<Navigation> navigations;

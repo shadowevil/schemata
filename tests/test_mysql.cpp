@@ -60,6 +60,9 @@ MYSQL_TEST(a_literal_default_is_read_as_sql_on_both_servers)
 MYSQL_TEST(an_index_the_model_cannot_express_is_left_out_of_the_diff)
 MYSQL_TEST(a_foreign_key_on_a_table_that_cannot_enforce_one_is_refused)
 MYSQL_TEST(a_table_named_like_sqlites_own_is_read)
+MYSQL_TEST(a_check_is_created_enforced_and_read_back)
+MYSQL_TEST(a_check_is_matched_however_spelled_and_added_where_missing)
+MYSQL_TEST(a_check_the_rows_already_break_fails_the_alter)
 
 TEST(mysql, reports_mysql_dialect) {
     sch_test::mysql_family::reports_expected_dialect(

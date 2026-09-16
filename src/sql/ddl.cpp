@@ -425,6 +425,11 @@ std::string column_definition_sql(const Column& column, Dialect dialect,
         // row, and a ceiling, that nobody had asked for.
         sql += column.autoincrement ? " INTEGER PRIMARY KEY AUTOINCREMENT"
                                     : " INTEGER PRIMARY KEY";
+        // A CHECK is a column constraint of its own and may follow: what may
+        // not come between PRIMARY KEY and AUTOINCREMENT is anything else.
+        if (column.check) {
+            sql += std::format(" CHECK ({})", *column.check);
+        }
         return sql;
     }
 
@@ -480,6 +485,13 @@ std::string column_definition_sql(const Column& column, Dialect dialect,
     // driver refuses to send.
     if (!is_mysql_family(dialect) && is_unsigned(column.type)) {
         sql += std::format(" CHECK ({} >= 0)", quote_identifier(column.name, dialect));
+    }
+
+    // The model's own, last, so that it reads after the clauses this library
+    // derived. Verbatim: it is SQL the model wrote, and there is no dialect to
+    // translate it into -- see `Column::check`.
+    if (column.check) {
+        sql += std::format(" CHECK ({})", *column.check);
     }
 
     return sql;
@@ -594,6 +606,14 @@ std::string create_table_sql(const Table& table, Dialect dialect,
             sql += std::format(",\n  {}KEY {} ({})", index.unique ? "UNIQUE " : "",
                                quote(index.name, dialect), quote_list(index.columns, dialect));
         }
+    }
+
+    // Named, unlike a column's own, so that a server reports the constraint
+    // back under a name somebody chose. The name is not what the differ
+    // recognises it by; the expression is.
+    for (const auto& check : table.checks) {
+        sql += std::format(",\n  CONSTRAINT {} CHECK ({})", quote(check.name, dialect),
+                           check.expression);
     }
 
     for (const auto& fk : table.foreign_keys) {
@@ -722,6 +742,35 @@ std::string add_foreign_key_sql(std::string_view table, const ForeignKey& fk,
         sql += std::format(" ON UPDATE {}", to_sql(fk.on_update));
     }
     return sql;
+}
+
+std::string add_check_sql(std::string_view table, std::string_view name,
+                          std::string_view expression, Dialect dialect) {
+    if (!is_mysql_family(dialect)) {
+        throw schema_error(std::format(
+            "schemata: SQLite cannot add CHECK '{}' to '{}'; "
+            "the change requires a table rebuild",
+            name, table));
+    }
+    return std::format("ALTER TABLE {} ADD CONSTRAINT {} CHECK ({})", quote(table, dialect),
+                       quote(name, dialect), expression);
+}
+
+std::string drop_check_sql(std::string_view table, std::string_view name, Dialect dialect) {
+    if (!is_mysql_family(dialect)) {
+        throw schema_error(std::format(
+            "schemata: SQLite cannot drop CHECK '{}' on '{}'; "
+            "the change requires a table rebuild",
+            name, table));
+    }
+    // Two spellings for one statement. MySQL 8.0.16 introduced CHECK with
+    // `DROP CHECK`, and only later accepted the standard `DROP CONSTRAINT`;
+    // MariaDB has had `DROP CONSTRAINT` since 10.2 and does not take
+    // `DROP CHECK` for one declared on a column. Each is given the one it has
+    // always had rather than the one it grew into.
+    return std::format("ALTER TABLE {} DROP {} {}", quote(table, dialect),
+                       dialect == Dialect::mysql ? "CHECK" : "CONSTRAINT",
+                       quote(name, dialect));
 }
 
 std::string drop_foreign_key_sql(std::string_view table, std::string_view name,

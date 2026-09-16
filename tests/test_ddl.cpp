@@ -856,3 +856,75 @@ TEST(core, adds_a_foreign_key_with_actions) {
                          "FOREIGN KEY (`author_id`) REFERENCES `users` (`id`) "
                          "ON DELETE CASCADE"));
 }
+
+// ---------------------------------------------------------------------------
+// CHECK constraints
+// ---------------------------------------------------------------------------
+
+TEST(core, a_column_check_is_emitted_verbatim_on_every_dialect) {
+    // Verbatim is the whole contract: there is no dialect to translate a raw
+    // expression into, so what the model wrote is what the server is asked
+    // for. Rewriting it would be guessing at somebody else's SQL.
+    auto column  = make_column("level", ColumnType::int64);
+    column.check = "level >= 1";
+
+    for (const auto dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        CHECK(contains(column_definition_sql(column, dialect, false), "CHECK (level >= 1)"));
+    }
+}
+
+TEST(core, a_check_on_an_identity_key_follows_the_inline_spelling) {
+    // The inline INTEGER PRIMARY KEY path returns early, and for a while took
+    // the CHECK with it. AUTOINCREMENT has to sit against PRIMARY KEY; a CHECK
+    // is a separate column constraint and may follow.
+    Table table;
+    table.name = "t";
+
+    Column key         = make_column("id", ColumnType::int64);
+    key.primary_key    = true;
+    key.identity       = true;
+    key.autoincrement  = true;
+    key.check          = "id < 1000000";
+    table.columns.push_back(key);
+
+    const auto sql = create_table_sql(table, Dialect::sqlite);
+    CHECK(contains(sql, "INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id < 1000000)"));
+}
+
+TEST(core, a_table_check_is_emitted_with_the_name_the_model_gave_it) {
+    Table table;
+    table.name = "bookings";
+    table.columns.push_back(make_column("starts_at", ColumnType::int64));
+    table.columns.push_back(make_column("ends_at", ColumnType::int64));
+    table.checks.push_back(TableCheck{"CK_bookings_span", "ends_at >= starts_at"});
+
+    CHECK(contains(create_table_sql(table, Dialect::sqlite),
+                   "CONSTRAINT \"CK_bookings_span\" CHECK (ends_at >= starts_at)"));
+    CHECK(contains(create_table_sql(table, Dialect::mysql),
+                   "CONSTRAINT `CK_bookings_span` CHECK (ends_at >= starts_at)"));
+}
+
+TEST(core, a_table_without_checks_says_nothing_about_them) {
+    Table table;
+    table.name = "t";
+    table.columns.push_back(make_column("a", ColumnType::int64));
+    CHECK(!contains(create_table_sql(table, Dialect::sqlite), "CHECK"));
+}
+
+TEST(core, the_two_servers_drop_a_check_with_the_word_each_has_always_had) {
+    // MySQL introduced CHECK with `DROP CHECK` and only later accepted the
+    // standard spelling; MariaDB has only ever had `DROP CONSTRAINT`, and
+    // refuses `DROP CHECK` for one declared on a column.
+    CHECK_EQ(drop_check_sql("t", "ck", Dialect::mysql),
+             std::string("ALTER TABLE `t` DROP CHECK `ck`"));
+    CHECK_EQ(drop_check_sql("t", "ck", Dialect::mariadb),
+             std::string("ALTER TABLE `t` DROP CONSTRAINT `ck`"));
+}
+
+TEST(core, sqlite_refuses_to_alter_a_check_rather_than_emitting_something_that_fails) {
+    // There is no ALTER for one there. Saying so here means the differ's
+    // rebuild path is the only way a CHECK ever changes on SQLite, rather than
+    // a statement the engine rejects at apply time.
+    CHECK_THROWS_AS(add_check_sql("t", "ck", "a > 0", Dialect::sqlite), schema_error);
+    CHECK_THROWS_AS(drop_check_sql("t", "ck", Dialect::sqlite), schema_error);
+}

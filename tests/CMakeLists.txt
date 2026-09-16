@@ -12,6 +12,7 @@
 
 add_executable(sch_tests
     main.cpp
+    test_check_expr.cpp
     test_ddl.cpp
     test_diff_order.cpp
     test_dml.cpp
@@ -27,6 +28,12 @@ add_executable(sch_tests
     test_harness.cpp)
 
 target_link_libraries(sch_tests PRIVATE sch_core)
+
+# test_check_expr.cpp reaches into src/ for the CHECK normaliser, which is
+# internal and stays internal: it is the one piece of this library that has to
+# read SQL rather than write it, and testing it through a database would test
+# the database instead.
+target_include_directories(sch_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 
 # std::getenv is perfectly standard; only MSVC's CRT objects to it, and the
 # "secure" alternative is compiler-specific. Silencing the warning keeps the

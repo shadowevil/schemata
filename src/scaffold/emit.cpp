@@ -950,6 +950,15 @@ void append_members(std::string& out, const Plan& plan, std::size_t t) {
         // long time was the one place in this file that did.
         out += std::format(".default_sql(\"{}\")", cpp_literal(*column.default_sql));
     }
+
+    // A CHECK the database declared beside this column, as it declared it.
+    // Only SQLite records which column one belongs to; on a server they come
+    // out as table constraints instead, which enforces the same rule.
+    for (const auto& check : table.checks) {
+        if (check.column == column.name) {
+            out += std::format(".check(\"{}\")", cpp_literal(check.expression));
+        }
+    }
     return out;
 }
 
@@ -1622,6 +1631,24 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
             }
             ctx += std::format("}}, {}, \"{}\");\n", index.unique ? "true" : "false",
                                cpp_literal(index.name));
+        }
+
+        int unnamed_check = 0;
+        for (const auto& check : table.checks) {
+            if (!check.column.empty()) {
+                continue;  // already written on the column, above
+            }
+            // A CHECK needs a name to be emitted and SQLite mostly does not
+            // give one. Numbering them by position is arbitrary and says so:
+            // rename it to what the rule is for. The name is not how the
+            // constraint is recognised, so renaming it rebuilds nothing.
+            const auto constraint_name =
+                check.name.empty()
+                    ? std::format("CK_{}_{}", table.name, ++unnamed_check)
+                    : check.name;
+            ctx += std::format("        e.check(\"{}\", \"{}\");\n",
+                               cpp_literal(constraint_name),
+                               cpp_literal(check.expression));
         }
 
         for (const auto& fk : table.foreign_keys) {

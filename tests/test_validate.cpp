@@ -1164,3 +1164,73 @@ TEST(core, a_table_name_an_engine_or_the_library_reserves_is_refused) {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// CHECK expressions
+//
+// Thin on purpose: a CHECK is raw SQL and there is no grammar here to hold it
+// to. What is refused is only what is wrong under every engine's grammar, and
+// the reason to refuse it here is that a CREATE TABLE which fails on a stray
+// bracket reports the bracket rather than the model that wrote it.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// A model built by hand, because the builder cannot express a broken one:
+/// every one of these is a typed-in string.
+[[nodiscard]] Model model_with_column_check(std::string expression) {
+    Model  m;
+    Table  t;
+    t.name = "t";
+
+    Column id;
+    id.name        = "id";
+    id.type        = ColumnType::int64;
+    id.primary_key = true;
+    t.columns.push_back(std::move(id));
+
+    Column level;
+    level.name  = "level";
+    level.type  = ColumnType::int64;
+    level.check = std::move(expression);
+    t.columns.push_back(std::move(level));
+
+    m.add_table(std::move(t));
+    return m;
+}
+
+} // namespace
+
+TEST(core, an_empty_check_is_reported) {
+    CHECK(reports(model_with_column_check("").validate(Dialect::sqlite), "empty"));
+    CHECK(reports(model_with_column_check("   ").validate(Dialect::sqlite), "empty"));
+}
+
+TEST(core, an_unbalanced_check_is_reported) {
+    CHECK(reports(model_with_column_check("(level >= 1").validate(Dialect::sqlite),
+                  "leaves a parenthesis open"));
+    CHECK(reports(model_with_column_check("level >= 1)").validate(Dialect::sqlite),
+                  "closes a parenthesis it never opened"));
+}
+
+TEST(core, a_check_carrying_a_statement_terminator_is_reported) {
+    // Not a sanitiser -- the expression comes from the model, the same as a
+    // default does. A semicolon is simply never part of an expression, and one
+    // here means a whole statement was pasted in by mistake.
+    CHECK(reports(model_with_column_check("level >= 1; DROP TABLE t").validate(Dialect::sqlite),
+                  "semicolon"));
+}
+
+TEST(core, a_check_with_an_unterminated_quote_is_reported) {
+    CHECK(reports(model_with_column_check("name <> 'x").validate(Dialect::sqlite),
+                  "leaves a quote open"));
+}
+
+TEST(core, an_ordinary_check_is_accepted) {
+    CHECK_EQ(model_with_column_check("level >= 1").validate(Dialect::sqlite).size(),
+             std::size_t{0});
+    CHECK_EQ(model_with_column_check("level IN (1, 2, 3)").validate(Dialect::sqlite).size(),
+             std::size_t{0});
+    CHECK_EQ(model_with_column_check("name <> 'it''s'").validate(Dialect::sqlite).size(),
+             std::size_t{0});
+}

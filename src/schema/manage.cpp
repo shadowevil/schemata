@@ -86,19 +86,26 @@ void guard_destructive(const SchemaDiff& diff, const DiffOptions& options) {
 /// dialect cannot express.
 ///
 /// Separate from `Model::validate`, which takes a dialect and has no
-/// connection to ask. Only one rule so far, so it is written out rather than
+/// connection to ask. Two rules so far, so they are written out rather than
 /// put in a table: a table of `(dialect, version) -> feature` is the right
-/// shape once there is a second, and this is where it goes.
+/// shape once there is a third, and this is where it goes.
 ///
-/// The rule: a string column with no declared length renders as `TEXT`, and
+/// The first: a string column with no declared length renders as `TEXT`, and
 /// a `TEXT` column could not carry a default before MySQL 8.0.13 or MariaDB
 /// 10.2.1. On an older server the CREATE fails with a message about the
 /// column; saying it here names the model instead.
+///
+/// The second: MySQL before 8.0.16 *accepts* a CHECK constraint and enforces
+/// nothing. Not an error, not a warning -- the clause is parsed and dropped.
+/// Which makes it the worst kind of unsupported: `ensure_schema` would report
+/// the table created, the constraint would not exist, the rows it was meant
+/// to refuse would go in, and the next run would read the table back, find
+/// the CHECK missing and propose adding it again, for ever. MariaDB has
+/// enforced them since 10.2.1, well under this library's own floor, so only
+/// MySQL is asked.
 void guard_server(driver::Connection& c, const Model& model,
                   const std::vector<SchemaOperation>& operations) {
-    // MariaDB only. The same restriction on MySQL is absolute rather than
-    // versioned, so `Model::validate` carries it and this never sees it.
-    if (c.dialect() != Dialect::mariadb) {
+    if (!is_mysql_family(c.dialect())) {
         return;
     }
 
@@ -106,7 +113,15 @@ void guard_server(driver::Connection& c, const Model& model,
     if (!version.known()) {
         return;  // it would not say; do not guess
     }
-    if (version >= ServerVersion{10, 2, 1}) {
+
+    // MariaDB only. The same restriction on MySQL is absolute rather than
+    // versioned, so `Model::validate` carries it and this never sees it.
+    const bool defaults_on_lobs =
+        c.dialect() == Dialect::mariadb && version < ServerVersion{10, 2, 1};
+    const bool checks_enforced =
+        c.dialect() != Dialect::mysql || version >= ServerVersion{8, 0, 16};
+
+    if (!defaults_on_lobs && checks_enforced) {
         return;
     }
 
@@ -121,6 +136,29 @@ void guard_server(driver::Connection& c, const Model& model,
     std::vector<std::string> problems;
     for (const auto& table : model.tables()) {
         if (!touched.contains(table.name)) {
+            continue;
+        }
+
+        if (!checks_enforced) {
+            for (const auto& column : table.columns) {
+                if (column.check) {
+                    problems.push_back(std::format(
+                        "{}.{} declares a CHECK; MySQL parsed and ignored CHECK "
+                        "constraints before 8.0.16 and this server reports {}, so the "
+                        "rule would be reported as applied and enforce nothing",
+                        table.name, column.name, c.server_version()));
+                }
+            }
+            for (const auto& check : table.checks) {
+                problems.push_back(std::format(
+                    "'{}' on {} declares a CHECK; MySQL parsed and ignored CHECK "
+                    "constraints before 8.0.16 and this server reports {}, so the "
+                    "rule would be reported as applied and enforce nothing",
+                    check.name, table.name, c.server_version()));
+            }
+        }
+
+        if (!defaults_on_lobs) {
             continue;
         }
         for (const auto& column : table.columns) {

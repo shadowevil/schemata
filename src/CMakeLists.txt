@@ -23,10 +23,12 @@ add_library(sch_core STATIC
     schema/manage.cpp
     schema/migrate.cpp
     schema/reader.cpp
+    sql/check_expr.cpp
     sql/ddl.cpp
     sql/dialect.cpp
     sql/dml.cpp
-    sql/expr.cpp)
+    sql/expr.cpp
+    sql/tokens.cpp)
 
 add_library(Schemata::core ALIAS sch_core)
 set_target_properties(sch_core PROPERTIES
@@ -36,6 +38,10 @@ set_target_properties(sch_core PROPERTIES
 target_include_directories(sch_core PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
+
+# Private headers are included as "sql/tokens.h" rather than by a relative path
+# out of whichever directory the including file happens to sit in.
+target_include_directories(sch_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
 # C++20 is a property of the headers, not of this build.
 #

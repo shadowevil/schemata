@@ -175,6 +175,34 @@ struct SnapshotTrigger {
     bool outdated = false;
 };
 
+/// A CHECK constraint as the database holds it.
+struct SnapshotCheck {
+    /// The constraint's name, or empty where it has none.
+    ///
+    /// SQLite gives one a name only where the statement said `CONSTRAINT x
+    /// CHECK (...)`, which a hand-written migration rarely does. The servers
+    /// always have one, inventing `<table>_chk_1` where nobody chose it.
+    ///
+    /// Needed to drop the constraint on the MySQL family, and for nothing
+    /// else -- two CHECKs are the same rule when they say the same thing, and
+    /// a name is exactly what a constraint an existing database already has
+    /// will not have in common with the model adopting it.
+    std::string name;
+
+    /// The column it was declared on, or empty for a table constraint.
+    ///
+    /// SQLite only, read out of the stored `CREATE TABLE`. Neither server
+    /// records which column a check was written beside, so this is empty
+    /// there even for one that names a single column -- which is why the
+    /// differ matches on the table's whole set rather than column by column.
+    std::string column;
+
+    /// The expression, without the keyword or its parentheses, as the engine
+    /// holds it -- which is not how it was written. See
+    /// `schemata::Column::check`.
+    std::string expression;
+};
+
 struct SnapshotTable {
     std::string                     name;
     std::vector<SnapshotColumn>     columns;
@@ -257,13 +285,15 @@ struct SnapshotTable {
     // regenerates the table from the model -- can say what it would take away
     // instead of taking it away quietly. See `rebuild_losses` in the differ.
 
-    /// Every CHECK the table declares that the library did not write itself.
+    /// Every CHECK the table declares that the library did not derive.
     ///
-    /// As written, so it can be quoted back. The two the library does write --
-    /// `one_of` and the constraint that makes a column unsigned -- are
-    /// recognised on the column they constrain and read back into `allowed`
-    /// and the column's type, so they never appear here.
-    std::vector<std::string> checks;
+    /// The two it does derive -- `one_of` and the constraint that makes a
+    /// column unsigned -- are recognised on the column they constrain and read
+    /// back into `allowed` and the column's type, so they never appear here.
+    /// What is left is either a CHECK the model declares, which the differ
+    /// matches against `Column::check` and `Table::checks`, or one belonging
+    /// to somebody else, which a rebuild would take away.
+    std::vector<SnapshotCheck> checks;
 
     /// The names of the table's generated columns.
     ///

@@ -197,6 +197,17 @@ private:
 [[nodiscard]] std::string drop_foreign_key_sql(std::string_view table, std::string_view name,
                                                Dialect dialect);
 
+/// Add or drop a CHECK constraint on the MySQL family.
+///
+/// SQLite has no ALTER for either, so both throw there: a CHECK that has to
+/// come or go on SQLite is a table rebuild, and the differ knows that before
+/// it gets here. The expression is emitted verbatim, as it is everywhere else
+/// -- see `Column::check`.
+[[nodiscard]] std::string add_check_sql(std::string_view table, std::string_view name,
+                                        std::string_view expression, Dialect dialect);
+[[nodiscard]] std::string drop_check_sql(std::string_view table, std::string_view name,
+                                         Dialect dialect);
+
 /// True when a single integer identity primary key must be declared inline.
 ///
 /// SQLite's `AUTOINCREMENT` is only legal on a column declared exactly

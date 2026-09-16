@@ -45,6 +45,14 @@ struct UnsignedKeyed {
     std::string   label;
 };
 
+/// A table whose rules are CHECK constraints: two on their own columns and
+/// one over the row.
+struct CheckedCharacter {
+    std::int32_t id     = 0;
+    std::int32_t level  = 1;
+    std::int32_t gender = 0;
+};
+
 } // namespace sch_test::mysql_family
 
 template <>
@@ -77,6 +85,20 @@ struct GenAndBits {
 };
 
 } // namespace sch_test::mysql_family
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::CheckedCharacter> {
+    static void describe(
+        schemata::EntityBuilder<sch_test::mysql_family::CheckedCharacter>& e) {
+        e.table("checked_characters");
+        e.key("id", &sch_test::mysql_family::CheckedCharacter::id).identity();
+        e.prop("level", &sch_test::mysql_family::CheckedCharacter::level)
+            .check("level >= 1");
+        e.prop("gender", &sch_test::mysql_family::CheckedCharacter::gender)
+            .check("gender IN (0, 1)");
+        e.check("CK_checked_characters_starter", "gender = 0 OR level >= 10");
+    }
+};
 
 template <>
 struct schemata::Entity<sch_test::mysql_family::TextDefault> {
@@ -2178,6 +2200,127 @@ inline void a_pooled_connection_does_not_hand_its_session_on(std::string_view p,
     CHECK_EQ(scalar_of(*lease, "SELECT @@autocommit"), std::int64_t{1});
     CHECK_EQ(scalar_of(*lease, "SELECT @left_behind IS NULL"), std::int64_t{1});
     CHECK_EQ(scalar_of(*lease, "SELECT @@character_set_client = 'latin1'"), std::int64_t{1});
+}
+
+
+/// A CHECK the model declares is created, enforced, and recognised again.
+///
+/// The round trip is the point. Neither server keeps the expression it was
+/// given -- both store the parse tree printed back out, with the identifiers
+/// in the server's own quotes, the keywords in the server's own case, a
+/// charset introducer before every string literal and brackets around every
+/// operator. Compared as text, none of that matches what the model wrote, and
+/// the differ proposes adding a constraint that is already there on every
+/// single run.
+inline void a_check_is_created_enforced_and_read_back(std::string_view p, std::uint16_t port,
+                                                      const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    schemata::Model model;
+    model.add<CheckedCharacter>();
+    schemata::ensure_schema(db, model);
+
+    // The server is enforcing it, which is the only part the data cares
+    // about. MySQL before 8.0.16 would have taken the same DDL and enforced
+    // nothing; `guard_server` refuses to write one there at all.
+    CHECK_NOTHROW(
+        db.execute("INSERT INTO checked_characters (level, gender) VALUES (10, 1)"));
+    CHECK_THROWS_AS(db.execute("INSERT INTO checked_characters (level, gender) VALUES (0, 0)"),
+                    schemata::check_violation);
+    CHECK_THROWS_AS(db.execute("INSERT INTO checked_characters (level, gender) VALUES (10, 7)"),
+                    schemata::check_violation);
+    CHECK_THROWS_AS(db.execute("INSERT INTO checked_characters (level, gender) VALUES (5, 1)"),
+                    schemata::check_violation);
+
+    const auto drift = schemata::verify_schema(db, model);
+    CHECK(drift.empty());
+    if (!drift.empty()) {
+        std::printf("      a CHECK this library wrote read back as drift:\n%s",
+                    drift.report().c_str());
+    }
+    CHECK_EQ(schemata::ensure_schema(db, model).applied, std::size_t{0});
+}
+
+/// A table that has some of the rules already, spelled its own way.
+///
+/// Both halves of adoption at once: the constraint that is already there
+/// under somebody else's name and spelling is recognised and left alone, and
+/// the ones that are missing are added by ALTER rather than by rebuilding the
+/// table, which is what the servers can do and SQLite cannot.
+inline void a_check_is_matched_however_spelled_and_added_where_missing(std::string_view p,
+                                                                       std::uint16_t    port,
+                                                                       const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    db.execute("CREATE TABLE checked_characters ("
+               "  id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,"
+               "  level INT NOT NULL,"
+               "  gender INT NOT NULL,"
+               "  CONSTRAINT whatever_they_called_it CHECK ((`level` >= 1)))");
+
+    schemata::Model model;
+    model.add<CheckedCharacter>();
+
+    const auto drift = schemata::verify_schema(db, model);
+    // The one it already has is not proposed again; the other two are.
+    CHECK_EQ(drift.operations.size(), std::size_t{2});
+    for (const auto& op : drift.operations) {
+        CHECK_EQ(to_string(op.kind), std::string_view("add_check"));
+        CHECK_EQ(to_string(op.severity), std::string_view("destructive"));
+    }
+    // Spelled in full: "level >= 1" is also a substring of the table
+    // constraint's "level >= 10", and matching that proved nothing.
+    CHECK(drift.report().find("CHECK (level >= 1)") == std::string::npos);
+    CHECK(drift.report().find("CHECK (gender IN (0, 1))") != std::string::npos);
+
+    // Destructive because rows already there may break the rule -- and here
+    // none do, so the ALTER goes through once it is opted into.
+    CHECK_THROWS_AS(schemata::ensure_schema(db, model), schemata::schema_error);
+
+    schemata::DiffOptions options;
+    options.allow_destructive = true;
+    CHECK_NOTHROW(schemata::ensure_schema(db, model, options));
+
+    const auto after = schemata::verify_schema(db, model);
+    CHECK(after.empty());
+    if (!after.empty()) {
+        std::printf("      drift after adding the CHECKs:\n%s", after.report().c_str());
+    }
+
+    // The table's own constraint is still there under its own name: a model
+    // adopting a database does not take away what it has no words for.
+    CHECK_THROWS_AS(db.execute("INSERT INTO checked_characters (level, gender) VALUES (0, 0)"),
+                    schemata::check_violation);
+    CHECK_THROWS_AS(db.execute("INSERT INTO checked_characters (level, gender) VALUES (10, 7)"),
+                    schemata::check_violation);
+}
+
+/// And a CHECK that existing rows already break is refused by the server
+/// rather than reported as applied.
+inline void a_check_the_rows_already_break_fails_the_alter(std::string_view p,
+                                                           std::uint16_t    port,
+                                                           const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    db.execute("CREATE TABLE checked_characters ("
+               "  id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,"
+               "  level INT NOT NULL,"
+               "  gender INT NOT NULL)");
+    db.execute("INSERT INTO checked_characters (level, gender) VALUES (0, 0)");
+
+    schemata::Model model;
+    model.add<CheckedCharacter>();
+
+    schemata::DiffOptions options;
+    options.allow_destructive = true;
+    CHECK_THROWS_AS(schemata::ensure_schema(db, model, options), schemata::database_error);
+
+    // The row is still there, and the rule the server refused is not
+    // recorded as satisfied: the next run proposes it again.
+    CHECK(!schemata::verify_schema(db, model).empty());
 }
 
 } // namespace sch_test::mysql_family

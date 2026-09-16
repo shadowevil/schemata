@@ -3,6 +3,65 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## Unreleased
+
+### CHECK constraints
+
+- **A model can declare a CHECK.** `.check("level >= 1")` on a column,
+  `e.check("CK_booking_span", "ends_at IS NULL OR ends_at >= starts_at")` over
+  the row. The expression is raw SQL, emitted verbatim, and comes from the
+  model the same way a column default does -- there is no expression type
+  behind it because the one this library has renders every value as a bound
+  parameter, and DDL takes no parameters.
+- **Two CHECKs are the same rule when they say the same thing, not when they
+  read the same.** No engine stores the expression it was given: MySQL and
+  MariaDB both keep the parse tree printed back out -- their own quoting,
+  their own keyword case, a `_utf8mb4` introducer before every string literal,
+  and brackets around every operator -- and SQLite keeps whatever spacing a
+  hand-written migration used. So the differ parses both sides and compares a
+  canonical form. A model may therefore adopt a database whose CHECKs were
+  written by hand, years ago, in somebody else's style, without proposing to
+  restate them.
+- **An expression the parser does not know falls back to its token stream.**
+  `CASE`, a subquery, a cast. That direction costs a rebuild that was not
+  needed and says so out loud; the other direction -- two different rules
+  looking like one -- would be a wrong answer from `verify_schema()`, and is
+  never taken.
+- **A CHECK the model does not declare is left exactly where it is.** Never
+  proposed for dropping, on any engine: the same stance already taken towards
+  a trigger, a view or a table nothing in the model mentions. Where a SQLite
+  rebuild would destroy one anyway, it is named in the description, which is
+  what makes that rebuild destructive.
+- **Adding one is destructive**, because rows already there may break the rule.
+  On the MySQL family it is an `ALTER TABLE ... ADD CONSTRAINT`; on SQLite,
+  which has no ALTER for a constraint, it is a table rebuild.
+- **MySQL before 8.0.16 is refused rather than trusted.** It parses a CHECK
+  and enforces nothing -- no error, no warning -- so a table would be reported
+  created, the rule would not exist, and every run afterwards would propose
+  adding it again. `ensure_schema()` names the model instead. MariaDB has
+  enforced them since 10.2.1, below this library's own floor.
+- **The scaffolder writes them back out.** A CHECK SQLite recorded against a
+  column becomes `.check(...)` on that column; anything else becomes
+  `e.check(name, ...)`, named after the table where the database never named
+  it -- arbitrarily, and safe to rename, because the name is not what the
+  constraint is recognised by.
+
+### Also
+
+- **`ensure_schema()` no longer trusts the fingerprint past a changed CHECK.**
+  The model fingerprint covers both kinds, so editing one re-reads the live
+  schema rather than taking the fast path past the drift it was asked to heal.
+- **`SnapshotTable::checks` carries structure** -- name, column, expression --
+  rather than the raw `CHECK (...)` text. Source-breaking for anything that
+  read it, which was reporting rebuild losses.
+- **`tools/gcc_check.sh`** runs CI's portable leg locally against a WSL
+  toolchain: GCC with `-Werror`, SQLite from the vendored amalgamation, no
+  client library needed. It caught a `-Wshadow=local` in this work that MSVC
+  compiled without a word.
+- **macOS and the seven-version server matrix moved to `workflow_dispatch`.**
+  A push costs 11 CI jobs instead of 20. Both still run, on demand, which is
+  what a tag should be preceded by.
+
 ## v0.1.0-rc.1 -- 2026-09-15
 
 The first tagged release candidate: four rounds of adversarial hardening, a
