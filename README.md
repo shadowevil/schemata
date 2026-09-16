@@ -370,6 +370,10 @@ index. It is static HTML with no build step; serve the directory and open it:
 python -m http.server 8777 --directory documentation
 ```
 
+[`HOW_TO_VENDOR.md`](HOW_TO_VENDOR.md) covers adding Schemata to your own
+build, one engine at a time -- what you supply, what to set, what to link, and
+the traps each one has.
+
 [`CHANGELOG.md`](CHANGELOG.md) records what changed in each release, and
 [`docs/DESIGN.md`](docs/DESIGN.md) records why -- including where the three
 engines diverge and what the library does about it.
@@ -466,10 +470,11 @@ directly.
 ctest --test-dir out/build/vs -C Debug
 ```
 
-Six suites: `core`, `expr`, `diff_order`, `sqlite`, `mysql` and `mariadb`.
-The first four need no server. The engine suites read credentials from the
-environment and **skip** rather than fail when unconfigured, so the suite
-stays green on a machine with no database. See
+Suites: `core`, `expr`, `diff_order`, `harness_crash`, `sqlite`, `mysql`,
+`mariadb` and `link_guard`, plus `upgrade_*` and the `hbw_*` real-schema
+checks when those are enabled. Only the engine suites need a server, and they
+read credentials from the environment and **skip** rather than fail when
+unconfigured, so the suite stays green on a machine with no database. See
 [tests/README.md](tests/README.md).
 
 Every live test creates its own scratch database and drops only that

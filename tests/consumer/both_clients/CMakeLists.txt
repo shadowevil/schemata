@@ -9,8 +9,10 @@
 cmake_minimum_required(VERSION 3.21)
 project(schemata_both_clients LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# No CMAKE_CXX_STANDARD here either, for the reason the parent gives: the
+# standard has to arrive through the link interface. This project is not
+# expected to reach a compile, but it should fail on the guard rather than on
+# a header that would not parse anyway.
 
 find_package(Schemata CONFIG REQUIRED COMPONENTS mysql mariadb)
 

@@ -191,6 +191,12 @@ from a shipped version. They are what a caller who has been building against
 - **`Schemata::mysql` and `Schemata::mariadb` cannot share a binary.** Their
   client libraries export the same symbols, so linking both bound every call to
   whichever the linker read first. Refused in CMake and again at link time.
+- **The archives require C++20 of whoever links them.** `Schemata::core`
+  declares `cxx_std_20` as a public compile feature, so the standard arrives
+  through the link interface. Without it a consumer compiled at its compiler's
+  default and met the public headers as a parse error in `sql/dialect.h` --
+  through `add_subdirectory`, `FetchContent` and the installed package alike --
+  unless it happened to set `CMAKE_CXX_STANDARD` itself.
 - **`Query` and `from<T>()` refuse a temporary `Model`** at compile time.
 - The scaffolder names on stderr what it skipped: views, and anything else the
   reader does not scaffold.
@@ -210,3 +216,7 @@ from a shipped version. They are what a caller who has been building against
   before, so no warning that needs an optimiser was ever seen -- including one
   in `<schemata/context/context.h>` that broke a consumer's Release build with
   `/WX` and a transaction body that throws.
+- A consumer that vendors the repository with `add_subdirectory` is built and
+  run on all three platforms, beside the one that consumes the install.
+  Neither names a C++ standard, so both hold the archives to carrying C++20
+  into whoever links them.

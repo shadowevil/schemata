@@ -95,6 +95,21 @@ jobs:
           cmake --build build-consumer-sqlite --config Debug --parallel 4
           ctest --test-dir build-consumer-sqlite -C Debug --output-on-failure
 
+      # The other way to consume this: add_subdirectory, which HOW_TO_VENDOR.md
+      # leads with and nothing tested. It is not the same code path as the
+      # install above -- an export carries INTERFACE properties across a file,
+      # add_subdirectory hands over live targets -- and neither project sets a
+      # C++ standard, so both hold Schemata to bringing C++20 with it.
+      - name: Build a consumer that vendors the subdirectory
+        shell: bash
+        run: |
+          cmake -B build-vendored -S tests/vendored \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DSCHEMATA_REPO="${PWD}" \
+            -DSCHEMATA_SQLITE_AMALGAMATION="${PWD}/vendor/sqlite"
+          cmake --build build-vendored --config ${{ matrix.build_type }} --parallel 4
+          ctest --test-dir build-vendored -C ${{ matrix.build_type }} --output-on-failure
+
   # The engine suites need live servers. Service containers give both.
   #
   # Split by engine because the two client libraries cannot coexist:

@@ -37,6 +37,17 @@ target_include_directories(sch_core PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
 
+# C++20 is a property of the headers, not of this build.
+#
+# CMAKE_CXX_STANDARD at the top of this project sets the standard for targets
+# created here and nowhere else, so it says nothing to a consumer: a program
+# that links Schemata::sqlite compiled at its compiler's default and met the
+# public headers as a wall of errors inside <schemata/sql/dialect.h>, where
+# std::string_view does not exist yet. PUBLIC here rides the link interface
+# into every archive that links core and into the installed export, so a
+# consumer that names one of our targets gets the standard with it.
+target_compile_features(sch_core PUBLIC cxx_std_20)
+
 target_sources(sch_core PUBLIC
     FILE_SET  HEADERS
     BASE_DIRS "${PROJECT_SOURCE_DIR}/include"

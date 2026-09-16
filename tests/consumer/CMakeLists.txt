@@ -21,8 +21,16 @@
 cmake_minimum_required(VERSION 3.21)
 project(schemata_consumer LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# No CMAKE_CXX_STANDARD here, deliberately.
+#
+# Setting it was hiding the thing this project exists to check. Schemata's own
+# CMAKE_CXX_STANDARD governs Schemata's targets and nobody else's, so until
+# sch_core declared cxx_std_20 as a PUBLIC compile feature, a consumer got its
+# compiler's default and the public headers failed to parse. This project said
+# nothing about it because it set the standard for itself.
+#
+# The standard has to arrive through the link interface. If this ever needs a
+# CMAKE_CXX_STANDARD line again, that is the bug, not the fix.
 
 # Which components to ask for. Empty is the plain form -- everything the
 # package was built with -- and is what an implementer linking every engine

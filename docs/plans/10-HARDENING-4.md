@@ -158,6 +158,8 @@ whoever found it.
 | **46** | `Context::transaction()` raises MSVC's C4702 (unreachable code) at an instantiation whose body always throws -- an ordinary way to abandon a transaction. MSVC only reports it with optimisation on, so a consumer building Release with `/WX` gets a build break inside our header that no Debug build shows | blocked (consumer) | all | fixed |
 | **47** | The `link_guard` probe compares each factory's address against `nullptr`. An optimiser knows a function's address is never null, folds the comparison, and drops both references -- so neither driver object is pulled from its archive, nothing collides, and the probe links. The test reported the guard broken in Release when the guard was sound | test coverage | mysql + mariadb | fixed |
 | **48** | CI built Debug in every one of its 17 jobs, so no warning that needs optimisation was ever seen -- which is how 46 and 47 reached `main` | test coverage | all | fixed |
+| **49** | No target declares `cxx_std_20`. `CMAKE_CXX_STANDARD` at the top of this project governs its own targets and says nothing to a consumer, so a program linking `Schemata::sqlite` compiled at its compiler's default and met the public headers as a parse failure in `sql/dialect.h` (`std::string_view` is not a member of `std`). Every way of consuming the library is affected: subdirectory, FetchContent and the installed package | blocked (consumer) | all | fixed |
+| **50** | `tests/consumer` sets `CMAKE_CXX_STANDARD` itself, which is why nothing saw 49; and nothing at all built the `add_subdirectory` shape, which is the one most consumers reach for first | test coverage | all | fixed |
 
 ---
 
