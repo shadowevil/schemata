@@ -284,3 +284,48 @@ TEST(core, an_invalid_byte_is_reported_as_invalid_rather_than_as_a_length) {
         CHECK(too_long->find("limit is 64") != std::string::npos);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Generated names
+// ---------------------------------------------------------------------------
+
+TEST(core, a_generated_name_that_fits_is_left_alone) {
+    const std::string sixty_four(64, 'a');
+    CHECK_EQ(generated_identifier(sixty_four, Dialect::mysql), sixty_four);
+    CHECK_EQ(generated_identifier("FK_orders_users_user_id", Dialect::sqlite),
+             std::string("FK_orders_users_user_id"));
+}
+
+TEST(core, a_generated_name_that_does_not_fit_is_shortened_to_fit) {
+    // The name a real schema produced, one character over.
+    const std::string long_name =
+        "FK_status_effect_damage_modifiers_status_effects_status_effect_id";
+    CHECK_EQ(long_name.size(), std::size_t{65});
+
+    const auto shortened = generated_identifier(long_name, Dialect::sqlite);
+    CHECK_EQ(shortened.size(), std::size_t{64});
+    CHECK(!identifier_problem(shortened, Dialect::mysql).has_value());
+    CHECK(shortened.starts_with("FK_status_effect_damage_modifiers_status_effects_"));
+
+    // The same every time, or a differ comparing names would see a new one on
+    // every run.
+    CHECK_EQ(generated_identifier(long_name, Dialect::sqlite), shortened);
+}
+
+TEST(core, two_long_generated_names_that_share_a_start_stay_apart) {
+    const std::string stem(70, 'x');
+    CHECK(generated_identifier(stem + "_one", Dialect::mysql) !=
+          generated_identifier(stem + "_two", Dialect::mysql));
+}
+
+TEST(core, a_generated_name_is_shortened_between_characters) {
+    // Counted and cut by character: 70 two-byte characters come back as 64
+    // characters, every one of them whole.
+    std::string wide;
+    for (int i = 0; i < 70; ++i) {
+        wide += "\xC3\xA9";  // e with an acute accent
+    }
+    const auto shortened = generated_identifier(wide, Dialect::mysql);
+    CHECK(!identifier_problem(shortened, Dialect::mysql).has_value());
+    CHECK(shortened.size() < wide.size());
+}

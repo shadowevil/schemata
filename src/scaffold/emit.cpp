@@ -700,6 +700,18 @@ struct Plan {
             std::vector<std::string> said = std::move(pending);
             pending.clear();
 
+            // A key a SQLite rowid table does not hold to NOT NULL, because the
+            // statement never said so. No model can declare a nullable key --
+            // MySQL and MariaDB force one to NOT NULL whatever the DDL asks --
+            // so the member is plain, and verify_schema() reports the NOT NULL
+            // the table is missing rather than this scaffold refusing to exist.
+            if (column.primary_key && column.nullable) {
+                column.nullable = false;
+                said.push_back(std::format(
+                    "The database accepts NULL in '{}', a key column the model holds to NOT", name));
+                said.push_back("NULL; verify_schema() reports that until the table is rebuilt.");
+            }
+
             // The affinity decides how SQLite stores a value, not what the
             // application meant. Mapped by it, DATETIME, DATE and BOOLEAN all
             // became doubles, and '2019-03-18 14:45:10' read back as 2019.
@@ -1644,7 +1656,9 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
             // constraint is recognised, so renaming it rebuilds nothing.
             const auto constraint_name =
                 check.name.empty()
-                    ? std::format("CK_{}_{}", table.name, ++unnamed_check)
+                    ? generated_identifier(
+                          std::format("CK_{}_{}", table.name, ++unnamed_check),
+                          Dialect::mysql)
                     : check.name;
             ctx += std::format("        e.check(\"{}\", \"{}\");\n",
                                cpp_literal(constraint_name),

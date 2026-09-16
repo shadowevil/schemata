@@ -113,6 +113,14 @@ if(SCHEMATA_BUILD_SQLITE)
             SQLITE_ENABLE_FTS5
             SQLITE_ENABLE_JSON1
             SQLITE_THREADSAFE=1)           # serialized mode; the pool still hands out one handle per thread
+        if(NOT WIN32)
+            # Without this the busy handler sleeps a whole second at a time
+            # outside Windows: a busy timeout under a second never retries,
+            # and the default five seconds buys five tries. The configure
+            # script a distribution builds with sets it; compiling the
+            # amalgamation directly does not.
+            target_compile_definitions(sqlite3_amalgamation PRIVATE HAVE_USLEEP=1)
+        endif()
         if(MSVC)
             # The amalgamation is C, and warnings in third-party code are
             # not ours to fix.

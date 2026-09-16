@@ -9,6 +9,7 @@
 #include <vector>
 
 #include <schemata/core/converter.h>
+#include <schemata/core/identifier.h>
 #include <schemata/model/model.h>
 
 namespace schemata {
@@ -272,7 +273,8 @@ public:
     /// Create a non-unique index over this column alone.
     ColumnBuilder& indexed(std::string name = {}) {
         if (name.empty()) {
-            name = std::format("IX_{}_{}", table_->name, col().name);
+            name = generated_identifier(std::format("IX_{}_{}", table_->name, col().name),
+                                        Dialect::mysql);
         }
         table_->indexes.push_back(Index{std::move(name), {col().name}, false});
         return *this;
@@ -468,6 +470,7 @@ public:
                 name += "_";
                 name += c;
             }
+            name = generated_identifier(std::move(name), Dialect::mysql);
         }
         table_->indexes.push_back(Index{std::move(name), std::move(columns), unique});
     }

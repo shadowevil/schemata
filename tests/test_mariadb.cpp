@@ -61,6 +61,7 @@ MARIADB_TEST(a_table_named_like_sqlites_own_is_read)
 MARIADB_TEST(a_check_is_created_enforced_and_read_back)
 MARIADB_TEST(a_check_is_matched_however_spelled_and_added_where_missing)
 MARIADB_TEST(a_check_the_rows_already_break_fails_the_alter)
+MARIADB_TEST(two_checks_match_one_conjunction)
 
 namespace sch_test::mysql_family {
 

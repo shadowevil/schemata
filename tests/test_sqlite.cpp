@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 
+#include <schemata/scaffold/emit.h>
 #include <schemata/schema/snapshot.h>
 #include <schemata/sqlite.h>
 
@@ -964,6 +965,55 @@ TEST(sqlite, a_database_locked_past_the_busy_timeout_is_a_lock_timeout) {
     std::filesystem::remove(path.string() + "-shm", ec);
 }
 
+TEST(sqlite, a_wait_shorter_than_a_second_is_still_a_wait) {
+    // SQLite's busy handler sleeps in milliseconds only where it has been told
+    // it can: on Windows, or where HAVE_USLEEP is defined. The amalgamation
+    // built here said nothing on Linux or macOS, so it slept a whole second at
+    // a time, a timeout under a second never retried at all, and the default
+    // five seconds bought five tries -- which eight processes starting on one
+    // file could use up between them, now and then.
+    const auto path = std::filesystem::temp_directory_path() /
+                      std::format("schemata_short_wait_{}.db", std::chrono::steady_clock::now()
+                                                                   .time_since_epoch()
+                                                                   .count());
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+
+    {
+        SqliteOptions options;
+        options.path         = path.string();
+        options.busy_timeout = std::chrono::milliseconds{800};
+
+        auto holder = sqlite(options);
+        auto waiter = sqlite(options);
+        holder->execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+
+        holder->begin();
+        holder->execute("INSERT INTO t DEFAULT VALUES");
+        std::thread release([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+            holder->commit();
+        });
+
+        // A failed CHECK throws, and must not unwind past a joinable thread.
+        std::string refused;
+        try {
+            waiter->begin();
+        } catch (const std::exception& e) {
+            refused = e.what();
+        }
+        release.join();
+        if (!refused.empty()) {
+            sch_test::fail(__FILE__, __LINE__, "the wait gave up at once: " + refused);
+        }
+        waiter->rollback();
+    }
+
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(path.string() + "-wal", ec);
+    std::filesystem::remove(path.string() + "-shm", ec);
+}
+
 // ---------------------------------------------------------------------------
 // Loading navigations with include(), run identically against every engine
 // ---------------------------------------------------------------------------
@@ -1811,6 +1861,66 @@ struct CharacterUnchecked {
     std::int64_t gender = 0;
 };
 
+/// A name that is unique without regard to case, and the same column merely
+/// indexed.
+struct Map {
+    std::int64_t id = 0;
+    std::string  internal_name;
+};
+struct MapIndexed {
+    std::int64_t id = 0;
+    std::string  internal_name;
+};
+
+/// A table keyed by text, the way a hand-written schema usually keys one.
+struct SkyState {
+    std::string  map;
+    std::int64_t weather = 0;
+};
+
+/// Two tables whose generated foreign key name is one character too long --
+/// the pair a real schema had.
+struct StatusEffect {
+    std::int64_t id = 0;
+};
+struct StatusEffectDamageModifier {
+    std::int64_t id               = 0;
+    std::int64_t status_effect_id = 0;
+};
+
+/// One column held to a range, said four ways by the model.
+struct Ranged {
+    std::int64_t id = 0;
+    std::int64_t x  = 0;
+};
+struct RangedFromOne {
+    std::int64_t id = 0;
+    std::int64_t x  = 0;
+};
+struct RangedSplit {
+    std::int64_t id = 0;
+    std::int64_t x  = 0;
+};
+struct RangedUnsigned {
+    std::int64_t  id = 0;
+    std::uint32_t x  = 0;
+};
+struct RangedPlain {
+    std::int64_t id = 0;
+    std::int64_t x  = 0;
+};
+struct RangedOverRow {
+    std::int64_t id = 0;
+    std::int64_t x  = 0;
+};
+
+/// Two signed columns kept non-negative by one rule over the row.
+struct Pair {
+    std::int64_t id = 0;
+    std::int64_t a  = 0;
+    std::int64_t b  = 0;
+};
+
 /// A signed integer the model constrains to be non-negative -- which is,
 /// character for character, the CHECK SQLite uses to mean unsigned.
 struct Timing {
@@ -1927,6 +2037,125 @@ struct schemata::Entity<ddl_reader::CharacterUnchecked> {
         e.key("id", &ddl_reader::CharacterUnchecked::id).identity();
         e.prop("level", &ddl_reader::CharacterUnchecked::level);
         e.prop("gender", &ddl_reader::CharacterUnchecked::gender);
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::Map> {
+    static void describe(schemata::EntityBuilder<ddl_reader::Map>& e) {
+        e.table("maps");
+        e.key("id", &ddl_reader::Map::id).identity();
+        e.prop("internal_name", &ddl_reader::Map::internal_name)
+            .max_length(32)
+            .collation("ci")
+            .unique();
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::MapIndexed> {
+    static void describe(schemata::EntityBuilder<ddl_reader::MapIndexed>& e) {
+        e.table("maps");
+        e.key("id", &ddl_reader::MapIndexed::id).identity();
+        e.prop("internal_name", &ddl_reader::MapIndexed::internal_name)
+            .max_length(32)
+            .collation("ci")
+            .indexed();
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::SkyState> {
+    static void describe(schemata::EntityBuilder<ddl_reader::SkyState>& e) {
+        e.table("sky_state");
+        e.key("map", &ddl_reader::SkyState::map).max_length(32).collation("ci");
+        e.prop("weather", &ddl_reader::SkyState::weather);
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::StatusEffect> {
+    static void describe(schemata::EntityBuilder<ddl_reader::StatusEffect>& e) {
+        e.table("status_effects");
+        e.key("id", &ddl_reader::StatusEffect::id).identity();
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::StatusEffectDamageModifier> {
+    static void describe(schemata::EntityBuilder<ddl_reader::StatusEffectDamageModifier>& e) {
+        e.table("status_effect_damage_modifiers");
+        e.key("id", &ddl_reader::StatusEffectDamageModifier::id).identity();
+        e.prop("status_effect_id", &ddl_reader::StatusEffectDamageModifier::status_effect_id);
+        e.belongs_to<ddl_reader::StatusEffect>(
+            &ddl_reader::StatusEffectDamageModifier::status_effect_id);
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::Ranged> {
+    static void describe(schemata::EntityBuilder<ddl_reader::Ranged>& e) {
+        e.table("ranged");
+        e.key("id", &ddl_reader::Ranged::id).identity();
+        e.prop("x", &ddl_reader::Ranged::x).check("x >= 0 AND x <= 10");
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::RangedFromOne> {
+    static void describe(schemata::EntityBuilder<ddl_reader::RangedFromOne>& e) {
+        e.table("ranged");
+        e.key("id", &ddl_reader::RangedFromOne::id).identity();
+        e.prop("x", &ddl_reader::RangedFromOne::x).check("x >= 1 AND x <= 10");
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::RangedSplit> {
+    static void describe(schemata::EntityBuilder<ddl_reader::RangedSplit>& e) {
+        e.table("ranged");
+        e.key("id", &ddl_reader::RangedSplit::id).identity();
+        e.prop("x", &ddl_reader::RangedSplit::x).check("x >= 0");
+        e.check("CK_ranged_top", "x <= 10");
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::RangedUnsigned> {
+    static void describe(schemata::EntityBuilder<ddl_reader::RangedUnsigned>& e) {
+        e.table("ranged");
+        e.key("id", &ddl_reader::RangedUnsigned::id).identity();
+        e.prop("x", &ddl_reader::RangedUnsigned::x).check("x <= 10");
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::RangedPlain> {
+    static void describe(schemata::EntityBuilder<ddl_reader::RangedPlain>& e) {
+        e.table("ranged");
+        e.key("id", &ddl_reader::RangedPlain::id).identity();
+        e.prop("x", &ddl_reader::RangedPlain::x);
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::RangedOverRow> {
+    static void describe(schemata::EntityBuilder<ddl_reader::RangedOverRow>& e) {
+        e.table("ranged");
+        e.key("id", &ddl_reader::RangedOverRow::id).identity();
+        e.prop("x", &ddl_reader::RangedOverRow::x);
+        e.check("CK_ranged_x", "x >= 0");
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::Pair> {
+    static void describe(schemata::EntityBuilder<ddl_reader::Pair>& e) {
+        e.table("pairs");
+        e.key("id", &ddl_reader::Pair::id).identity();
+        e.prop("a", &ddl_reader::Pair::a);
+        e.prop("b", &ddl_reader::Pair::b);
+        e.check("CK_pairs_non_negative", "a >= 0 AND b >= 0");
     }
 };
 
@@ -3358,4 +3587,330 @@ TEST(sqlite, a_signed_column_that_declares_no_check_still_sees_the_one_it_lacks)
     Model model;
     model.add<ddl_reader::TimingUnchecked>();
     CHECK(!schemata::verify_schema(*db, model).empty());
+}
+
+namespace {
+
+/// verify_schema() reports nothing, or the test fails with what it did report.
+template <typename Entity>
+void matches(const char* file, int line, schemata::driver::Connection& db) {
+    Model model;
+    model.add<Entity>();
+    const auto drift = schemata::verify_schema(db, model);
+    if (!drift.empty()) {
+        sch_test::fail(file, line, "unexpected drift: " + drift.report());
+    }
+}
+
+} // namespace
+
+TEST(sqlite, two_check_clauses_match_one_conjunction) {
+    // The pilot's repro. The table refuses exactly the rows the model does, and
+    // was proposed a destructive rebuild to say so in one clause instead of two.
+    for (const auto* ddl : {
+             "CREATE TABLE ranged (id INTEGER PRIMARY KEY,"
+             "  x INTEGER NOT NULL CHECK (x >= 0) CHECK (x <= 10))",
+             "CREATE TABLE ranged (id INTEGER PRIMARY KEY,"
+             "  x INTEGER NOT NULL CHECK (x <= 10) CHECK (x >= 0))",
+         }) {
+        auto db = memory_db();
+        db->execute(ddl);
+        matches<ddl_reader::Ranged>(__FILE__, __LINE__, *db);
+    }
+}
+
+TEST(sqlite, two_check_clauses_match_one_conjunction_without_the_unsigned_reading) {
+    // The same, with nothing the reader would take for an unsigned column --
+    // so the fix is about conjunctions, not only about `>= 0`.
+    auto db = memory_db();
+    db->execute("CREATE TABLE ranged (id INTEGER PRIMARY KEY,"
+                "  x INTEGER NOT NULL CHECK (x >= 1) CHECK (x <= 10))");
+    matches<ddl_reader::RangedFromOne>(__FILE__, __LINE__, *db);
+}
+
+TEST(sqlite, one_conjunction_matches_a_model_that_splits_it) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE ranged (id INTEGER PRIMARY KEY,"
+                "  x INTEGER NOT NULL CHECK (x >= 0 AND x <= 10))");
+    matches<ddl_reader::RangedSplit>(__FILE__, __LINE__, *db);
+    matches<ddl_reader::Ranged>(__FILE__, __LINE__, *db);
+}
+
+TEST(sqlite, an_unsigned_member_matches_a_conjunction_that_refuses_negatives) {
+    // `x >= 0` inside a larger rule is still what makes the column unsigned.
+    auto db = memory_db();
+    db->execute("CREATE TABLE ranged (id INTEGER PRIMARY KEY,"
+                "  x INTEGER NOT NULL CHECK (x >= 0 AND x <= 10))");
+    matches<ddl_reader::RangedUnsigned>(__FILE__, __LINE__, *db);
+}
+
+TEST(sqlite, a_conjunction_the_model_does_not_declare_leaves_a_signed_member_signed) {
+    // The rule above reads a column as unsigned for a member that is. For one
+    // that is not, and a model that says nothing about the CHECK, the table's
+    // rule is left where it is -- not reported as a column of the wrong
+    // signedness and rebuilt away.
+    auto db = memory_db();
+    db->execute("CREATE TABLE ranged (id INTEGER PRIMARY KEY,"
+                "  x INTEGER NOT NULL CHECK (x >= 0 AND x <= 10))");
+    matches<ddl_reader::RangedPlain>(__FILE__, __LINE__, *db);
+}
+
+TEST(sqlite, a_rule_over_the_row_leaves_signed_members_signed) {
+    // `a >= 0` and `b >= 0` are terms of one table constraint the model
+    // declares, on two members that are signed.
+    auto db = memory_db();
+    db->execute("CREATE TABLE pairs (id INTEGER PRIMARY KEY,"
+                "  a INTEGER NOT NULL, b INTEGER NOT NULL,"
+                "  CONSTRAINT CK_pairs_non_negative CHECK (a >= 0 AND b >= 0))");
+    matches<ddl_reader::Pair>(__FILE__, __LINE__, *db);
+}
+
+TEST(sqlite, a_signed_member_may_declare_its_rule_over_the_row) {
+    // The one spelling the reader takes for unsigned, written beside the
+    // column, and declared by the model as a table constraint instead.
+    auto db = memory_db();
+    db->execute("CREATE TABLE ranged (id INTEGER PRIMARY KEY,"
+                "  x INTEGER NOT NULL CHECK (x >= 0))");
+    matches<ddl_reader::RangedOverRow>(__FILE__, __LINE__, *db);
+
+    // And what the library writes for that model reads back as it.
+    auto fresh = memory_db();
+    Model model;
+    model.add<ddl_reader::RangedOverRow>();
+    schemata::ensure_schema(*fresh, model);
+    matches<ddl_reader::RangedOverRow>(__FILE__, __LINE__, *fresh);
+}
+
+TEST(sqlite, a_conjunction_with_a_term_the_table_lacks_is_still_drift) {
+    // The other half. Matching term by term must not turn "some of it" into
+    // "all of it".
+    auto db = memory_db();
+    db->execute("CREATE TABLE ranged (id INTEGER PRIMARY KEY,"
+                "  x INTEGER NOT NULL CHECK (x >= 0))");
+
+    Model model;
+    model.add<ddl_reader::Ranged>();
+    const auto drift = schemata::verify_schema(*db, model);
+    CHECK(!drift.empty());
+    CHECK(drift.report().find("add CHECK (x >= 0 AND x <= 10)") != std::string::npos);
+}
+
+TEST(sqlite, a_rebuild_keeps_a_conjunction_the_model_splits_and_names_one_it_does_not) {
+    // A rule the model accounts for term by term is not a loss; one with a
+    // term nothing accounts for still is. `x` is nullable here and not in the
+    // model, which is what forces the rebuild.
+    auto db = memory_db();
+    db->execute("CREATE TABLE ranged (id INTEGER PRIMARY KEY,"
+                "  x INTEGER CHECK (x >= 0 AND x <= 10),"
+                "  CHECK (x <> 5 AND x <> 6))");
+
+    Model model;
+    model.add<ddl_reader::RangedSplit>();
+    const auto drift = schemata::verify_schema(*db, model);
+    CHECK_EQ(drift.operations.size(), std::size_t{1});
+    const auto& description = drift.operations.front().description;
+    CHECK(description.find("CHECK (x <> 5 AND x <> 6)") != std::string::npos);
+    CHECK(description.find("CHECK (x >= 0 AND x <= 10)") == std::string::npos);
+}
+
+TEST(sqlite, a_foreign_key_whose_generated_name_is_too_long_still_applies) {
+    // The library named the key, then refused the name it had chosen: 65
+    // characters against a limit of 64. The only way past was to name the
+    // constraint by hand.
+    Model model;
+    model.add<ddl_reader::StatusEffect>();
+    model.add<ddl_reader::StatusEffectDamageModifier>();
+
+    const auto problems = model.validate(Dialect::sqlite);
+    for (const auto& problem : problems) {
+        sch_test::fail(__FILE__, __LINE__, "unexpected: " + problem);
+    }
+
+    auto db = memory_db();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model));
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_EQ(schemata::ensure_schema(*db, model).applied, std::size_t{0});
+}
+
+namespace {
+
+[[nodiscard]] Model sky_model() {
+    Model model;
+    model.collation("ci", Dialect::sqlite, "NOCASE");
+    model.add<ddl_reader::SkyState>();
+    return model;
+}
+
+} // namespace
+
+TEST(sqlite, a_text_key_the_table_does_not_hold_to_not_null_is_drift) {
+    // SQLite's oldest quirk: a PRIMARY KEY on a rowid table does not imply NOT
+    // NULL. This table stores a NULL key -- two, if asked -- while the table the
+    // model builds refuses one. Every key used to be read as NOT NULL whatever
+    // the table said, so the two attested as the same schema. The pilot found
+    // it by writing a NULL into both.
+    auto db = memory_db();
+    db->execute("CREATE TABLE sky_state (map VARCHAR(32) PRIMARY KEY COLLATE NOCASE,"
+                "  weather INTEGER NOT NULL)");
+    CHECK_NOTHROW(db->execute("INSERT INTO sky_state (map, weather) VALUES (NULL, 1)"));
+    db->execute("DELETE FROM sky_state");
+
+    const auto model = sky_model();
+    const auto drift = schemata::verify_schema(*db, model);
+    CHECK_EQ(drift.operations.size(), std::size_t{1});
+    CHECK(drift.has_destructive());  // a NULL key already there would fail it
+
+    schemata::DiffOptions options;
+    options.allow_destructive = true;
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model, options));
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_THROWS_AS(db->execute("INSERT INTO sky_state (map, weather) VALUES (NULL, 1)"),
+                    schemata::not_null_violation);
+}
+
+TEST(sqlite, a_fingerprint_recorded_under_older_rules_is_not_trusted) {
+    // The case above, as a database a release candidate had already aligned.
+    // v0.1.0-rc.3 read every key as NOT NULL, so it found sky_state in line
+    // and recorded the model's fingerprint -- and a model that has not
+    // changed hashes the same, so ensure_schema() trusted that record and
+    // never read the table verify_schema() now reports.
+    auto       db    = memory_db();
+    const auto model = sky_model();
+    schemata::ensure_schema(*db, model);
+    db->execute("DROP TABLE sky_state");
+    db->execute("CREATE TABLE sky_state (map VARCHAR(32) PRIMARY KEY COLLATE NOCASE,"
+                "  weather INTEGER NOT NULL)");
+    // What v0.1.0-rc.3 recorded for this model.
+    db->execute("UPDATE __schemata_meta SET value = 'a27488c28aeefa3f'"
+                " WHERE key = 'model_fingerprint'");
+
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, model), schemata::schema_error);
+
+    schemata::DiffOptions options;
+    options.allow_destructive = true;
+    const auto healed = schemata::ensure_schema(*db, model, options);
+    CHECK(!healed.skipped_by_fingerprint);
+    CHECK_EQ(healed.diff.operations.size(), std::size_t{1});
+
+    // And once healed, trusted again.
+    CHECK(schemata::ensure_schema(*db, model).skipped_by_fingerprint);
+    CHECK(schemata::verify_schema(*db, model).empty());
+}
+
+TEST(sqlite, a_key_the_engine_holds_to_not_null_is_not_drift) {
+    // Where SQLite does refuse a NULL key the pragma says so, and nothing
+    // changes: NOT NULL written out, WITHOUT ROWID, and the rowid alias,
+    // which never stores a NULL because it replaces one with a new rowid.
+    const auto model = sky_model();
+    for (const auto* ddl : {
+             "CREATE TABLE sky_state (map VARCHAR(32) NOT NULL PRIMARY KEY COLLATE NOCASE,"
+             "  weather INTEGER NOT NULL)",
+             "CREATE TABLE sky_state (map VARCHAR(32) PRIMARY KEY COLLATE NOCASE,"
+             "  weather INTEGER NOT NULL) WITHOUT ROWID",
+         }) {
+        auto db = memory_db();
+        db->execute(ddl);
+        const auto drift = schemata::verify_schema(*db, model);
+        if (!drift.empty()) {
+            sch_test::fail(__FILE__, __LINE__, std::string(ddl) + " -> " + drift.report());
+        }
+    }
+
+    auto db = memory_db();
+    db->execute("CREATE TABLE timings (id INTEGER PRIMARY KEY, duration_ms INTEGER NOT NULL)");
+    Model keyed;
+    keyed.add<ddl_reader::TimingUnchecked>();
+    CHECK(schemata::verify_schema(*db, keyed).empty());
+}
+
+TEST(sqlite, a_table_with_a_nullable_key_still_scaffolds) {
+    // A model cannot declare a nullable key, and emit() holds every scaffold
+    // to validate(). Read honestly, the key came back nullable and the
+    // scaffold of a database that had one refused to exist.
+    auto db = memory_db();
+    db->execute("CREATE TABLE sky_state (map TEXT PRIMARY KEY, weather INTEGER NOT NULL)");
+
+    std::vector<schemata::scaffold::GeneratedFile> files;
+    CHECK_NOTHROW(files = schemata::scaffold::emit(schemata::read_schema(*db)));
+    std::string entity;
+    for (const auto& file : files) {
+        if (file.path == "SkyState.h") {
+            entity = file.content;
+        }
+    }
+    CHECK(entity.find("std::string map") != std::string::npos);
+    CHECK(entity.find("accepts NULL in 'map'") != std::string::npos);
+}
+
+TEST(sqlite, a_unique_index_under_another_collation_is_drift) {
+    // The pilot's control. The model's name is unique without regard to case;
+    // the index was replaced by one comparing bytes, after which 'probe_map'
+    // went in beside 'Probe_Map' -- and verify_schema() said nothing.
+    Model model;
+    model.collation("ci", Dialect::sqlite, "NOCASE");
+    model.add<ddl_reader::Map>();
+
+    auto db = memory_db();
+    schemata::ensure_schema(*db, model);
+    CHECK(schemata::verify_schema(*db, model).empty());
+
+    db->execute("DROP INDEX UX_maps_internal_name");
+    db->execute("CREATE UNIQUE INDEX UX_maps_internal_name ON maps (internal_name COLLATE BINARY)");
+    db->execute("INSERT INTO maps (internal_name) VALUES ('Probe_Map')");
+    CHECK_NOTHROW(db->execute("INSERT INTO maps (internal_name) VALUES ('probe_map')"));
+
+    const auto drift = schemata::verify_schema(*db, model);
+    CHECK(!drift.empty());
+    // Destructive, and here it would fail: those two rows are one row to the
+    // index the model wants.
+    CHECK(drift.has_destructive());
+
+    // By key: `= 'probe_map'` compares under the column's NOCASE and would
+    // take both rows with it.
+    db->execute("DELETE FROM maps WHERE id = (SELECT MAX(id) FROM maps)");
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM maps"), std::int64_t{1});
+    schemata::DiffOptions options;
+    options.allow_destructive = true;
+    // The index was changed behind the model's back, so the recorded
+    // fingerprint still matches and would skip the read altogether.
+    options.ignore_fingerprint = true;
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model, options));
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_THROWS_AS(db->execute("INSERT INTO maps (internal_name) VALUES ('PROBE_MAP')"),
+                    schemata::unique_violation);
+}
+
+TEST(sqlite, an_ordinary_index_under_another_collation_is_still_carried) {
+    // The rule this sits beside: an index that enforces nothing only decides
+    // which queries it can serve, and its collation is carried, not compared.
+    Model model;
+    model.collation("ci", Dialect::sqlite, "NOCASE");
+    model.add<ddl_reader::MapIndexed>();
+
+    auto db = memory_db();
+    schemata::ensure_schema(*db, model);
+    db->execute("DROP INDEX IX_maps_internal_name");
+    db->execute("CREATE INDEX IX_maps_internal_name ON maps (internal_name COLLATE BINARY)");
+
+    const auto drift = schemata::verify_schema(*db, model);
+    if (!drift.empty()) {
+        sch_test::fail(__FILE__, __LINE__, "unexpected drift: " + drift.report());
+    }
+}
+
+TEST(sqlite, a_run_that_changes_nothing_writes_nothing) {
+    // The fingerprint was rewritten on every run that read the schema, so an
+    // ensure_schema() that reported nothing applied had still written a row.
+    auto  db = memory_db();
+    Model model;
+    model.add<ddl_reader::Account>();
+    schemata::ensure_schema(*db, model);
+
+    const auto before = count_of(*db, "SELECT total_changes()");
+    schemata::DiffOptions options;
+    options.ignore_fingerprint = true;
+    const auto result = schemata::ensure_schema(*db, model, options);
+    CHECK_EQ(result.applied, std::size_t{0});
+    CHECK(!result.skipped_by_fingerprint);
+    CHECK_EQ(count_of(*db, "SELECT total_changes()"), before);
 }

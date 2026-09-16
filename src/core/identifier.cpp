@@ -1,10 +1,13 @@
 #include <schemata/core/identifier.h>
 
+#include <schemata/core/hash.h>
+
 #include <format>
 #include <string>
 #include <optional>
 #include <cstdint>
 #include <stdexcept>
+#include <vector>
 
 namespace schemata {
 namespace {
@@ -15,6 +18,27 @@ namespace {
 }
 
 } // namespace
+
+std::string generated_identifier(std::string name, Dialect d) {
+    const std::size_t limit = max_identifier_length(d);
+
+    // Where each character starts. A continuation byte is 10xxxxxx; anything
+    // else begins one. Ill-formed text is `identifier_problem`'s to report.
+    std::vector<std::size_t> starts;
+    for (std::size_t i = 0; i < name.size(); ++i) {
+        if ((static_cast<unsigned char>(name[i]) & 0xC0) != 0x80) {
+            starts.push_back(i);
+        }
+    }
+    if (starts.size() <= limit) {
+        return name;
+    }
+
+    std::string suffix = "_" + detail::Fnv1a{}.add(name).hex().substr(0, 8);
+    const std::size_t keep = limit - suffix.size();
+    name.resize(starts[keep]);
+    return name + suffix;
+}
 
 std::string quote_identifier(std::string_view name, Dialect d) {
     if (name.empty()) {

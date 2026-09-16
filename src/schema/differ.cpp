@@ -169,6 +169,41 @@ namespace {
                comparable_collation(actual.collation, dialect);
 }
 
+/// The canonical form of `<column> >= 0`, the CHECK SQLite uses to mean
+/// unsigned.
+[[nodiscard]] std::string non_negative_rule(std::string_view column) {
+    return detail::normalise_check(quote_identifier(column, Dialect::sqlite) + " >= 0");
+}
+
+/// Whether the model holds a member to that rule itself, on the column or
+/// over the row.
+///
+/// It is also a perfectly ordinary rule to write by hand on a signed member:
+/// a duration, a count, a tick interval. The reader cannot tell the two apart
+/// -- it has no model -- and reads such a CHECK on an INTEGER column back as
+/// an unsigned type. So the model has to be the one to say which it was.
+///
+/// Any term, not only the whole: `x >= 0 AND x <= 10` refuses negatives just
+/// as `x >= 0` does. See `detail::check_terms`.
+[[nodiscard]] bool declares_non_negative(const Table& table, const Column& column) {
+    const auto rule = non_negative_rule(column.name);
+    const auto says = [&](std::string_view expression) {
+        const auto terms = detail::check_terms(expression);
+        return std::find(terms.begin(), terms.end(), rule) != terms.end();
+    };
+    return (column.check && says(*column.check)) ||
+           std::any_of(table.checks.begin(), table.checks.end(),
+                       [&](const TableCheck& check) { return says(check.expression); });
+}
+
+/// Whether a member is one SQLite is asked to keep non-negative.
+///
+/// The inline identity key goes without the CHECK (see
+/// `column_definition_sql`), so the model's side of it is not asked for one.
+[[nodiscard]] bool unsigned_by_model(const Column& column) {
+    return is_unsigned(column.type) && !(column.identity && column.primary_key);
+}
+
 /// Whether the model and a SQLite column disagree about refusing negatives.
 ///
 /// SQLite has no unsigned integer. What makes a column unsigned there is the
@@ -179,38 +214,13 @@ namespace {
 /// attested clean, and one the model added never arrived until an unrelated
 /// rebuild re-created it and failed on the rows already there, every run.
 ///
-/// The inline identity key goes without the CHECK (see
-/// `column_definition_sql`), so the model's side of it is not asked for one.
-/// The canonical form of `<column> >= 0`, the CHECK SQLite uses to mean
-/// unsigned.
-[[nodiscard]] std::string non_negative_rule(std::string_view column) {
-    return detail::normalise_check(quote_identifier(column, Dialect::sqlite) + " >= 0");
-}
-
-/// Whether a model's own CHECK on this column is that one.
-///
-/// It is also a perfectly ordinary rule to write by hand on a signed member:
-/// a duration, a count, a tick interval. The reader cannot tell the two apart
-/// -- it has no model -- and reads every such CHECK on an INTEGER column back
-/// as an unsigned type. So the model has to be the one to say which it was.
-[[nodiscard]] bool declares_non_negative(const Column& column) {
-    return column.check && detail::normalise_check(*column.check) == non_negative_rule(column.name);
-}
-
+/// By the time this is asked, `with_model_signedness` has settled what the
+/// reader could only guess at, so it compares the two types and nothing else.
 [[nodiscard]] bool sqlite_signedness_differs(const Column& wanted, const SnapshotColumn& actual) {
     if (!is_integer(wanted.type) || !is_integer(actual.type)) {
         return false;
     }
-    // A signed member whose own CHECK is `>= 0`. Whether the table has that
-    // CHECK is a question for `diff_checks`, and asking it here as well read
-    // the rule the model wrote as a column of the wrong signedness -- drift
-    // on both counts, every run, and a rebuild that re-created the very
-    // CHECK it was reported as missing.
-    if (!is_unsigned(wanted.type) && declares_non_negative(wanted)) {
-        return false;
-    }
-    const bool checked = is_unsigned(wanted.type) && !(wanted.identity && wanted.primary_key);
-    return checked != is_unsigned(actual.type);
+    return unsigned_by_model(wanted) != is_unsigned(actual.type);
 }
 
 /// Whether the model's identity and the engine's agree.
@@ -457,7 +467,20 @@ namespace {
 }
 
 [[nodiscard]] bool index_matches(const Index& wanted, const SnapshotIndex& actual) {
-    return wanted.unique == actual.unique && same_names(wanted.columns, actual.columns);
+    if (wanted.unique != actual.unique || !same_names(wanted.columns, actual.columns)) {
+        return false;
+    }
+    // Uniqueness under another collation is another rule. A model's unique
+    // index compares its columns the way the columns do; one declared
+    // `(name COLLATE BINARY)` over a NOCASE column lets 'Map' and 'map' both
+    // in, and attested as the model's all the same. Only for a unique index:
+    // on any other the collation decides which queries it serves, and is
+    // carried across a rebuild rather than compared.
+    if (wanted.unique) {
+        return std::all_of(actual.collations.begin(), actual.collations.end(),
+                           [](const std::string& collation) { return collation.empty(); });
+    }
+    return true;
 }
 
 /// A constraint the database already enforces that is what this index asks
@@ -851,48 +874,67 @@ struct DesiredCheck {
 
     /// The column the model declared it on, or empty for a table constraint.
     std::string column;
+
+    /// The rules it enforces, one per top-level AND. What is actually compared.
+    std::vector<std::string> terms;
 };
 
 [[nodiscard]] std::vector<DesiredCheck> desired_checks(const Table& table) {
     std::vector<DesiredCheck> out;
     for (const auto& column : table.columns) {
         if (column.check) {
-            out.push_back(DesiredCheck{std::format("CK_{}_{}", table.name, column.name),
+            out.push_back(DesiredCheck{generated_identifier(
+                                           std::format("CK_{}_{}", table.name, column.name),
+                                           Dialect::mysql),
                                        *column.check,
                                        detail::normalise_check(*column.check),
-                                       column.name});
+                                       column.name,
+                                       detail::check_terms(*column.check)});
         }
     }
     for (const auto& check : table.checks) {
         out.push_back(DesiredCheck{check.name, check.expression,
-                                   detail::normalise_check(check.expression), {}});
+                                   detail::normalise_check(check.expression), {},
+                                   detail::check_terms(check.expression)});
     }
     return out;
 }
 
-/// Whether the table already enforces this rule, under any name.
+/// Every rule the table's CHECKs enforce, one per top-level AND.
 ///
-/// The whole table's CHECKs, rather than the ones on the column the model
-/// declared it against: neither server records which column a constraint was
-/// written beside, so `status >= 0` read back off MySQL belongs to no column
-/// at all and would never be found by looking under one.
-[[nodiscard]] bool already_checked(const SnapshotTable& actual, const DesiredCheck& wanted,
-                                   Dialect dialect) {
-    // On SQLite, `<column> >= 0` on an INTEGER is read back as the column
-    // being unsigned and never appears among the table's CHECKs. It is still
-    // there; this is where it went.
-    if (!is_mysql_family(dialect) && !wanted.column.empty() &&
-        wanted.normalised == non_negative_rule(wanted.column)) {
-        const SnapshotColumn* live = actual.find_column(wanted.column);
-        if (live != nullptr && is_integer(live->type) && is_unsigned(live->type)) {
-            return true;
+/// A set, and the whole table's, rather than per constraint or per column.
+/// Per constraint, `CHECK (x >= 0) CHECK (x <= 10)` was not the model's
+/// `x >= 0 AND x <= 10`, and the table was rebuilt to say the same thing in
+/// one clause. Per column, nothing a server reads back would ever be found:
+/// neither records which column a constraint was written beside.
+///
+/// On SQLite, `<column> >= 0` on an INTEGER is read back as the column being
+/// unsigned and never reaches `checks` at all. It is still enforced, and is
+/// put back here.
+[[nodiscard]] std::set<std::string> enforced_terms(const SnapshotTable& actual,
+                                                  Dialect              dialect) {
+    std::set<std::string> out;
+    for (const auto& check : actual.checks) {
+        for (auto& term : detail::check_terms(check.expression)) {
+            out.insert(std::move(term));
         }
     }
-    return std::any_of(actual.checks.begin(), actual.checks.end(),
-                       [&](const SnapshotCheck& live) {
-                           return detail::normalise_check(live.expression) ==
-                                  wanted.normalised;
-                       });
+    if (!is_mysql_family(dialect)) {
+        for (const auto& column : actual.columns) {
+            if (is_integer(column.type) && is_unsigned(column.type)) {
+                out.insert(non_negative_rule(column.name));
+            }
+        }
+    }
+    return out;
+}
+
+/// Whether the table already enforces everything this CHECK says, under
+/// whatever names and in however many clauses.
+[[nodiscard]] bool already_checked(const std::set<std::string>& enforced,
+                                   const DesiredCheck&          wanted) {
+    return std::all_of(wanted.terms.begin(), wanted.terms.end(),
+                       [&](const std::string& term) { return enforced.contains(term); });
 }
 
 /// The CHECKs the model declares and the table does not have.
@@ -905,8 +947,9 @@ struct DesiredCheck {
 /// it, which is the only place one of these ever goes quietly.
 void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
                  Dialect dialect, std::vector<RebuildReason>* rebuild) {
+    const auto enforced = enforced_terms(actual, dialect);
     for (const auto& check : desired_checks(wanted)) {
-        if (already_checked(actual, check, dialect)) {
+        if (already_checked(enforced, check)) {
             continue;
         }
 
@@ -1539,13 +1582,23 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
 
     // A CHECK the model declares is not a loss: the regenerated CREATE TABLE
     // carries it. Only the ones nothing in the model accounts for are.
-    const auto declared = desired_checks(wanted);
+    // Term by term: a live CHECK is kept when the regenerated table enforces
+    // every rule in it, however the model groups them -- including the `>= 0`
+    // the table will carry for an unsigned member.
+    std::set<std::string> declared;
+    for (auto& check : desired_checks(wanted)) {
+        declared.insert(check.terms.begin(), check.terms.end());
+    }
+    for (const auto& column : wanted.columns) {
+        if (is_integer(column.type) && unsigned_by_model(column)) {
+            declared.insert(non_negative_rule(column.name));
+        }
+    }
     for (const auto& check : actual.checks) {
-        const auto normalised = detail::normalise_check(check.expression);
-        const bool kept =
-            std::any_of(declared.begin(), declared.end(), [&](const DesiredCheck& d) {
-                return d.normalised == normalised;
-            });
+        const auto terms = detail::check_terms(check.expression);
+        const bool kept  = std::all_of(terms.begin(), terms.end(), [&](const std::string& t) {
+            return declared.contains(t);
+        });
         if (!kept) {
             lost.push_back(std::format("CHECK ({})", check.expression));
         }
@@ -2603,8 +2656,76 @@ void lift_foreign_keys_around_retyped_columns(SchemaDiff& diff, std::vector<int>
 
 } // namespace
 
-SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& actual, Dialect dialect,
+namespace {
+
+/// The SQLite snapshot, with each integer column's signedness read the way
+/// the model means it.
+///
+/// The reader has no model, so it guesses from one spelling: a CHECK beside
+/// an INTEGER column saying `<column> >= 0` and nothing else is how the
+/// library writes an unsigned member, and it takes every one for that. The
+/// model settles the two ways the guess goes wrong, and only those:
+///
+/// - A signed member the model holds to that rule itself, on the column or
+///   over the row, wrote the CHECK. The column is signed and the CHECK is a
+///   CHECK; read otherwise, the column had the wrong signedness and its own
+///   rule was missing, every run.
+/// - An unsigned member whose table refuses negatives some other way --
+///   `CHECK (x >= 0 AND x <= 10)`, or a rule over the row -- is unsigned all
+///   the same; read otherwise, the table had lost the rule.
+///
+/// A member the model says nothing about keeps whatever the reader saw. So a
+/// conjunction nobody declared is left alone, as any undeclared CHECK is, and
+/// the one spelling still reads as the unsigned column it looks like.
+[[nodiscard]] SchemaSnapshot with_model_signedness(SchemaSnapshot snapshot, const Model& desired) {
+    for (const auto& wanted : desired.tables()) {
+        const SnapshotTable* found = snapshot.find(wanted.name);
+        if (found == nullptr) {
+            continue;
+        }
+        auto& table = snapshot.tables[static_cast<std::size_t>(found - snapshot.tables.data())];
+
+        std::set<std::string> terms;
+        for (const auto& check : table.checks) {
+            for (auto& term : detail::check_terms(check.expression)) {
+                terms.insert(std::move(term));
+            }
+        }
+
+        for (const auto& member : wanted.columns) {
+            const SnapshotColumn* seen = table.find_column(member.name);
+            if (seen == nullptr || !is_integer(member.type)) {
+                continue;
+            }
+            auto& column =
+                table.columns[static_cast<std::size_t>(seen - table.columns.data())];
+            const auto rule = non_negative_rule(column.name);
+
+            if (unsigned_by_model(member)) {
+                if (column.type == ColumnType::int64 && terms.contains(rule)) {
+                    column.type = ColumnType::uint64;
+                }
+            } else if (!is_unsigned(member.type) && column.type == ColumnType::uint64 &&
+                       declares_non_negative(wanted, member)) {
+                column.type = ColumnType::int64;
+                table.checks.push_back(SnapshotCheck{
+                    {}, column.name, quote_identifier(column.name, Dialect::sqlite) + " >= 0"});
+            }
+        }
+    }
+    return snapshot;
+}
+
+} // namespace
+
+SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& snapshot, Dialect dialect,
                        const DiffOptions& options) {
+    // A copy, and on SQLite only: the servers have a real UNSIGNED and read it.
+    const SchemaSnapshot  adjusted = is_mysql_family(dialect)
+                                         ? SchemaSnapshot{}
+                                         : with_model_signedness(snapshot, desired);
+    const SchemaSnapshot& actual   = is_mysql_family(dialect) ? snapshot : adjusted;
+
     SchemaDiff diff;
 
     // Each operation's place in the final order, parallel to diff.operations.

@@ -45,6 +45,12 @@ struct UnsignedKeyed {
     std::string   label;
 };
 
+/// One column held to a range by one conjunction.
+struct CheckedRange {
+    std::int32_t id = 0;
+    std::int32_t x  = 0;
+};
+
 /// A table whose rules are CHECK constraints: two on their own columns and
 /// one over the row.
 struct CheckedCharacter {
@@ -85,6 +91,15 @@ struct GenAndBits {
 };
 
 } // namespace sch_test::mysql_family
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::CheckedRange> {
+    static void describe(schemata::EntityBuilder<sch_test::mysql_family::CheckedRange>& e) {
+        e.table("checked_range");
+        e.key("id", &sch_test::mysql_family::CheckedRange::id).identity();
+        e.prop("x", &sch_test::mysql_family::CheckedRange::x).check("x >= 0 AND x <= 10");
+    }
+};
 
 template <>
 struct schemata::Entity<sch_test::mysql_family::CheckedCharacter> {
@@ -1574,9 +1589,8 @@ inline void a_literal_default_is_read_as_sql_on_both_servers(std::string_view p,
     schemata::ensure_schema(db, model);
 
     const auto drift = schemata::verify_schema(db, model);
-    CHECK(drift.empty());
     if (!drift.empty()) {
-        std::printf("      unexpected drift:\n%s", drift.report().c_str());
+        ::sch_test::fail(__FILE__, __LINE__, "unexpected drift: " + drift.report());
     }
 }
 
@@ -1632,9 +1646,8 @@ inline void a_generated_column_and_a_bit_column_scaffold_and_round_trip(std::str
     schemata::Model model;
     model.add<GenAndBits>();
     const auto drift = schemata::verify_schema(db, model);
-    CHECK(drift.empty());
     if (!drift.empty()) {
-        std::printf("      unexpected drift:\n%s", drift.report().c_str());
+        ::sch_test::fail(__FILE__, __LINE__, "unexpected drift: " + drift.report());
     }
 
     schemata::Context ctx(db, model);
@@ -2234,10 +2247,9 @@ inline void a_check_is_created_enforced_and_read_back(std::string_view p, std::u
                     schemata::check_violation);
 
     const auto drift = schemata::verify_schema(db, model);
-    CHECK(drift.empty());
     if (!drift.empty()) {
-        std::printf("      a CHECK this library wrote read back as drift:\n%s",
-                    drift.report().c_str());
+        ::sch_test::fail(__FILE__, __LINE__,
+                         "a CHECK this library wrote read back as drift: " + drift.report());
     }
     CHECK_EQ(schemata::ensure_schema(db, model).applied, std::size_t{0});
 }
@@ -2284,9 +2296,8 @@ inline void a_check_is_matched_however_spelled_and_added_where_missing(std::stri
     CHECK_NOTHROW(schemata::ensure_schema(db, model, options));
 
     const auto after = schemata::verify_schema(db, model);
-    CHECK(after.empty());
     if (!after.empty()) {
-        std::printf("      drift after adding the CHECKs:\n%s", after.report().c_str());
+        ::sch_test::fail(__FILE__, __LINE__, "drift after adding the CHECKs: " + after.report());
     }
 
     // The table's own constraint is still there under its own name: a model
@@ -2321,6 +2332,27 @@ inline void a_check_the_rows_already_break_fails_the_alter(std::string_view p,
     // The row is still there, and the rule the server refused is not
     // recorded as satisfied: the next run proposes it again.
     CHECK(!schemata::verify_schema(db, model).empty());
+}
+
+/// Two constraints on the server, one conjunction in the model: the same rows
+/// refused either way, and so the same schema.
+inline void two_checks_match_one_conjunction(std::string_view p, std::uint16_t port,
+                                             const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    db.execute("CREATE TABLE checked_range ("
+               "  id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,"
+               "  x INT NOT NULL,"
+               "  CONSTRAINT range_low CHECK (x >= 0),"
+               "  CONSTRAINT range_high CHECK (x <= 10))");
+
+    schemata::Model model;
+    model.add<CheckedRange>();
+    const auto drift = schemata::verify_schema(db, model);
+    if (!drift.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__, "unexpected drift: " + drift.report());
+    }
 }
 
 } // namespace sch_test::mysql_family

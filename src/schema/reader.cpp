@@ -920,13 +920,19 @@ void read_sqlite_columns(driver::Connection& c, SnapshotTable& table, std::strin
         column.declared_type = stmt->get_string(1);
         column.type          = sqlite_affinity(column.declared_type);
         column.primary_key   = stmt->get_int64(4) > 0;
-        // pragma_table_info reports notnull = 0 for an INTEGER PRIMARY KEY,
-        // because that column is the rowid alias rather than an ordinary
-        // NOT NULL column. Taking it at its word would make every identity
-        // key look nullable and drift forever against a model that declares
-        // it otherwise. A primary key cannot hold a null in any schema
-        // Schemata emits, so it is recorded as non-nullable.
-        column.nullable      = stmt->get_int64(2) == 0 && !column.primary_key;
+        // Taken at its word, including on a key column. SQLite's own
+        // long-standing quirk is that a PRIMARY KEY on a rowid table does not
+        // imply NOT NULL: `k TEXT PRIMARY KEY` stores a NULL key, and two of
+        // them. The pragma says so (notnull = 0), and it says 1 wherever the
+        // engine does refuse one -- NOT NULL written out, WITHOUT ROWID,
+        // STRICT. Recording every key as non-nullable hid the difference:
+        // a table that took NULL keys attested as matching a model whose
+        // freshly built table refused them.
+        //
+        // The one place the pragma's 0 is not the truth is the rowid alias,
+        // which never stores a NULL -- it is replaced with a new rowid. That
+        // is settled below, once the alias is known.
+        column.nullable      = stmt->get_int64(2) == 0;
         // Only where a parenthesised number actually is a length. The same
         // syntax carries precision and scale on DECIMAL(5,2), and reading the
         // 5 as a maximum length would have every decimal column drift against
@@ -998,6 +1004,9 @@ void read_sqlite_columns(driver::Connection& c, SnapshotTable& table, std::strin
                 key->identity      = true;
                 key->autoincrement = shape.key_autoincrement ||
                                      (declared != nullptr && declared->autoincrement);
+                // A NULL written here becomes the next rowid, so the column
+                // never holds one however the pragma reports it.
+                key->nullable = false;
             }
         }
     }
@@ -1177,8 +1186,10 @@ void read_sqlite_foreign_keys(driver::Connection& c, SnapshotTable& table,
         // SQLite does not report constraint names at all. Synthesising the
         // same name the emitter would have chosen lets the differ match a key
         // it created rather than proposing to drop and recreate it forever.
-        fk.name = std::format("FK_{}_{}_{}", table.name, fk.referenced_table,
-                              fk.columns.empty() ? "" : fk.columns.front());
+        fk.name = generated_identifier(
+            std::format("FK_{}_{}_{}", table.name, fk.referenced_table,
+                        fk.columns.empty() ? "" : fk.columns.front()),
+            Dialect::mysql);
 
         // pragma_foreign_key_list does not report DEFERRABLE, so it comes from
         // the stored statement, matched on the columns -- the only identity a

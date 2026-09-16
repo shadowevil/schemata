@@ -90,4 +90,21 @@ namespace schemata {
     return 64;
 }
 
+/// A name this library made up, shortened where it would not fit.
+///
+/// Generated names join a prefix, a table and a column or two -- `FK_`, the
+/// table, the table it references, the column -- and nothing stops that
+/// passing the limit `identifier_problem` holds every name to. A real schema
+/// reached 65 characters with one foreign key. The library then refused a name
+/// it had invented itself, and the only way past was to name the constraint by
+/// hand.
+///
+/// A name that fits comes back unchanged, so nothing that could ever have been
+/// applied is renamed. One that does not keeps as much of its start as fits
+/// beside an underscore and eight hex digits of the whole name's hash: two long
+/// names that share a start still come out different, and one long name comes
+/// out the same every time, which is what a differ comparing names needs.
+/// Shortened by characters, never through the middle of one.
+[[nodiscard]] std::string generated_identifier(std::string name, Dialect d);
+
 } // namespace schemata

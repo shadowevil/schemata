@@ -14,17 +14,23 @@
 include(ExternalProject)
 find_package(Git REQUIRED)
 
-# Full hashes, oldest first. There are no release tags yet, so the baselines
-# are where each hardening round began and ended: every schema a user of this
-# library could have built sits on one of them.
+# Full hashes, oldest first. Before the first release candidate there were no
+# tags, so the early baselines are where each hardening round began and ended;
+# after it, each is a release a user could have deployed. Every schema a user
+# of this library could have built sits on one of them.
 #
 #   2179ded  before round 1
 #   77824e2  end of round 1
 #   e0705d2  end of round 2 (the schema code round 3 started from)
+#   fbbbb1a  v0.1.0-rc.3, the release the first pilot aligned its databases with
+#
+# A cache variable, so a build directory configured before a baseline was
+# added keeps its old list until it is given the new one.
 set(SCHEMATA_UPGRADE_BASELINES
     "2179deda761f336f64f962c56f9a0d465a4e4d1b"
     "77824e2d850f86009410ec882425b0bb015961f0"
     "e0705d21c1fbffe60f71e8c7a31c32daef0c28d0"
+    "fbbbb1a9ed2aa5c9970ae7a25ae0c0e1e24ffabb"
     CACHE STRING "Commits whose databases this build must take over")
 
 set(_upgrade_root "${CMAKE_BINARY_DIR}/upgrade")

@@ -659,7 +659,7 @@ std::string rename_table_sql(std::string_view from, std::string_view to, Dialect
 // ---------------------------------------------------------------------------
 
 std::string implicit_unique_index_name(std::string_view table, std::string_view column) {
-    return std::format("UX_{}_{}", table, column);
+    return generated_identifier(std::format("UX_{}_{}", table, column), Dialect::mysql);
 }
 
 std::string create_index_sql(std::string_view table, const Index& index, Dialect dialect) {

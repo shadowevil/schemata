@@ -62,6 +62,21 @@ void record_fingerprint(driver::Connection& c, const std::string& fingerprint) {
     (void)stmt->step();
 }
 
+/// Record the fingerprint, unless it is already the one recorded.
+///
+/// A run with nothing to do -- asked to ignore the fingerprint, or pointed at
+/// a database already aligned under another name for the same model -- still
+/// rewrote the row, so a call that reported nothing applied had modified the
+/// database all the same. A deploy gate that runs `ensure_schema` against a
+/// read-mostly file noticed.
+void settle_fingerprint(driver::Connection& c, const std::string& wanted) {
+    if (recorded_fingerprint(c) == wanted) {
+        return;
+    }
+    create_meta_table(c);
+    record_fingerprint(c, wanted);
+}
+
 /// Refuse a diff that would destroy something without an explicit opt-in.
 void guard_destructive(const SchemaDiff& diff, const DiffOptions& options) {
     if (options.allow_destructive) {
@@ -742,8 +757,7 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
     // all of them succeed, so a failure partway leaves the next run to
     // re-read the schema and finish.
     result.applied = apply(connection, result.diff);
-    create_meta_table(connection);
-    record_fingerprint(connection, wanted);
+    settle_fingerprint(connection, wanted);
     return result;
 }
 
@@ -845,8 +859,7 @@ EnsureResult ensure_sqlite(driver::Connection& connection, const Model& model,
                     check_foreign_keys(connection, rebuilt);
                 }
 
-                create_meta_table(connection);
-                record_fingerprint(connection, wanted);
+                settle_fingerprint(connection, wanted);
                 open = false;
                 connection.commit();
                 break;

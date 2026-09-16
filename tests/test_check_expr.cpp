@@ -2,9 +2,11 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "sql/check_expr.h"
 
+using schemata::detail::check_terms;
 using schemata::detail::normalise_check;
 
 // ---------------------------------------------------------------------------
@@ -154,4 +156,41 @@ TEST(core, check_survives_an_expression_that_does_not_parse) {
     CHECK_NOTHROW(normalise_check(")"));
     CHECK_NOTHROW(normalise_check("a BETWEEN 1"));
     CHECK_NOTHROW(normalise_check("'unterminated"));
+}
+
+// ---------------------------------------------------------------------------
+// Terms
+//
+// A row fails a CHECK when the expression is false and passes when it is true
+// or NULL. Under three-valued logic `a AND b` is false exactly when one of the
+// two is, so one CHECK of `a AND b` and two CHECKs of `a` and `b` refuse the
+// same rows. These are what the differ compares.
+// ---------------------------------------------------------------------------
+
+TEST(core, check_terms_split_a_conjunction_however_it_is_bracketed) {
+    const std::vector<std::string> both{normalise_check("x >= 0"), normalise_check("x <= 10")};
+    CHECK(check_terms("x >= 0 AND x <= 10") == both);
+    CHECK(check_terms("((`x` >= 0) and (`x` <= 10))") == both);
+}
+
+TEST(core, check_terms_flatten_a_chain_whichever_way_it_associates) {
+    const auto left  = check_terms("(a > 0 AND b > 0) AND c > 0");
+    const auto right = check_terms("a > 0 AND (b > 0 AND c > 0)");
+    CHECK_EQ(left.size(), std::size_t{3});
+    CHECK(left == right);
+}
+
+TEST(core, check_terms_leave_everything_but_and_whole) {
+    // OR does not distribute over separate constraints: `CHECK (a) CHECK (b)`
+    // is not `CHECK (a OR b)`. Neither does a negation, and the AND inside a
+    // BETWEEN is not a conjunction at all.
+    CHECK_EQ(check_terms("a OR b AND c").size(), std::size_t{1});
+    CHECK_EQ(check_terms("NOT (a AND b)").size(), std::size_t{1});
+    CHECK_EQ(check_terms("x BETWEEN 1 AND 10").size(), std::size_t{1});
+    CHECK_EQ(check_terms("(a AND b) = 1").size(), std::size_t{1});
+}
+
+TEST(core, check_terms_of_something_that_does_not_parse_are_the_whole_of_it) {
+    CHECK_EQ(check_terms("CASE WHEN a THEN 1 END = 1 AND b > 0").size(), std::size_t{1});
+    CHECK(check_terms("").empty());
 }

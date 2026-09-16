@@ -1,6 +1,7 @@
 #include "sql/check_expr.h"
 
 #include <cstddef>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -112,6 +113,15 @@ public:
         }
         return out;
     }
+    /// What a canonical form this parser produced is a conjunction of.
+    ///
+    /// Looked up by the text rather than carried beside it, because a grouped
+    /// expression hands its inner text straight back out -- so `(a AND b)` and
+    /// `a AND b` arrive here as the same string, which is the point.
+    [[nodiscard]] std::vector<std::string> terms_of(const std::string& text) const {
+        const auto found = conjunctions_.find(text);
+        return found == conjunctions_.end() ? std::vector<std::string>{text} : found->second;
+    }
 
 private:
     using Rule = std::optional<std::string> (Parser::*)();
@@ -119,6 +129,10 @@ private:
     const std::vector<SqlToken>& tokens_;
     std::size_t                  at_ = 0;
     bool                         ok_ = true;
+
+    /// Every AND this parser built, by its canonical text, with the terms
+    /// it joins -- flattened, so a chain of three is three terms.
+    std::map<std::string, std::vector<std::string>> conjunctions_;
 
     [[nodiscard]] bool done() const noexcept { return at_ >= tokens_.size(); }
 
@@ -182,6 +196,15 @@ private:
             auto right = (this->*next)();
             if (!right) {
                 return std::nullopt;
+            }
+            if (found == "AND") {
+                auto terms = terms_of(*left);
+                for (auto& term : terms_of(*right)) {
+                    terms.push_back(std::move(term));
+                }
+                left                = joined(*left, found, *right);
+                conjunctions_[*left] = std::move(terms);
+                continue;
             }
             left = joined(*left, found, *right);
         }
@@ -486,6 +509,19 @@ std::string normalise_check(std::string_view expression) {
     Parser     parser(tokens);
     const auto canonical = parser.run();
     return canonical ? *canonical : flat(tokens);
+}
+
+std::vector<std::string> check_terms(std::string_view expression) {
+    const auto tokens = without_introducers(tokenize(expression));
+    if (tokens.empty()) {
+        return {};
+    }
+    Parser     parser(tokens);
+    const auto canonical = parser.run();
+    if (!canonical) {
+        return {flat(tokens)};
+    }
+    return parser.terms_of(*canonical);
 }
 
 } // namespace schemata::detail

@@ -86,6 +86,13 @@ target_link_libraries(app PRIVATE Schemata::sqlite)
 If neither is found the archive is skipped with a message naming
 `SCHEMATA_SQLITE_AMALGAMATION`, rather than failing your build.
 
+**Compiling `sqlite3.c` in your own build instead?** Outside Windows, define
+`HAVE_USLEEP=1`. Without it SQLite's busy handler sleeps a whole second at a
+time, so a `SqliteOptions::busy_timeout` under a second never waits at all and
+the default five seconds is five tries. A distribution's configure script sets
+it and the build here sets it for you; compiling the amalgamation directly sets
+nothing.
+
 **The amalgamation is exported with the rest.** When you build it here, an
 install carries it, so a consumer of your install needs no SQLite of its own.
 A system SQLite is a real dependency and the installed package looks for it.

@@ -19,13 +19,14 @@
 #include <schemata/core/identifier.h>
 #include <schemata/model/entity.h>
 #include <schemata/model/model.h>
+#include <schemata/sql/ddl.h>
 
 using namespace schemata;
 
 namespace {
 
-/// A key column declared nullable. Both engines force a primary key to NOT
-/// NULL whatever the DDL asked, so model and database can never agree.
+/// A key column declared nullable. The servers force a primary key to NOT
+/// NULL whatever the DDL asked, so model and database can never agree there.
 struct OptionalKey {
     std::optional<std::int64_t> id;
     std::string                 label;
@@ -92,8 +93,8 @@ struct CaseOnlyColumns {
     std::string  FOO;
 };
 
-/// A unique column on a table long enough that the implied index name
-/// overruns the identifier limit.
+/// A unique column on a table long enough that the implied index name would
+/// overrun the identifier limit if it were not shortened.
 struct LongUnique {
     std::int64_t id = 0;
     std::string  a_column_name_that_is_also_rather_long_indeed;
@@ -322,8 +323,9 @@ TEST(core, a_nullable_primary_key_is_reported) {
     Model m;
     m.add<OptionalKey>();
 
-    // Both engines force a key column to NOT NULL, so this would otherwise
-    // read back as non-nullable and differ from the model on every run.
+    // The servers force a key column to NOT NULL, so this would read back as
+    // non-nullable and differ from the model on every run. Refused on SQLite
+    // too, which would take it, so that the model stays one model.
     CHECK(reports(m.validate(Dialect::sqlite), "nullable"));
     CHECK(reports(m.validate(Dialect::mysql), "nullable"));
 }
@@ -346,12 +348,19 @@ TEST(core, two_indexes_sharing_a_name_are_reported) {
     CHECK(reports(m.validate(Dialect::sqlite), "shares its name"));
 }
 
-TEST(core, the_index_name_implied_by_unique_is_checked_for_length) {
-    // The name is built at emit time, so without this it escapes validation
-    // entirely and fails at CREATE UNIQUE INDEX instead.
+TEST(core, the_index_name_implied_by_unique_is_shortened_to_fit) {
+    // The name is built at emit time. It used to be checked for length here
+    // and refused, which made the model unusable over a name nobody chose;
+    // now a name that would not fit is shortened, and the check that remains
+    // is for everything else an identifier can get wrong.
     Model m;
     m.add<LongUnique>();
-    CHECK(reports(m.validate(Dialect::mysql), "is unique, and the index name"));
+    CHECK(!reports(m.validate(Dialect::mysql), "is unique, and the index name"));
+
+    const auto implied = implicit_unique_index_name(
+        "a_table_name_that_is_quite_long_on_its_own_account",
+        "a_column_name_that_is_also_rather_long_indeed");
+    CHECK(!identifier_problem(implied, Dialect::mysql).has_value());
 }
 
 TEST(core, set_default_is_reported_on_the_mysql_family_only) {

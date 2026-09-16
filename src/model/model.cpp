@@ -219,8 +219,12 @@ void Model::resolve_references() {
             }
 
             if (fk.name.empty()) {
-                fk.name = std::format("FK_{}_{}_{}", table.name, target->name,
-                                      fk.columns.empty() ? "" : fk.columns.front());
+                // Portable by construction: the same limit on every engine,
+                // so the name does not depend on which one this model meets.
+                fk.name = generated_identifier(
+                    std::format("FK_{}_{}_{}", table.name, target->name,
+                                fk.columns.empty() ? "" : fk.columns.front()),
+                    Dialect::mysql);
             }
         }
     }
@@ -238,6 +242,18 @@ std::string Model::fingerprint() const {
               [](const Table* a, const Table* b) { return a->name < b->name; });
 
     detail::Fnv1a h;
+
+    // The rules a live schema is read and compared by. A recorded fingerprint
+    // says the database was found in line with this model under the rules of
+    // the release that recorded it; change the rules -- a column read
+    // differently, a property compared that was not -- and a database in line
+    // under the old ones may not be under the new. Trusting the record then
+    // has ensure_schema() skip the very drift verify_schema() reports, which
+    // is how v0.1.0-rc.3's databases would have met a key read truthfully.
+    //
+    // Bump it with any such change. It costs each database one read of the
+    // live schema, once, on the first run of the release that bumped it.
+    h.add("rules 2");
 
     for (const Table* table : ordered) {
         h.add("T");
@@ -518,10 +534,13 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
             }
 
             if (c.primary_key && c.nullable) {
-                // Both engines force a primary key column to NOT NULL
-                // whatever the DDL asked for, so the model and the live
-                // schema can never agree and every run reports drift. The
-                // fix is in the entity: drop the std::optional.
+                // MySQL and MariaDB force a primary key column to NOT NULL
+                // whatever the DDL asked for, so there the model and the live
+                // schema can never agree. SQLite would take one -- a rowid
+                // table's key does not imply NOT NULL -- but a model that
+                // needs a NULL key is not portable, and a key that can be
+                // NULL, twice, is not much of a key. The fix is in the
+                // entity: drop the std::optional.
                 problems.push_back(std::format(
                     "{}.{} is part of the primary key but is declared nullable; "
                     "a key column cannot be std::optional",

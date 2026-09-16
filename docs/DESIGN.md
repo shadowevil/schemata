@@ -241,6 +241,15 @@ name they are skipped, so neither spelling is proposed for dropping.
 schema. The real lever is a model fingerprint stored in `__schemata_meta`:
 a matching hash means the live read is skipped entirely.
 
+The hash covers the rules as well as the model. A recorded fingerprint says the
+database was found in line with the model by the release that recorded it, and
+a release that reads or compares a schema differently can disagree about the
+same database. So the fingerprint starts with a rules number, bumped with any
+such change: each database pays one live read on the first run of that
+release, and a table the new rules find wanting is reported by
+`ensure_schema()` rather than trusted past. `verify_schema()` never consults
+the fingerprint.
+
 ### D5 -- Backends are chosen at link time
 
 Four archives:
@@ -374,6 +383,23 @@ back to its flat token stream. That direction costs a rebuild nothing needed
 and says so out loud; the other direction, two different rules reducing to one,
 would be a wrong answer from `verify_schema()` and is never taken.
 
+Top-level `AND` is the one piece of structure compared across constraints
+rather than within one. `CHECK (x >= 0) CHECK (x <= 10)` and
+`CHECK (x >= 0 AND x <= 10)` refuse exactly the same rows -- a row passes a
+CHECK unless the expression is false, and a conjunction is false exactly when
+one of its terms is -- so a table's constraints are split into their terms, a
+declared CHECK is present when every one of its terms is, and a rebuild loses a
+constraint only when one of its terms is enforced by nothing in the model.
+Nothing else is split: `OR`, `NOT`, and an `AND` beneath either, stay whole.
+
+On SQLite one of those terms means a type. `<column> >= 0` beside an INTEGER is
+how an unsigned member is written, and the reader, which has no model, reads
+every such CHECK as an unsigned column. The model settles it before anything is
+compared: a signed member the model holds to `>= 0` itself -- on the column or
+over the row -- is signed, with a CHECK; an unsigned member whose table refuses
+negatives in a larger rule is unsigned. A member the model says nothing about
+keeps what the reader saw, so a rule nobody declared is still left alone.
+
 Adding one is destructive, because rows already there may break it. A CHECK the
 model does not declare is never proposed for dropping: rule 3 below, the same
 stance taken towards an index no model could declare. MySQL before 8.0.16 is
@@ -444,6 +470,14 @@ Schemata closes this structurally: no public API accepts a caller-supplied
 identifier, every identifier originates in the model, and every identifier
 is delimiter-quoted on emit. Values are bound, always; there is no
 interpolation path in the query API at all.
+
+A name the library makes up -- `FK_`, `IX_`, `UX_` and `CK_`, built from table
+and column names -- is held to 64 characters on every engine, SQLite included,
+so the name a model produces does not depend on which engine it meets. One that
+would be longer keeps its first 55 characters and gains `_` and eight hex digits
+of a hash of the whole, so two long names that start alike stay apart. A name
+the model spells out is never shortened: it is refused, because a caller who
+chose it is owed the name they chose or an error.
 
 ### D9 -- Connection pool, not thread pool
 
@@ -783,6 +817,14 @@ matched the model exactly and was then quietly reduced to
 indexes from the model. `pragma_index_xinfo` does report both, and a rebuild
 now puts them back for an index that is otherwise exactly the model's.
 
+Carried, not compared -- except on a unique index. There the collation is part
+of the rule: `UNIQUE (name COLLATE BINARY)` over a `NOCASE` column admits `Map`
+beside `map`, which the model's index refuses. A unique index is the model's
+only when its columns compare the way the columns themselves do, and one under
+another collation is drift, destructive because the rows it let in may not fit
+the index that replaces it. On an ordinary index the collation decides only
+which queries it can serve.
+
 What no model can express is the rest of the index: one over an expression,
 one with a `WHERE` covering some of the rows, one over a generated column, and
 on the MySQL family a functional index or one over a column prefix. Reported
@@ -810,6 +852,21 @@ compared, because rebuilding a table over it would be a destructive operation
 to change a guarantee about deleted rows. `.identity()` on a table Schemata
 creates still emits `AUTOINCREMENT`, and the high-water mark still survives a
 rebuild.
+
+### A SQLite key is NOT NULL only where the table says so
+
+A `PRIMARY KEY` on a rowid table does not imply `NOT NULL` -- a bug SQLite kept
+for compatibility -- so `name TEXT PRIMARY KEY` stores a NULL key, and two of
+them. The servers force a key to NOT NULL whatever the DDL says; SQLite forces
+it only for the rowid alias, which replaces a NULL with a new rowid, and for a
+`WITHOUT ROWID` table. Everywhere else the table's own `NOT NULL` is what
+decides, and the reader reports what the table enforces.
+
+A model key is always NOT NULL, so a hand-written table keyed that way is
+drift: a rebuild, destructive because a NULL key already there would fail it.
+The scaffolder writes such a key as a plain member, not an optional, and says
+in the generated comment that `verify_schema()` will report the table until it
+is rebuilt.
 
 ### A view is never broken to make a schema change
 
