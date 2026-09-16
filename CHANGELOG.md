@@ -58,6 +58,11 @@ versioning, with the caveat that everything before 1.0 may change.
   toolchain: GCC with `-Werror`, SQLite from the vendored amalgamation, no
   client library needed. It caught a `-Wshadow=local` in this work that MSVC
   compiled without a word.
+- **`tools/sqlite_floor.sh`** does the same for the `sqlite-versions` leg,
+  building against 3.34.1, 3.35.5 and 3.37.2. The vendored amalgamation is
+  current, so an ordinary build says nothing about the floor -- and what
+  changes below it is capability rather than syntax, since there is no
+  `DROP COLUMN` before 3.35.
 - **macOS and the seven-version server matrix moved to `workflow_dispatch`.**
   A push costs 11 CI jobs instead of 20. Both still run, on demand, which is
   what a tag should be preceded by.
