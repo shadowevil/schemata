@@ -434,6 +434,34 @@ namespace {
     return wanted.unique == actual.unique && same_names(wanted.columns, actual.columns);
 }
 
+/// A constraint the database already enforces that is what this index asks
+/// for, under a name no model could have written.
+///
+/// SQLite names the index behind an inline `UNIQUE` column constraint itself
+/// -- `sqlite_autoindex_accounts_1` -- and will not let it be dropped while
+/// the constraint stands. A model declaring `unique()` on that column asks for
+/// `UX_accounts_name`, so matched by name alone the differ found nothing,
+/// proposed a second unique index over the same column, and classified it
+/// destructive because a unique index can fail on duplicate rows. Against a
+/// database whose uniqueness is spelled inline -- which is how nearly every
+/// hand-written schema spells it -- that refused every run, and no model could
+/// be written that served both a fresh database and an existing one.
+///
+/// The rebuild path already reasons this way about the same pair: a model's
+/// unique index over the same columns is what replaces an inline UNIQUE, and
+/// nothing else does. This is that rule asked in the other direction.
+[[nodiscard]] const SnapshotIndex* constraint_already_enforcing(const SnapshotTable& actual,
+                                                                const Index&         wanted) {
+    if (!wanted.unique) {
+        return nullptr;  // only uniqueness can stand in for uniqueness
+    }
+    const auto it = std::find_if(actual.indexes.begin(), actual.indexes.end(),
+                                 [&](const SnapshotIndex& live) {
+                                     return live.constraint_backed && index_matches(wanted, live);
+                                 });
+    return it == actual.indexes.end() ? nullptr : &*it;
+}
+
 /// Whether a model could declare this index at all.
 ///
 /// Four shapes it could not: an index over an expression, one that indexes
@@ -787,6 +815,12 @@ void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
     for (const auto& index : indexes) {
         const SnapshotIndex* live = actual.find_index(index.name);
         if (live != nullptr && index_matches(index, *live)) {
+            continue;
+        }
+
+        // Nothing under the model's name, but the uniqueness it asks for is
+        // already enforced by a constraint the model cannot name or drop.
+        if (live == nullptr && constraint_already_enforcing(actual, index) != nullptr) {
             continue;
         }
 
@@ -1534,6 +1568,22 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
 
     Table staged = wanted;
     staged.name  = staging;
+
+    // AUTOINCREMENT comes from the live table, not the model.
+    //
+    // The keyword is not compared -- a model matches a key with or without it
+    // -- so a model that never mentions it is the ordinary case for a table
+    // that has it, and regenerating CREATE TABLE from that model alone would
+    // quietly take it away. What it promises is that a key is never handed
+    // out twice, which is exactly the promise a rebuild is otherwise at pains
+    // to keep: the sqlite_sequence mark is put back further down for the same
+    // reason. Losing the keyword would make that restoration pointless.
+    for (Column& column : staged.columns) {
+        const SnapshotColumn* live = actual.find_column(column.name);
+        if (live != nullptr && live->autoincrement) {
+            column.autoincrement = true;
+        }
+    }
 
     // Declared types come from the live table wherever the two sides already
     // agree about the type, so a column written as NUMERIC(10,2), DATE or

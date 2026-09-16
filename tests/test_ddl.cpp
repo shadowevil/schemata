@@ -162,8 +162,15 @@ TEST(core, an_unsigned_identity_key_takes_sqlites_inline_spelling) {
     table.columns.push_back(key);
 
     const auto sql = create_table_sql(table, Dialect::sqlite);
-    CHECK(contains(sql, "INTEGER PRIMARY KEY AUTOINCREMENT"));
+    CHECK(contains(sql, "\"id\" INTEGER PRIMARY KEY"));
     CHECK(!contains(sql, "PRIMARY KEY (\"id\")"));
+    // The keyword only where the model asked for it.
+    CHECK(!contains(sql, "AUTOINCREMENT"));
+
+    Table asked                    = table;
+    asked.columns[0].autoincrement = true;
+    CHECK(contains(create_table_sql(asked, Dialect::sqlite),
+                   "\"id\" INTEGER PRIMARY KEY AUTOINCREMENT"));
 }
 
 TEST(core, a_collation_follows_the_type) {
@@ -585,7 +592,7 @@ TEST(core, sqlite_declares_a_single_integer_identity_key_inline) {
     CHECK(uses_inline_identity_key(*m.find<User>(), Dialect::sqlite));
 
     const auto sql = create_table_sql(*m.find<User>(), Dialect::sqlite);
-    CHECK(contains(sql, "\"id\" INTEGER PRIMARY KEY AUTOINCREMENT"));
+    CHECK(contains(sql, "\"id\" INTEGER PRIMARY KEY"));
     CHECK(!contains(sql, "PRIMARY KEY (\"id\")"));
     // BIGINT would make AUTOINCREMENT illegal, so it must not appear.
     CHECK(!contains(sql, "BIGINT"));

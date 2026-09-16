@@ -1784,6 +1784,18 @@ struct LegacyDroppedRelaxed {
     std::optional<std::string> keep;
 };
 
+/// A table whose uniqueness a hand-written schema would spell inline.
+struct Account {
+    std::int64_t id = 0;
+    std::string  name;
+};
+
+/// The same key, asking for the keyword a plain rowid alias does without.
+struct Counter {
+    std::int64_t id = 0;
+    std::string  label;
+};
+
 } // namespace ddl_reader
 
 template <>
@@ -1840,6 +1852,24 @@ struct schemata::Entity<ddl_reader::StockSigned> {
         e.table("uq_stock");
         e.key("id", &ddl_reader::StockSigned::id).identity();
         e.prop("qty", &ddl_reader::StockSigned::qty);
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::Account> {
+    static void describe(schemata::EntityBuilder<ddl_reader::Account>& e) {
+        e.table("accounts");
+        e.key("id", &ddl_reader::Account::id).identity();
+        e.prop("name", &ddl_reader::Account::name).max_length(64).unique();
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::Counter> {
+    static void describe(schemata::EntityBuilder<ddl_reader::Counter>& e) {
+        e.table("counters");
+        e.key("id", &ddl_reader::Counter::id).autoincrement();
+        e.prop("label", &ddl_reader::Counter::label).max_length(32);
     }
 };
 
@@ -2194,6 +2224,75 @@ TEST(sqlite, an_index_the_model_cannot_express_is_left_out_of_the_diff) {
     CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' "
                            "AND name LIKE 'ix_people_%'"),
              std::int64_t{3});
+}
+
+TEST(sqlite, a_model_unique_is_satisfied_by_an_inline_unique_constraint) {
+    // SQLite names the index behind an inline UNIQUE itself and will not let
+    // it be dropped while the constraint stands. Matched by name alone, a
+    // model declaring unique() on that column found nothing, proposed a
+    // second unique index over the same column, and had it refused as
+    // destructive -- so against a schema that spells uniqueness inline, which
+    // is how nearly every hand-written one spells it, no model could be
+    // written that served both an existing database and a fresh one.
+    auto db = memory_db();
+    db->execute("CREATE TABLE accounts ("
+                "  id INTEGER PRIMARY KEY,"
+                "  name TEXT NOT NULL UNIQUE COLLATE NOCASE)");
+
+    Model model;
+    model.add<ddl_reader::Account>();
+
+    const auto drift = schemata::verify_schema(*db, model);
+    if (!drift.empty()) {
+        sch_test::fail(__FILE__, __LINE__,
+                       "an inline UNIQUE read as drift: " + drift.report());
+    }
+
+    const auto result = schemata::ensure_schema(*db, model);
+    CHECK_EQ(result.applied, std::size_t{0});
+
+    // And the constraint is still the database's own, not a second index
+    // beside it.
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' "
+                           "AND tbl_name = 'accounts' AND name = 'UX_accounts_name'"),
+             std::int64_t{0});
+    db->execute("INSERT INTO accounts (name) VALUES ('ann')");
+    CHECK_THROWS_AS(db->execute("INSERT INTO accounts (name) VALUES ('ann')"),
+                    schemata::unique_violation);
+
+    // The same model still builds a fresh database, where there is no
+    // constraint to stand in and the index is the model's own.
+    auto fresh = memory_db();
+    CHECK_NOTHROW(schemata::ensure_schema(*fresh, model));
+    CHECK(schemata::verify_schema(*fresh, model).empty());
+    CHECK_EQ(count_of(*fresh, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' "
+                              "AND name = 'UX_accounts_name'"),
+             std::int64_t{1});
+}
+
+TEST(sqlite, an_identity_key_is_a_plain_rowid_alias_unless_the_model_asks) {
+    // AUTOINCREMENT was emitted for every identity key, so a table Schemata
+    // built was spelled differently from the one a hand-written migration had
+    // built beside it, and carried a sqlite_sequence row and a ceiling nobody
+    // had asked for. SQLite's own advice is the plain alias.
+    auto  db = memory_db();
+    Model plain;
+    plain.add<ddl_reader::Account>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, plain));
+    const auto sql = text_of(*db, "SELECT sql FROM sqlite_master WHERE name = 'accounts'");
+    CHECK(sql.find("INTEGER PRIMARY KEY") != std::string::npos);
+    CHECK(sql.find("AUTOINCREMENT") == std::string::npos);
+
+    Model asked;
+    asked.add<ddl_reader::Counter>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, asked));
+    const auto counter_sql =
+        text_of(*db, "SELECT sql FROM sqlite_master WHERE name = 'counters'");
+    CHECK(counter_sql.find("INTEGER PRIMARY KEY AUTOINCREMENT") != std::string::npos);
+
+    // Either spelling is the same key to the differ, so neither drifts.
+    CHECK(schemata::verify_schema(*db, plain).empty());
+    CHECK(schemata::verify_schema(*db, asked).empty());
 }
 
 TEST(sqlite, a_column_defaulting_to_the_current_time_is_added_by_a_rebuild) {

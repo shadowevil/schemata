@@ -74,7 +74,7 @@ struct schemata::Entity<sch_test::rebuild_sqlite::WidgetStrict> {
     static void describe(schemata::EntityBuilder<sch_test::rebuild_sqlite::WidgetStrict>& e) {
         using W = sch_test::rebuild_sqlite::WidgetStrict;
         e.table("widgets");
-        e.key("id", &W::id).identity();
+        e.key("id", &W::id).autoincrement();
         e.prop("label", &W::label).max_length(80).indexed("IX_widgets_label");
         e.prop("quantity", &W::quantity);
     }
@@ -85,7 +85,7 @@ struct schemata::Entity<sch_test::rebuild_sqlite::WidgetRelaxed> {
     static void describe(schemata::EntityBuilder<sch_test::rebuild_sqlite::WidgetRelaxed>& e) {
         using W = sch_test::rebuild_sqlite::WidgetRelaxed;
         e.table("widgets");
-        e.key("id", &W::id).identity();
+        e.key("id", &W::id).autoincrement();
         e.prop("label", &W::label).max_length(80).indexed("IX_widgets_label");
         e.prop("quantity", &W::quantity);
     }
@@ -96,7 +96,7 @@ struct schemata::Entity<sch_test::rebuild_sqlite::WidgetTrimmed> {
     static void describe(schemata::EntityBuilder<sch_test::rebuild_sqlite::WidgetTrimmed>& e) {
         using W = sch_test::rebuild_sqlite::WidgetTrimmed;
         e.table("widgets");
-        e.key("id", &W::id).identity();
+        e.key("id", &W::id).autoincrement();
         e.prop("label", &W::label).max_length(80).indexed("IX_widgets_label");
     }
 };

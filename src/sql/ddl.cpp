@@ -416,7 +416,15 @@ std::string column_definition_sql(const Column& column, Dialect dialect,
         // it. An unsigned key therefore goes without the CHECK an unsigned
         // column would otherwise carry, which costs nothing: the value is a
         // rowid the engine allocates, and it allocates positive ones.
-        sql += " INTEGER PRIMARY KEY AUTOINCREMENT";
+        //
+        // The keyword only where the model asked for it. A plain rowid alias
+        // is what SQLite itself recommends and what a hand-written schema
+        // almost always says, so emitting AUTOINCREMENT for every identity
+        // key left a model-built table spelled differently from the one a
+        // migration had built beside it -- and carrying a sqlite_sequence
+        // row, and a ceiling, that nobody had asked for.
+        sql += column.autoincrement ? " INTEGER PRIMARY KEY AUTOINCREMENT"
+                                    : " INTEGER PRIMARY KEY";
         return sql;
     }
 

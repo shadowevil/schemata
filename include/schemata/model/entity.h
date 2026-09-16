@@ -223,6 +223,15 @@ public:
         return *this;
     }
 
+    /// SQLite only: write this identity key as `INTEGER PRIMARY KEY
+    /// AUTOINCREMENT`, so a key is never reused after the highest row is
+    /// deleted. Off by default -- see `Column::autoincrement`.
+    ColumnBuilder& autoincrement() {
+        col().identity      = true;
+        col().autoincrement = true;
+        return *this;
+    }
+
     /// Raw SQL for the column default, emitted verbatim into DDL.
     ///
     /// Part of the schema rather than a value, so it comes from the model

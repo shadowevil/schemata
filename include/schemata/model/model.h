@@ -69,6 +69,22 @@ struct Column {
     /// than written.
     bool identity = false;
 
+    /// SQLite only: spell an identity key `INTEGER PRIMARY KEY AUTOINCREMENT`
+    /// rather than plain `INTEGER PRIMARY KEY`.
+    ///
+    /// Off by default, which is SQLite's own advice: the keyword costs a
+    /// `sqlite_sequence` row per insert and makes the table fail once the
+    /// key space is exhausted, where a plain rowid alias would carry on. What
+    /// it buys is the promise that a key is never reused after the highest
+    /// row is deleted -- worth asking for where a stale reference to a
+    /// deleted row must never resolve to a new one, and worth nothing
+    /// otherwise.
+    ///
+    /// It decides how a column is *written*, not how one is compared: a
+    /// model matches a live key with or without the keyword either way, so
+    /// setting this never rebuilds a table to add it. See `identity_matches`.
+    bool autoincrement = false;
+
     bool unique = false;
 
     /// Declared length for text columns. Absent means unbounded, which

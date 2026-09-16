@@ -894,7 +894,11 @@ void append_members(std::string& out, const Plan& plan, std::size_t t) {
                                          const SnapshotColumn& column) {
     std::string out;
     if (column.identity) {
-        out += ".identity()";
+        // autoincrement() is identity() plus the keyword, so it stands in for
+        // both. Scaffolding a key spelled AUTOINCREMENT as a plain identity()
+        // would have the model rebuild the table without it, giving up a
+        // promise the database was keeping.
+        out += column.autoincrement ? ".autoincrement()" : ".identity()";
     }
 
     // Before max_length, because one_of() decides the type and the length
