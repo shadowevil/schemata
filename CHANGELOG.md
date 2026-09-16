@@ -3,6 +3,26 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## v0.1.0-rc.5 -- 2026-09-16
+
+- **A model can make a SQLite table `STRICT`.** `e.strict()` in `describe()`,
+  and every value is then held to its column's type, from any writer. Asked
+  for by the pilot.
+  - The columns of a `STRICT` table are declared as storage classes, which is
+    all SQLite accepts there: a bounded string is TEXT, a `.decimal()` is REAL.
+    SQLite enforced neither the length nor the digits anyway, and the model
+    still carries both. A `STRICT` table's REAL matches the model's decimal.
+  - Making an existing table `STRICT` is a destructive rebuild: a row already
+    holding the wrong type fails the copy, and nothing changes.
+  - A model that does not declare `STRICT` leaves a `STRICT` table alone, and
+    a column it adds is spelled so that the table accepts it -- where before,
+    `ADD COLUMN ... VARCHAR(16)` was refused by SQLite outright. A rebuild for
+    another reason still names `STRICT` as lost.
+  - Needs SQLite 3.37; `ensure_schema()` and `verify_schema()` refuse such a
+    model below it. Nothing on MySQL or MariaDB.
+  - A model that does not use it keeps its fingerprint, so no database is read
+    again for it.
+
 ## v0.1.0-rc.4 -- 2026-09-16
 
 The findings of the rc.3 pilot, which passed on all three of its databases.
