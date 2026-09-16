@@ -181,8 +181,32 @@ namespace {
 ///
 /// The inline identity key goes without the CHECK (see
 /// `column_definition_sql`), so the model's side of it is not asked for one.
+/// The canonical form of `<column> >= 0`, the CHECK SQLite uses to mean
+/// unsigned.
+[[nodiscard]] std::string non_negative_rule(std::string_view column) {
+    return detail::normalise_check(quote_identifier(column, Dialect::sqlite) + " >= 0");
+}
+
+/// Whether a model's own CHECK on this column is that one.
+///
+/// It is also a perfectly ordinary rule to write by hand on a signed member:
+/// a duration, a count, a tick interval. The reader cannot tell the two apart
+/// -- it has no model -- and reads every such CHECK on an INTEGER column back
+/// as an unsigned type. So the model has to be the one to say which it was.
+[[nodiscard]] bool declares_non_negative(const Column& column) {
+    return column.check && detail::normalise_check(*column.check) == non_negative_rule(column.name);
+}
+
 [[nodiscard]] bool sqlite_signedness_differs(const Column& wanted, const SnapshotColumn& actual) {
     if (!is_integer(wanted.type) || !is_integer(actual.type)) {
+        return false;
+    }
+    // A signed member whose own CHECK is `>= 0`. Whether the table has that
+    // CHECK is a question for `diff_checks`, and asking it here as well read
+    // the rule the model wrote as a column of the wrong signedness -- drift
+    // on both counts, every run, and a rebuild that re-created the very
+    // CHECK it was reported as missing.
+    if (!is_unsigned(wanted.type) && declares_non_negative(wanted)) {
         return false;
     }
     const bool checked = is_unsigned(wanted.type) && !(wanted.identity && wanted.primary_key);
@@ -824,6 +848,9 @@ struct DesiredCheck {
 
     /// And as it is compared. See `detail::normalise_check`.
     std::string normalised;
+
+    /// The column the model declared it on, or empty for a table constraint.
+    std::string column;
 };
 
 [[nodiscard]] std::vector<DesiredCheck> desired_checks(const Table& table) {
@@ -832,12 +859,13 @@ struct DesiredCheck {
         if (column.check) {
             out.push_back(DesiredCheck{std::format("CK_{}_{}", table.name, column.name),
                                        *column.check,
-                                       detail::normalise_check(*column.check)});
+                                       detail::normalise_check(*column.check),
+                                       column.name});
         }
     }
     for (const auto& check : table.checks) {
         out.push_back(DesiredCheck{check.name, check.expression,
-                                   detail::normalise_check(check.expression)});
+                                   detail::normalise_check(check.expression), {}});
     }
     return out;
 }
@@ -848,7 +876,18 @@ struct DesiredCheck {
 /// declared it against: neither server records which column a constraint was
 /// written beside, so `status >= 0` read back off MySQL belongs to no column
 /// at all and would never be found by looking under one.
-[[nodiscard]] bool already_checked(const SnapshotTable& actual, const DesiredCheck& wanted) {
+[[nodiscard]] bool already_checked(const SnapshotTable& actual, const DesiredCheck& wanted,
+                                   Dialect dialect) {
+    // On SQLite, `<column> >= 0` on an INTEGER is read back as the column
+    // being unsigned and never appears among the table's CHECKs. It is still
+    // there; this is where it went.
+    if (!is_mysql_family(dialect) && !wanted.column.empty() &&
+        wanted.normalised == non_negative_rule(wanted.column)) {
+        const SnapshotColumn* live = actual.find_column(wanted.column);
+        if (live != nullptr && is_integer(live->type) && is_unsigned(live->type)) {
+            return true;
+        }
+    }
     return std::any_of(actual.checks.begin(), actual.checks.end(),
                        [&](const SnapshotCheck& live) {
                            return detail::normalise_check(live.expression) ==
@@ -867,7 +906,7 @@ struct DesiredCheck {
 void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
                  Dialect dialect, std::vector<RebuildReason>* rebuild) {
     for (const auto& check : desired_checks(wanted)) {
-        if (already_checked(actual, check)) {
+        if (already_checked(actual, check, dialect)) {
             continue;
         }
 

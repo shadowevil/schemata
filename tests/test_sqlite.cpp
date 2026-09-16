@@ -1811,6 +1811,19 @@ struct CharacterUnchecked {
     std::int64_t gender = 0;
 };
 
+/// A signed integer the model constrains to be non-negative -- which is,
+/// character for character, the CHECK SQLite uses to mean unsigned.
+struct Timing {
+    std::int64_t id          = 0;
+    std::int64_t duration_ms = 0;
+};
+
+/// The same column with nothing said about it.
+struct TimingUnchecked {
+    std::int64_t id          = 0;
+    std::int64_t duration_ms = 0;
+};
+
 /// A column with an enumeration, which writes a CHECK of the library's own on
 /// SQLite, beside a column the model constrains itself.
 struct Ticket {
@@ -1914,6 +1927,24 @@ struct schemata::Entity<ddl_reader::CharacterUnchecked> {
         e.key("id", &ddl_reader::CharacterUnchecked::id).identity();
         e.prop("level", &ddl_reader::CharacterUnchecked::level);
         e.prop("gender", &ddl_reader::CharacterUnchecked::gender);
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::Timing> {
+    static void describe(schemata::EntityBuilder<ddl_reader::Timing>& e) {
+        e.table("timings");
+        e.key("id", &ddl_reader::Timing::id).identity();
+        e.prop("duration_ms", &ddl_reader::Timing::duration_ms).check("duration_ms >= 0");
+    }
+};
+
+template <>
+struct schemata::Entity<ddl_reader::TimingUnchecked> {
+    static void describe(schemata::EntityBuilder<ddl_reader::TimingUnchecked>& e) {
+        e.table("timings");
+        e.key("id", &ddl_reader::TimingUnchecked::id).identity();
+        e.prop("duration_ms", &ddl_reader::TimingUnchecked::duration_ms);
     }
 };
 
@@ -3273,4 +3304,58 @@ TEST(sqlite, a_check_on_a_column_with_an_enumeration_keeps_both) {
     CHECK_THROWS_AS(db->execute("INSERT INTO tickets (state, weight) VALUES ('open', 0)"),
                     schemata::check_violation);
     CHECK_NOTHROW(db->execute("INSERT INTO tickets (state, weight) VALUES ('open', 1)"));
+}
+
+TEST(sqlite, a_non_negative_check_on_a_signed_column_is_the_models_own) {
+    // `CHECK (x >= 0)` on an INTEGER is what SQLite uses to mean unsigned, so
+    // the reader takes it back as an unsigned type. A model declaring the same
+    // rule on a signed member wrote exactly that CHECK and then read it back as
+    // a column of the wrong signedness with its own CHECK missing: drift on
+    // both counts, on every run, and a rebuild that could never converge.
+    // Forty-five of the checks in the schema that drove this have that shape.
+    auto db = memory_db();
+
+    Model model;
+    model.add<ddl_reader::Timing>();
+    schemata::ensure_schema(*db, model);
+
+    const auto drift = schemata::verify_schema(*db, model);
+    if (!drift.empty()) {
+        sch_test::fail(__FILE__, __LINE__,
+                       "a non-negative CHECK read back as drift: " + drift.report());
+    }
+    CHECK_EQ(schemata::ensure_schema(*db, model).applied, std::size_t{0});
+    CHECK_THROWS_AS(db->execute("INSERT INTO timings (duration_ms) VALUES (-1)"),
+                    schemata::check_violation);
+}
+
+TEST(sqlite, a_non_negative_check_a_migration_wrote_is_matched_on_a_signed_column) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE timings ("
+                "  id INTEGER PRIMARY KEY,"
+                "  duration_ms INTEGER NOT NULL CHECK (duration_ms   >= 0))");
+
+    Model model;
+    model.add<ddl_reader::Timing>();
+
+    const auto drift = schemata::verify_schema(*db, model);
+    if (!drift.empty()) {
+        sch_test::fail(__FILE__, __LINE__,
+                       "a migration's non-negative CHECK read as drift: " + drift.report());
+    }
+    CHECK_EQ(schemata::ensure_schema(*db, model).applied, std::size_t{0});
+}
+
+TEST(sqlite, a_signed_column_that_declares_no_check_still_sees_the_one_it_lacks) {
+    // The fix must not hide the case it sits beside: a model with no rule
+    // against a column that refuses negatives is still a difference, and still
+    // says so.
+    auto db = memory_db();
+    db->execute("CREATE TABLE timings ("
+                "  id INTEGER PRIMARY KEY,"
+                "  duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0))");
+
+    Model model;
+    model.add<ddl_reader::TimingUnchecked>();
+    CHECK(!schemata::verify_schema(*db, model).empty());
 }

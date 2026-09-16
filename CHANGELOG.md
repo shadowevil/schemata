@@ -3,6 +3,19 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## v0.1.0-rc.3 -- 2026-09-16
+
+- **`.check("x >= 0")` on a signed integer no longer drifts on SQLite.**
+  That expression is, character for character, the CHECK SQLite uses to mean
+  unsigned, and the reader -- which has no model -- takes every one on an
+  INTEGER column back as an unsigned type. A model declaring the rule on a
+  signed member therefore read as a column of the wrong signedness with its
+  own CHECK missing: a destructive rebuild proposed on every run, re-creating
+  the very constraint it said was absent. 45 of the checks in the schema that
+  found rc.2's feature have that shape. The model now decides which reading
+  is meant, and a signed column that declares no such rule still reports the
+  one the table has.
+
 ## v0.1.0-rc.2 -- 2026-09-16
 
 One feature, found by pointing the library at a real schema: 85 of that
