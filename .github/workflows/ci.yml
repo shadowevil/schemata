@@ -25,7 +25,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS is billed at ten times wall-clock and was 39% of a run's cost
+        # while catching nothing GCC on Linux had not already caught, so it
+        # runs on demand rather than on every push. Ubuntu stays: it is the
+        # only thing holding this code to being portable at all -- GCC's
+        # -Wdouble-promotion and -Wmissing-field-initializers have each caught
+        # a break that MSVC compiled without a murmur. Windows is the platform
+        # this is being written for, so it keeps both build types.
+        os: ${{ github.event_name == 'workflow_dispatch'
+                && fromJSON('["ubuntu-latest", "windows-latest", "macos-latest"]')
+                || fromJSON('["ubuntu-latest", "windows-latest"]') }}
         build_type: [Debug, Release]
 
     steps:
@@ -285,9 +294,15 @@ jobs:
   #
   # Started by hand rather than as a service container, because a service
   # cannot be passed server options.
+  # Seven server versions at both lower_case_table_names settings. The single
+  # most expensive job after macOS, and what it guards against -- a divergence
+  # between one server release and another -- moves far more slowly than this
+  # code does. Run before a tag, and whenever a change touches the reader, the
+  # differ or anything version-gated.
   servers:
     name: ${{ matrix.image }} (lower_case_table_names=${{ matrix.lctn }})
     runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
 
     strategy:
       fail-fast: false
