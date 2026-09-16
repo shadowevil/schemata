@@ -3,7 +3,11 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## Unreleased
+## v0.1.0-rc.2 -- 2026-09-16
+
+One feature, found by pointing the library at a real schema: 85 of that
+schema's CHECK constraints live inside a CREATE TABLE, and a model had no
+words for any of them.
 
 ### CHECK constraints
 
