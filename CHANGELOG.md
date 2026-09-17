@@ -3,6 +3,24 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## v0.1.0-rc.6 -- 2026-09-17
+
+- **A column change says what changed.** `alter column
+  'status_effects.display_id': text -> text` was the whole report of a column
+  that had become nullable -- true, and no use to anyone reading it. A type
+  name carries a type, so everything else the differ compares now says so
+  itself: nullability, length and padding, a decimal's digits, a timestamp's
+  fractional digits, the values an enumeration allows, identity, the on-update
+  clause, collation and SQLite's unsigned CHECK. The pair of type names is
+  printed only where the type has actually changed. Reported by the pilot; the
+  same wording reaches a SQLite rebuild, which lists its reasons.
+- **Schemata's own two tables are STRICT on a new SQLite database.**
+  `__schemata_meta` and `__schemata_migrations` hold nothing but storage
+  classes and nothing but this library writes to them, so a database whose
+  tables are all STRICT no longer has two that are not. Both are created with
+  `CREATE TABLE IF NOT EXISTS`, so one an earlier release wrote is left exactly
+  as it is, and neither is touched below SQLite 3.37.
+
 ## v0.1.0-rc.5 -- 2026-09-16
 
 - **A model can make a SQLite table `STRICT`.** `e.strict()` in `describe()`,
