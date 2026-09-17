@@ -4270,6 +4270,44 @@ TEST(sqlite, a_rebuild_names_a_strict_the_model_does_not_declare) {
     }
 }
 
+TEST(sqlite, a_rebuild_reason_says_what_changed_about_a_column) {
+    // The pilot's report: "alter column 'status_effects.display_id': text ->
+    // text", which is the SQLite half of the same wording -- a rebuild lists
+    // its reasons, and this one named no change at all.
+    const auto loose = model_of<strict_tables::ReadingLoose>();
+    auto       built = memory_db();
+    schemata::ensure_schema(*built, loose);
+
+    auto       sql  = table_sql(*built, "readings");
+    const auto note = sql.find("\"note\" TEXT");
+    CHECK(note != std::string::npos);
+    sql.insert(note + std::string_view("\"note\" TEXT").size(), " NOT NULL");
+
+    auto db = memory_db();
+    db->execute(sql);
+
+    const auto said = schemata::verify_schema(*db, loose).report();
+    CHECK(said.find("NOT NULL -> nullable") != std::string::npos);
+    CHECK(said.find("text -> text") == std::string::npos);
+}
+
+TEST(sqlite, the_librarys_own_tables_are_strict_too) {
+    // A database whose tables are all STRICT bar Schemata's two is a question
+    // somebody has to answer. Both hold nothing but storage classes, and
+    // nothing but this library writes to either.
+    auto db = memory_db();
+    needs_strict(*db);
+    schemata::ensure_schema(*db, model_of<strict_tables::ReadingLoose>());
+    schemata::migrate(*db, {schemata::Migration{"0001_probe", "probe", {"SELECT 1"}}});
+
+    for (const auto* table : {"__schemata_meta", "__schemata_migrations"}) {
+        const auto sql = table_sql(*db, table);
+        if (!sql.ends_with(" STRICT")) {
+            sch_test::fail(__FILE__, __LINE__, std::format("{} is not STRICT: {}", table, sql));
+        }
+    }
+}
+
 TEST(sqlite, a_strict_table_scaffolds_strict) {
     auto db = memory_db();
     needs_strict(*db);

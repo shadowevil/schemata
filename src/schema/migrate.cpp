@@ -1,5 +1,6 @@
 #include <schemata/schema/migrate.h>
 
+#include "bookkeeping.h"
 #include "schema_lock.h"
 
 #include <algorithm>
@@ -54,8 +55,8 @@ void create_history_table(driver::Connection& c) {
     c.execute(std::format(
         "CREATE TABLE IF NOT EXISTS {} ("
         "{} TEXT NOT NULL PRIMARY KEY, {} TEXT NOT NULL, {} TEXT NOT NULL, "
-        "{} INTEGER NOT NULL, {} INTEGER NOT NULL)",
-        table, id, applied, checksum, steps, complete));
+        "{} INTEGER NOT NULL, {} INTEGER NOT NULL){}",
+        table, id, applied, checksum, steps, complete, detail::sqlite_strict_suffix(c)));
 }
 
 /// Bring a history table made by an earlier release up to a bytewise key.

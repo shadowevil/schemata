@@ -1247,6 +1247,12 @@ struct UntouchedRow {
     schemata::timestamp touched;
 };
 
+/// A column the model has relaxed and shortened at once.
+struct RelaxedRow {
+    std::int64_t               id{};
+    std::optional<std::string> display_id;
+};
+
 /// `ct_parent` and `ct_child`, renamed by case only.
 struct CaseParent {
     std::int64_t id{};
@@ -1319,6 +1325,15 @@ struct schemata::Entity<TouchedRow> {
         e.table("ou_row");
         SCH_KEY(e, id).identity();
         SCH_PROP(e, touched).on_update_now();
+    }
+};
+
+template <>
+struct schemata::Entity<RelaxedRow> {
+    static void describe(EntityBuilder<RelaxedRow>& e) {
+        e.table("sw_row");
+        SCH_KEY(e, id).identity();
+        SCH_PROP(e, display_id).max_length(32);
     }
 };
 
@@ -1606,6 +1621,50 @@ TEST(diff_order, an_on_update_clause_alone_is_a_widening_change_that_says_so) {
             CHECK(op.description.find("timestamp -> timestamp") == std::string::npos);
         }
     }
+}
+
+TEST(diff_order, a_column_change_no_type_name_shows_is_said_in_words) {
+    // "alter column 'status_effects.display_id': text -> text" was the whole
+    // report of a column that had become nullable. The pilot asked what had
+    // changed, and every word of the answer was already known here.
+    for (const Dialect dialect : {Dialect::mysql, Dialect::mariadb}) {
+        SnapshotTable live;
+        live.name = "sw_row";
+        live.columns.push_back(snap_key());
+        SnapshotColumn display = snap_column("display_id", ColumnType::text, false);
+        display.max_length     = 64;
+        live.columns.push_back(display);
+
+        Model m;
+        m.add<RelaxedRow>();
+        const auto diff = diff_schema(m, snapshot_of(live, dialect), dialect, DiffOptions{});
+        CHECK_EQ(diff.operations.size(), std::size_t{1});
+        if (diff.operations.size() != 1) {
+            continue;
+        }
+        const auto& said = diff.operations.front().description;
+        CHECK(said.find("NOT NULL -> nullable") != std::string::npos);
+        CHECK(said.find("length 64 -> 32") != std::string::npos);
+        CHECK(said.find("text -> text") == std::string::npos);
+    }
+}
+
+TEST(diff_order, a_column_whose_type_changes_still_names_both_types) {
+    // The other half: the type pair is dropped only where the type is the
+    // same, and what else changed is said beside it.
+    SnapshotTable live;
+    live.name = "sw_row";
+    live.columns.push_back(snap_key());
+    live.columns.push_back(snap_column("display_id", ColumnType::int32, false));
+
+    Model m;
+    m.add<RelaxedRow>();
+    const auto diff = diff_schema(m, snapshot_of(live, Dialect::mysql), Dialect::mysql,
+                                  DiffOptions{});
+    CHECK_EQ(diff.operations.size(), std::size_t{1});
+    const auto& said = diff.operations.front().description;
+    CHECK(said.find("int32 -> text") != std::string::npos);
+    CHECK(said.find("(NOT NULL -> nullable)") != std::string::npos);
 }
 
 TEST(diff_order, a_foreign_key_named_after_a_table_renamed_by_case_is_the_same_key) {

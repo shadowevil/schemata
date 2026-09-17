@@ -1,5 +1,6 @@
 #include <schemata/schema/manage.h>
 
+#include "bookkeeping.h"
 #include "schema_lock.h"
 
 #include <algorithm>
@@ -34,8 +35,8 @@ void create_meta_table(driver::Connection& c) {
             table, key, value, key));
     } else {
         c.execute(std::format(
-            "CREATE TABLE IF NOT EXISTS {} ({} TEXT NOT NULL PRIMARY KEY, {} TEXT NOT NULL)",
-            table, key, value));
+            "CREATE TABLE IF NOT EXISTS {} ({} TEXT NOT NULL PRIMARY KEY, {} TEXT NOT NULL){}",
+            table, key, value, detail::sqlite_strict_suffix(c)));
     }
 }
 

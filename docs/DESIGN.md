@@ -896,6 +896,12 @@ rebuild for some other reason would lose it -- which that rebuild names.
 `verify_schema()` both refuse a model declaring a `STRICT` table, and name the
 tables.
 
+The library's own two tables -- `__schemata_meta` and the migration history --
+are `STRICT` on any database new enough for it, because they are held to what
+this library asks of anyone else's. Both are created with `CREATE TABLE IF NOT
+EXISTS`, so one an earlier release wrote stays as it is: its values were
+written by this library either way.
+
 ### A view is never broken to make a schema change
 
 SQLite refuses `ALTER TABLE ... DROP COLUMN` when a view names the column --
