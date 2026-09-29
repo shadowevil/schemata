@@ -23,6 +23,8 @@ find_package(Git REQUIRED)
 #   77824e2  end of round 1
 #   e0705d2  end of round 2 (the schema code round 3 started from)
 #   fbbbb1a  v0.1.0-rc.3, the release the first pilot aligned its databases with
+#   656d641  v0.1.0-rc.6, the last before a key could name another schema, which
+#            changed how every MySQL key is read
 #
 # A cache variable, so a build directory configured before a baseline was
 # added keeps its old list until it is given the new one.
@@ -31,6 +33,7 @@ set(SCHEMATA_UPGRADE_BASELINES
     "77824e2d850f86009410ec882425b0bb015961f0"
     "e0705d21c1fbffe60f71e8c7a31c32daef0c28d0"
     "fbbbb1a9ed2aa5c9970ae7a25ae0c0e1e24ffabb"
+    "656d6411b163b6502866452c27cc86c264a0de39"
     CACHE STRING "Commits whose databases this build must take over")
 
 set(_upgrade_root "${CMAKE_BINARY_DIR}/upgrade")

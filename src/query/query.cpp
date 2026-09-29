@@ -198,7 +198,8 @@ const Column* referenced_column(const Table& dependent, const Table& principal,
                                 const Column& foreign_key) {
     for (const ForeignKey& fk : dependent.foreign_keys) {
         if (fk.columns.size() == 1 && fk.columns.front() == foreign_key.name &&
-            fk.referenced_table == principal.name && fk.referenced_columns.size() == 1) {
+            fk.referenced_schema.empty() && fk.referenced_table == principal.name &&
+            fk.referenced_columns.size() == 1) {
             return principal.find_column(fk.referenced_columns.front());
         }
     }

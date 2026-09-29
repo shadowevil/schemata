@@ -377,15 +377,20 @@ TEST(core, a_model_that_asks_for_nothing_new_hashes_as_it_did) {
     // point. A feature a model does not use is not such a change -- adding
     // STRICT left this hash alone, and whatever comes next should too, or say
     // why it does not.
+    //
+    // v0.1.0-rc.7 moved it on purpose: rules 3 compares a foreign key on the
+    // schema it references, so a database rc.6 found in line is read once
+    // more. A key into another schema is hashed only where one is declared,
+    // so that feature itself moved nothing.
     shaped_variant = 0;
     Model m;
     m.add<Shaped>();
     m.collation("ci", Dialect::mysql, "utf8mb4_bin");
     const auto fingerprint = m.fingerprint();
-    if (fingerprint != "2f9e4d616a7f66e6") {
+    if (fingerprint != "6586a89704d4664b") {
         sch_test::fail(__FILE__, __LINE__,
                        "the fingerprint is " + fingerprint +
-                           ", and v0.1.0-rc.4 made it 2f9e4d616a7f66e6");
+                           ", and v0.1.0-rc.7 made it 6586a89704d4664b");
     }
 }
 

@@ -459,8 +459,8 @@ public:
         return schemata::ensure_schema(*connection_, *model_, options);
     }
 
-    [[nodiscard]] SchemaDiff verify_schema() const {
-        return schemata::verify_schema(*connection_, *model_);
+    [[nodiscard]] SchemaDiff verify_schema(const SchemaBindings& bindings = {}) const {
+        return schemata::verify_schema(*connection_, *model_, bindings);
     }
 
 private:

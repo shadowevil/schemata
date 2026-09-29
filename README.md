@@ -135,6 +135,55 @@ repeated across its children and two navigations never multiply against each
 other. Nothing is lazy: a navigation nobody included costs no statement, and
 a navigation is not a column, so declaring one cannot change the schema.
 
+### Keys into another schema
+
+On MySQL a key can reference a table in another schema on the same server.
+The model names that schema by an alias of its own choosing; which schema the
+alias means is said when the schema is ensured, because that is the
+environment's business rather than the model's:
+
+```cpp
+// in PlayerItem::describe(), ensured into the player schema
+e.references({"item_id"}, "world", "items", {"id"});
+
+// in Buyback::describe(), ensured into the gamedata schema -- composite, and
+// onto columns that are a unique index of characters rather than its key
+e.references({"character_id", "account_id"}, "player", "characters", {"id", "account_id"})
+    .on_delete(schemata::ReferentialAction::cascade);
+```
+
+```cpp
+schemata::DiffOptions options;
+options.schema_bindings = {{"world", "hb_dev_world"}};
+schemata::ensure_schema(*player_db, player_model, options);
+
+auto drift = schemata::verify_schema(*player_db, player_model, options.schema_bindings);
+```
+
+The fingerprint hashes the alias and never the schema it is bound to, so one
+model fingerprints the same in every environment. An alias with no binding is
+refused by name rather than read as this schema.
+
+The referenced table has to exist before the key can, so ensure the schemas in
+the order their keys run -- here world, then player, then gamedata -- and drop
+them in the reverse. Ensured out of order, the call says which schema to
+ensure first instead of passing on MySQL's 1824. It also says, before anything
+runs, when the referenced columns are not a primary key or a unique index over
+exactly those columns in that order, as MySQL 8.4 requires, or are integers of
+another width or signedness; bind the other schema's model as well --
+`{"world", {"hb_dev_world", &world_model}}` -- and those are caught from the
+model before the server is asked.
+
+A key another schema holds is not this schema's to drop, so a change it
+stands on -- dropping the table it references, or a column or the index under
+it -- is refused naming the key and where it lives, whatever
+`allow_destructive` says. Change that schema first.
+
+MySQL only: `validate()` refuses such a key for SQLite, which enforces nothing
+across attached databases, and for MariaDB. With an empty schema,
+`references()` declares a key onto a table of this model by name -- the way to
+declare a composite key on any engine.
+
 ### Aggregates, projection and grouping
 
 `select()` names what comes back: mapped members, aggregates, or both. One

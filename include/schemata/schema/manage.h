@@ -79,7 +79,12 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
 ///     if (!drift.empty()) {
 ///         std::fputs(drift.report().c_str(), stderr);
 ///     }
-[[nodiscard]] SchemaDiff verify_schema(driver::Connection& connection, const Model& model);
+///
+/// A model whose foreign keys reach into other schemas needs the same
+/// `bindings` `ensure_schema()` was given in `DiffOptions::schema_bindings`,
+/// and is refused, naming the alias, without them.
+[[nodiscard]] SchemaDiff verify_schema(driver::Connection& connection, const Model& model,
+                                       const SchemaBindings& bindings = {});
 
 /// The table holding Schemata's own bookkeeping.
 ///

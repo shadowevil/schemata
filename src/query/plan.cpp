@@ -120,7 +120,8 @@ Predicate QueryPlan::related(const MemberKey& navigation, const Predicate& inner
     std::string referenced;
     for (const ForeignKey& key : fk_side.foreign_keys) {
         if (key.columns.size() == 1 && key.columns.front() == fk_column->name &&
-            key.referenced_table == ref_side.name && key.referenced_columns.size() == 1) {
+            key.referenced_schema.empty() && key.referenced_table == ref_side.name &&
+            key.referenced_columns.size() == 1) {
             referenced = key.referenced_columns.front();
             break;
         }

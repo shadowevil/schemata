@@ -13,6 +13,7 @@
 add_executable(sch_tests
     main.cpp
     test_check_expr.cpp
+    test_cross_schema.cpp
     test_ddl.cpp
     test_diff_order.cpp
     test_dml.cpp

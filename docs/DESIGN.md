@@ -1077,6 +1077,30 @@ written, and bytes that are not UTF-8 have no one right reading to convert
 them to. Text that may not be UTF-8 belongs in a `schemata::Blob`, which every
 engine stores as given.
 
+### A key into another schema exists only on MySQL
+
+`references()` with a schema alias declares a key onto a table in another
+schema on the same server, and only MySQL gets one: `validate()` refuses it for
+SQLite, which can name a table in an attached database only unqualified and
+enforces no key across two files, and for MariaDB, whose keys across databases
+the reader does not yet compare.
+
+The alias is the model's and the schema's name is the environment's. The model
+says `world`; `DiffOptions::schema_bindings` says, for this run, that `world`
+is `hb_dev_world`. So the fingerprint hashes the alias and one model hashes
+alike in every environment, while the binding is recorded beside the
+fingerprint in `__schemata_meta`, so that a database whose keys were made
+against one schema is not trusted when bound to another. The differ binds the
+aliases to names before it compares anything (D4), and from there on sees only
+what the server sees.
+
+Two things follow from the other schema not being this one's. It has to exist
+before a key can reference it, so schemas are ensured in the order their keys
+run, and a call made out of order says which schema to ensure first. And a key
+another schema holds is not this schema's to drop: a change the server refuses
+while that key stands is refused before anything runs, naming the key,
+whatever `allow_destructive` says.
+
 ## Settled, for now
 
 ### Licence -- none, all rights reserved

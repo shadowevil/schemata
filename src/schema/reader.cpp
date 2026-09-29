@@ -1852,9 +1852,15 @@ void read_mysql_indexes(driver::Connection& c, SnapshotTable& table) {
 }
 
 void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
+    // The referenced schema as well as the table. Scoped to DATABASE() on the
+    // holding side only, so a key into another schema is read like any other
+    // -- and read as one: without the schema, `world.items` came back as a key
+    // onto this schema's `items`, whether or not there was one.
     auto stmt = c.prepare(
         "SELECT k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, "
-        "       k.REFERENCED_COLUMN_NAME, r.DELETE_RULE, r.UPDATE_RULE "
+        "       k.REFERENCED_COLUMN_NAME, r.DELETE_RULE, r.UPDATE_RULE, "
+        "       CASE WHEN k.REFERENCED_TABLE_SCHEMA = k.TABLE_SCHEMA THEN '' "
+        "            ELSE k.REFERENCED_TABLE_SCHEMA END "
         "FROM information_schema.KEY_COLUMN_USAGE k "
         "JOIN information_schema.REFERENTIAL_CONSTRAINTS r "
         "  ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA "
@@ -1873,8 +1879,9 @@ void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
                                [&](const SnapshotForeignKey& f) { return f.name == name; });
         if (it == table.foreign_keys.end()) {
             SnapshotForeignKey fk;
-            fk.name             = name;
-            fk.referenced_table = stmt->get_string(2);
+            fk.name              = name;
+            fk.referenced_schema = stmt->is_null(6) ? std::string{} : stmt->get_string(6);
+            fk.referenced_table  = stmt->get_string(2);
             fk.on_delete        = parse_action(stmt->get_string(4));
             fk.on_update        = parse_action(stmt->get_string(5));
             table.foreign_keys.push_back(std::move(fk));
@@ -1927,9 +1934,58 @@ void read_mysql_checks(driver::Connection& c, SnapshotTable& table, Dialect dial
     }
 }
 
+/// The keys other schemas hold onto this one's tables.
+///
+/// One query for the whole schema rather than one a table, since most schemas
+/// have none. The server lists only the keys on tables this connection has some
+/// privilege on, so a key it cannot see is not reported, and the server's own
+/// refusal is what the caller meets for that one.
+void read_mysql_inbound_keys(driver::Connection& c, SchemaSnapshot& snapshot) {
+    auto stmt = c.prepare(
+        "SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, "
+        "       REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME "
+        "FROM information_schema.KEY_COLUMN_USAGE "
+        "WHERE REFERENCED_TABLE_SCHEMA = DATABASE() AND TABLE_SCHEMA <> DATABASE() "
+        "ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION");
+    while (stmt->step()) {
+        const auto target = stmt->get_string(4);
+        auto       it     = std::find_if(snapshot.tables.begin(), snapshot.tables.end(),
+                                         [&](const SnapshotTable& t) {
+                                   return snapshot.same_table_name(t.name, target);
+                               });
+        if (it == snapshot.tables.end()) {
+            continue;  // onto a view, or a table the reader leaves out
+        }
+
+        auto schema = stmt->get_string(0);
+        auto table  = stmt->get_string(1);
+        auto name   = stmt->get_string(2);
+
+        auto key = std::find_if(it->referenced_from.begin(), it->referenced_from.end(),
+                                [&](const SnapshotInboundKey& k) {
+                                    return k.schema == schema && k.table == table &&
+                                           k.name == name;
+                                });
+        if (key == it->referenced_from.end()) {
+            it->referenced_from.push_back(
+                SnapshotInboundKey{std::move(schema), std::move(table), std::move(name), {}, {}});
+            key = std::prev(it->referenced_from.end());
+        }
+        key->columns.push_back(stmt->get_string(3));
+        key->referenced_columns.push_back(stmt->get_string(5));
+    }
+}
+
 [[nodiscard]] SchemaSnapshot read_mysql(driver::Connection& c) {
     SchemaSnapshot snapshot;
     snapshot.dialect = c.dialect();
+
+    {
+        auto stmt = c.prepare("SELECT DATABASE()");
+        if (stmt->step() && !stmt->is_null(0)) {
+            snapshot.schema = stmt->get_string(0);
+        }
+    }
 
     // Asked rather than assumed: the default is 1 on Windows and macOS and 0
     // on Linux, so whether `OrderLine` and `orderline` are one table is a
@@ -1990,6 +2046,7 @@ void read_mysql_checks(driver::Connection& c, SnapshotTable& table, Dialect dial
         mark_constraint_backed_indexes(table);
         snapshot.tables.push_back(std::move(table));
     }
+    read_mysql_inbound_keys(c, snapshot);
     return snapshot;
 }
 

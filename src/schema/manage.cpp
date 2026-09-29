@@ -1,9 +1,11 @@
 #include <schemata/schema/manage.h>
 
 #include "bookkeeping.h"
+#include "differ_detail.h"
 #include "schema_lock.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <format>
 #include <map>
@@ -20,6 +22,18 @@ namespace schemata {
 namespace {
 
 constexpr std::string_view fingerprint_key = "model_fingerprint";
+
+/// Beside the fingerprint, for a model whose keys reach into other schemas:
+/// which schema each alias was bound to when the database was last aligned.
+///
+/// Kept out of the fingerprint itself, which has to be the same for one model
+/// in every environment. But a database aligned with `world` bound to one
+/// schema is not aligned with it bound to another -- its keys point at the
+/// first -- so the fast path needs both to match before it trusts either.
+constexpr std::string_view bindings_key = "schema_bindings";
+
+/// The value read under one key of the meta table, or empty when absent.
+[[nodiscard]] std::string recorded_value(driver::Connection& c, std::string_view key);
 
 void create_meta_table(driver::Connection& c) {
     const auto table = quote_identifier(meta_table, c.dialect());
@@ -40,7 +54,7 @@ void create_meta_table(driver::Connection& c) {
     }
 }
 
-void record_fingerprint(driver::Connection& c, const std::string& fingerprint) {
+void record_value(driver::Connection& c, std::string_view name, const std::string& text) {
     const auto table = quote_identifier(meta_table, c.dialect());
 
     // Both engines support an upsert, but they spell it differently. Neither
@@ -58,8 +72,8 @@ void record_fingerprint(driver::Connection& c, const std::string& fingerprint) {
                           table, key, value, key, value, value);
 
     auto stmt = c.prepare(sql);
-    stmt->bind(0, fingerprint_key);
-    stmt->bind(1, std::string_view{fingerprint});
+    stmt->bind(0, name);
+    stmt->bind(1, std::string_view{text});
     (void)stmt->step();
 }
 
@@ -70,12 +84,54 @@ void record_fingerprint(driver::Connection& c, const std::string& fingerprint) {
 /// rewrote the row, so a call that reported nothing applied had modified the
 /// database all the same. A deploy gate that runs `ensure_schema` against a
 /// read-mostly file noticed.
-void settle_fingerprint(driver::Connection& c, const std::string& wanted) {
-    if (recorded_fingerprint(c) == wanted) {
+void settle_value(driver::Connection& c, std::string_view name, const std::string& wanted) {
+    if (recorded_value(c, name) == wanted) {
         return;
     }
     create_meta_table(c);
-    record_fingerprint(c, wanted);
+    record_value(c, name, wanted);
+}
+
+/// What a run records once the database is in line: the model's fingerprint,
+/// and for a model with keys into other schemas, where those schemas were.
+struct Alignment {
+    std::string fingerprint;
+    std::string bindings;  // empty for a model whose keys stay in this schema
+};
+
+void settle_alignment(driver::Connection& c, const Alignment& wanted) {
+    settle_value(c, fingerprint_key, wanted.fingerprint);
+    if (!wanted.bindings.empty()) {
+        settle_value(c, bindings_key, wanted.bindings);
+    }
+}
+
+/// Whether any foreign key in the model names another schema.
+[[nodiscard]] bool reaches_other_schemas(const Model& model) {
+    return std::any_of(model.tables().begin(), model.tables().end(), [](const Table& table) {
+        return std::any_of(table.foreign_keys.begin(), table.foreign_keys.end(),
+                           [](const ForeignKey& fk) { return !fk.referenced_schema.empty(); });
+    });
+}
+
+/// The bindings this model's keys use, one `alias=name` a line in alias
+/// order, or empty when no key names another schema.
+[[nodiscard]] std::string binding_record(const Model& model, const SchemaBindings& bindings) {
+    std::map<std::string, std::string> used;
+    for (const auto& table : model.tables()) {
+        for (const auto& fk : table.foreign_keys) {
+            if (fk.referenced_schema.empty()) {
+                continue;
+            }
+            const auto it = bindings.find(fk.referenced_schema);
+            used[fk.referenced_schema] = it == bindings.end() ? std::string{} : it->second.name;
+        }
+    }
+    std::string out;
+    for (const auto& [alias, name] : used) {
+        out += std::format("{}={}\n", alias, name);
+    }
+    return out;
 }
 
 /// Refuse a diff that would destroy something without an explicit opt-in.
@@ -294,7 +350,12 @@ void guard_storage_engines(const SchemaSnapshot& snapshot, const Model& model) {
             if (const auto* holder = snapshot.find(table.name)) {
                 ends.push_back(holder);
             }
-            if (const auto* target = snapshot.find(fk.referenced_table)) {
+            // A key into another schema has its target checked where the key
+            // is made, by guard_referenced_tables; a table of this schema that
+            // happens to share the name is not it.
+            const auto* target =
+                fk.referenced_schema.empty() ? snapshot.find(fk.referenced_table) : nullptr;
+            if (target != nullptr) {
                 if (std::find(ends.begin(), ends.end(), target) == ends.end()) {
                     ends.push_back(target);
                 }
@@ -528,6 +589,564 @@ void guard_folded_table_names(driver::Connection& c, const Model& model) {
     throw schema_error(detail);
 }
 
+/// Whether `columns` begins with `key`, column for column and in order.
+///
+/// The order is the server's: InnoDB finds the index a key rests on by its
+/// leading columns, so a unique index over `(account_id, id)` does nothing for a
+/// key onto `(id, account_id)` -- MySQL 8.4 refuses that key (6125).
+[[nodiscard]] bool leads_with(const std::vector<std::string>& columns,
+                              const std::vector<std::string>& key) {
+    if (key.empty() || key.size() > columns.size()) {
+        return false;
+    }
+    return std::equal(key.begin(), key.end(), columns.begin(),
+                      [](const std::string& a, const std::string& b) { return same_ascii(a, b); });
+}
+
+/// The same columns in the same order.
+[[nodiscard]] bool same_column_list(const std::vector<std::string>& a,
+                                    const std::vector<std::string>& b) {
+    return a.size() == b.size() && leads_with(a, b);
+}
+
+[[nodiscard]] std::string column_list(const std::vector<std::string>& names) {
+    std::string out;
+    for (const auto& name : names) {
+        out += out.empty() ? "" : ", ";
+        out += name;
+    }
+    return out;
+}
+
+/// Refuse a key into a schema this run has not been told where to find, and
+/// check each key against the model of the schema it references, where the
+/// caller passed one.
+///
+/// Before the fingerprint, so that a model naming an alias nobody bound is
+/// refused on every run rather than only on the ones that read the schema --
+/// and before the server is asked anything, so the message is about the model.
+/// Only what the other model can settle: that the table and the columns exist,
+/// that the columns are its primary key or a unique index over exactly them,
+/// and that each integer column has the width and signedness of the one
+/// referencing it, which MySQL requires of the two sides of a key (3780). The
+/// live table is checked once the diff says the key is to be made.
+void guard_bindings(const Model& model, const SchemaBindings& bindings) {
+    std::vector<std::string> problems;
+    std::set<std::string>    unbound;
+
+    for (const auto& table : model.tables()) {
+        for (const auto& fk : table.foreign_keys) {
+            if (fk.referenced_schema.empty()) {
+                continue;
+            }
+            const auto target = std::format("{}.{}", fk.referenced_schema, fk.referenced_table);
+
+            const auto it = bindings.find(fk.referenced_schema);
+            if (it == bindings.end() || it->second.name.empty()) {
+                if (unbound.insert(fk.referenced_schema).second) {
+                    problems.push_back(std::format(
+                        "foreign key '{}' on '{}' references {}, and this run binds no schema "
+                        "to '{}'. Say where it is in DiffOptions::schema_bindings -- "
+                        "{{\"{}\", \"<the schema's name on this server>\"}} -- or pass the same "
+                        "bindings to verify_schema()",
+                        fk.name, table.name, target, fk.referenced_schema,
+                        fk.referenced_schema));
+                }
+                continue;
+            }
+            if (it->second.model == nullptr) {
+                continue;
+            }
+
+            const Model& other  = *it->second.model;
+            const Table* parent = other.find_table(fk.referenced_table);
+            if (parent == nullptr) {
+                problems.push_back(std::format(
+                    "foreign key '{}' on '{}' references {}, and the model bound to '{}' has no "
+                    "table '{}'",
+                    fk.name, table.name, target, fk.referenced_schema, fk.referenced_table));
+                continue;
+            }
+
+            bool complete = true;
+            for (std::size_t i = 0; i < fk.referenced_columns.size(); ++i) {
+                const Column* remote = parent->find_column(fk.referenced_columns[i]);
+                if (remote == nullptr) {
+                    complete = false;
+                    problems.push_back(std::format(
+                        "foreign key '{}' on '{}' references column '{}' of {}, which the model "
+                        "bound to '{}' does not map",
+                        fk.name, table.name, fk.referenced_columns[i], target,
+                        fk.referenced_schema));
+                    continue;
+                }
+                const Column* local =
+                    i < fk.columns.size() ? table.find_column(fk.columns[i]) : nullptr;
+                if (local != nullptr && (is_integer(local->type) || is_integer(remote->type)) &&
+                    local->type != remote->type) {
+                    problems.push_back(std::format(
+                        "foreign key '{}' pairs {}.{}, a {}, with {}.{}, a {}; MySQL refuses a "
+                        "key whose two sides are integers of different widths or signedness "
+                        "(3780)",
+                        fk.name, table.name, local->name, to_string(local->type), target,
+                        remote->name, to_string(remote->type)));
+                }
+            }
+            if (!complete) {
+                continue;
+            }
+
+            std::vector<std::string> primary;
+            for (const Column* key : parent->key_columns()) {
+                primary.push_back(key->name);
+            }
+            bool unique = same_column_list(primary, fk.referenced_columns);
+            for (const auto& index : parent->indexes) {
+                unique = unique ||
+                         (index.unique && same_column_list(index.columns, fk.referenced_columns));
+            }
+            for (const auto& column : parent->columns) {
+                unique = unique || (column.unique && fk.referenced_columns.size() == 1 &&
+                                    same_ascii(column.name, fk.referenced_columns.front()));
+            }
+            if (!unique) {
+                problems.push_back(std::format(
+                    "foreign key '{}' on '{}' references ({}) of {}, which the model bound to "
+                    "'{}' makes neither the primary key nor a unique index. MySQL 8.4 refuses a "
+                    "key onto anything else; declare a unique index over exactly those columns "
+                    "there",
+                    fk.name, table.name, column_list(fk.referenced_columns), target,
+                    fk.referenced_schema));
+            }
+        }
+    }
+
+    if (problems.empty()) {
+        return;
+    }
+    std::string detail = std::format("schemata: the model has {} foreign key problem(s) "
+                                     "across schemas:\n",
+                                     problems.size());
+    for (const auto& p : problems) {
+        detail += std::format("  - {}\n", p);
+    }
+    throw schema_error(detail);
+}
+
+/// Refuse a key this run would make into another schema that the server could
+/// not make, saying so in the terms of the model.
+///
+/// MySQL's own refusals name neither schema: 1824 "Failed to open the
+/// referenced table 'items'", 6125 for a key onto columns no unique index
+/// covers, 3780 for a pair of columns that do not match. Here the schema is
+/// named by its alias and by the name it is bound to, and a missing table says
+/// which schema has to be ensured first -- the order the caller controls.
+///
+/// Only for keys this diff creates. A key already standing references a table
+/// that exists, and asking about one each run would cost a round trip per key
+/// for nothing.
+void guard_referenced_tables(driver::Connection& c, const SchemaSnapshot& snapshot,
+                             const Model& model, const SchemaBindings& bindings,
+                             const SchemaDiff& diff) {
+    if (c.dialect() != Dialect::mysql) {
+        return;
+    }
+
+    struct Remote {
+        bool                                              schema = false;
+        bool                                              table  = false;
+        std::string                                       engine;
+        std::map<std::string, std::pair<std::string, std::string>> columns;  // folded name -> (DATA_TYPE, COLUMN_TYPE)
+        std::vector<std::pair<bool, std::vector<std::string>>> indexes;  // (unique, columns)
+    };
+    std::map<std::pair<std::string, std::string>, Remote> seen;
+
+    const auto lower = [](std::string text) {
+        for (char& ch : text) {
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<char>(ch - 'A' + 'a');
+            }
+        }
+        return text;
+    };
+
+    const auto remote = [&](const std::string& schema, const std::string& table) -> const Remote& {
+        const auto key = std::make_pair(schema, table);
+        if (const auto it = seen.find(key); it != seen.end()) {
+            return it->second;
+        }
+        Remote r;
+        {
+            auto stmt = c.prepare(
+                "SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?");
+            stmt->bind(0, std::string_view{schema});
+            r.schema = stmt->step();
+        }
+        if (r.schema) {
+            auto stmt = c.prepare("SELECT ENGINE FROM information_schema.TABLES "
+                                  "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? "
+                                  "AND TABLE_TYPE = 'BASE TABLE'");
+            stmt->bind(0, std::string_view{schema});
+            stmt->bind(1, std::string_view{table});
+            if (stmt->step()) {
+                r.table  = true;
+                r.engine = stmt->is_null(0) ? std::string{} : stmt->get_string(0);
+            }
+        }
+        if (r.table) {
+            auto stmt = c.prepare("SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE "
+                                  "FROM information_schema.COLUMNS "
+                                  "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?");
+            stmt->bind(0, std::string_view{schema});
+            stmt->bind(1, std::string_view{table});
+            while (stmt->step()) {
+                r.columns[lower(stmt->get_string(0))] = {lower(stmt->get_string(1)),
+                                                         lower(stmt->get_string(2))};
+            }
+        }
+        if (r.table) {
+            auto stmt = c.prepare("SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME "
+                                  "FROM information_schema.STATISTICS "
+                                  "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? "
+                                  "ORDER BY INDEX_NAME, SEQ_IN_INDEX");
+            stmt->bind(0, std::string_view{schema});
+            stmt->bind(1, std::string_view{table});
+            std::string current;
+            while (stmt->step()) {
+                auto index = stmt->get_string(0);
+                if (r.indexes.empty() || index != current) {
+                    r.indexes.emplace_back(stmt->get_int64(1) == 0, std::vector<std::string>{});
+                    current = index;
+                }
+                if (!stmt->is_null(2)) {
+                    r.indexes.back().second.push_back(stmt->get_string(2));
+                }
+            }
+        }
+        return seen.emplace(key, std::move(r)).first->second;
+    };
+
+    // MySQL 8.4 takes a key only onto a primary key or a unique index over
+    // exactly its columns; 8.0 took one onto any index leading with them, and
+    // 8.4 still does with this switched off. Asked, since it is the server's.
+    bool standard_keys_only = false;
+    try {
+        auto stmt = c.prepare("SELECT @@restrict_fk_on_non_standard_key");
+        standard_keys_only = stmt->step() && !stmt->is_null(0) && stmt->get_int64(0) != 0;
+    } catch (const database_error&) {
+        // No such variable before 8.4: the looser rule.
+    }
+
+    // What MySQL calls each integer type, and whether it is unsigned. A
+    // boolean is a TINYINT there.
+    const auto integer_name = [](ColumnType type) -> std::string_view {
+        switch (type) {
+            case ColumnType::boolean:
+            case ColumnType::int8:
+            case ColumnType::uint8: return "tinyint";
+            case ColumnType::int16:
+            case ColumnType::uint16: return "smallint";
+            case ColumnType::int32:
+            case ColumnType::uint32: return "int";
+            case ColumnType::int64:
+            case ColumnType::uint64: return "bigint";
+            default: return {};
+        }
+    };
+
+    const auto made_here = [&](const Table& table, const ForeignKey& fk) {
+        return std::any_of(diff.operations.begin(), diff.operations.end(),
+                           [&](const SchemaOperation& op) {
+                               if (!snapshot.same_table_name(op.table, table.name)) {
+                                   return false;
+                               }
+                               return op.kind == OperationKind::create_table ||
+                                      (op.kind == OperationKind::add_foreign_key &&
+                                       snapshot.same_table_name(op.object, fk.name));
+                           });
+    };
+
+    std::vector<std::string> problems;
+    for (const auto& table : model.tables()) {
+        for (const auto& fk : table.foreign_keys) {
+            if (fk.referenced_schema.empty()) {
+                continue;
+            }
+            const auto binding = bindings.find(fk.referenced_schema);
+            if (binding == bindings.end()) {
+                continue;  // guard_bindings has refused it already
+            }
+            const auto& name = binding->second.name;
+            if (!snapshot.schema.empty() && snapshot.same_table_name(name, snapshot.schema)) {
+                continue;  // bound to this very schema; the server checks it like any key
+            }
+            if (!made_here(table, fk)) {
+                continue;
+            }
+
+            const auto where = std::format("'{}' (bound to '{}')", name, fk.referenced_schema);
+            const auto what  = std::format("foreign key '{}' on '{}' references {}.{}", fk.name,
+                                          table.name, fk.referenced_schema, fk.referenced_table);
+            const Remote& r = remote(name, fk.referenced_table);
+            if (!r.schema) {
+                problems.push_back(std::format(
+                    "{}, and this server has no schema {}. Ensure '{}' first: a key can only be "
+                    "made once the table it references exists",
+                    what, where, fk.referenced_schema));
+                continue;
+            }
+            if (!r.table) {
+                problems.push_back(std::format(
+                    "{}, and schema {} has no table '{}'. Ensure '{}' first: a key can only be "
+                    "made once the table it references exists",
+                    what, where, fk.referenced_table, fk.referenced_schema));
+                continue;
+            }
+            if (!r.engine.empty() && lower(r.engine) != "innodb") {
+                problems.push_back(std::format(
+                    "{}, and {}.{} is on the {} storage engine, which keeps no foreign key; "
+                    "move it to InnoDB",
+                    what, name, fk.referenced_table, r.engine));
+                continue;
+            }
+
+            bool complete = true;
+            for (std::size_t i = 0; i < fk.referenced_columns.size(); ++i) {
+                const auto found = r.columns.find(lower(fk.referenced_columns[i]));
+                if (found == r.columns.end()) {
+                    complete = false;
+                    problems.push_back(std::format("{}, and {}.{} has no column '{}'", what, name,
+                                                   fk.referenced_table,
+                                                   fk.referenced_columns[i]));
+                    continue;
+                }
+                const Column* local =
+                    i < fk.columns.size() ? table.find_column(fk.columns[i]) : nullptr;
+                if (local == nullptr) {
+                    continue;
+                }
+                const auto& [data_type, column_type] = found->second;
+                const auto  wanted                   = integer_name(local->type);
+                const bool  remote_integer =
+                    data_type == "tinyint" || data_type == "smallint" ||
+                    data_type == "mediumint" || data_type == "int" || data_type == "bigint";
+                if (wanted.empty() && !remote_integer) {
+                    continue;  // not an integer on either side; the server judges the rest
+                }
+                const bool remote_unsigned = column_type.find("unsigned") != std::string::npos;
+                if (wanted != data_type || is_unsigned(local->type) != remote_unsigned) {
+                    problems.push_back(std::format(
+                        "{}, and pairs {}.{}, a {}, with {}.{}.{}, which is {}; MySQL refuses a "
+                        "key whose two sides are integers of different widths or signedness "
+                        "(3780)",
+                        what, table.name, local->name, to_string(local->type), name,
+                        fk.referenced_table, fk.referenced_columns[i], column_type));
+                }
+            }
+            if (!complete) {
+                continue;
+            }
+
+            const bool covered =
+                std::any_of(r.indexes.begin(), r.indexes.end(), [&](const auto& index) {
+                    return standard_keys_only
+                               ? index.first && same_column_list(index.second, fk.referenced_columns)
+                               : leads_with(index.second, fk.referenced_columns);
+                });
+            if (!covered && standard_keys_only) {
+                problems.push_back(std::format(
+                    "{}, and ({}), in that order, are neither the primary key of {}.{} nor a "
+                    "unique index over exactly those columns. This server refuses a key onto "
+                    "anything else (restrict_fk_on_non_standard_key, 6125); give the table such "
+                    "an index in '{}' first",
+                    what, column_list(fk.referenced_columns), name, fk.referenced_table,
+                    fk.referenced_schema));
+            } else if (!covered) {
+                problems.push_back(std::format(
+                    "{}, and no index of {}.{} begins with ({}) in that order, which MySQL needs "
+                    "in order to enforce the key (1822); give the table one in '{}' first",
+                    what, name, fk.referenced_table, column_list(fk.referenced_columns),
+                    fk.referenced_schema));
+            }
+        }
+    }
+
+    if (problems.empty()) {
+        return;
+    }
+    std::string detail = std::format("schemata: {} foreign key(s) into another schema could not "
+                                     "be made:\n",
+                                     problems.size());
+    for (const auto& p : problems) {
+        detail += std::format("  - {}\n", p);
+    }
+    throw schema_error(detail);
+}
+
+/// Refuse to take away or change what a key in another schema stands on.
+///
+/// Such a key is not this schema's to drop, and while it stands MySQL refuses
+/// to drop the table it references (3730), to drop or retype a column it
+/// names (3780, 1828), or to drop the index it rests on (1553) -- partway
+/// through a plan, with the earlier statements already committed. Refused
+/// before anything runs instead, naming the key and the schema holding it.
+///
+/// `allow_destructive` does not lift it: it says yes to losing rows here, not
+/// to changing another schema. The way through is to change that schema first.
+void guard_inbound_keys(const SchemaSnapshot& snapshot, const Model& model,
+                        const SchemaBindings& bindings, const SchemaDiff& diff) {
+    if (!is_mysql_family(snapshot.dialect)) {
+        return;
+    }
+
+    // Which alias, if any, this run knows another schema by.
+    const auto alias_of = [&](const std::string& schema) -> std::string {
+        for (const auto& [alias, binding] : bindings) {
+            if (snapshot.same_table_name(binding.name, schema)) {
+                return std::format(" (bound here as '{}')", alias);
+            }
+        }
+        return {};
+    };
+
+    const auto holds = [](const std::vector<std::string>& names, std::string_view name) {
+        return std::any_of(names.begin(), names.end(),
+                           [&](const std::string& n) { return same_ascii(n, name); });
+    };
+
+    // The model's column and the live one, for a column of `table`.
+    const auto both_ends = [&](std::string_view table, std::string_view column)
+        -> std::pair<const Column*, const SnapshotColumn*> {
+        const Column* wanted = nullptr;
+        for (const auto& t : model.tables()) {
+            if (!snapshot.same_table_name(t.name, table)) {
+                continue;
+            }
+            for (const auto& c : t.columns) {
+                if (same_ascii(c.name, column)) {
+                    wanted = &c;
+                }
+            }
+        }
+        const SnapshotTable* live = snapshot.find(table);
+        return {wanted, live != nullptr ? live->find_column(column) : nullptr};
+    };
+
+    // Whether MySQL refuses this change to a column a key references: the
+    // type, the signedness, AUTO_INCREMENT (1833), the collation -- everything
+    // the two sides of a key have to agree on. Tried against MySQL 8.4 rather
+    // than reasoned: nullability it takes, and a string's length too, until the
+    // length stops fitting the one byte that counted it (VARCHAR(20) to 40 goes
+    // through, to 300 is 1833).
+    const auto refused_under_a_key = [&](const Column& wanted, const SnapshotColumn& current) {
+        if (!detail::retypes_column(wanted, current, model.collations(), snapshot.dialect)) {
+            return false;
+        }
+        if (!wanted.max_length || !current.max_length) {
+            return true;
+        }
+        Column same_length     = wanted;
+        same_length.max_length = current.max_length;
+        if (detail::retypes_column(same_length, current, model.collations(), snapshot.dialect)) {
+            return true;  // something besides the length changes
+        }
+        const int  per_char  = wanted.type == ColumnType::blob ? 1 : 4;  // utf8mb4
+        const auto one_byte  = [&](int length) { return length * per_char <= 255; };
+        return one_byte(*wanted.max_length) != one_byte(*current.max_length);
+    };
+
+    std::vector<std::string> blocked;
+    for (const auto& op : diff.operations) {
+        const SnapshotTable* live = snapshot.find(op.table);
+        if (live == nullptr || live->referenced_from.empty()) {
+            continue;
+        }
+
+        // Every index this diff takes off the table, which cannot be what
+        // goes on covering a key.
+        std::set<std::string> dropping;
+        for (const auto& other : diff.operations) {
+            if (other.kind == OperationKind::drop_index &&
+                snapshot.same_table_name(other.table, op.table)) {
+                dropping.insert(other.object);
+            }
+        }
+        const auto still_covered = [&](const std::vector<std::string>& key,
+                                       std::string_view except) {
+            return std::any_of(live->indexes.begin(), live->indexes.end(),
+                               [&](const SnapshotIndex& index) {
+                                   return !same_ascii(index.name, except) &&
+                                          !std::any_of(dropping.begin(), dropping.end(),
+                                                       [&](const std::string& d) {
+                                                           return same_ascii(d, index.name);
+                                                       }) &&
+                                          leads_with(index.columns, key);
+                               });
+        };
+
+        for (const auto& key : live->referenced_from) {
+            bool hit = false;
+            switch (op.kind) {
+                case OperationKind::drop_table:
+                    hit = true;
+                    break;
+                case OperationKind::drop_column:
+                    hit = holds(key.referenced_columns, op.object);
+                    break;
+                case OperationKind::alter_column: {
+                    if (!holds(key.referenced_columns, op.object)) {
+                        break;
+                    }
+                    const auto [wanted, current] = both_ends(op.table, op.object);
+                    hit = wanted == nullptr || current == nullptr ||
+                          refused_under_a_key(*wanted, *current);
+                    break;
+                }
+                case OperationKind::alter_primary_key:
+                    // The old key comes off first, so the new one does not
+                    // count as covering (1553 on 8.4, even where it leads with
+                    // the same column). And the statement carries the MODIFY
+                    // of a column gaining or losing AUTO_INCREMENT with it.
+                    hit = !still_covered(key.referenced_columns, "PRIMARY");
+                    for (const auto& column : key.referenced_columns) {
+                        const auto [wanted, current] = both_ends(op.table, column);
+                        hit = hit || (wanted != nullptr && current != nullptr &&
+                                      refused_under_a_key(*wanted, *current));
+                    }
+                    break;
+                case OperationKind::drop_index: {
+                    const SnapshotIndex* index = live->find_index(op.object);
+                    hit = index != nullptr && leads_with(index->columns, key.referenced_columns) &&
+                          !still_covered(key.referenced_columns, index->name);
+                    break;
+                }
+                default:
+                    break;
+            }
+            if (!hit) {
+                continue;
+            }
+            blocked.push_back(std::format(
+                "{}: foreign key '{}' on {}.{}{} references {} ({})", op.description, key.name,
+                key.schema, key.table, alias_of(key.schema), live->name,
+                column_list(key.referenced_columns)));
+        }
+    }
+
+    if (blocked.empty()) {
+        return;
+    }
+    std::string detail = "schemata: the model asks for changes a foreign key in another schema "
+                         "stands on, and MySQL refuses them while that key is there:\n";
+    for (const auto& b : blocked) {
+        detail += std::format("  - {}\n", b);
+    }
+    detail += "Change or drop that key in its own schema first -- ensure that schema from a model "
+              "that no longer needs it -- then run this again. allow_destructive does not cover "
+              "it: the key is not this schema's to drop.\n";
+    throw schema_error(detail);
+}
+
 void guard_model(const Model& model, Dialect dialect) {
     const auto problems = model.validate(dialect);
     if (problems.empty()) {
@@ -746,16 +1365,21 @@ void guard_views(const SchemaSnapshot& snapshot, const Model& model, const Schem
         detail));
 }
 
-/// Whether the database was last brought in line with exactly this model.
-[[nodiscard]] bool fingerprint_matches(driver::Connection& c, const std::string& wanted,
+/// Whether the database was last brought in line with exactly this model --
+/// and, for one with keys into other schemas, with those schemas where they are
+/// bound now.
+[[nodiscard]] bool fingerprint_matches(driver::Connection& c, const Alignment& wanted,
                                        const DiffOptions& options) {
-    return !options.ignore_fingerprint && !wanted.empty() &&
-           recorded_fingerprint(c) == wanted;
+    if (options.ignore_fingerprint || wanted.fingerprint.empty() ||
+        recorded_value(c, fingerprint_key) != wanted.fingerprint) {
+        return false;
+    }
+    return wanted.bindings.empty() || recorded_value(c, bindings_key) == wanted.bindings;
 }
 
 /// The MySQL family: under the advisory lock, one statement at a time.
 EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& model,
-                                 const DiffOptions& options, const std::string& wanted) {
+                                 const DiffOptions& options, const Alignment& wanted) {
     EnsureResult result;
 
     // Held for the read and everything that follows from it. Without it two
@@ -778,6 +1402,11 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
     guard_server(connection, model, result.diff.operations);
     guard_versioned_tables(snapshot, model, result.diff.operations);
 
+    // Before the destructive guard, because neither is about losing rows here
+    // and no option lifts them.
+    guard_inbound_keys(snapshot, model, options.schema_bindings, result.diff);
+    guard_referenced_tables(connection, snapshot, model, options.schema_bindings, result.diff);
+
     guard_destructive(result.diff, options);
 
     // DDL causes an implicit commit here, so a transaction would be a lie.
@@ -785,7 +1414,7 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
     // all of them succeed, so a failure partway leaves the next run to
     // re-read the schema and finish.
     result.applied = apply(connection, result.diff);
-    settle_fingerprint(connection, wanted);
+    settle_alignment(connection, wanted);
     return result;
 }
 
@@ -820,7 +1449,7 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
 /// and errors outright on a view left pointing at the table just dropped. The
 /// rename in a rebuild has to be a rename and nothing else.
 EnsureResult ensure_sqlite(driver::Connection& connection, const Model& model,
-                           const DiffOptions& options, const std::string& wanted) {
+                           const DiffOptions& options, const Alignment& wanted) {
     EnsureResult result;
 
     bool suspended  = false;
@@ -888,7 +1517,7 @@ EnsureResult ensure_sqlite(driver::Connection& connection, const Model& model,
                     check_foreign_keys(connection, rebuilt);
                 }
 
-                settle_fingerprint(connection, wanted);
+                settle_alignment(connection, wanted);
                 open = false;
                 connection.commit();
                 break;
@@ -912,9 +1541,7 @@ EnsureResult ensure_sqlite(driver::Connection& connection, const Model& model,
     return result;
 }
 
-} // namespace
-
-std::string recorded_fingerprint(driver::Connection& c) {
+std::string recorded_value(driver::Connection& c, std::string_view key) {
     try {
         // Identifiers must be quoted for the dialect, not spelled with double
         // quotes: outside ANSI_QUOTES mode MySQL reads "value" as a string
@@ -924,7 +1551,7 @@ std::string recorded_fingerprint(driver::Connection& c) {
                                                 quote_identifier("value", d),
                                                 quote_identifier(meta_table, d),
                                                 quote_identifier("key", d)));
-        stmt->bind(0, fingerprint_key);
+        stmt->bind(0, key);
         if (stmt->step()) {
             return stmt->get_string(0);
         }
@@ -942,20 +1569,30 @@ std::string recorded_fingerprint(driver::Connection& c) {
     return {};
 }
 
-SchemaDiff verify_schema(driver::Connection& connection, const Model& model) {
+} // namespace
+
+std::string recorded_fingerprint(driver::Connection& c) {
+    return recorded_value(c, fingerprint_key);
+}
+
+SchemaDiff verify_schema(driver::Connection& connection, const Model& model,
+                         const SchemaBindings& bindings) {
     // The same gates ensure_schema applies, and for the same reason. Without
     // them the two disagreed about whether a model was usable at all: a schema
     // could be read, scaffolded correctly, attested here as a perfect match,
     // and then refused outright by ensure_schema. A deploy gate that passes
     // what the deploy will reject is worse than one that fails.
     guard_model(model, connection.dialect());
+    guard_bindings(model, bindings);
     guard_folded_table_names(connection, model);
 
     const auto snapshot = read_schema(connection);
     guard_storage_engines(snapshot, model);
     guard_strict_tables(connection, snapshot, model);
 
-    const auto diff = diff_schema(model, snapshot, connection.dialect());
+    DiffOptions options;
+    options.schema_bindings = bindings;
+    const auto diff         = diff_schema(model, snapshot, connection.dialect(), options);
 
     // After the diff, because both refuse what a run would *do* rather than
     // what the database is: a system-versioned table nothing would touch, and a
@@ -964,6 +1601,8 @@ SchemaDiff verify_schema(driver::Connection& connection, const Model& model) {
     // would refuse.
     guard_versioned_tables(snapshot, model, diff.operations);
     guard_views(snapshot, model, diff);
+    guard_inbound_keys(snapshot, model, bindings, diff);
+    guard_referenced_tables(connection, snapshot, model, bindings, diff);
     return diff;
 }
 
@@ -973,6 +1612,7 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
 
     const auto dialect = connection.dialect();
     guard_model(model, dialect);
+    guard_bindings(model, options.schema_bindings);
 
     // Before the fingerprint. A model naming such a table could have been
     // applied once, fingerprint and all, before this was checked -- and the
@@ -980,7 +1620,9 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
     // drift.
     guard_folded_table_names(connection, model);
 
-    const auto wanted = model.fingerprint();
+    const Alignment wanted{model.fingerprint(), reaches_other_schemas(model)
+                                                    ? binding_record(model, options.schema_bindings)
+                                                    : std::string{}};
     if (fingerprint_matches(connection, wanted, options)) {
         // The schema was last brought in line with this exact model, so there
         // is nothing to read and nothing to do.

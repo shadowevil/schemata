@@ -14,6 +14,7 @@
 #include <schemata/core/identifier.h>
 #include <schemata/sql/ddl.h>
 
+#include "differ_detail.h"
 #include "sql/check_expr.h"
 
 namespace schemata {
@@ -671,7 +672,11 @@ namespace {
     // Both sides go through comparable_action, never just the one read back:
     // folding the snapshot alone would trade MariaDB's phantom drift for a
     // permanent one on any model that declares RESTRICT explicitly.
+    //
+    // The schema as well: after binding both sides carry the server's name for
+    // it, or nothing for this one, and a schema name folds with table names.
     return same_names(wanted.columns, actual.columns) &&
+           snapshot.same_table_name(wanted.referenced_schema, actual.referenced_schema) &&
            snapshot.same_table_name(wanted.referenced_table, actual.referenced_table) &&
            same_names(wanted.referenced_columns, actual.referenced_columns) &&
            comparable_action(wanted.on_delete, dialect) ==
@@ -1493,6 +1498,7 @@ void diff_triggers(SchemaDiff& diff, const Table& wanted, const SnapshotTable& a
     // foreign_key_matches: SQLite compares table names without regard to case.
     for (const auto& live : actual.foreign_keys) {
         if (same_names(live.columns, fk.columns) &&
+            snapshot.same_table_name(live.referenced_schema, fk.referenced_schema) &&
             snapshot.same_table_name(live.referenced_table, fk.referenced_table) &&
             same_names(live.referenced_columns, fk.referenced_columns)) {
             return &live;
@@ -1613,6 +1619,35 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         op.description = std::format("drop foreign key '{}' on '{}' (not in the model)",
                                      live.name, wanted.name);
         diff.operations.push_back(std::move(op));
+
+        // The index InnoDB made for the key outlives it: DROP FOREIGN KEY
+        // leaves it standing, under the key's name. Read as the constraint's
+        // own while the key stood, it became an index nobody declared the
+        // moment the key went -- so healing a hand-added key took two runs,
+        // the second dropping what the first had left. It goes with the key.
+        if (!is_mysql_family(dialect)) {
+            continue;
+        }
+        const SnapshotIndex* own = actual.find_index(live.name);
+        if (own == nullptr || !own->constraint_backed || own->primary) {
+            continue;
+        }
+        const auto declared = desired_indexes(wanted);
+        if (std::any_of(declared.begin(), declared.end(),
+                        [&](const Index& d) { return same_name(d.name, own->name); })) {
+            continue;
+        }
+        SchemaOperation index;
+        index.kind     = OperationKind::drop_index;
+        index.severity = Severity::destructive;
+        index.table    = wanted.name;
+        index.object   = own->name;
+        index.statements.push_back(drop_index_sql(wanted.name, own->name, dialect));
+        index.description = std::format(
+            "drop index '{}' on '{}', which InnoDB made for foreign key '{}' and which "
+            "outlives it",
+            own->name, wanted.name, live.name);
+        diff.operations.push_back(std::move(index));
     }
 }
 
@@ -2045,8 +2080,11 @@ std::vector<const Table*> creation_order(const Model&              model,
 
     for (const auto& table : model.tables()) {
         for (const auto& fk : table.foreign_keys) {
-            // A self-reference is satisfied by the table's own creation.
-            if (fk.referenced_table.empty() || fk.referenced_table == table.name) {
+            // A self-reference is satisfied by the table's own creation, and
+            // a key into another schema by that schema's: it orders nothing
+            // here, whatever its table happens to be called.
+            if (fk.referenced_table.empty() || !fk.referenced_schema.empty() ||
+                fk.referenced_table == table.name) {
                 continue;
             }
             if (!by_name.contains(fk.referenced_table)) {
@@ -2272,7 +2310,8 @@ struct ExtraTables {
         return from != to &&
                std::any_of(from->foreign_keys.begin(), from->foreign_keys.end(),
                            [&](const SnapshotForeignKey& fk) {
-                               return actual.same_table_name(fk.referenced_table, to->name);
+                               return fk.referenced_schema.empty() &&
+                                      actual.same_table_name(fk.referenced_table, to->name);
                            });
     };
 
@@ -2299,7 +2338,7 @@ struct ExtraTables {
                 for (const auto& fk : table->foreign_keys) {
                     const bool within =
                         std::any_of(held.begin(), held.end(), [&](const SnapshotTable* other) {
-                            return other != table &&
+                            return other != table && fk.referenced_schema.empty() &&
                                    actual.same_table_name(fk.referenced_table, other->name);
                         });
                     if (within) {
@@ -2561,8 +2600,8 @@ void alter_primary_key(SchemaDiff& table_diff, const Table& wanted, const Snapsh
                                                      const SchemaSnapshot& actual,
                                                      Dialect               dialect) {
     for (const auto& fk : table.foreign_keys) {
-        if (fk.referenced_table.empty()) {
-            continue;
+        if (fk.referenced_table.empty() || !fk.referenced_schema.empty()) {
+            continue;  // unresolved, or into another schema, which this run does not change
         }
         const SnapshotTable* live   = actual.find(fk.referenced_table);
         const Table*         target = desired.find_table(fk.referenced_table);
@@ -2675,7 +2714,8 @@ void lift_foreign_keys_around_retyped_columns(SchemaDiff& diff, std::vector<int>
                 }
                 const bool stands_on =
                     table.name == change.table && names_hold(live->columns, change.column);
-                const bool points_at = actual.same_table_name(live->referenced_table, change.table) &&
+                const bool points_at = live->referenced_schema.empty() &&
+                                       actual.same_table_name(live->referenced_table, change.table) &&
                                        names_hold(live->referenced_columns, change.column);
                 if (!stands_on && !points_at) {
                     continue;
@@ -2726,6 +2766,11 @@ void lift_foreign_keys_around_retyped_columns(SchemaDiff& diff, std::vector<int>
 }
 
 } // namespace
+
+bool detail::retypes_column(const Column& wanted, const SnapshotColumn& live,
+                            const Collations& aliases, Dialect dialect) {
+    return schemata::retypes_column(wanted, live, aliases, dialect);
+}
 
 namespace {
 
@@ -2819,10 +2864,74 @@ namespace {
     return snapshot;
 }
 
+/// The model with each schema alias its keys name replaced by the server's
+/// name for it, or nothing when no key names one.
+///
+/// Done once, here, so that everything after it -- the comparison, the DDL,
+/// the descriptions -- deals in names the server knows, and nothing downstream
+/// has to be handed the bindings. A binding naming the schema being read is a
+/// key into this one, and is written as one, because that is how the reader
+/// reports it.
+///
+/// \throws schema_error naming every alias with no binding. Read as this
+///         schema instead, a key into `world.items` becomes one onto a local
+///         `items` -- a different key, or none the server can make.
+[[nodiscard]] std::optional<Model> bind_schemas(const Model&          desired,
+                                                const SchemaSnapshot& actual,
+                                                const SchemaBindings& bindings) {
+    const bool any = std::any_of(desired.tables().begin(), desired.tables().end(),
+                                 [](const Table& table) {
+                                     return std::any_of(
+                                         table.foreign_keys.begin(), table.foreign_keys.end(),
+                                         [](const ForeignKey& fk) {
+                                             return !fk.referenced_schema.empty();
+                                         });
+                                 });
+    if (!any) {
+        return std::nullopt;
+    }
+
+    std::string unbound;
+    Model       bound;
+    for (auto table : desired.tables()) {
+        for (auto& fk : table.foreign_keys) {
+            if (fk.referenced_schema.empty()) {
+                continue;
+            }
+            const auto it = bindings.find(fk.referenced_schema);
+            if (it == bindings.end() || it->second.name.empty()) {
+                unbound += std::format("  - '{}', named by foreign key '{}' on '{}'\n",
+                                       fk.referenced_schema, fk.name, table.name);
+                continue;
+            }
+            const bool here =
+                !actual.schema.empty() && actual.same_table_name(it->second.name, actual.schema);
+            fk.referenced_schema = here ? std::string{} : it->second.name;
+        }
+        bound.add_table(std::move(table));
+    }
+    if (!unbound.empty()) {
+        throw schema_error(std::format(
+            "schemata: the model's foreign keys name schema aliases this run does not bind:\n"
+            "{}Bind each to the schema's name on this server in "
+            "DiffOptions::schema_bindings, e.g. {{\"world\", \"hb_dev_world\"}}",
+            unbound));
+    }
+    for (const auto& entry : desired.collations().entries()) {
+        bound.collation(entry.alias, entry.dialect, entry.name);
+    }
+    return bound;
+}
+
 } // namespace
 
-SchemaDiff diff_schema(const Model& desired, const SchemaSnapshot& snapshot, Dialect dialect,
+SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Dialect dialect,
                        const DiffOptions& options) {
+    // Every schema alias replaced by the server's name for it, before anything
+    // is compared or written.
+    const auto   bound   = bind_schemas(declared, snapshot, options.schema_bindings);
+    const Model& desired = bound ? *bound : declared;
+
     // A copy, and on SQLite only: the servers have a real UNSIGNED and DECIMAL,
     // and read them.
     const SchemaSnapshot  adjusted = is_mysql_family(dialect)

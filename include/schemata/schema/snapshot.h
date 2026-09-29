@@ -134,6 +134,7 @@ struct SnapshotIndex {
 struct SnapshotForeignKey {
     std::string              name;
     std::vector<std::string> columns;
+
     std::string              referenced_table;
     std::vector<std::string> referenced_columns;
     ReferentialAction        on_delete = ReferentialAction::no_action;
@@ -147,6 +148,33 @@ struct SnapshotForeignKey {
     /// rebuild regenerates the constraint without it, and the writes that
     /// relied on it start failing.
     bool deferred = false;
+
+    /// The schema holding the referenced table, as the server names it, or
+    /// empty when it is the schema being read. MySQL family only.
+    ///
+    /// The server's name and not a model's alias: the reader has no model.
+    /// The differ binds the model's aliases to names before it compares, so
+    /// the two meet on the name. A key into a schema no binding names is read
+    /// all the same, so that a key nobody modelled is still seen. Last, and
+    /// initialised, so an initialiser written before it existed still means
+    /// what it meant and still compiles clean.
+    std::string referenced_schema{};
+};
+
+/// A foreign key another schema holds onto a table of this one. MySQL family
+/// only.
+///
+/// Not this schema's to change, and read for a single reason: the server
+/// refuses to drop the table it references (3730), or to drop or retype the
+/// columns and the index it stands on, while the key is there. Knowing that
+/// beforehand lets `ensure_schema()` name the key and where it lives instead of
+/// stopping partway through a plan on the server's error.
+struct SnapshotInboundKey {
+    std::string              schema;  // where the key is, as the server names it
+    std::string              table;
+    std::string              name;
+    std::vector<std::string> columns;             // on that table
+    std::vector<std::string> referenced_columns;  // on this one
 };
 
 /// A trigger as the database holds it. SQLite only.
@@ -315,6 +343,12 @@ struct SnapshotTable {
 
     /// Find a column or an index by name, without regard to ASCII case -- the
     /// way every engine here compares those names.
+    /// Keys in other schemas that reference this table. MySQL family only.
+    ///
+    /// Last among the members, so an initialiser written before it existed
+    /// still means what it meant.
+    std::vector<SnapshotInboundKey> referenced_from{};
+
     [[nodiscard]] const SnapshotColumn*     find_column(std::string_view wanted) const;
     [[nodiscard]] const SnapshotIndex*      find_index(std::string_view wanted) const;
     [[nodiscard]] const SnapshotForeignKey* find_foreign_key(std::string_view wanted) const;
@@ -389,6 +423,15 @@ struct SchemaSnapshot {
     /// 3.37. Where it cannot, a model declaring one is refused rather than
     /// created without it. True for a snapshot built by hand.
     bool strict_tables = true;
+
+    /// The name of the schema that was read, as the server reports it. MySQL
+    /// family only; empty on SQLite and in a snapshot built by hand.
+    ///
+    /// A binding that names this very schema is a key into it, and is compared
+    /// as one: the reader reports such a key with no `referenced_schema`. Last
+    /// among the members, so an initialiser written before it existed still
+    /// means what it meant.
+    std::string schema{};
 
     /// Find a table, under whatever name-folding this server does.
     [[nodiscard]] const SnapshotTable* find(std::string_view wanted) const;

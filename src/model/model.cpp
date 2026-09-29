@@ -200,7 +200,16 @@ void Model::resolve_references() {
     for (auto& table : tables_) {
         for (auto& fk : table.foreign_keys) {
             if (!fk.referenced_table.empty()) {
-                continue;  // already resolved
+                // Resolved already, or declared with references(), which
+                // names its target outright -- and leaves the constraint
+                // unnamed until the table's own name is certain.
+                if (fk.name.empty()) {
+                    fk.name = generated_identifier(
+                        std::format("FK_{}_{}_{}", table.name, fk.referenced_table,
+                                    fk.columns.empty() ? "" : fk.columns.front()),
+                        Dialect::mysql);
+                }
+                continue;
             }
             // A key added by add_table() has no entity to resolve from, and
             // every such table shares the same empty one -- matching on it
@@ -253,7 +262,10 @@ std::string Model::fingerprint() const {
     //
     // Bump it with any such change. It costs each database one read of the
     // live schema, once, on the first run of the release that bumped it.
-    h.add("rules 2");
+    //
+    // 3: a foreign key is compared on the schema it references as well as the
+    // table, so a key into `world.items` no longer matches a model's `items`.
+    h.add("rules 3");
 
     for (const Table* table : ordered) {
         h.add("T");
@@ -338,6 +350,14 @@ std::string Model::fingerprint() const {
             h.add(f->name);
             for (const auto& c : f->columns) {
                 h.add(c);
+            }
+            // The alias and never the schema it is bound to, which is the
+            // environment's: one model has to fingerprint the same in each of
+            // them. Only when set, so every key into this schema hashes as it
+            // always did.
+            if (!f->referenced_schema.empty()) {
+                h.add("S");
+                h.add(f->referenced_schema);
             }
             h.add(f->referenced_table);
             for (const auto& c : f->referenced_columns) {
@@ -453,6 +473,10 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
     // produced by declaring properties before e.table(), which leaves the
     // table name empty in the generated name.
     std::set<std::string> seen_indexes;
+
+    // Foreign key names, folded, to the table holding each. The MySQL family
+    // keeps them unique across the schema.
+    std::map<std::string, std::string> foreign_key_owners;
 
     /// Collation aliases with no mapping for this dialect: the first column
     /// that asked for each, and how many did.
@@ -995,16 +1019,87 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
             if (const auto bad = identifier_problem(fk.name, dialect)) {
                 problems.push_back(std::format("foreign key '{}': {}", fk.name, *bad));
             }
-            if (fk.columns.size() != fk.referenced_columns.size()) {
-                problems.push_back(std::format(
-                    "foreign key '{}' has {} column(s) but references {}; "
-                    "the referenced table's primary key does not match",
-                    fk.name, fk.columns.size(), fk.referenced_columns.size()));
+            // A constraint name is unique across a whole schema on the MySQL
+            // family, not within a table, and the second CREATE naming one is
+            // refused (1826). SQLite keeps no name for a key at all.
+            if (is_mysql_family(dialect) && !fk.name.empty()) {
+                if (const auto [holder, fresh] =
+                        foreign_key_owners.emplace(folded(fk.name), table.name);
+                    !fresh) {
+                    problems.push_back(std::format(
+                        "foreign key '{}' on '{}' has the name of one on '{}'; MySQL and "
+                        "MariaDB keep a constraint name unique across the schema. Give one "
+                        "of them another with constraint_name()",
+                        fk.name, table.name, holder->second));
+                }
             }
-            if (fk.referenced_columns.empty()) {
+
+            const bool elsewhere = !fk.referenced_schema.empty();
+            const auto target_name =
+                elsewhere ? std::format("{}.{}", fk.referenced_schema, fk.referenced_table)
+                          : fk.referenced_table;
+
+            if (elsewhere && dialect != Dialect::mysql) {
+                // SQLite can reference a table in an attached database only by
+                // an unqualified name, and enforces nothing across two files.
+                // MariaDB would take the key; Schemata does not read or compare
+                // one there yet, and a key it cannot compare drifts for ever.
                 problems.push_back(std::format(
-                    "foreign key '{}' references '{}', which has no primary key",
-                    fk.name, fk.referenced_table));
+                    "foreign key '{}' on '{}' references '{}' in schema '{}'; a key into "
+                    "another schema is supported on MySQL only, and this model is being "
+                    "checked for {}",
+                    fk.name, table.name, fk.referenced_table, fk.referenced_schema,
+                    to_string(dialect)));
+            }
+
+            if (fk.columns.empty()) {
+                problems.push_back(
+                    std::format("foreign key '{}' on '{}' names no columns", fk.name, table.name));
+            }
+            for (const auto& name : fk.columns) {
+                if (table.find_column(name) == nullptr) {
+                    problems.push_back(std::format(
+                        "foreign key '{}' names column '{}', which {} does not have", fk.name,
+                        name, table.name));
+                }
+            }
+
+            if (fk.referenced_columns.empty()) {
+                problems.push_back(
+                    elsewhere ? std::format("foreign key '{}' references '{}' and names none of "
+                                            "its columns",
+                                            fk.name, target_name)
+                              : std::format("foreign key '{}' references '{}', which has no "
+                                            "primary key",
+                                            fk.name, fk.referenced_table));
+            } else if (fk.columns.size() != fk.referenced_columns.size()) {
+                problems.push_back(std::format(
+                    "foreign key '{}' has {} column(s) but references {} on '{}'; a key "
+                    "needs one referenced column for each of its own",
+                    fk.name, fk.columns.size(), fk.referenced_columns.size(), target_name));
+            }
+
+            // A key into this schema by name -- references() with no schema, or
+            // a table built at run time -- has only the name to go on, so the
+            // name has to be one of this model's tables. One from belongs_to
+            // was resolved from the entity and cannot miss.
+            if (!elsewhere) {
+                if (const Table* target = find_table(fk.referenced_table); target == nullptr) {
+                    problems.push_back(std::format(
+                        "foreign key '{}' on '{}' references table '{}', which this model "
+                        "does not map. A key into another schema names it: "
+                        "references(columns, \"<schema alias>\", \"{}\", ...)",
+                        fk.name, table.name, fk.referenced_table, fk.referenced_table));
+                } else {
+                    for (const auto& name : fk.referenced_columns) {
+                        if (target->find_column(name) == nullptr) {
+                            problems.push_back(std::format(
+                                "foreign key '{}' references column '{}', which {} does not "
+                                "have",
+                                fk.name, name, target->name));
+                        }
+                    }
+                }
             }
 
             if (is_mysql_family(dialect) &&

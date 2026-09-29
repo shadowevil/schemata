@@ -107,8 +107,10 @@ void run_keyed(driver::Connection& connection, const SqlFragment& fragment, cons
 [[nodiscard]] bool points_at(const Table& table, const std::vector<Value>& row,
                              const ForeignKey& fk, const Table& target,
                              const std::vector<Value>& target_row) {
-    if (fk.referenced_table != target.name || fk.columns.empty() ||
-        fk.columns.size() != fk.referenced_columns.size()) {
+    // A key into another schema points at a table this model does not hold,
+    // whatever it is called.
+    if (!fk.referenced_schema.empty() || fk.referenced_table != target.name ||
+        fk.columns.empty() || fk.columns.size() != fk.referenced_columns.size()) {
         return false;
     }
     for (std::size_t i = 0; i < fk.columns.size(); ++i) {
@@ -476,7 +478,8 @@ void ChangeTracker::require_no_stale_foreign_keys() const {
             }
 
             for (const StaleKey& stale : stale_keys_) {
-                if (stale.table != fk.referenced_table || !(held == stale.value)) {
+                if (!fk.referenced_schema.empty() || stale.table != fk.referenced_table ||
+                    !(held == stale.value)) {
                     continue;
                 }
                 throw query_build_error(std::format(

@@ -26,6 +26,21 @@ namespace {
     return out;
 }
 
+/// The table a foreign key references, qualified by its schema when it has one.
+///
+/// Each part quoted on its own. Quoted whole, `world.items` is one identifier
+/// with a dot in it -- a table nobody has.
+///
+/// The schema is whatever the key carries. `diff_schema` binds a model's alias
+/// to the server's name for it before any of this is built, so what reaches
+/// here there is the name.
+[[nodiscard]] std::string referenced_table_sql(const ForeignKey& fk, Dialect d) {
+    if (fk.referenced_schema.empty()) {
+        return quote(fk.referenced_table, d);
+    }
+    return std::format("{}.{}", quote(fk.referenced_schema, d), quote(fk.referenced_table, d));
+}
+
 /// Every index a table declares: first the unique ones a column marked
 /// `unique()` implies, then the ones declared on the table.
 [[nodiscard]] std::vector<Index> declared_indexes(const Table& table) {
@@ -662,7 +677,7 @@ std::string create_table_sql(const Table& table, Dialect dialect,
         sql += std::format(",\n  CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
                            quote(fk.name, dialect),
                            quote_list(fk.columns, dialect),
-                           quote(fk.referenced_table, dialect),
+                           referenced_table_sql(fk, dialect),
                            quote_list(fk.referenced_columns, dialect));
         if (fk.on_delete != ReferentialAction::no_action) {
             sql += std::format(" ON DELETE {}", to_sql(fk.on_delete));
@@ -774,7 +789,7 @@ std::string add_foreign_key_sql(std::string_view table, const ForeignKey& fk,
     std::string sql = std::format(
         "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
         quote(table, dialect), quote(fk.name, dialect), quote_list(fk.columns, dialect),
-        quote(fk.referenced_table, dialect), quote_list(fk.referenced_columns, dialect));
+        referenced_table_sql(fk, dialect), quote_list(fk.referenced_columns, dialect));
 
     if (fk.on_delete != ReferentialAction::no_action) {
         sql += std::format(" ON DELETE {}", to_sql(fk.on_delete));

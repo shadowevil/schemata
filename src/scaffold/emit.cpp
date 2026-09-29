@@ -787,7 +787,15 @@ struct Plan {
         std::vector<SnapshotForeignKey> keys;
         for (auto& fk : table.foreign_keys) {
             std::string why;
-            if (fk.columns.size() == 1 && table.find_column(fk.columns.front()) == nullptr) {
+            if (!fk.referenced_schema.empty()) {
+                // The scaffold describes one schema and has no alias to give
+                // another. The key is left for whoever writes the binding.
+                why = std::format(
+                    "it references '{}.{}' in another schema; declare it by hand with "
+                    "e.references(), naming that schema by an alias bound in "
+                    "DiffOptions::schema_bindings",
+                    comment_text(fk.referenced_schema), comment_text(fk.referenced_table));
+            } else if (fk.columns.size() == 1 && table.find_column(fk.columns.front()) == nullptr) {
                 why = std::format("its column '{}' is not mapped",
                                   comment_text(fk.columns.front()));
             } else if (fk.columns.size() == 1 &&
@@ -1249,7 +1257,8 @@ void guard_option_names(const Options& options, std::vector<std::string>& proble
             // always been allowed, and every such key would otherwise be
             // refused as a target that is not registered -- a complaint about
             // the caller's choice of tables rather than about the schema.
-            const auto* parent = snapshot.find(fk.referenced_table);
+            const auto* parent =
+                fk.referenced_schema.empty() ? snapshot.find(fk.referenced_table) : nullptr;
             if (parent == nullptr) {
                 continue;
             }

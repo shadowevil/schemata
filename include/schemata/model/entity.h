@@ -397,6 +397,44 @@ public:
         return ForeignKeyBuilder{*table_, table_->foreign_keys.size() - 1};
     }
 
+    /// Declare that columns reference a table in another schema on the same
+    /// server -- MySQL only -- or, with an empty `schema`, a table of this
+    /// model by name, which is how a composite key is declared on any engine:
+    /// `belongs_to` takes one member and cannot say one.
+    ///
+    ///     e.references({"item_id"}, "world", "items", {"id"})
+    ///         .on_delete(schemata::ReferentialAction::cascade);
+    ///
+    ///     e.references({"character_id", "account_id"},
+    ///                  "player", "characters", {"id", "account_id"});
+    ///
+    /// `schema` is an alias this model chooses, not the schema's name: the
+    /// name belongs to the environment and is supplied when the schema is
+    /// ensured, as `DiffOptions::schema_bindings` -- `{"world", "hb_dev_world"}`
+    /// -- so that one model fingerprints the same in every environment it
+    /// runs in. An alias nobody bound is refused, naming it, rather than read
+    /// as this schema.
+    ///
+    /// Columns are named rather than given as members, because a key into
+    /// another schema has no entity type on this side to resolve anything
+    /// from, and because it may be composite. Each column must be mapped with
+    /// `prop()` or `key()`; the referenced ones must be the other table's
+    /// primary key or a unique index over exactly those columns, which is what
+    /// MySQL 8.4 requires. The constraint is named as `belongs_to` names one
+    /// unless `constraint_name()` says otherwise.
+    ForeignKeyBuilder references(std::vector<std::string> columns, std::string schema,
+                                 std::string table, std::vector<std::string> referenced_columns) {
+        ForeignKey fk;
+        fk.columns            = std::move(columns);
+        fk.referenced_schema  = std::move(schema);
+        fk.referenced_table   = std::move(table);
+        fk.referenced_columns = std::move(referenced_columns);
+        // Named once the entity is added, as a belongs_to key is, so the name
+        // carries the table's name whether e.table() came first or not.
+        table_->foreign_keys.push_back(std::move(fk));
+        return ForeignKeyBuilder{*table_, table_->foreign_keys.size() - 1};
+    }
+
     /// Declare a collection navigation: the many side of a one-to-many.
     ///
     /// `&User::posts` is a `std::vector<Post>` that `describe()` never maps

@@ -174,6 +174,7 @@ struct Column {
 struct ForeignKey {
     std::string              name;
     std::vector<std::string> columns;
+
     std::string              referenced_table;
     std::vector<std::string> referenced_columns;
     ReferentialAction        on_delete = ReferentialAction::no_action;
@@ -184,6 +185,21 @@ struct ForeignKey {
     /// every entity has been added. Declaration order therefore does not
     /// matter, and mutually referencing entities are fine.
     std::type_index referenced_entity{typeid(void)};
+
+    /// The schema holding the referenced table, by an alias the model chooses,
+    /// or empty for the schema this model is ensured into.
+    ///
+    /// An alias rather than a schema name, because the name is an environment's
+    /// to choose -- `hb_dev_world` in one, `hb_test_world` in the next -- and a
+    /// model is the same model in all of them. The alias is bound to a name at
+    /// the moment the schema is ensured, through `DiffOptions::schema_bindings`,
+    /// and never reaches the fingerprint as anything but itself. MySQL only;
+    /// `validate()` refuses it for SQLite and MariaDB. Declared with
+    /// `EntityBuilder::references`.
+    ///
+    /// Last, and initialised, so an initialiser written before it existed
+    /// still means what it meant and still compiles clean.
+    std::string referenced_schema{};
 };
 
 struct Index {

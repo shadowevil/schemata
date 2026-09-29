@@ -66,6 +66,21 @@ MYSQL_TEST(a_check_the_rows_already_break_fails_the_alter)
 MYSQL_TEST(two_checks_match_one_conjunction)
 MYSQL_TEST(a_strict_table_is_an_ordinary_table_on_the_server)
 
+// Foreign keys into another schema. MySQL only, so registered here alone.
+#include "cross_schema_tests.h"
+
+#define MYSQL_CROSS_SCHEMA_TEST(name)                                          \
+    TEST(mysql, name) { sch_test::cross_schema::name(kPrefix, kPort, kConnect); }
+
+MYSQL_CROSS_SCHEMA_TEST(keys_into_other_schemas_are_created_and_converge)
+MYSQL_CROSS_SCHEMA_TEST(keys_into_other_schemas_cascade_and_refuse)
+MYSQL_CROSS_SCHEMA_TEST(one_model_bound_to_two_environments_fingerprints_alike)
+MYSQL_CROSS_SCHEMA_TEST(an_unmodelled_key_into_another_schema_is_dropped)
+MYSQL_CROSS_SCHEMA_TEST(a_key_the_referenced_schema_cannot_take_is_refused_naming_it)
+MYSQL_CROSS_SCHEMA_TEST(a_change_a_key_in_another_schema_stands_on_is_refused)
+MYSQL_CROSS_SCHEMA_TEST(a_unique_index_in_the_other_order_does_not_cover_a_key)
+MYSQL_CROSS_SCHEMA_TEST(a_string_under_a_key_lengthens_while_its_length_fits_a_byte)
+
 TEST(mysql, reports_mysql_dialect) {
     sch_test::mysql_family::reports_expected_dialect(
         kPrefix, kPort, kConnect, schemata::Dialect::mysql);

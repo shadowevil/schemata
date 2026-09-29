@@ -1,7 +1,10 @@
 #pragma once
 
+#include <functional>
+#include <map>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <schemata/model/model.h>
@@ -100,6 +103,35 @@ struct SchemaDiff {
     [[nodiscard]] std::string report() const;
 };
 
+/// Where a schema alias a model refers to lives on this server.
+///
+/// Implicit from a name, so the common case reads as a pair:
+///
+///     options.schema_bindings = {{"world", "hb_dev_world"},
+///                                {"player", "hb_dev_player"}};
+struct SchemaBinding {
+    SchemaBinding(std::string name_, const Model* model_ = nullptr)
+        : name(std::move(name_)), model(model_) {}
+    SchemaBinding(const char* name_, const Model* model_ = nullptr)
+        : name(name_), model(model_) {}
+
+    /// The schema's name on the server.
+    std::string name;
+
+    /// The model that schema is ensured from, when the caller has it.
+    ///
+    /// Optional. Given, a key into the schema is checked against it before
+    /// the server is asked anything: that the table and the columns exist,
+    /// that the columns are its primary key or a unique index, and that each
+    /// integer column has the width and signedness of the one referencing it.
+    /// The live table is checked either way, once the schema is read.
+    /// Borrowed for the call and not kept.
+    const Model* model = nullptr;
+};
+
+/// Schema alias to where it lives, for every alias a model's keys name.
+using SchemaBindings = std::map<std::string, SchemaBinding, std::less<>>;
+
 struct DiffOptions {
     /// Permit operations classified destructive.
     ///
@@ -145,6 +177,21 @@ struct DiffOptions {
     /// fails at once -- so a computed timeout that slipped below zero would
     /// behave differently on each.
     int lock_timeout_seconds = 30;
+
+    /// Where each schema alias the model's foreign keys name lives, for this
+    /// run. See `EntityBuilder::references`.
+    ///
+    /// Supplied per run rather than declared in the model, because the name is
+    /// the environment's: the same model is ensured into `hb_dev_player`
+    /// against `hb_dev_world` in one place and into `hbv_17_player` against
+    /// `hbv_17_world` in the next, and fingerprints the same in both. A key
+    /// whose alias is missing here is refused, naming the alias, and never
+    /// read as a key into this schema.
+    ///
+    /// The schema a key refers into has to be there before the key can be: on
+    /// a first build, ensure the schemas in the order their keys run -- the one
+    /// referenced first -- and drop them in the reverse.
+    SchemaBindings schema_bindings{};
 };
 
 /// Compare the model against a live schema.
