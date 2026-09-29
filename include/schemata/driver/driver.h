@@ -61,10 +61,14 @@ enum class StatementKind : unsigned char {
 /// cache; see `Connection::prepare_cached()`.
 [[nodiscard]] bool switches_schema(std::string_view sql) noexcept;
 
-/// Whether `sql` is a SELECT, TABLE or VALUES statement, read the same way.
+/// Whether `sql` is a SELECT, TABLE or VALUES statement: true when its first
+/// keyword, past whitespace and comments, is one of the three. A `WITH ...
+/// SELECT` or a parenthesised SELECT is not one.
 ///
 /// What a driver may send a second time when the first run's result could
-/// not be read: nothing in one writes, unless a function it calls does.
+/// not be read. Nothing in one writes to a table, but the server has run it
+/// once already, so it runs twice: a SELECT that assigns a user variable,
+/// calls a function that writes, or takes `GET_LOCK()` does that twice.
 [[nodiscard]] bool is_select(std::string_view sql) noexcept;
 
 /// How a statement the engine refused left the transaction it ran in.
@@ -304,6 +308,15 @@ public:
     /// procedure or a multi-statement string, `mysql_select_db()` on a raw
     /// handle -- has to be followed by `clear_statement_cache()`, or cached
     /// statements go on reading the schema before it.
+    ///
+    /// A statement kept this way runs again against its tables as they are
+    /// then. On the MySQL family a result that changed its number of columns
+    /// since the statement was prepared -- a column added under `SELECT *` --
+    /// cannot be read through it, and by the time the server says so it has
+    /// run the statement. One that `is_select()` is prepared again and sent
+    /// again, so it runs twice: a SELECT that assigns a user variable, calls a
+    /// function that writes, or takes `GET_LOCK()` does that twice. Anything
+    /// else fails, run once, and the statement is left fit to run again.
     [[nodiscard]] CachedStatement prepare_cached(std::string_view sql);
 
     /// Turn the statement cache on, resize it, or turn it off.

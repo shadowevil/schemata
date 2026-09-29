@@ -37,9 +37,9 @@ namespace schemata::detail {
 ///
 /// \param folds_names whether the server folds schema names
 ///        (`lower_case_table_names` non-zero). The names are then recorded
-///        with ASCII upper case lowered, as the server stores and compares
-///        them, so `World_X` and `world_x` are one binding there and changing
-///        one spelling for the other is not a move.
+///        with ASCII upper case lowered, as the server compares them, so
+///        `World_X` and `world_x` are one binding there and changing one
+///        spelling for the other is not a move.
 [[nodiscard]] std::string binding_record(const Model& model, const SchemaBindings& bindings,
                                          bool folds_names);
 

@@ -682,13 +682,24 @@ private:
     [[noreturn]] void raise_failure(std::string_view context) {
         // Captured first: finding out what became of the transaction may cost
         // a round trip on the connection.
-        const auto        code    = mysql_stmt_errno(stmt_);
-        const std::string state   = mysql_stmt_sqlstate(stmt_);
-        const std::string message = mysql_stmt_error(stmt_);
+        raise_failure(Failure::of(stmt_), context);
+    }
 
+    /// An error the statement reported, kept past whatever replaces it.
+    struct Failure {
+        unsigned    code = 0;
+        std::string state;
+        std::string message;
+
+        [[nodiscard]] static Failure of(MYSQL_STMT* stmt) {
+            return {mysql_stmt_errno(stmt), mysql_stmt_sqlstate(stmt), mysql_stmt_error(stmt)};
+        }
+    };
+
+    [[noreturn]] void raise_failure(const Failure& failure, std::string_view context) {
         status_->note_error();
-        const auto note = after_failed_statement(*owner_, failure_ending(code, sql_));
-        raise(dialect_, code, state, message, context, note);
+        const auto note = after_failed_statement(*owner_, failure_ending(failure.code, sql_));
+        raise(dialect_, failure.code, failure.state, failure.message, context, note);
     }
 
     void execute_once() {
@@ -702,16 +713,31 @@ private:
         before_statement(*owner_);
 
         if (!send()) {
+            if (mysql_stmt_errno(stmt_) != kNewStmtMetadata) {
+                raise_failure("executing statement");
+            }
             // The server re-prepared the statement for a table that changed
             // since -- a column added under `SELECT *` -- and sent a result
             // with a different number of columns, which neither client will
-            // hand out through a statement prepared for the old number. A
-            // SELECT is prepared again and sent again; anything that may have
-            // written is not run twice, and fails as it stands.
-            if (mysql_stmt_errno(stmt_) != kNewStmtMetadata || !driver::is_select(sql_)) {
-                raise_failure("executing statement");
-            }
+            // hand out through a statement prepared for the old number.
+            //
+            // By then the server has run it. The statement is prepared again
+            // whatever it is, which reads the refused result off the
+            // connection -- busy until it goes -- and leaves this one fit to
+            // run again. The new one is prepared under the session's default
+            // schema as it is now: a statement not in the cache, run after a
+            // `USE`, reads that schema's table from here on.
+            //
+            // Only a SELECT, TABLE or VALUES -- `driver::is_select()` -- is
+            // sent again, and it runs a second time: one that assigns a user
+            // variable, calls a function that writes, or takes GET_LOCK()
+            // does that twice. Anything else may have written, is not run
+            // twice, and fails with the server's error.
+            const auto refused = Failure::of(stmt_);
             prepare_again();
+            if (!driver::is_select(sql_)) {
+                raise_failure(refused, "executing statement");
+            }
             if (!send()) {
                 raise_failure("executing statement");
             }
@@ -736,11 +762,16 @@ private:
         read_metadata();
 
         // The client reads one bind for every column of the result, so a
-        // vector any shorter would be read past its end.
+        // vector any shorter would be read past its end. Not seen to happen:
+        // both counts come from the one description. Should it, the result
+        // is read off and dropped first, as a failed execute leaves it, so
+        // the connection is not left busy with it.
         if (result_binds_.size() != mysql_stmt_field_count(stmt_)) {
+            const auto returned = mysql_stmt_field_count(stmt_);
+            abandon_result();
             throw query_error(
                 std::format("schemata: '{}' returned {} columns, and {} could be described",
-                            sql_, mysql_stmt_field_count(stmt_), result_binds_.size()),
+                            sql_, returned, result_binds_.size()),
                 dialect_, 0);
         }
 
@@ -843,34 +874,72 @@ private:
     /// the result buffers to match; none, where it has none.
     ///
     /// Called at prepare, where an ordinary SELECT is already described, and
-    /// again after every execute, which may have described it anew.
+    /// again after every execute, which may have described it anew. Where
+    /// every column's type, flags and length are as they were, the buffers
+    /// are kept, and with them the room the last run's rows grew; only a
+    /// column's name is taken afresh.
     void read_metadata() {
-        column_names_.clear();
-        storage_.clear();
-        unsigned_.clear();
-        result_slots_.clear();
-        result_binds_.clear();
-
         MYSQL_RES* meta = mysql_stmt_result_metadata(stmt_);
         if (meta == nullptr) {
+            column_names_.clear();
+            storage_.clear();
+            unsigned_.clear();
+            shape_.clear();
+            result_slots_.clear();
+            result_binds_.clear();
             return;
         }
         const unsigned count  = mysql_num_fields(meta);
         MYSQL_FIELD*   fields = mysql_fetch_fields(meta);
 
+        bool same = shape_.size() == count;
+        for (unsigned i = 0; same && i < count; ++i) {
+            same = shape_[i] == FieldShape::of(fields[i]);
+        }
+        if (same) {
+            for (unsigned i = 0; i < count; ++i) {
+                const std::string_view name(fields[i].name, fields[i].name_length);
+                if (column_names_[i] != name) {
+                    column_names_[i].assign(name);
+                }
+            }
+            mysql_free_result(meta);
+            return;
+        }
+
+        column_names_.clear();
+        storage_.clear();
+        unsigned_.clear();
+        shape_.clear();
         column_names_.reserve(count);
         storage_.reserve(count);
         unsigned_.reserve(count);
+        shape_.reserve(count);
         for (unsigned i = 0; i < count; ++i) {
             column_names_.emplace_back(fields[i].name, fields[i].name_length);
             storage_.push_back(storage_for(fields[i].type));
             unsigned_.push_back((fields[i].flags & UNSIGNED_FLAG) != 0);
+            shape_.push_back(FieldShape::of(fields[i]));
         }
         mysql_free_result(meta);
 
+        result_slots_.clear();
+        result_binds_.clear();
         result_slots_.resize(count);
         result_binds_.resize(count);
         std::memset(result_binds_.data(), 0, result_binds_.size() * sizeof(MYSQL_BIND));
+    }
+
+    /// Read the result an execute left unread off the connection, and the
+    /// rest of a procedure's after it, as a failed execute leaves it: the
+    /// connection free for its next statement, and this one ready to run
+    /// again.
+    void abandon_result() noexcept {
+        // Freed first: a procedure's flag for more results arrives only with
+        // the end of the result before it.
+        mysql_stmt_free_result(stmt_);
+        drain_results();
+        executed_ = false;
     }
 
     /// Read past whatever the statement has still to send.
@@ -973,8 +1042,21 @@ private:
     std::vector<Slot>        param_slots_;
     std::vector<MYSQL_BIND>  param_binds_;
 
+    /// What the buffers of one result column were sized for.
+    struct FieldShape {
+        enum_field_types type   = MYSQL_TYPE_NULL;
+        unsigned int     flags  = 0;
+        unsigned long    length = 0;
+
+        [[nodiscard]] static FieldShape of(const MYSQL_FIELD& field) noexcept {
+            return {field.type, field.flags, field.length};
+        }
+        [[nodiscard]] bool operator==(const FieldShape&) const noexcept = default;
+    };
+
     /// Whether each result column is an unsigned type, from its field flags.
     std::vector<bool>        unsigned_;
+    std::vector<FieldShape>  shape_;
     std::vector<Slot>        result_slots_;
     std::vector<MYSQL_BIND>  result_binds_;
     std::vector<Storage>     storage_;

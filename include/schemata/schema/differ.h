@@ -230,7 +230,8 @@ struct DiffOptions {
     /// bound to another. Where the server folds names
     /// (`lower_case_table_names` non-zero) the names are recorded lower-cased,
     /// as the server compares them, so `World_X` on one run and `world_x` on
-    /// the next is one binding; where it keeps names as written, they are two.
+    /// the next is one binding; where it compares names as written, they are
+    /// two.
     SchemaBindings schema_bindings{};
 
     /// The schema to work on, when it is not the session's own: a physical

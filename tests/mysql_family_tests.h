@@ -3160,6 +3160,43 @@ inline void a_cached_statement_that_failed_is_not_kept(std::string_view p, std::
     CHECK_EQ(db.cached_statements(), std::size_t{1});
 }
 
+/// A statement that is not a plain SELECT, whose result gained a column under
+/// `SELECT *`, is not sent a second time and fails -- but the refused result
+/// is read off the connection, so the next statement on it runs, and the
+/// statement itself, prepared again, runs and returns the new column.
+inline void a_statement_refused_for_a_new_column_leaves_the_connection_usable(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+    db.execute("INSERT INTO t VALUES (1, 10)");
+
+    // A WITH is not one `is_select()` sends again.
+    auto stmt = db.prepare("WITH c AS (SELECT * FROM t) SELECT * FROM c");
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->column_count(), 2);
+    CHECK(!stmt->step());
+    stmt->reset();
+
+    db.execute("ALTER TABLE t ADD COLUMN note VARCHAR(10) NOT NULL DEFAULT 'x'");
+    int refused = 0;
+    try {
+        (void)stmt->step();
+    } catch (const schemata::query_error& e) {
+        refused = e.native_code();
+    }
+    CHECK_EQ(refused, 2057);  // CR_NEW_STMT_METADATA
+    CHECK(stmt->failed());
+
+    CHECK_EQ(session_int(db, "SELECT 1"), std::int64_t{1});
+
+    stmt->reset();
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->column_count(), 3);
+    CHECK_EQ(stmt->get_string(2), std::string{"x"});
+    CHECK(!stmt->failed());
+}
+
 /// The same SQL inside the loop over its own rows gets a statement of its
 /// own, and both go back into the cache.
 inline void the_statement_cache_lends_one_statement_per_caller(std::string_view p,
@@ -3350,7 +3387,10 @@ inline void a_default_collation_recorded_by_rc10_is_healed(std::string_view p,
     db.execute("INSERT INTO dcx_parent (id, name) VALUES (1, 'a')");
     db.execute("ALTER TABLE dcx_parent DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
 
-    // What v0.1.0-rc.10 recorded for this model.
+    // What v0.1.0-rc.10 recorded for this model: its fingerprint under tag
+    // "D", checked by reproducing rc.10's hash. The test passes with any
+    // constant that is not the new fingerprint, so it is only as right as
+    // that check was.
     const std::string rc10 = "498e767ab596e852";
     db.execute(std::format("UPDATE __schemata_meta SET `value` = '{}'"
                            " WHERE `key` = 'model_fingerprint'",

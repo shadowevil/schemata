@@ -70,21 +70,29 @@ versioning, with the caveat that everything before 1.0 may change.
   or `execute_sql()` goes through it. Bounded by count (least recently used
   closed first) and by idle time, emptied on `reset_session()`, gone with the
   connection. A statement still lent out is not shared: the same SQL asked
-  for inside the loop over its rows gets a second one. One whose run threw,
-  one given back while an exception unwinds, and one lent before the cache
-  was emptied are closed rather than kept. A MySQL-family statement keeps
-  the schema it was prepared under, so a `USE` sent through `execute()` and
-  every call aimed at another schema empty the cache; a switch the library
-  cannot see -- a `USE` inside a procedure, `mysql_select_db()` on a raw
-  handle -- needs `clear_statement_cache()` after it. A statement run again
-  reads its result as the server describes it that run, so a column retyped
-  since it was prepared reads as it is now, and a `SELECT *` over a table
-  that gained a column is prepared again and returns it.
+  for inside the loop over its rows gets a second one. One whose run threw
+  (new `Statement::failed()`), one given back while an exception unwinds,
+  and one lent before the cache was emptied are closed rather than kept. A
+  MySQL-family statement keeps the schema it was prepared under, so a `USE`
+  sent through `execute()` (new `driver::switches_schema()`) and every call
+  aimed at another schema empty the cache; a switch the library cannot see
+  -- a `USE` inside a procedure, `mysql_select_db()` on a raw handle --
+  needs `clear_statement_cache()` after it. A statement run again reads its
+  result as the server describes it that run, so a column retyped since it
+  was prepared reads as it is now, and a `SELECT *` over a table that gained
+  a column is prepared again, under the session's schema as it is now, and
+  returns it. The server has run the statement once by the time it says so,
+  and only a SELECT, TABLE or VALUES (new `driver::is_select()`) is sent
+  again -- so it runs twice, and one that assigns a user variable, calls a
+  function that writes, or takes `GET_LOCK()` does that twice. Anything
+  else fails with the server's error, and the statement, prepared again,
+  runs the next time; the connection is left free for its next statement.
 - **Pool options for what a checkout and a return cost** (N6-N10):
   `PoolOptions::validate_after` skips the ping for a connection returned
   recently; `connect_backoff` stops `acquire()` retrying a failed factory
   inside a window, rethrowing the factory's exception at once, type and
-  error code as they were;
+  error code as they were -- the one exception, to every caller inside the
+  window;
   `reset_session_on_return = false` keeps the session, and with it prepared
   statements, across a return, rolling back only an open transaction; and
   `statement_cache` is given to every connection the pool opens. The
