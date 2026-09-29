@@ -81,18 +81,26 @@ versioning, with the caveat that everything before 1.0 may change.
   result as the server describes it that run, so a column retyped since it
   was prepared reads as it is now, and a `SELECT *` over a table that gained
   a column is prepared again, under the session's schema as it is now, and
-  returns it. The server has run the statement once by the time it says so,
-  and only a SELECT, TABLE or VALUES (new `driver::is_select()`) is sent
-  again -- so it runs twice, and one that assigns a user variable, calls a
-  function that writes, or takes `GET_LOCK()` does that twice. Anything
-  else fails with the server's error, and the statement, prepared again,
-  runs the next time; the connection is left free for its next statement.
+  returns it. The server has run the statement once by the time the client
+  library refuses its result (CR_NEW_STMT_METADATA, 2057), and only a
+  SELECT, TABLE or VALUES (new `driver::is_select()`) is sent again -- so it
+  runs twice, and one that assigns a user variable, calls a function that
+  writes, or takes `GET_LOCK()` does that twice. Anything else fails with an
+  error saying the server ran it -- a MariaDB `INSERT ... RETURNING *` has
+  inserted, and under autocommit committed -- rather than only the client's
+  advice to execute it again; the statement, prepared again, runs the next
+  time, and the connection is left free for its next statement. A column
+  renamed under a kept `SELECT *`, with the number of columns unchanged,
+  keeps its old name in `column_name()` on both clients, and `from_sql()`,
+  which maps by name, reads it under that name until the statement is
+  prepared afresh -- `clear_statement_cache()` after a rename.
+  A kept result buffer gives back anything past 64 KiB at the next run.
 - **Pool options for what a checkout and a return cost** (N6-N10):
   `PoolOptions::validate_after` skips the ping for a connection returned
   recently; `connect_backoff` stops `acquire()` retrying a failed factory
   inside a window, rethrowing the factory's exception at once, type and
-  error code as they were -- the one exception, to every caller inside the
-  window;
+  error code as they were -- the same failure, rethrown to every caller
+  inside the window;
   `reset_session_on_return = false` keeps the session, and with it prepared
   statements, across a return, rolling back only an open transaction; and
   `statement_cache` is given to every connection the pool opens. The

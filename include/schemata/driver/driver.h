@@ -152,6 +152,8 @@ public:
     // -- results ----------------------------------------------------------
 
     [[nodiscard]] virtual int         column_count() const      = 0;
+    /// On the MySQL family, the name the column had when the statement was
+    /// prepared; see `Connection::prepare_cached()` for one renamed since.
     [[nodiscard]] virtual std::string column_name(int index) const = 0;
 
     [[nodiscard]] virtual bool         is_null(int index) const    = 0;
@@ -316,7 +318,15 @@ public:
     /// run the statement. One that `is_select()` is prepared again and sent
     /// again, so it runs twice: a SELECT that assigns a user variable, calls a
     /// function that writes, or takes `GET_LOCK()` does that twice. Anything
-    /// else fails, run once, and the statement is left fit to run again.
+    /// else fails, run once, with an error saying the server ran it, and the
+    /// statement is left fit to run again.
+    ///
+    /// A column renamed since the statement was prepared, with the number of
+    /// columns unchanged, cannot be seen: both MySQL-family clients take a
+    /// column's new type from the execute but keep its prepared name, so
+    /// `column_name()` gives the old one. `from_sql()` maps by that name;
+    /// after a rename, `clear_statement_cache()` has the statement prepared
+    /// afresh.
     [[nodiscard]] CachedStatement prepare_cached(std::string_view sql);
 
     /// Turn the statement cache on, resize it, or turn it off.

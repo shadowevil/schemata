@@ -721,25 +721,40 @@ private:
             // with a different number of columns, which neither client will
             // hand out through a statement prepared for the old number.
             //
-            // By then the server has run it. The statement is prepared again
-            // whatever it is, which reads the refused result off the
-            // connection -- busy until it goes -- and leaves this one fit to
-            // run again. The new one is prepared under the session's default
-            // schema as it is now: a statement not in the cache, run after a
-            // `USE`, reads that schema's table from here on.
+            // By then the server has run it: the refusal, CR_NEW_STMT_METADATA,
+            // is the client library's, not the server's. The statement is
+            // prepared again whatever it is, which reads the refused result
+            // off the connection -- busy until it goes -- and leaves this one
+            // fit to run again. The new one is prepared under the session's
+            // default schema as it is now: a statement not in the cache, run
+            // after a `USE`, reads that schema's table from here on.
             //
             // Only a SELECT, TABLE or VALUES -- `driver::is_select()` -- is
             // sent again, and it runs a second time: one that assigns a user
             // variable, calls a function that writes, or takes GET_LOCK()
-            // does that twice. Anything else may have written, is not run
-            // twice, and fails with the server's error.
+            // does that twice. Anything else may have written -- MariaDB's
+            // `INSERT ... RETURNING *`, committed under autocommit -- is not
+            // run twice, and fails saying it ran; the client's own message
+            // says to execute it again, which would do it twice.
             const auto refused = Failure::of(stmt_);
-            prepare_again();
+            prepare_again(refused);
             if (!driver::is_select(sql_)) {
-                raise_failure(refused, "executing statement");
+                raise_failure(refused,
+                              "executing statement (the server ran it; its result changed "
+                              "shape and was discarded -- do not run it again)");
             }
             if (!send()) {
-                raise_failure("executing statement");
+                // Refused again, where the table changed once more between
+                // the prepare and the send: that result is read off too,
+                // before the failure is reported -- which may itself send a
+                // statement on the connection. No third attempt.
+                const auto again = Failure::of(stmt_);
+                if (again.code == kNewStmtMetadata) {
+                    prepare_again(again);
+                }
+                raise_failure(again,
+                              "executing statement again (the server ran it once already; "
+                              "that result changed shape and was discarded)");
             }
         }
         executed_ = true;
@@ -814,6 +829,14 @@ private:
                 case Storage::bits:
                     bind.buffer        = nullptr;
                     bind.buffer_length = 0;
+                    // A buffer kept across runs grows to the longest value
+                    // the statement ever read. Past the cap it is given back
+                    // here, so a cached statement that once read a large
+                    // LONGBLOB does not hold that much on every connection
+                    // for as long as it is kept.
+                    if (slot.buffer.capacity() > kKeptBufferCap) {
+                        std::vector<char>().swap(slot.buffer);
+                    }
                     break;
             }
         }
@@ -844,8 +867,9 @@ private:
     ///
     /// Closing reads the refused result off the connection, which is busy
     /// until it goes. Should the prepare fail, the statement is left with
-    /// none, and refuses to run.
-    void prepare_again() {
+    /// none, and refuses to run; the error raised says the statement ran
+    /// before it was refused, with `refused`'s message.
+    void prepare_again(const Failure& refused) {
         mysql_stmt_close(std::exchange(stmt_, nullptr));
         MYSQL_STMT* fresh = mysql_stmt_init(handle_);
         if (fresh == nullptr) {
@@ -853,11 +877,12 @@ private:
         }
         if (mysql_stmt_prepare(fresh, sql_.data(), static_cast<unsigned long>(sql_.size())) !=
             0) {
-            const auto        code    = mysql_stmt_errno(fresh);
-            const std::string state   = mysql_stmt_sqlstate(fresh);
-            const std::string message = mysql_stmt_error(fresh);
+            const auto failure = Failure::of(fresh);
             mysql_stmt_close(fresh);
-            raise(dialect_, code, state, message, std::format("preparing '{}' again", sql_));
+            raise_failure(failure,
+                          std::format("preparing '{}' again, after the server ran it and its "
+                                      "result was refused for a changed shape ({})",
+                                      sql_, refused.message));
         }
         stmt_ = fresh;
     }
@@ -875,9 +900,14 @@ private:
     ///
     /// Called at prepare, where an ordinary SELECT is already described, and
     /// again after every execute, which may have described it anew. Where
-    /// every column's type, flags and length are as they were, the buffers
-    /// are kept, and with them the room the last run's rows grew; only a
-    /// column's name is taken afresh.
+    /// every column's type and signedness are as they were, the buffers are
+    /// kept, and with them the room the last run's rows grew, up to
+    /// `kKeptBufferCap`; only a column's name is taken afresh.
+    ///
+    /// Afresh as the client describes it, which for a name is as it was
+    /// prepared: while the number of columns holds, both clients take a
+    /// column's new type from the execute but keep its old name, so a column
+    /// renamed since the statement was prepared is named as it was.
     void read_metadata() {
         MYSQL_RES* meta = mysql_stmt_result_metadata(stmt_);
         if (meta == nullptr) {
@@ -1042,17 +1072,23 @@ private:
     std::vector<Slot>        param_slots_;
     std::vector<MYSQL_BIND>  param_binds_;
 
-    /// What the buffers of one result column were sized for.
+    /// What the storage of one result column depends on: its type, and
+    /// whether it is unsigned. A declared length is not among them -- a text
+    /// column's buffer is sized by each row, not by its declaration.
     struct FieldShape {
-        enum_field_types type   = MYSQL_TYPE_NULL;
-        unsigned int     flags  = 0;
-        unsigned long    length = 0;
+        enum_field_types type        = MYSQL_TYPE_NULL;
+        bool             is_unsigned = false;
 
         [[nodiscard]] static FieldShape of(const MYSQL_FIELD& field) noexcept {
-            return {field.type, field.flags, field.length};
+            return {field.type, (field.flags & UNSIGNED_FLAG) != 0};
         }
         [[nodiscard]] bool operator==(const FieldShape&) const noexcept = default;
     };
+
+    /// The most room a result column's buffer keeps from one run to the
+    /// next. 64 KiB holds any TEXT, and any VARCHAR a row has room for; a
+    /// statement that reads longer values allocates for them afresh each run.
+    static constexpr std::size_t kKeptBufferCap = std::size_t{64} * 1024;
 
     /// Whether each result column is an unsigned type, from its field flags.
     std::vector<bool>        unsigned_;

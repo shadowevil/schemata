@@ -54,10 +54,10 @@ struct PoolOptions {
     /// dialect, native code and SQLSTATE as they were; an idle connection is
     /// still handed out. Zero, the default, tries every time.
     ///
-    /// It is the same exception object every time: each caller inside the
-    /// window gets the one failure, no connect is attempted for it, and a log
-    /// of those callers shows the original error repeated, with the message
-    /// and time of the attempt that failed rather than of a new one.
+    /// It is the same failure, rethrown: each caller inside the window gets
+    /// the one failure, no connect is attempted for it, and a log of those
+    /// callers shows the original error repeated, with the message of the
+    /// attempt that failed rather than of a new one.
     std::chrono::milliseconds connect_backoff{0};
 
     /// Reset the session on every return. True by default.

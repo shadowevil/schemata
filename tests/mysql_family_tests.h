@@ -3179,13 +3179,16 @@ inline void a_statement_refused_for_a_new_column_leaves_the_connection_usable(
     stmt->reset();
 
     db.execute("ALTER TABLE t ADD COLUMN note VARCHAR(10) NOT NULL DEFAULT 'x'");
-    int refused = 0;
+    int         refused = 0;
+    std::string said;
     try {
         (void)stmt->step();
     } catch (const schemata::query_error& e) {
         refused = e.native_code();
+        said    = e.what();
     }
     CHECK_EQ(refused, 2057);  // CR_NEW_STMT_METADATA
+    CHECK(said.find("the server ran it") != std::string::npos);
     CHECK(stmt->failed());
 
     CHECK_EQ(session_int(db, "SELECT 1"), std::int64_t{1});
@@ -3195,6 +3198,69 @@ inline void a_statement_refused_for_a_new_column_leaves_the_connection_usable(
     CHECK_EQ(stmt->column_count(), 3);
     CHECK_EQ(stmt->get_string(2), std::string{"x"});
     CHECK(!stmt->failed());
+}
+
+/// A cached `SELECT *` over a table whose column was renamed since -- the
+/// same number of columns, of the same type -- still names the column as it
+/// was prepared: neither client takes the new name from the execute. Once the
+/// cache is cleared, the statement is prepared afresh and has it.
+inline void a_cached_statement_keeps_the_name_of_a_renamed_column(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT)");
+    db.execute("INSERT INTO t VALUES (1, 10)");
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 4;
+    db.set_statement_cache(cache);
+
+    const auto second = [&] {
+        auto stmt = db.prepare_cached("SELECT * FROM t");
+        CHECK(stmt->step());
+        return stmt->column_name(1) + "=" + stmt->get_string(1);
+    };
+    CHECK_EQ(second(), std::string{"a=10"});
+    db.execute("ALTER TABLE t RENAME COLUMN a TO b");
+    CHECK_EQ(second(), std::string{"a=10"});
+    CHECK_EQ(db.cached_statements(), std::size_t{1});
+
+    db.clear_statement_cache();
+    CHECK_EQ(second(), std::string{"b=10"});
+}
+
+/// MariaDB's `INSERT ... RETURNING *` over a table that gained a column is
+/// refused by the client after the server ran it: the error says so, the row
+/// is there, and the connection runs its next statement.
+inline void a_returning_insert_refused_for_a_new_column_says_it_ran(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+
+    auto stmt = db.prepare("INSERT INTO t (id, v) VALUES (?, 10) RETURNING *");
+    stmt->bind(0, std::int64_t{1});
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->column_count(), 2);
+    CHECK(!stmt->step());
+    stmt->reset();
+
+    db.execute("ALTER TABLE t ADD COLUMN note VARCHAR(10) NOT NULL DEFAULT 'x'");
+    stmt->bind(0, std::int64_t{2});
+    int         refused = 0;
+    std::string said;
+    try {
+        (void)stmt->step();
+    } catch (const schemata::query_error& e) {
+        refused = e.native_code();
+        said    = e.what();
+    }
+    CHECK_EQ(refused, 2057);  // CR_NEW_STMT_METADATA
+    CHECK(said.find("the server ran it") != std::string::npos);
+    CHECK(said.find("do not run it again") != std::string::npos);
+
+    // Documented, not wished for: the refused statement did insert.
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM t"), std::int64_t{2});
+    CHECK_EQ(session_int(db, "SELECT 1"), std::int64_t{1});
 }
 
 /// The same SQL inside the loop over its own rows gets a statement of its
