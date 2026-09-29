@@ -699,6 +699,9 @@ inline void a_reshape_runs_before_the_schema_and_keeps_its_rows(const OpenFn& op
 
 inline void a_reshape_is_recorded_but_inert_on_a_new_database(const OpenFn& open) {
     auto db = open();
+    // A session's temporary table says nothing about the schema; MariaDB 11.2
+    // and later list it in information_schema all the same.
+    exec(*db, "CREATE TEMPORARY TABLE rs_scratch (id INTEGER)");
 
     schemata::Model model;
     model.add<RsMap>().add<RsSpawn>();
@@ -724,6 +727,35 @@ inline void a_reshape_is_recorded_but_inert_on_a_new_database(const OpenFn& open
     const auto plain = schemata::migrate(
         *db, {Migration{"0005_plain", "", {"INSERT INTO rs_maps (id, name) VALUES (4, 'x')"}}});
     CHECK_EQ(plain.applied.size(), std::size_t{1});
+}
+
+/// A list that builds the old shape itself, then reshapes it: by the time the
+/// reshape comes round the database is no longer new, and the rows are
+/// carried as on an upgrade rather than left for the schema to drop.
+inline void a_list_that_builds_the_old_shape_still_carries_it(const OpenFn& open) {
+    auto db = open();
+    auto list = reshape_list(db->dialect());
+    list.push_back(Migration{"0001_old_shape", "", {
+        "CREATE TABLE rs_maps (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(40) NOT NULL)",
+        "CREATE TABLE rs_spawns (id INTEGER NOT NULL PRIMARY KEY, "
+        "map_name VARCHAR(40) NOT NULL, x INTEGER NOT NULL)"}});
+    list.push_back(Migration{"0002_old_rows", "", {
+        "INSERT INTO rs_maps (id, name) VALUES (1, 'aresden'), (2, 'elvine')",
+        "INSERT INTO rs_spawns (id, map_name, x) VALUES (10, 'elvine', 5)"}});
+
+    schemata::MigrateOptions before;
+    before.phase      = schemata::MigrationPhase::before_schema;
+    const auto result = schemata::migrate(*db, list, before);
+    CHECK(result.inert.empty());
+    CHECK(result.applied ==
+          (std::vector<std::string>{"0001_old_shape", "0002_old_rows", "0004_spawn_map_id"}));
+    CHECK_EQ(scalar(*db, "SELECT map_id FROM rs_spawns WHERE id = 10"), std::int64_t{2});
+
+    // `any` as the pass is every pass: the seed runs too.
+    schemata::MigrateOptions every;
+    every.phase = schemata::MigrationPhase::any;
+    CHECK(schemata::migrate(*db, list, every).applied ==
+          std::vector<std::string>{"0003_seed_maps"});
 }
 
 inline void a_data_only_migration_resumes_old_progress_atomically(const OpenFn& open) {

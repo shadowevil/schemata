@@ -36,8 +36,10 @@ namespace schemata::detail {
 ///   the change this exists to avoid.
 ///
 /// The session's own schema is put back on every way out, exceptions
-/// included. A connection too far gone to take the `USE` is too far gone for
-/// anything else, and is left as it is.
+/// included, and past a caller's transaction the server ended during the
+/// call: `USE` is session state, not part of any transaction. Only a
+/// connection that can take no statement at all is left as it is, and that
+/// one reconnects into the schema its options name.
 class TargetSchema {
 public:
     /// \param bindings where `schema` may be an alias: the physical name it is

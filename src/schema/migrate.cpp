@@ -305,7 +305,9 @@ void upgrade_history_key(driver::Connection& c) {
         std::chrono::system_clock::now()));
 }
 
-void insert_record(driver::Connection& c, const Migration& migration) {
+/// \param complete true only for a migration recorded as run without
+///        running, which has no statement to record progress after.
+void insert_record(driver::Connection& c, const Migration& migration, bool complete = false) {
     const auto d = c.dialect();
     auto stmt = c.prepare(std::format(
         "INSERT INTO {} ({}, {}, {}, {}, {}) VALUES (?, ?, ?, ?, ?)",
@@ -320,7 +322,7 @@ void insert_record(driver::Connection& c, const Migration& migration) {
     stmt->bind(1, std::string_view{timestamp});
     stmt->bind(2, std::string_view{checksum});
     stmt->bind(3, std::int64_t{0});
-    stmt->bind(4, std::int64_t{0});
+    stmt->bind(4, complete ? std::int64_t{1} : std::int64_t{0});
     (void)stmt->step();
 }
 
@@ -395,11 +397,28 @@ void record_restart(driver::Connection& c, const std::string& id,
     (void)stmt->step();
 }
 
+/// Mark a migration that already has a row as run without running, in one
+/// statement: a process killed partway must not leave it recorded as begun
+/// with no progress, which the next run would take for a migration to run.
+void record_inert(driver::Connection& c, const Migration& migration) {
+    const auto d = c.dialect();
+    auto stmt = c.prepare(std::format("UPDATE {} SET {} = ?, {} = 0, {} = 1 WHERE {} = ?",
+                                      quote_identifier(migrations_table, d),
+                                      quote_identifier("checksum", d),
+                                      quote_identifier("steps", d),
+                                      quote_identifier("complete", d),
+                                      quote_identifier("id", d)));
+    stmt->bind(0, std::string_view{migration_checksum(migration)});
+    stmt->bind(1, std::string_view{migration.id});
+    (void)stmt->step();
+}
+
 /// Those that have not completely run, in the order they would run in.
 ///
 /// A migration that died partway is pending: it still has statements left.
 ///
-/// With a phase, only that pass's: its own and those of `any`.
+/// With a phase, only that pass's: its own and those of `any`. The phase
+/// `any` is no one pass, and asks for all of them, as no phase does.
 [[nodiscard]] std::vector<const Migration*> pending_from(
     const std::vector<Migration>&                  migrations,
     const std::map<std::string, AppliedMigration>& records,
@@ -410,7 +429,8 @@ void record_restart(driver::Connection& c, const std::string& id,
         if (record != records.end() && record->second.complete) {
             continue;
         }
-        if (phase && migration.phase != MigrationPhase::any && migration.phase != *phase) {
+        if (phase && *phase != MigrationPhase::any && migration.phase != MigrationPhase::any &&
+            migration.phase != *phase) {
             continue;
         }
         pending.push_back(&migration);
@@ -806,19 +826,27 @@ std::vector<std::string> pending_migrations(driver::Connection&           c,
     return ids;
 }
 
+namespace {
+
 /// Whether the schema holds no table or view but Schemata's own.
 ///
 /// What decides that a `before_schema` migration has nothing to carry. Views
-/// count, so a schema holding only views is not taken for a new one.
+/// count, so a schema holding only views is not taken for a new one. A
+/// session's temporary tables do not: MariaDB 11.2 and later list them in
+/// information_schema, and one made by the caller says nothing about the
+/// schema. On SQLite an unqualified sqlite_master is `main`'s alone.
 [[nodiscard]] bool database_is_new(driver::Connection& c) {
     auto stmt = c.prepare(
         is_mysql_family(c.dialect())
             ? "SELECT COUNT(*) FROM information_schema.TABLES "
-              "WHERE TABLE_SCHEMA = DATABASE() AND LEFT(TABLE_NAME, 11) <> '__schemata_'"
+              "WHERE TABLE_SCHEMA = DATABASE() AND LEFT(TABLE_NAME, 11) <> '__schemata_' "
+              "AND TABLE_TYPE <> 'TEMPORARY'"
             : "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table', 'view') "
               "AND substr(name, 1, 7) <> 'sqlite_' AND substr(name, 1, 11) <> '__schemata_'");
     return stmt->step() && stmt->get_int64(0) == 0;
 }
+
+} // namespace
 
 /// Everything `migrate()` does once it holds the lock.
 ///
@@ -828,10 +856,13 @@ MigrateResult migrate_locked(driver::Connection& c, const std::vector<Migration>
                              const MigrateOptions& options) {
     MigrateResult result;
 
-    // Asked once, before anything this call creates -- the history table among
-    // it -- and before any migration runs, so it describes the database the
-    // call was given rather than one an earlier migration of the list began.
-    const bool fresh = database_is_new(c);
+    // Asked before anything this call creates -- the history table among it.
+    // Asked again before a before_schema migration once an earlier one in this
+    // call has run statements: a list that builds the old shape itself, then
+    // reshapes it, has rows to carry by the time the reshape comes round, and
+    // recording the reshape as inert there would leave the schema to drop the
+    // old column and fill the new one with nothing. Once not new, never new.
+    bool fresh = database_is_new(c);
 
     create_history_table(c);
     upgrade_history_key(c);
@@ -862,14 +893,16 @@ MigrateResult migrate_locked(driver::Connection& c, const std::vector<Migration>
         const auto  record = records.find(migration->id);
         std::size_t from   = 0;
 
+        if (fresh && migration->phase == MigrationPhase::before_schema && result.statements > 0) {
+            fresh = database_is_new(c);
+        }
         if (fresh && migration->phase == MigrationPhase::before_schema) {
             // Nothing to carry: recorded as run, with no statement run.
             if (record == records.end()) {
-                insert_record(c, *migration);
-            } else if (record->second.checksum != migration_checksum(*migration)) {
-                record_restart(c, migration->id, migration_checksum(*migration));
+                insert_record(c, *migration, true);
+            } else {
+                record_inert(c, *migration);
             }
-            record_progress(c, *migration, 0, true);
             result.inert.push_back(migration->id);
             continue;
         }
@@ -924,20 +957,22 @@ MigrateResult migrate(driver::Connection& c, const std::vector<Migration>& migra
                       const MigrateOptions& options) {
     refuse_inside_a_transaction(c);
 
+    // Before the history is read, and outliving the lock below, which is the
+    // target's. Before the empty-list return too, so a schema that would be
+    // refused is refused whatever the list holds.
+    const detail::TargetSchema target(c, options.schema);
+
     MigrateResult result;
     if (migrations.empty()) {
         return result;
     }
 
-    // Before the history is read, and outliving the lock below: its name is
-    // the target's, and releasing it has to ask for the same one.
-    const detail::TargetSchema target(c, options.schema);
-
     if (options.dry_run) {
         // Reads and reports. It writes nothing, so it neither takes the lock
         // nor creates the history table -- asking what would run must not be
         // a thing that changes the database, and must not block on a run
-        // already in progress.
+        // already in progress. Newness is judged once, at the start: a dry
+        // run cannot see what the list's own migrations would build.
         const auto records = history(c);
         guard_list(migrations, records, options);
         const bool fresh = database_is_new(c);

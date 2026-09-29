@@ -460,8 +460,11 @@ public:
         return schemata::ensure_schema(*connection_, *model_, options);
     }
 
-    [[nodiscard]] SchemaDiff verify_schema(const SchemaBindings& bindings = {}) const {
-        return schemata::verify_schema(*connection_, *model_, bindings);
+    /// `schema` as for the free `verify_schema()`: an alias bound in
+    /// `bindings`, or a physical name.
+    [[nodiscard]] SchemaDiff verify_schema(const SchemaBindings& bindings = {},
+                                           std::string_view      schema   = {}) const {
+        return schemata::verify_schema(*connection_, *model_, bindings, schema);
     }
 
 private:

@@ -12,6 +12,10 @@
 #include <schemata/core/error.h>
 #include <schemata/sql/dialect.h>
 
+namespace schemata::detail {
+class TargetSchema;
+} // namespace schemata::detail
+
 namespace schemata::driver {
 
 class Connection;
@@ -443,6 +447,13 @@ protected:
 
 private:
     friend class Statement;
+
+    // Puts the session's default schema back after a call aimed at another.
+    // `USE` is session state rather than transactional, so it is let past a
+    // transaction the server has ended -- the one statement the watch above
+    // must not refuse, since refusing it leaves every later statement in the
+    // wrong schema.
+    friend class detail::TargetSchema;
 
     bool            in_transaction_         = false;
     std::uint64_t   transaction_generation_ = 0;

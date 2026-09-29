@@ -152,9 +152,11 @@ every migration written before phases, and the default -- runs in whichever
 pass comes first. A `before_schema` migration exists to carry an old shape's
 rows into the new one, and a database with no tables has neither, so there it
 is recorded as run without running and `ensure_schema()` builds the new shape
-directly. Deciding that once, from whether the database was empty when the
-call began, is what keeps a new database and an upgraded one arriving at the
-same schema by the only two routes they can take. The order rule follows the
+directly. Deciding that from whether the database is empty when the
+migration comes to run -- asked at the start, and again once an earlier
+migration of the call has run statements -- is what keeps a new database and
+an upgraded one arriving at the same schema by the only two routes they can
+take: a list that builds the old shape itself has rows to carry by then. The order rule follows the
 passes: a new migration may not sort before a recorded one of its own pass.
 
 **Safety rail.** Destructive operations -- `DROP COLUMN`, `DROP TABLE`,

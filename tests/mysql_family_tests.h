@@ -21,6 +21,9 @@
 
 #include <schemata/context/context.h>
 
+#include "schema/schema_lock.h"
+#include "schema/target_schema.h"
+
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -2820,6 +2823,56 @@ inline void a_target_schema_needs_a_session_schema_to_return_to(std::string_view
     target.schema = s.name();
     CHECK_THROWS_AS((void)schemata::ensure_schema(*admin, model, target), schemata::schema_error);
     CHECK(current_schema(*admin).empty());
+}
+
+/// A caller's transaction the server ended during a targeted call -- here a
+/// COMMIT sent as SQL, standing in for a deadlock -- has every later statement
+/// refused by the transaction watch. The `USE` that puts the session back is
+/// not one of them.
+inline void a_lost_transaction_still_gets_its_schema_back(std::string_view p,
+                                                          std::uint16_t port,
+                                                          const ConnectFn& c) {
+    auto        s  = scratch(p, port, c);
+    auto&       db = s.db();
+    const auto  options = scratch_options(p, port, s);
+    const ExtraDatabase y(options, c, make_scratch_name() + "_y");
+    (void)schemata::ensure_database(db, y.name());
+
+    db.begin();
+    {
+        const schemata::detail::TargetSchema target(db, y.name());
+        CHECK_EQ(current_schema(db), y.name());
+        CHECK_THROWS_AS(db.execute("COMMIT"), schemata::query_error);
+        CHECK_THROWS_AS(db.execute("SELECT 1"), schemata::query_build_error);
+    }
+    CHECK(db.in_transaction());
+    db.rollback();
+    CHECK_EQ(current_schema(db), s.name());
+}
+
+/// The lock is released by the name it was taken under, whichever schema the
+/// session is in by then.
+inline void the_schema_lock_is_released_by_the_name_it_was_taken_under(std::string_view p,
+                                                                       std::uint16_t port,
+                                                                       const ConnectFn& c) {
+    auto        s  = scratch(p, port, c);
+    auto&       db = s.db();
+    const auto  options = scratch_options(p, port, s);
+    const ExtraDatabase y(options, c, make_scratch_name() + "_y");
+    (void)schemata::ensure_database(db, y.name());
+
+    const auto lock_of = [&](const std::string& schema) {
+        auto stmt = db.prepare("SELECT IS_USED_LOCK(CONCAT('schemata_migrate_', MD5(?)))");
+        stmt->bind(0, std::string_view{schema});
+        return stmt->step() && !stmt->is_null(0);
+    };
+    {
+        const schemata::detail::SchemaLock lock(db, 5, "testing");
+        CHECK(lock_of(s.name()));
+        db.execute("USE " + y.name());
+    }
+    db.execute("USE " + s.name());
+    CHECK(!lock_of(s.name()));
 }
 
 } // namespace sch_test::mysql_family

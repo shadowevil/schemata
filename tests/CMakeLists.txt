@@ -160,6 +160,7 @@ endif()
 if(TARGET sch_mariadb)
     add_executable(sch_tests_mariadb main.cpp test_mariadb.cpp linked_client.cpp)
     target_link_libraries(sch_tests_mariadb PRIVATE sch_mariadb)
+    target_include_directories(sch_tests_mariadb PRIVATE ${PROJECT_SOURCE_DIR}/src)
     if(WIN32)
         target_link_libraries(sch_tests_mariadb PRIVATE ws2_32)  # lost_reply_proxy.h
     endif()

@@ -35,7 +35,10 @@ enum class MigrationPhase {
     /// from a join, say, which no differ can do because it cannot know the
     /// join. On a database with no tables yet there are no rows to carry and
     /// no old shape to carry them from, so there it is recorded as run without
-    /// running -- `ensure_schema()` builds the new shape directly.
+    /// running -- `ensure_schema()` builds the new shape directly. "No tables"
+    /// is asked again once an earlier migration in the same call has run, so
+    /// a list that builds the old shape and then reshapes it carries its rows
+    /// as an upgrade would.
     before_schema,
 
     /// After `ensure_schema()`: seeds and backfills that need the model's
@@ -131,7 +134,8 @@ struct MigrateOptions {
     int lock_timeout_seconds = 30;
 
     /// The schema to migrate, when it is not the session's own. Empty is the
-    /// session's.
+    /// session's. A physical name: `migrate()` takes no bindings, so an alias
+    /// is not resolved here.
     ///
     /// The history table, the lock and every statement are that schema's, and
     /// the session's default schema is what it was afterwards. A schema the
@@ -140,8 +144,8 @@ struct MigrateOptions {
     std::string schema{};
 
     /// The pass to run: only pending migrations of this phase, and those of
-    /// `MigrationPhase::any`. Unset runs every pending migration, whatever its
-    /// phase, in id order.
+    /// `MigrationPhase::any`. Unset, or `any`, runs every pending migration,
+    /// whatever its phase, in id order.
     ///
     /// The phased startup is three calls, with the whole list each time:
     ///
@@ -165,7 +169,8 @@ struct MigrateResult {
     std::size_t statements = 0;
 
     /// `before_schema` migrations recorded as run without running, because
-    /// the database had no tables when this call began. Not in `applied`.
+    /// the database had no tables when they came to run. Not in `applied`.
+    /// A dry run judges that once, from the database as it is.
     std::vector<std::string> inert{};
 };
 

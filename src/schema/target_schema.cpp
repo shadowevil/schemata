@@ -2,6 +2,7 @@
 
 #include <format>
 #include <optional>
+#include <utility>
 
 #include <schemata/core/error.h>
 #include <schemata/core/identifier.h>
@@ -74,13 +75,23 @@ TargetSchema::~TargetSchema() {
     if (restore_.empty()) {
         return;
     }
+    // Past the transaction watch: a caller's transaction the server ended
+    // during the call -- a deadlock under the history read, say -- would
+    // otherwise have the watch refuse this `USE`, and the session would stay
+    // in the target while the caller rolled back and carried on. `USE`
+    // neither joins nor ends a transaction, so nothing is lost by letting it
+    // through.
+    const bool counted = std::exchange(connection_.in_transaction_, false);
     try {
         connection_.execute(
             std::format("USE {}", quote_identifier(restore_, connection_.dialect())));
     } catch (...) {
-        // A destructor may be running because the connection failed, and
-        // raising here would replace that failure with this one.
+        // Only a connection that can take no statement at all gets here, and
+        // it reconnects into the schema its options name. A destructor may be
+        // running because of that very failure, and raising here would
+        // replace it.
     }
+    connection_.in_transaction_ = counted;
 }
 
 } // namespace schemata::detail

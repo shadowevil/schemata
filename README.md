@@ -161,10 +161,13 @@ auto drift = schemata::verify_schema(*player_db, player_model, options.schema_bi
 ```
 
 One connection can look after all three schemas: `options.schema = "world"`
-(an alias, or a physical name) ensures that schema instead of the session's
-own, and the same `schema` argument on `migrate()`, `verify_schema()` and the
-ledger reads keeps each schema's history its own. The session's default schema
-is the same afterwards.
+ensures that schema instead of the session's own, and the same `schema`
+argument on `migrate()`, `verify_schema()` and the ledger reads keeps each
+schema's history its own. The session's default schema is the same
+afterwards. An alias is resolved where the call has bindings --
+`ensure_schema()` and `verify_schema()`; `migrate()`, `applied_migrations()`,
+`pending_migrations()`, `recorded_fingerprint()` and `read_schema()` take the
+physical name, `options.schema_bindings.at("world").name` here.
 
 The fingerprint hashes the alias and never the schema it is bound to, so one
 model fingerprints the same in every environment. An alias with no binding is
@@ -436,7 +439,9 @@ schemata::migrate(*db, all, {.phase = MigrationPhase::after_schema});
 
 On a database with no tables yet a `before_schema` migration has nothing to
 carry, so it is recorded as run without running (`MigrateResult::inert`) and
-`ensure_schema()` builds the new shape. A migration without a phase runs in
+`ensure_schema()` builds the new shape. Once an earlier migration of the same
+call has run, the question is asked again, so a list that builds the old
+shape and then reshapes it carries its rows like any upgrade. A migration without a phase runs in
 the first pass, as every migration did before phases.
 
 A seed kept as a `.sql` file becomes a migration through `split_script()`,

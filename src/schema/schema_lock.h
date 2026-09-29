@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <format>
+#include <string>
 #include <string_view>
 
 #include <schemata/core/error.h>
@@ -62,18 +63,27 @@ public:
         // (1305, "FUNCTION db.MD5 does not exist"), and no earlier build ever
         // ran there, so on a server without it the other name has nobody it
         // needs to share with.
-        auto stmt = [&] {
-            try {
-                return c.prepare(std::format("SELECT GET_LOCK({}, ?)", name_));
-            } catch (const database_error& e) {
-                if (e.native_code() != 1305) {  // ER_SP_DOES_NOT_EXIST
-                    throw;
-                }
+        //
+        // The name is worked out once and kept. Asked again at release, it
+        // would be asked of whatever schema the session is in by then, and a
+        // migration statement that changed it would release a lock nobody
+        // holds while the real one stayed with the connection.
+        const auto name_of = [&](std::string_view sql) {
+            auto stmt = c.prepare(std::format("SELECT {}", sql));
+            (void)stmt->step();
+            return stmt->get_string(0);
+        };
+        try {
+            name_ = name_of(md5_lock_name_sql);
+        } catch (const database_error& e) {
+            if (e.native_code() != 1305) {  // ER_SP_DOES_NOT_EXIST
+                throw;
             }
-            name_ = sha2_lock_name_sql;
-            return c.prepare(std::format("SELECT GET_LOCK({}, ?)", name_));
-        }();
-        stmt->bind(0, static_cast<std::int64_t>(wait));
+            name_ = name_of(sha2_lock_name_sql);
+        }
+        auto stmt = c.prepare("SELECT GET_LOCK(?, ?)");
+        stmt->bind(0, std::string_view{name_});
+        stmt->bind(1, static_cast<std::int64_t>(wait));
 
         // GET_LOCK returns 1 when it has the lock, 0 on timeout, NULL on
         // error. Only 1 is good enough to go on.
@@ -93,7 +103,8 @@ public:
             return;
         }
         try {
-            auto stmt = c_.prepare(std::format("SELECT RELEASE_LOCK({})", name_));
+            auto stmt = c_.prepare("SELECT RELEASE_LOCK(?)");
+            stmt->bind(0, std::string_view{name_});
             (void)stmt->step();
         } catch (...) {
             // The lock is held by the connection and goes when it does, so a
@@ -125,7 +136,7 @@ private:
         "CONCAT('schemata_migrate_', LEFT(SHA2(IFNULL(DATABASE(), ''), 256), 32))";
 
     driver::Connection& c_;
-    std::string_view    name_ = md5_lock_name_sql;
+    std::string         name_;
     bool                held_ = false;
 };
 

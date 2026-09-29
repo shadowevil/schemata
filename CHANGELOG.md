@@ -19,7 +19,11 @@ versioning, with the caveat that everything before 1.0 may change.
   schema the caller happened to be in. A schema the server does not have is
   refused by name. MySQL and MariaDB only; the connection needs a default
   schema of its own to return to, since MySQL cannot put a session back to
-  having none.
+  having none. `Context::verify_schema()` takes the schema too.
+- **The schema lock is named once, when it is taken**, and released by that
+  name. It used to be worked out again at release from the session's schema,
+  so a migration statement that switched schemas left the real lock held by
+  the connection.
 
 ### Migrations
 
@@ -37,10 +41,12 @@ versioning, with the caveat that everything before 1.0 may change.
   startup runs before_schema, `ensure_schema()`, after_schema over the same
   list. On a database with no tables a before_schema migration is recorded as
   run without running (`MigrateResult::inert`, zero steps), so a new database
-  and an upgraded one reach the same schema. The order rule holds within a
-  pass. `MigrationPhase::any`, the default, runs whenever `migrate()` is
-  called, as every migration did before; nothing changes for a list that
-  sets no phase.
+  and an upgraded one reach the same schema; the question is asked again once
+  an earlier migration of the call has run, so a list that builds the old
+  shape itself still carries its rows. The order rule holds within a pass.
+  `MigrationPhase::any`, the default, runs whenever `migrate()` is called, as
+  every migration did before, and as a `MigrateOptions::phase` it means every
+  pass; nothing changes for a list that sets no phase.
 
 ## v0.1.0-rc.8 -- 2026-09-29
 
