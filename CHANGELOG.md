@@ -61,7 +61,16 @@ versioning, with the caveat that everything before 1.0 may change.
   or `execute_sql()` goes through it. Bounded by count (least recently used
   closed first) and by idle time, emptied on `reset_session()`, gone with the
   connection. A statement still lent out is not shared: the same SQL asked
-  for inside the loop over its rows gets a second one.
+  for inside the loop over its rows gets a second one. One whose run threw,
+  one given back while an exception unwinds, and one lent before the cache
+  was emptied are closed rather than kept. A MySQL-family statement keeps
+  the schema it was prepared under, so a `USE` sent through `execute()` and
+  every call aimed at another schema empty the cache; a switch the library
+  cannot see -- a `USE` inside a procedure, `mysql_select_db()` on a raw
+  handle -- needs `clear_statement_cache()` after it. A statement run again
+  reads its result as the server describes it that run, so a column retyped
+  since it was prepared reads as it is now, and a `SELECT *` over a table
+  that gained a column is prepared again and returns it.
 - **Pool options for what a checkout and a return cost** (N6-N10):
   `PoolOptions::validate_after` skips the ping for a connection returned
   recently; `connect_backoff` stops `acquire()` retrying a failed factory

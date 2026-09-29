@@ -3080,6 +3080,178 @@ inline void a_pool_keeping_sessions_keeps_prepared_statements(std::string_view p
     CHECK_EQ(after.executes - before.executes, std::int64_t{1 + 1});
 }
 
+/// A cached statement run again after its table changed reads the result as
+/// the server now describes it: a column retyped, and one more under
+/// `SELECT *`.
+inline void a_cached_statement_reads_the_table_as_it_is_now(std::string_view p,
+                                                            std::uint16_t port,
+                                                            const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, price INT)");
+    db.execute("INSERT INTO t VALUES (1, 12)");
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 4;
+    db.set_statement_cache(cache);
+
+    const auto price = [&] {
+        auto stmt = db.prepare_cached("SELECT price FROM t WHERE id = 1");
+        CHECK(stmt->step());
+        return stmt->get_string(0);
+    };
+    CHECK_EQ(price(), std::string{"12"});
+    db.execute("ALTER TABLE t MODIFY price DECIMAL(10,2)");
+    db.execute("UPDATE t SET price = 12.50 WHERE id = 1");
+    CHECK_EQ(price(), std::string{"12.50"});
+    {
+        auto stmt = db.prepare_cached("SELECT price FROM t WHERE id = 1");
+        CHECK(stmt->step());
+        CHECK_EQ(stmt->get_double(0), 12.5);
+    }
+
+    const auto columns = [&] {
+        auto stmt = db.prepare_cached("SELECT * FROM t");
+        CHECK(stmt->step());
+        std::vector<std::string> names;
+        for (int i = 0; i < stmt->column_count(); ++i) {
+            names.push_back(stmt->column_name(i) + "=" + stmt->get_string(i));
+        }
+        return names;
+    };
+    CHECK_EQ(columns().size(), std::size_t{2});
+    db.execute("ALTER TABLE t ADD COLUMN note VARCHAR(10) NOT NULL DEFAULT 'x'");
+    const auto now = columns();
+    CHECK_EQ(now.size(), std::size_t{3});
+    if (now.size() == 3) {
+        CHECK_EQ(now[2], std::string{"note=x"});
+    }
+    CHECK_EQ(db.cached_statements(), std::size_t{2});
+}
+
+/// A statement whose run threw goes, rather than back into the cache: the
+/// same INSERT after a duplicate key is prepared afresh and succeeds. So does
+/// one given back while an exception unwinds past it.
+inline void a_cached_statement_that_failed_is_not_kept(std::string_view p, std::uint16_t port,
+                                                       const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 4;
+    db.set_statement_cache(cache);
+
+    const std::string_view insert = "INSERT INTO t (id) VALUES (?)";
+    (void)schemata::execute_sql(db, insert, {schemata::Value(std::int64_t{1})});
+    CHECK_EQ(db.cached_statements(), std::size_t{1});
+    CHECK_THROWS_AS(
+        (void)schemata::execute_sql(db, insert, {schemata::Value(std::int64_t{1})}),
+        schemata::unique_violation);
+    CHECK_EQ(db.cached_statements(), std::size_t{0});
+    (void)schemata::execute_sql(db, insert, {schemata::Value(std::int64_t{2})});
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM t"), std::int64_t{2});
+    CHECK_EQ(db.cached_statements(), std::size_t{1});
+
+    try {
+        auto stmt = db.prepare_cached("SELECT id FROM t ORDER BY id");
+        CHECK(stmt->step());
+        throw std::runtime_error("the caller gave up partway");
+    } catch (const std::runtime_error&) {
+    }
+    CHECK_EQ(db.cached_statements(), std::size_t{1});
+}
+
+/// The same SQL inside the loop over its own rows gets a statement of its
+/// own, and both go back into the cache.
+inline void the_statement_cache_lends_one_statement_per_caller(std::string_view p,
+                                                               std::uint16_t port,
+                                                               const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 4;
+    db.set_statement_cache(cache);
+    db.execute("CREATE TABLE sc (id INT PRIMARY KEY, v INT)");
+    for (std::int64_t i = 1; i <= 3; ++i) {
+        (void)schemata::execute_sql(db, "INSERT INTO sc (id, v) VALUES (?, ?)",
+                                    {schemata::Value(i), schemata::Value(i * 10)});
+    }
+    CHECK_EQ(db.cached_statements(), std::size_t{1});
+
+    const std::string_view sql = "SELECT v FROM sc WHERE id >= ? ORDER BY id";
+    int rows = 0;
+    {
+        auto outer = db.prepare_cached(sql);
+        outer->bind(0, std::int64_t{1});
+        while (outer->step()) {
+            auto inner = db.prepare_cached(sql);
+            inner->bind(0, std::int64_t{3});
+            CHECK(inner->step());
+            CHECK_EQ(inner->get_int64(0), std::int64_t{30});
+            ++rows;
+        }
+    }
+    CHECK_EQ(rows, 3);
+    CHECK_EQ(db.cached_statements(), std::size_t{2});
+
+    // The table goes and comes back another shape: the kept statement is
+    // prepared again by the server and reads the new table.
+    db.execute("DROP TABLE sc");
+    db.execute("CREATE TABLE sc (id INT PRIMARY KEY, extra TEXT, v INT)");
+    (void)schemata::execute_sql(db, "INSERT INTO sc (id, v) VALUES (?, ?)",
+                                {schemata::Value(std::int64_t{7}),
+                                 schemata::Value(std::int64_t{70})});
+    {
+        auto again = db.prepare_cached(sql);
+        again->bind(0, std::int64_t{1});
+        CHECK(again->step());
+        CHECK_EQ(again->get_int64(0), std::int64_t{70});
+    }
+}
+
+/// A statement keeps the default schema it was prepared under, so a `USE`
+/// empties the cache, and the same SQL then reads the schema switched to --
+/// by `execute()` and by a call aimed at another schema alike.
+inline void a_cached_statement_follows_the_session_into_another_schema(std::string_view p,
+                                                                       std::uint16_t port,
+                                                                       const ConnectFn& c) {
+    auto        s       = scratch(p, port, c);
+    auto&       db      = s.db();
+    const auto  options = scratch_options(p, port, s);
+    const ExtraDatabase other(options, c, make_scratch_name() + "_u");
+    (void)schemata::ensure_database(db, other.name());
+    const auto other_name = schemata::quote_identifier(other.name(), db.dialect());
+    const auto own_name   = schemata::quote_identifier(s.name(), db.dialect());
+    db.execute("CREATE TABLE t (v INT)");
+    db.execute("INSERT INTO t VALUES (1)");
+    db.execute(std::format("CREATE TABLE {}.t (v INT)", other_name));
+    db.execute(std::format("INSERT INTO {}.t VALUES (2)", other_name));
+
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 4;
+    db.set_statement_cache(cache);
+    const auto read = [&] {
+        auto stmt = db.prepare_cached("SELECT v FROM t");
+        CHECK(stmt->step());
+        return stmt->get_int64(0);
+    };
+
+    CHECK_EQ(read(), std::int64_t{1});
+    CHECK_EQ(db.cached_statements(), std::size_t{1});
+    db.execute(std::format("USE {}", other_name));
+    CHECK_EQ(db.cached_statements(), std::size_t{0});
+    CHECK_EQ(read(), std::int64_t{2});
+
+    // Past a comment, in lower case.
+    db.execute(std::format("/* back */ use {}", own_name));
+    CHECK_EQ(read(), std::int64_t{1});
+
+    {
+        const schemata::detail::TargetSchema target(db, other.name());
+        CHECK_EQ(read(), std::int64_t{2});
+    }
+    CHECK_EQ(read(), std::int64_t{1});
+}
+
 struct DcParent {
     std::int32_t id = 0;
     std::string  name;

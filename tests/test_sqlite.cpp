@@ -4456,3 +4456,42 @@ TEST(sqlite, the_statement_cache_lends_one_statement_per_caller) {
     db->set_statement_cache(cache);
     CHECK_EQ(db->cached_statements(), std::size_t{0});
 }
+
+TEST(sqlite, a_statement_lent_across_a_clear_is_not_kept) {
+    // Lent before the cache was emptied -- by clear_statement_cache(), a
+    // session reset or a switch of schema -- a statement may have been
+    // prepared under what the clear was for, and is closed as it comes back.
+    auto db = schemata::sqlite(":memory:");
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 4;
+    db->set_statement_cache(cache);
+
+    const std::string_view sql = "SELECT 1";
+    {
+        auto lent = db->prepare_cached(sql);
+        db->clear_statement_cache();
+        CHECK(lent->step());
+    }
+    CHECK_EQ(db->cached_statements(), std::size_t{0});
+    {
+        auto lent = db->prepare_cached(sql);
+        db->reset_session();
+    }
+    CHECK_EQ(db->cached_statements(), std::size_t{0});
+
+    // Lent after it, kept as ever.
+    { auto lent = db->prepare_cached(sql); }
+    CHECK_EQ(db->cached_statements(), std::size_t{1});
+
+    // And one whose step threw is closed rather than kept.
+    db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    const std::string_view insert = "INSERT INTO t (id) VALUES (?)";
+    (void)schemata::execute_sql(*db, insert, {schemata::Value(std::int64_t{1})});
+    CHECK_EQ(db->cached_statements(), std::size_t{2});
+    CHECK_THROWS_AS(
+        (void)schemata::execute_sql(*db, insert, {schemata::Value(std::int64_t{1})}),
+        schemata::unique_violation);
+    CHECK_EQ(db->cached_statements(), std::size_t{1});
+    (void)schemata::execute_sql(*db, insert, {schemata::Value(std::int64_t{2})});
+    CHECK_EQ(db->cached_statements(), std::size_t{2});
+}

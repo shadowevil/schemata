@@ -63,10 +63,19 @@ struct PoolOptions {
     /// `Lease::release()`) and is what lets a statement cache outlive a
     /// lease. It is for a pool whose every borrower is code that changes no
     /// session state it does not also put back.
+    ///
+    /// The default schema is such state. A `USE` sent through `execute()`
+    /// empties the statement cache; a switch the library cannot see -- a
+    /// `USE` inside a stored procedure or a multi-statement string,
+    /// `mysql_select_db()` on a raw handle -- has to be followed by
+    /// `clear_statement_cache()`, or the next borrower's cached statements
+    /// read the schema before it.
     bool reset_session_on_return = true;
 
     /// The statement cache each connection the pool opens gets. Off by
-    /// default. See `driver::Connection::prepare_cached()`.
+    /// default. See `driver::Connection::prepare_cached()`, which says why a
+    /// switch of schema the library cannot see must be followed by
+    /// `clear_statement_cache()`.
     driver::StatementCacheOptions statement_cache{};
 };
 

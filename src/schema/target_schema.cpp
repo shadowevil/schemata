@@ -69,6 +69,9 @@ TargetSchema::TargetSchema(driver::Connection& connection, std::string_view sche
 
     connection.execute(std::format("USE {}", quote_identifier(name, dialect)));
     restore_ = std::move(*current);
+    // A cached statement keeps the schema it was prepared under. The driver's
+    // watch empties the cache on a USE as well; this does not count on it.
+    connection.clear_statement_cache();
 }
 
 TargetSchema::~TargetSchema() {
@@ -91,6 +94,7 @@ TargetSchema::~TargetSchema() {
         // running because of that very failure, and raising here would
         // replace it.
     }
+    connection_.clear_statement_cache();
     connection_.in_transaction_ = counted;
 }
 

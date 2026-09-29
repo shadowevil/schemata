@@ -196,4 +196,14 @@ StatementKind statement_kind(std::string_view sql) noexcept {
     return StatementKind::other;
 }
 
+bool switches_schema(std::string_view sql) noexcept {
+    std::size_t at = 0;
+    return is(next_word(sql, at), "USE");
+}
+
+bool is_select(std::string_view sql) noexcept {
+    std::size_t at = 0;
+    return is_any(next_word(sql, at), {"SELECT", "TABLE", "VALUES"});
+}
+
 } // namespace schemata::driver

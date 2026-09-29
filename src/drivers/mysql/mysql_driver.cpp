@@ -63,6 +63,7 @@ constexpr unsigned kCantConnectHost      = 2003;  // CR_CONN_HOST_ERROR
 constexpr unsigned kServerGone           = 2006;  // CR_SERVER_GONE_ERROR
 constexpr unsigned kServerLost           = 2013;  // CR_SERVER_LOST
 constexpr unsigned kLockWaitTimeout      = 1205;  // ER_LOCK_WAIT_TIMEOUT
+constexpr unsigned kNewStmtMetadata      = 2057;  // CR_NEW_STMT_METADATA
 
 /// Raise the exception matching a server error.
 ///
@@ -383,7 +384,9 @@ public:
 
     ~MySqlStatement() override {
         drain_results();
-        mysql_stmt_close(stmt_);
+        if (stmt_ != nullptr) {
+            mysql_stmt_close(stmt_);
+        }
     }
 
     // -- binding ---------------------------------------------------------
@@ -463,20 +466,23 @@ public:
     // -- execution -------------------------------------------------------
 
     [[nodiscard]] bool step() override {
+        set_failed(true);  // until this returns
         if (!executed_) {
             execute_once();
         }
-        if (result_slots_.empty()) {
-            // No result set: one step runs the statement and reports done.
-            return false;
+        // No result set: one step runs the statement and reports done.
+        bool row = false;
+        if (!result_slots_.empty()) {
+            row = fetch_row();
+            if (!row) {
+                // The rows are read, so anything the statement has left to
+                // send is taken now, while there is still a caller to report
+                // a failure to.
+                report_drained();
+            }
         }
-        if (fetch_row()) {
-            return true;
-        }
-        // The rows are read, so anything the statement has left to send is
-        // taken now, while there is still a caller to report a failure to.
-        report_drained();
-        return false;
+        set_failed(false);
+        return row;
     }
 
     /// Ready the statement to run again, without asking the server.
@@ -686,13 +692,29 @@ private:
     }
 
     void execute_once() {
+        if (stmt_ == nullptr) {
+            throw query_error(
+                std::format("schemata: '{}' could not be prepared again after its result "
+                            "changed shape, and cannot be run; prepare it afresh",
+                            sql_),
+                dialect_, 0);
+        }
         before_statement(*owner_);
 
-        if (!param_binds_.empty() && mysql_stmt_bind_param(stmt_, param_binds_.data()) != 0) {
-            raise_stmt(stmt_, dialect_, "binding parameters");
-        }
-        if (mysql_stmt_execute(stmt_) != 0) {
-            raise_failure("executing statement");
+        if (!send()) {
+            // The server re-prepared the statement for a table that changed
+            // since -- a column added under `SELECT *` -- and sent a result
+            // with a different number of columns, which neither client will
+            // hand out through a statement prepared for the old number. A
+            // SELECT is prepared again and sent again; anything that may have
+            // written is not run twice, and fails as it stands.
+            if (mysql_stmt_errno(stmt_) != kNewStmtMetadata || !driver::is_select(sql_)) {
+                raise_failure("executing statement");
+            }
+            prepare_again();
+            if (!send()) {
+                raise_failure("executing statement");
+            }
         }
         executed_ = true;
 
@@ -704,10 +726,22 @@ private:
                              : static_cast<std::int64_t>(rows);
         }
 
-        // A CALL is described only once it has run, so this is the first place
-        // its columns can be read.
-        if (result_slots_.empty() && mysql_stmt_field_count(stmt_) > 0) {
-            read_metadata();
+        // Read again on every run, not only the first. A CALL is described
+        // only once it has run; and a statement run again after its tables
+        // changed -- a column retyped, one added under `SELECT *` -- is
+        // re-prepared by the server, which sends the result's new shape with
+        // the execute. Kept from an earlier run, a DECIMAL that was an INT
+        // read back as a truncated integer. The client keeps what it was
+        // sent, so this is no round trip.
+        read_metadata();
+
+        // The client reads one bind for every column of the result, so a
+        // vector any shorter would be read past its end.
+        if (result_binds_.size() != mysql_stmt_field_count(stmt_)) {
+            throw query_error(
+                std::format("schemata: '{}' returned {} columns, and {} could be described",
+                            sql_, mysql_stmt_field_count(stmt_), result_binds_.size()),
+                dialect_, 0);
         }
 
         if (result_slots_.empty()) {
@@ -766,6 +800,37 @@ private:
         finished();
     }
 
+    /// Bind the parameters and execute. False where the execute failed, with
+    /// the error left on the statement.
+    [[nodiscard]] bool send() {
+        if (!param_binds_.empty() && mysql_stmt_bind_param(stmt_, param_binds_.data()) != 0) {
+            raise_stmt(stmt_, dialect_, "binding parameters");
+        }
+        return mysql_stmt_execute(stmt_) == 0;
+    }
+
+    /// Close the statement and prepare its text on a new one.
+    ///
+    /// Closing reads the refused result off the connection, which is busy
+    /// until it goes. Should the prepare fail, the statement is left with
+    /// none, and refuses to run.
+    void prepare_again() {
+        mysql_stmt_close(std::exchange(stmt_, nullptr));
+        MYSQL_STMT* fresh = mysql_stmt_init(handle_);
+        if (fresh == nullptr) {
+            raise_conn(handle_, dialect_, "allocating statement");
+        }
+        if (mysql_stmt_prepare(fresh, sql_.data(), static_cast<unsigned long>(sql_.size())) !=
+            0) {
+            const auto        code    = mysql_stmt_errno(fresh);
+            const std::string state   = mysql_stmt_sqlstate(fresh);
+            const std::string message = mysql_stmt_error(fresh);
+            mysql_stmt_close(fresh);
+            raise(dialect_, code, state, message, std::format("preparing '{}' again", sql_));
+        }
+        stmt_ = fresh;
+    }
+
     /// The statement ran to its last packet, so the status flags are the
     /// server's word -- including on whether this statement ended the
     /// transaction, which DDL's implicit commit shows right here.
@@ -774,12 +839,18 @@ private:
         after_statement(*owner_, sql_);
     }
 
-    /// Read the columns of the result set the statement has now.
+    /// Read the columns of the result set the statement has now, and size
+    /// the result buffers to match; none, where it has none.
     ///
     /// Called at prepare, where an ordinary SELECT is already described, and
-    /// again after execute for a statement that was not: a CALL's result sets
-    /// exist only once the procedure has run.
+    /// again after every execute, which may have described it anew.
     void read_metadata() {
+        column_names_.clear();
+        storage_.clear();
+        unsigned_.clear();
+        result_slots_.clear();
+        result_binds_.clear();
+
         MYSQL_RES* meta = mysql_stmt_result_metadata(stmt_);
         if (meta == nullptr) {
             return;
@@ -787,9 +858,6 @@ private:
         const unsigned count  = mysql_num_fields(meta);
         MYSQL_FIELD*   fields = mysql_fetch_fields(meta);
 
-        column_names_.clear();
-        storage_.clear();
-        unsigned_.clear();
         column_names_.reserve(count);
         storage_.reserve(count);
         unsigned_.reserve(count);
@@ -800,9 +868,7 @@ private:
         }
         mysql_free_result(meta);
 
-        result_slots_.clear();
         result_slots_.resize(count);
-        result_binds_.clear();
         result_binds_.resize(count);
         std::memset(result_binds_.data(), 0, result_binds_.size() * sizeof(MYSQL_BIND));
     }

@@ -197,6 +197,8 @@ public:
     // -- execution -------------------------------------------------------
 
     [[nodiscard]] bool step() override {
+        set_failed(true);  // until this returns
+
         // Only the first step sends the statement to the engine; the rest
         // read rows it is already producing. Not busy means it has not been
         // stepped since it was prepared, reset or last ran to completion.
@@ -206,11 +208,13 @@ public:
 
         const int rc = sqlite3_step(stmt_);
         if (rc == SQLITE_ROW) {
+            set_failed(false);
             return true;
         }
         if (rc == SQLITE_DONE) {
             const char* sql = sqlite3_sql(stmt_);
             after_statement(*owner_, sql != nullptr ? sql : "");
+            set_failed(false);
             return false;
         }
 

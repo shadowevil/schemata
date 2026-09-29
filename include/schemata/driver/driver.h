@@ -54,6 +54,19 @@ enum class StatementKind : unsigned char {
 /// Classify `sql` by its leading keyword.
 [[nodiscard]] StatementKind statement_kind(std::string_view sql) noexcept;
 
+/// Whether `sql` is a `USE`, read as `statement_kind()` reads its keyword.
+///
+/// A statement prepared on the MySQL family keeps the default schema it was
+/// prepared under, so a connection switching schema empties its statement
+/// cache; see `Connection::prepare_cached()`.
+[[nodiscard]] bool switches_schema(std::string_view sql) noexcept;
+
+/// Whether `sql` is a SELECT, TABLE or VALUES statement, read the same way.
+///
+/// What a driver may send a second time when the first run's result could
+/// not be read: nothing in one writes, unless a function it calls does.
+[[nodiscard]] bool is_select(std::string_view sql) noexcept;
+
 /// How a statement the engine refused left the transaction it ran in.
 ///
 /// Asked only once the server has said the transaction is gone, so this says
@@ -125,6 +138,13 @@ public:
     /// compiled plan. Bindings are cleared.
     virtual void reset() = 0;
 
+    /// Whether the most recent `step()` threw.
+    ///
+    /// Cleared by the next `step()` that returns. A statement cache closes a
+    /// statement that failed rather than keeping it: the error may have left
+    /// it in a state no later caller should inherit.
+    [[nodiscard]] bool failed() const noexcept { return failed_; }
+
     // -- results ----------------------------------------------------------
 
     [[nodiscard]] virtual int         column_count() const      = 0;
@@ -149,6 +169,13 @@ protected:
     static void after_statement(Connection& connection, std::string_view sql);
     [[nodiscard]] static std::string_view after_failed_statement(Connection& connection,
                                                                  TransactionEnding ending) noexcept;
+
+    /// For a driver's `step()`: set on the way in, cleared on the way out, so
+    /// that a step which throws leaves it set. See `failed()`.
+    void set_failed(bool failed) noexcept { failed_ = failed; }
+
+private:
+    bool failed_ = false;
 };
 
 /// How a connection keeps statements prepared between uses.
@@ -178,8 +205,12 @@ class Connection;
 /// Used as the `unique_ptr` from `prepare()` is: `stmt->bind(...)`,
 /// `stmt->step()`, `*stmt`. On destruction the statement is reset -- its
 /// parameters cleared, anything unread discarded -- and kept for the next
-/// caller of the same SQL, or closed where the cache is off, full or gone.
-/// It must not outlive the connection that lent it, as no statement may.
+/// caller of the same SQL; where that fills the cache, the least recently
+/// used goes instead. It is closed rather than kept where the cache is off
+/// or gone, was emptied while this was lent, or already holds the same SQL;
+/// where its last `step()` threw; and where it is given back while an
+/// exception unwinds past it. It must not outlive the connection that lent
+/// it, as no statement may.
 class CachedStatement {
 public:
     CachedStatement() = default;
@@ -198,14 +229,22 @@ public:
 
 private:
     friend class Connection;
-    CachedStatement(Connection* owner, std::unique_ptr<Statement> statement, std::string sql)
-        : owner_(owner), statement_(std::move(statement)), sql_(std::move(sql)) {}
+    CachedStatement(Connection* owner, std::unique_ptr<Statement> statement, std::string sql,
+                    std::uint64_t generation) noexcept;
 
     void give_back() noexcept;
 
     Connection*                owner_ = nullptr;
     std::unique_ptr<Statement> statement_;
     std::string                sql_;
+
+    /// The cache's generation when this was lent; one emptied since has moved
+    /// on, and takes nothing back from before.
+    std::uint64_t generation_ = 0;
+
+    /// `std::uncaught_exceptions()` when this was lent. More at give-back
+    /// means an exception is unwinding past the statement.
+    int unwinding_ = 0;
 };
 
 /// A live connection to one database.
@@ -256,6 +295,15 @@ public:
     ///
     /// Every statement Schemata runs for a query, a save or `execute_sql()`
     /// comes through here, so turning the cache on is all it takes.
+    ///
+    /// A statement prepared on the MySQL family keeps the default schema it
+    /// was prepared under, and runs against it after a `USE`. So the cache is
+    /// emptied whenever the connection switches schema where the library can
+    /// see it: a `USE` sent through `execute()`, and every call aimed at
+    /// another schema. One it cannot see -- a `USE` inside a stored
+    /// procedure or a multi-statement string, `mysql_select_db()` on a raw
+    /// handle -- has to be followed by `clear_statement_cache()`, or cached
+    /// statements go on reading the schema before it.
     [[nodiscard]] CachedStatement prepare_cached(std::string_view sql);
 
     /// Turn the statement cache on, resize it, or turn it off.
@@ -274,7 +322,8 @@ public:
     /// `max_idle`. The pool calls this on every checkout.
     void evict_idle_statements() noexcept;
 
-    /// Close every cached statement, keeping the cache's settings.
+    /// Close every cached statement, keeping the cache's settings. One lent
+    /// out now is closed when it is given back, rather than kept.
     void clear_statement_cache() noexcept;
 
     /// Run a statement that returns no rows.
@@ -566,7 +615,8 @@ private:
     struct StatementCacheDeleter {
         void operator()(StatementCache* cache) const noexcept;
     };
-    void keep_statement(std::string sql, std::unique_ptr<Statement> statement) noexcept;
+    void keep_statement(std::string sql, std::unique_ptr<Statement> statement,
+                        std::uint64_t generation) noexcept;
 
     // Puts the session's default schema back after a call aimed at another.
     // `USE` is session state rather than transactional, so it is let past a

@@ -1,6 +1,7 @@
 #include <schemata/driver/driver.h>
 
 #include <atomic>
+#include <exception>
 #include <format>
 #include <list>
 #include <unordered_map>
@@ -61,6 +62,11 @@ struct Connection::StatementCache {
     std::list<Entry>                                               entries;
     std::unordered_map<std::string_view, std::list<Entry>::iterator> by_sql;
 
+    /// Moved on by every `clear()`, so a statement lent before it -- prepared
+    /// under a session since reset, or a schema since left -- is closed when
+    /// it comes back rather than kept.
+    std::uint64_t generation = 0;
+
     void trim() noexcept {
         while (entries.size() > options.max_statements) {
             by_sql.erase(entries.back().sql);
@@ -79,6 +85,7 @@ struct Connection::StatementCache {
     void clear() noexcept {
         by_sql.clear();
         entries.clear();
+        ++generation;
     }
 };
 
@@ -103,17 +110,29 @@ CachedStatement::~CachedStatement() {
     give_back();
 }
 
+CachedStatement::CachedStatement(Connection* owner, std::unique_ptr<Statement> statement,
+                                 std::string sql, std::uint64_t generation) noexcept
+    : owner_(owner),
+      statement_(std::move(statement)),
+      sql_(std::move(sql)),
+      generation_(generation),
+      unwinding_(std::uncaught_exceptions()) {}
+
 CachedStatement::CachedStatement(CachedStatement&& other) noexcept
     : owner_(std::exchange(other.owner_, nullptr)),
       statement_(std::move(other.statement_)),
-      sql_(std::move(other.sql_)) {}
+      sql_(std::move(other.sql_)),
+      generation_(other.generation_),
+      unwinding_(other.unwinding_) {}
 
 CachedStatement& CachedStatement::operator=(CachedStatement&& other) noexcept {
     if (this != &other) {
         give_back();
-        owner_     = std::exchange(other.owner_, nullptr);
-        statement_ = std::move(other.statement_);
-        sql_       = std::move(other.sql_);
+        owner_      = std::exchange(other.owner_, nullptr);
+        statement_  = std::move(other.statement_);
+        sql_        = std::move(other.sql_);
+        generation_ = other.generation_;
+        unwinding_  = other.unwinding_;
     }
     return *this;
 }
@@ -123,7 +142,11 @@ void CachedStatement::give_back() noexcept {
         return;
     }
     Connection* owner = std::exchange(owner_, nullptr);
-    if (owner == nullptr) {
+    // Closed rather than kept: a statement whose last run threw, which may be
+    // left in a state no later caller should inherit, and one given back
+    // while an exception unwinds past it, whose caller stopped somewhere
+    // nobody can say.
+    if (owner == nullptr || statement_->failed() || std::uncaught_exceptions() > unwinding_) {
         statement_.reset();
         return;
     }
@@ -136,12 +159,12 @@ void CachedStatement::give_back() noexcept {
         statement_.reset();
         return;
     }
-    owner->keep_statement(std::move(sql_), std::move(statement_));
+    owner->keep_statement(std::move(sql_), std::move(statement_), generation_);
 }
 
 CachedStatement Connection::prepare_cached(std::string_view sql) {
     if (!statement_cache_ || statement_cache_->options.max_statements == 0) {
-        return CachedStatement(nullptr, prepare(sql), {});
+        return CachedStatement(nullptr, prepare(sql), {}, 0);
     }
     auto& cache = *statement_cache_;
     cache.evict_idle();
@@ -151,28 +174,39 @@ CachedStatement Connection::prepare_cached(std::string_view sql) {
         auto statement = std::move(entry->statement);
         auto text      = std::move(entry->sql);
         cache.entries.erase(entry);
-        return CachedStatement(this, std::move(statement), std::move(text));
+        return CachedStatement(this, std::move(statement), std::move(text), cache.generation);
     }
-    return CachedStatement(this, prepare(sql), std::string(sql));
+    return CachedStatement(this, prepare(sql), std::string(sql), cache.generation);
 }
 
-void Connection::keep_statement(std::string sql, std::unique_ptr<Statement> statement) noexcept {
+void Connection::keep_statement(std::string sql, std::unique_ptr<Statement> statement,
+                                std::uint64_t generation) noexcept {
     if (!statement_cache_ || statement_cache_->options.max_statements == 0) {
         return;  // turned off while lent out: closed as it goes
     }
     auto& cache = *statement_cache_;
+    if (generation != cache.generation) {
+        return;  // lent before the cache was emptied: closed with the rest
+    }
+    // Out of memory keeping it, at either step, closes the statement, which
+    // is all a cache miss costs. The entry goes if its key cannot follow, so
+    // nothing is left in the list that the map cannot find.
     try {
         if (cache.by_sql.contains(sql)) {
             return;  // a second copy lent out alongside it came back first
         }
         cache.entries.push_front(
             {std::move(sql), std::move(statement), std::chrono::steady_clock::now()});
-        cache.by_sql.emplace(cache.entries.front().sql, cache.entries.begin());
-        cache.trim();
     } catch (...) {
-        // Out of memory keeping it: the statement is closed, which is all a
-        // cache miss costs.
+        return;
     }
+    try {
+        cache.by_sql.emplace(cache.entries.front().sql, cache.entries.begin());
+    } catch (...) {
+        cache.entries.pop_front();
+        return;
+    }
+    cache.trim();
 }
 
 void Connection::set_statement_cache(const StatementCacheOptions& options) {
@@ -399,6 +433,12 @@ void Connection::before_statement() {
 }
 
 void Connection::after_statement(std::string_view sql) {
+    // A statement prepared on the MySQL family keeps the default schema it
+    // was prepared under, so one kept across a USE would go on reading the
+    // schema the session has left.
+    if (switches_schema(sql)) {
+        clear_statement_cache();
+    }
     if (!in_transaction_ || loss_ != TransactionLoss::none) {
         return;
     }
