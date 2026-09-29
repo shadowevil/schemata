@@ -28,6 +28,7 @@ add_library(sch_core STATIC
     sql/dialect.cpp
     sql/dml.cpp
     sql/expr.cpp
+    sql/script.cpp
     sql/tokens.cpp)
 
 add_library(Schemata::core ALIAS sch_core)
@@ -86,7 +87,8 @@ target_sources(sch_core PUBLIC
         "${PROJECT_SOURCE_DIR}/include/schemata/sql/ddl.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/sql/dialect.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/sql/dml.h"
-        "${PROJECT_SOURCE_DIR}/include/schemata/sql/expr.h")
+        "${PROJECT_SOURCE_DIR}/include/schemata/sql/expr.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/sql/script.h")
 
 schemata_configure_target(sch_core)
 schemata_source_groups(sch_core)

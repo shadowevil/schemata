@@ -23,6 +23,7 @@
 #include <schemata/driver/driver.h>
 #include <schemata/schema/migrate.h>
 #include <schemata/schema/snapshot.h>
+#include <schemata/sql/script.h>
 
 namespace sch_test::migration_roundtrip {
 
@@ -410,6 +411,32 @@ inline void a_data_only_migration_fails_as_a_whole(const OpenFn& open) {
     CHECK_EQ(finished.size(), std::size_t{1});
     CHECK_EQ(finished.front().steps, std::size_t{4});
     CHECK(finished.front().complete);
+}
+
+inline void a_split_seed_script_migrates_as_one_transaction(const OpenFn& open) {
+    // The pilot's shape: a seed file, split by split_script() and handed to
+    // migrate() as one migration. The comments ride along in front of their
+    // statements, which leaves each one still a data statement, so the whole
+    // seed commits or none of it does.
+    auto db = open();
+    exec(*db, "CREATE TABLE seeded (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(40))");
+
+    const std::string script = "-- items; the first two\n"
+                               "INSERT INTO seeded VALUES (1, 'a;b');\n"
+                               "/* the second */ INSERT INTO seeded VALUES (2, 'it''s');\n"
+                               "INSERT INTO absent_table VALUES (1);\n";
+
+    const std::vector<Migration> seed{
+        Migration{"0001_seed", "", schemata::split_script(script, db->dialect())}};
+    CHECK_EQ(seed.front().statements.size(), std::size_t{3});
+
+    CHECK_THROWS_AS(schemata::migrate(*db, seed), schemata::database_error);
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM seeded"), std::int64_t{0});
+
+    exec(*db, "CREATE TABLE absent_table (id INTEGER NOT NULL PRIMARY KEY)");
+    CHECK_NOTHROW(schemata::migrate(*db, seed));
+    CHECK_EQ(text(*db, "SELECT name FROM seeded WHERE id = 1"), std::string{"a;b"});
+    CHECK_EQ(text(*db, "SELECT name FROM seeded WHERE id = 2"), std::string{"it's"});
 }
 
 inline void a_data_only_migration_resumes_old_progress_atomically(const OpenFn& open) {

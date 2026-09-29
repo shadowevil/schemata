@@ -19,6 +19,16 @@ versioning, with the caveat that everything before 1.0 may change.
   statement, CALL or SET in it records progress per statement as before. Asked
   for by the pilot (its R10).
 
+- **`split_script(text, dialect)` splits a script into statements** (the
+  pilot's R13), in `<schemata/sql/script.h>`. A terminator counts only outside
+  literals, quoted identifiers and comments, by the dialect's rules: on the
+  servers `"` is a string, a backslash escapes, `#` and `-- ` are comments and
+  `--1` is not, `/*! */` is kept as code, and `DELIMITER` changes the
+  terminator as the `mysql` client does; on SQLite `"` and `[]` quote names, a
+  backslash is a character, and a `CREATE TRIGGER` runs to the end of its body.
+  Comments stay with the statement they precede, and a script left inside a
+  literal or comment is refused naming the line it opened on.
+
 ### Validation
 
 - **`validate()` refuses the CHECKs the MySQL family refuses at CREATE TABLE**

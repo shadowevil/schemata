@@ -40,3 +40,4 @@
 #include <schemata/sql/dialect.h>
 #include <schemata/sql/dml.h>
 #include <schemata/sql/expr.h>
+#include <schemata/sql/script.h>

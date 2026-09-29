@@ -392,6 +392,16 @@ it stopped -- except a migration of data statements alone (INSERT, UPDATE,
 DELETE and the like), which runs there as one transaction with its record, so
 a seed that fails leaves nothing behind. Keep seeds in migrations of their own.
 
+A seed kept as a `.sql` file becomes a migration through `split_script()`,
+which splits where the engine's own client would -- never inside a literal,
+a quoted name or a comment, honouring `DELIMITER` on MySQL and a trigger's
+body on SQLite:
+
+```cpp
+schemata::Migration seed{"0004_seed_items", "item catalogue",
+                         schemata::split_script(read_file("seed_items.sql"), db->dialect())};
+```
+
 ### Connecting to a server
 
 ```cpp
