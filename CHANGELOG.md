@@ -3,6 +3,24 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## Unreleased
+
+### Schemas
+
+- **One connection can manage several schemas** (the pilot's R19).
+  `DiffOptions::schema` and `MigrateOptions::schema`, and a trailing `schema`
+  on `verify_schema()`, `read_schema()`, `recorded_fingerprint()`,
+  `applied_migrations()` and `pending_migrations()`, point one call at a
+  schema other than the session's own -- a physical name, or where the call
+  has bindings, an alias. The call reads, locks, records and changes that
+  schema, and `SELECT DATABASE()` answers the same before and after, on every
+  way out. It switches the session's default schema for the length of the call
+  rather than qualifying names, so nothing the call touches can land in the
+  schema the caller happened to be in. A schema the server does not have is
+  refused by name. MySQL and MariaDB only; the connection needs a default
+  schema of its own to return to, since MySQL cannot put a session back to
+  having none.
+
 ## v0.1.0-rc.8 -- 2026-09-29
 
 The rest of the pilot's requirements for its move onto MySQL, R10 to R14.

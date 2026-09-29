@@ -2,6 +2,7 @@
 
 #include "bookkeeping.h"
 #include "schema_lock.h"
+#include "target_schema.h"
 
 #include <algorithm>
 #include <chrono>
@@ -707,7 +708,8 @@ std::string migration_checksum(const Migration& migration) {
     return hash.hex();
 }
 
-std::vector<AppliedMigration> applied_migrations(driver::Connection& c) {
+std::vector<AppliedMigration> applied_migrations(driver::Connection& c, std::string_view schema) {
+    const detail::TargetSchema target(c, schema);
     std::vector<AppliedMigration> records;
 
     // No history table means nothing has ever run, which is a state rather
@@ -749,7 +751,9 @@ std::vector<AppliedMigration> applied_migrations(driver::Connection& c) {
 }
 
 std::vector<std::string> pending_migrations(driver::Connection&           c,
-                                            const std::vector<Migration>& migrations) {
+                                            const std::vector<Migration>& migrations,
+                                            std::string_view              schema) {
+    const detail::TargetSchema target(c, schema);
     std::vector<std::string> ids;
     for (const Migration* migration : pending_from(migrations, history(c))) {
         ids.push_back(migration->id);
@@ -848,6 +852,10 @@ MigrateResult migrate(driver::Connection& c, const std::vector<Migration>& migra
     if (migrations.empty()) {
         return result;
     }
+
+    // Before the history is read, and outliving the lock below: its name is
+    // the target's, and releasing it has to ask for the same one.
+    const detail::TargetSchema target(c, options.schema);
 
     if (options.dry_run) {
         // Reads and reports. It writes nothing, so it neither takes the lock

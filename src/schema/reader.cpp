@@ -10,6 +10,7 @@
 #include <schemata/core/identifier.h>
 
 #include "sql/tokens.h"
+#include "target_schema.h"
 
 namespace schemata {
 namespace {
@@ -2234,7 +2235,8 @@ ColumnType declared_column_type(const SnapshotColumn& column, Dialect dialect) {
     return ColumnType::text;
 }
 
-SchemaSnapshot read_schema(driver::Connection& connection) {
+SchemaSnapshot read_schema(driver::Connection& connection, std::string_view schema) {
+    const detail::TargetSchema target(connection, schema);
     return is_mysql_family(connection.dialect()) ? read_mysql(connection)
                                                  : read_sqlite(connection);
 }

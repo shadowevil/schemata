@@ -84,8 +84,13 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
 /// A model whose foreign keys reach into other schemas needs the same
 /// `bindings` `ensure_schema()` was given in `DiffOptions::schema_bindings`,
 /// and is refused, naming the alias, without them.
+///
+/// `schema` attests another schema than the session's own, as
+/// `DiffOptions::schema` ensures one: a physical name or an alias in
+/// `bindings`, and the session is where it was afterwards.
 [[nodiscard]] SchemaDiff verify_schema(driver::Connection& connection, const Model& model,
-                                       const SchemaBindings& bindings = {});
+                                       const SchemaBindings& bindings = {},
+                                       std::string_view      schema   = {});
 
 /// What `ensure_database()` did.
 struct EnsureDatabaseResult {
@@ -128,6 +133,10 @@ EnsureDatabaseResult ensure_database(driver::Connection& connection, std::string
 inline constexpr std::string_view meta_table = "__schemata_meta";
 
 /// Read the recorded model fingerprint, or an empty string when absent.
-[[nodiscard]] std::string recorded_fingerprint(driver::Connection& connection);
+///
+/// `schema` reads another schema's than the session's own, leaving the session
+/// where it was.
+[[nodiscard]] std::string recorded_fingerprint(driver::Connection& connection,
+                                               std::string_view    schema = {});
 
 } // namespace schemata

@@ -3,6 +3,7 @@
 #include "bookkeeping.h"
 #include "differ_detail.h"
 #include "schema_lock.h"
+#include "target_schema.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -1571,12 +1572,15 @@ std::string recorded_value(driver::Connection& c, std::string_view key) {
 
 } // namespace
 
-std::string recorded_fingerprint(driver::Connection& c) {
+std::string recorded_fingerprint(driver::Connection& c, std::string_view schema) {
+    const detail::TargetSchema target(c, schema);
     return recorded_value(c, fingerprint_key);
 }
 
 SchemaDiff verify_schema(driver::Connection& connection, const Model& model,
-                         const SchemaBindings& bindings) {
+                         const SchemaBindings& bindings, std::string_view schema) {
+    const detail::TargetSchema target(connection, schema, &bindings);
+
     // The same gates ensure_schema applies, and for the same reason. Without
     // them the two disagreed about whether a model was usable at all: a schema
     // could be read, scaffolded correctly, attested here as a perfect match,
@@ -1609,6 +1613,10 @@ SchemaDiff verify_schema(driver::Connection& connection, const Model& model,
 EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
                            const DiffOptions& options) {
     refuse_inside_a_transaction(connection, "ensure_schema()");
+
+    // Before anything is read, and for the whole call: the lock, the
+    // fingerprint and every statement belong to the target.
+    const detail::TargetSchema target(connection, options.schema, &options.schema_bindings);
 
     const auto dialect = connection.dialect();
     guard_model(model, dialect);

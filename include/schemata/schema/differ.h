@@ -192,6 +192,17 @@ struct DiffOptions {
     /// a first build, ensure the schemas in the order their keys run -- the one
     /// referenced first -- and drop them in the reverse.
     SchemaBindings schema_bindings{};
+
+    /// The schema to work on, when it is not the session's own: a physical
+    /// name, or an alias in `schema_bindings`. Empty is the session's.
+    ///
+    /// For one connection serving several schemas. The call reads, locks,
+    /// records and changes that schema as it would the session's own, and the
+    /// session's default schema is what it was afterwards -- `SELECT
+    /// DATABASE()` answers the same before and after. A schema the server
+    /// does not have is refused by name. MySQL and MariaDB only, and the
+    /// connection needs a default schema of its own to go back to.
+    std::string schema{};
 };
 
 /// Compare the model against a live schema.

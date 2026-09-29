@@ -23,6 +23,7 @@ add_library(sch_core STATIC
     schema/manage.cpp
     schema/migrate.cpp
     schema/reader.cpp
+    schema/target_schema.cpp
     sql/check_expr.cpp
     sql/ddl.cpp
     sql/dialect.cpp

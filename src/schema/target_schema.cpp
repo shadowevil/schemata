@@ -1,0 +1,86 @@
+#include "target_schema.h"
+
+#include <format>
+#include <optional>
+
+#include <schemata/core/error.h>
+#include <schemata/core/identifier.h>
+
+namespace schemata::detail {
+
+TargetSchema::TargetSchema(driver::Connection& connection, std::string_view schema,
+                           const SchemaBindings* bindings)
+    : connection_(connection) {
+    if (schema.empty()) {
+        return;
+    }
+
+    std::string name(schema);
+    std::string alias_note;
+    if (bindings != nullptr) {
+        if (const auto bound = bindings->find(schema); bound != bindings->end()) {
+            name       = bound->second.name;
+            alias_note = std::format(" (the alias '{}' is bound to it)", schema);
+        }
+    }
+
+    const auto dialect = connection.dialect();
+    if (!is_mysql_family(dialect)) {
+        throw schema_error(std::format(
+            "schemata: schema '{}' was asked for, and a target schema is a MySQL and MariaDB "
+            "setting -- a SQLite connection is one database",
+            name));
+    }
+    if (const auto bad = identifier_problem(name, dialect)) {
+        throw schema_error(std::format("schemata: schema '{}'{}: {}", name, alias_note, *bad));
+    }
+
+    std::optional<std::string> current;
+    {
+        auto stmt = connection.prepare("SELECT DATABASE()");
+        if (stmt->step() && !stmt->is_null(0)) {
+            current = stmt->get_string(0);
+        }
+    }
+    if (current && *current == name) {
+        return;
+    }
+
+    {
+        auto stmt = connection.prepare(
+            "SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?");
+        stmt->bind(0, std::string_view{name});
+        if (!stmt->step()) {
+            throw schema_error(std::format(
+                "schemata: there is no schema '{}'{} on this server; ensure_database() creates "
+                "one",
+                name, alias_note));
+        }
+    }
+
+    if (!current) {
+        throw schema_error(std::format(
+            "schemata: schema '{}' was asked for on a connection with no default schema. The "
+            "call switches to it and back, and MySQL has no way to put a session back to "
+            "having none; open the connection with MySqlOptions::database set to any schema.",
+            name));
+    }
+
+    connection.execute(std::format("USE {}", quote_identifier(name, dialect)));
+    restore_ = std::move(*current);
+}
+
+TargetSchema::~TargetSchema() {
+    if (restore_.empty()) {
+        return;
+    }
+    try {
+        connection_.execute(
+            std::format("USE {}", quote_identifier(restore_, connection_.dialect())));
+    } catch (...) {
+        // A destructor may be running because the connection failed, and
+        // raising here would replace that failure with this one.
+    }
+}
+
+} // namespace schemata::detail

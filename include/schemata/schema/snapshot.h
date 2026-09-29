@@ -458,7 +458,11 @@ struct SchemaSnapshot {
 /// take a column out from under one. A MariaDB system-versioned table is a
 /// table, and is read; a MariaDB sequence, which the server lists beside its
 /// tables, is not.
-[[nodiscard]] SchemaSnapshot read_schema(driver::Connection& connection);
+///
+/// `schema` reads another schema than the session's own, leaving the session
+/// where it was -- see `DiffOptions::schema`.
+[[nodiscard]] SchemaSnapshot read_schema(driver::Connection& connection,
+                                         std::string_view    schema = {});
 
 /// The granularity at which two types can be told apart on this engine.
 ///

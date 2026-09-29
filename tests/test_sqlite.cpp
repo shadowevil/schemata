@@ -4338,3 +4338,24 @@ TEST(sqlite, strict_is_refused_where_sqlite_cannot_create_it) {
     // A model that asks for nothing new is unaffected.
     CHECK_NOTHROW(schemata::ensure_schema(*db, model_of<strict_tables::ReadingLoose>()));
 }
+
+// A connection is one database on SQLite, so a target schema is refused
+// before anything is read, on every entry point that takes one.
+TEST(sqlite, a_target_schema_is_refused) {
+    auto db = schemata::sqlite(":memory:");
+
+    schemata::DiffOptions target;
+    target.schema = "world";
+    CHECK_THROWS_AS((void)schemata::ensure_schema(*db, model_of<strict_tables::ReadingLoose>(),
+                                                  target),
+                    schemata::schema_error);
+    CHECK_THROWS_AS((void)schemata::read_schema(*db, "world"), schemata::schema_error);
+    CHECK_THROWS_AS((void)schemata::applied_migrations(*db, "world"), schemata::schema_error);
+    CHECK_THROWS_AS((void)schemata::recorded_fingerprint(*db, "world"), schemata::schema_error);
+
+    schemata::MigrateOptions into;
+    into.schema = "world";
+    CHECK_THROWS_AS(
+        (void)schemata::migrate(*db, {schemata::Migration{"0001_x", "", {"SELECT 1"}}}, into),
+        schemata::schema_error);
+}

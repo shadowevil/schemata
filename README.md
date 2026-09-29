@@ -160,6 +160,12 @@ schemata::ensure_schema(*player_db, player_model, options);
 auto drift = schemata::verify_schema(*player_db, player_model, options.schema_bindings);
 ```
 
+One connection can look after all three schemas: `options.schema = "world"`
+(an alias, or a physical name) ensures that schema instead of the session's
+own, and the same `schema` argument on `migrate()`, `verify_schema()` and the
+ledger reads keeps each schema's history its own. The session's default schema
+is the same afterwards.
+
 The fingerprint hashes the alias and never the schema it is bound to, so one
 model fingerprints the same in every environment. An alias with no binding is
 refused by name rather than read as this schema.

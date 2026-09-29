@@ -97,6 +97,15 @@ struct MigrateOptions {
     /// so how long a second process waits for it is the connection's
     /// `busy_timeout` rather than anything settable here.
     int lock_timeout_seconds = 30;
+
+    /// The schema to migrate, when it is not the session's own. Empty is the
+    /// session's.
+    ///
+    /// The history table, the lock and every statement are that schema's, and
+    /// the session's default schema is what it was afterwards. A schema the
+    /// server does not have is refused by name. MySQL and MariaDB only, and the
+    /// connection needs a default schema of its own to go back to.
+    std::string schema{};
 };
 
 struct MigrateResult {
@@ -143,7 +152,11 @@ inline constexpr std::string_view migrations_table = "__schemata_migrations";
 ///
 /// Returns an empty list when the history table does not exist yet, which is
 /// simply the state before the first migration has ever run.
-[[nodiscard]] std::vector<AppliedMigration> applied_migrations(driver::Connection& connection);
+///
+/// `schema` reads another schema's history than the session's own, leaving the
+/// session where it was -- see `MigrateOptions::schema`.
+[[nodiscard]] std::vector<AppliedMigration> applied_migrations(driver::Connection& connection,
+                                                               std::string_view    schema = {});
 
 /// The ids that have not completely run, in the order they would run in.
 ///
@@ -152,8 +165,11 @@ inline constexpr std::string_view migrations_table = "__schemata_migrations";
 /// Ids rather than pointers into `migrations`, so that the commonest way to
 /// call this -- passing a list built on the spot -- cannot hand back
 /// references to a vector that has already gone.
+///
+/// `schema` as for `applied_migrations()`.
 [[nodiscard]] std::vector<std::string> pending_migrations(
-    driver::Connection& connection, const std::vector<Migration>& migrations);
+    driver::Connection& connection, const std::vector<Migration>& migrations,
+    std::string_view schema = {});
 
 /// Apply every pending migration, in id order.
 ///

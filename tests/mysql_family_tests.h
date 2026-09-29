@@ -2686,4 +2686,140 @@ inline void a_model_default_collation_reaches_the_tables_it_creates(std::string_
     }
 }
 
+// ---------------------------------------------------------------------------
+// A named schema, on a connection whose own is another
+
+inline std::string current_schema(schemata::driver::Connection& db) {
+    auto stmt = db.prepare("SELECT DATABASE()");
+    return stmt->step() && !stmt->is_null(0) ? stmt->get_string(0) : std::string{};
+}
+
+inline bool schema_has_table(schemata::driver::Connection& db, std::string_view schema,
+                             std::string_view table) {
+    auto stmt = db.prepare("SELECT 1 FROM information_schema.TABLES "
+                           "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?");
+    stmt->bind(0, schema);
+    stmt->bind(1, table);
+    return stmt->step();
+}
+
+inline void a_named_schema_is_ensured_without_moving_the_session(std::string_view p,
+                                                                 std::uint16_t port,
+                                                                 const ConnectFn& c) {
+    auto        s  = scratch(p, port, c);
+    auto&       db = s.db();
+    const auto  options = scratch_options(p, port, s);
+    const ExtraDatabase y(options, c, make_scratch_name() + "_y");
+    (void)schemata::ensure_database(db, y.name());
+
+    schemata::Model model;
+    model.add<TextDefault>();
+
+    schemata::DiffOptions target;
+    target.schema = y.name();
+    const auto first = schemata::ensure_schema(db, model, target);
+    CHECK(!first.skipped_by_fingerprint);
+    CHECK_EQ(current_schema(db), s.name());
+    CHECK(schema_has_table(db, y.name(), "text_default"));
+    CHECK(schema_has_table(db, y.name(), "__schemata_meta"));
+    CHECK(!schema_has_table(db, s.name(), "text_default"));
+
+    // The ledger and the reader follow the argument, and the session's own
+    // schema still reads as what it is.
+    CHECK_EQ(schemata::recorded_fingerprint(db, y.name()), model.fingerprint());
+    CHECK(schemata::recorded_fingerprint(db).empty());
+    CHECK(schemata::read_schema(db, y.name()).find("text_default") != nullptr);
+    CHECK(schemata::read_schema(db).find("text_default") == nullptr);
+    CHECK(schemata::verify_schema(db, model, {}, y.name()).empty());
+    CHECK_EQ(current_schema(db), s.name());
+
+    // By alias, the fast path answers for the same schema.
+    schemata::DiffOptions by_alias;
+    by_alias.schema_bindings = {{"world", y.name()}};
+    by_alias.schema          = "world";
+    CHECK(schemata::ensure_schema(db, model, by_alias).skipped_by_fingerprint);
+    CHECK_EQ(current_schema(db), s.name());
+
+    // A schema the server does not have is refused by name, and the session
+    // stays where it was.
+    schemata::DiffOptions missing;
+    missing.schema = "schemata_test_no_such_schema";
+    bool named = false;
+    try {
+        (void)schemata::ensure_schema(db, model, missing);
+    } catch (const schemata::schema_error& e) {
+        named = std::string_view{e.what()}.find("schemata_test_no_such_schema") !=
+                std::string_view::npos;
+    }
+    CHECK(named);
+    CHECK_EQ(current_schema(db), s.name());
+
+    // A failure inside the call puts the session back too.
+    CHECK_THROWS_AS((void)schemata::migrate(
+                        db, {schemata::Migration{"0001_bad", "", {"INSERT INTO no_such_table VALUES (1)"}}},
+                        [&] {
+                            schemata::MigrateOptions o;
+                            o.schema = y.name();
+                            return o;
+                        }()),
+                    schemata::database_error);
+    CHECK_EQ(current_schema(db), s.name());
+}
+
+inline void two_schemas_keep_their_own_migration_history(std::string_view p, std::uint16_t port,
+                                                         const ConnectFn& c) {
+    auto        s  = scratch(p, port, c);
+    auto&       db = s.db();
+    const auto  options = scratch_options(p, port, s);
+    const ExtraDatabase y(options, c, make_scratch_name() + "_y");
+    const ExtraDatabase z(options, c, make_scratch_name() + "_z");
+    (void)schemata::ensure_database(db, y.name());
+    (void)schemata::ensure_database(db, z.name());
+
+    const std::vector<schemata::Migration> world{
+        schemata::Migration{"0001_items", "", {"CREATE TABLE items (id INT PRIMARY KEY)"}}};
+    const std::vector<schemata::Migration> player{
+        schemata::Migration{"0001_chars", "", {"CREATE TABLE chars (id INT PRIMARY KEY)"}},
+        schemata::Migration{"0002_seed", "", {"INSERT INTO chars VALUES (1)"}}};
+
+    schemata::MigrateOptions into_y;
+    into_y.schema = y.name();
+    schemata::MigrateOptions into_z;
+    into_z.schema = z.name();
+    CHECK_EQ(schemata::migrate(db, world, into_y).applied.size(), std::size_t{1});
+    CHECK_EQ(schemata::migrate(db, player, into_z).applied.size(), std::size_t{2});
+    CHECK_EQ(current_schema(db), s.name());
+
+    CHECK(schema_has_table(db, y.name(), "items"));
+    CHECK(!schema_has_table(db, y.name(), "chars"));
+    CHECK(schema_has_table(db, z.name(), "chars"));
+
+    const auto y_history = schemata::applied_migrations(db, y.name());
+    const auto z_history = schemata::applied_migrations(db, z.name());
+    CHECK_EQ(y_history.size(), std::size_t{1});
+    CHECK_EQ(z_history.size(), std::size_t{2});
+    CHECK(schemata::applied_migrations(db).empty());
+    CHECK(schemata::pending_migrations(db, player, z.name()).empty());
+    CHECK_EQ(schemata::pending_migrations(db, player, y.name()).size(), std::size_t{2});
+    CHECK_EQ(current_schema(db), s.name());
+}
+
+/// MySQL cannot put a session back to having no default schema, so a
+/// connection without one is refused a target rather than left in it.
+inline void a_target_schema_needs_a_session_schema_to_return_to(std::string_view p,
+                                                                std::uint16_t port,
+                                                                const ConnectFn& c) {
+    auto s       = scratch(p, port, c);
+    auto options = scratch_options(p, port, s);
+    options.database.clear();
+    auto admin = c(options);
+
+    schemata::Model model;
+    model.add<TextDefault>();
+    schemata::DiffOptions target;
+    target.schema = s.name();
+    CHECK_THROWS_AS((void)schemata::ensure_schema(*admin, model, target), schemata::schema_error);
+    CHECK(current_schema(*admin).empty());
+}
+
 } // namespace sch_test::mysql_family
