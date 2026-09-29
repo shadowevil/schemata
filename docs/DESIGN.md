@@ -807,6 +807,18 @@ that statement again. This is why MySQL-family migration statements have to be
 written so that running one twice is harmless; there is no way to close the
 window from the client side.
 
+Except where nothing commits implicitly. A migration whose every statement is a
+data statement -- classified by leading keyword, as the driver classifies a
+failed statement's effect on its transaction -- runs on the MySQL family inside
+one transaction, with the UPDATE recording it complete as its last statement.
+Rows and record commit together or not at all, so a seed that fails partway
+leaves none of its rows, and the kill window above does not exist for it. The
+history row is inserted before that transaction, in autocommit, so a failed
+seed still shows as started with the progress an earlier release may have
+recorded for it, and resumes from there. The classification errs one way only:
+a word it does not know keeps the migration on the per-statement path, which is
+always correct and merely less atomic.
+
 ### An index's collation is carried; an index no model can declare is skipped
 
 D12 covers a *column's* collation. An index can carry one of its own --

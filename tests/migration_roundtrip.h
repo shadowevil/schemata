@@ -333,10 +333,13 @@ inline void a_restarted_migration_forgets_its_old_progress(const OpenFn& open) {
     CHECK_EQ(recorded.front().steps, std::size_t{1});
 
     // Run 2: rewritten so its first statement is the backfill that must not
-    // be skipped. It still fails, on its own second statement.
+    // be skipped. It still fails, on its own third statement. The DDL in the
+    // middle keeps it on the per-statement path: a migration of rows alone
+    // would run as one transaction and leave no progress to restart from.
     const std::vector<Migration> rewritten{
         Migration{"0001_work", "",
                   {"INSERT INTO ledger (n) VALUES (7)",
+                   "CREATE TABLE scratch_b (id INTEGER NOT NULL PRIMARY KEY)",
                    "INSERT INTO absent_table (id) VALUES (1)"}}};
 
     schemata::MigrateOptions changed;
@@ -351,17 +354,102 @@ inline void a_restarted_migration_forgets_its_old_progress(const OpenFn& open) {
     if (recorded.empty()) {
         return;
     }
-    CHECK_EQ(recorded.front().steps, std::size_t{1});
+    CHECK_EQ(recorded.front().steps, std::size_t{2});
 
-    // Run 3: fix what statement 2 needed and run the same list again, with no
-    // edit. It must resume at statement 2 and not re-run the backfill.
+    // Run 3: fix what statement 3 needed and run the same list again, with no
+    // edit. It must resume at statement 3 and not re-run the backfill.
     exec(*db, "CREATE TABLE absent_table (id INTEGER NOT NULL PRIMARY KEY)");
     CHECK_NOTHROW(schemata::migrate(*db, rewritten));
 
     CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM ledger"), std::int64_t{1});
     const auto finished = schemata::applied_migrations(*db);
-    CHECK_EQ(finished.front().steps, std::size_t{2});
+    CHECK_EQ(finished.front().steps, std::size_t{3});
     CHECK(finished.front().complete);
+}
+
+inline void a_data_only_migration_fails_as_a_whole(const OpenFn& open) {
+    // A seed of rows alone, failing on its last statement. Every engine keeps
+    // none of it: SQLite because the whole run is one transaction, the MySQL
+    // family because a migration with nothing but data statements runs as
+    // one. What the pilot hit without this was a seed stopped at statement
+    // 150 of 260 and a world half-written.
+    auto db = open();
+    exec(*db, "CREATE TABLE seeded (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(40))");
+
+    const std::vector<Migration> seed{
+        Migration{"0001_seed", "",
+                  {"INSERT INTO seeded (id, name) VALUES (1, 'a')",
+                   "UPDATE seeded SET name = 'b' WHERE id = 1",
+                   "INSERT INTO seeded (id, name) VALUES (2, 'c')",
+                   "INSERT INTO absent_table (id) VALUES (1)"}}};
+
+    CHECK_THROWS_AS(schemata::migrate(*db, seed), schemata::database_error);
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM seeded"), std::int64_t{0});
+    CHECK(!db->in_transaction());
+
+    const auto history = schemata::applied_migrations(*db);
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        CHECK_EQ(history.size(), std::size_t{0});
+    } else {
+        // The row saying it was started stays; the progress it records does
+        // not move past what committed, which is nothing.
+        CHECK_EQ(history.size(), std::size_t{1});
+        CHECK_EQ(history.front().steps, std::size_t{0});
+        CHECK(!history.front().complete);
+    }
+
+    // Fixed, the same list runs from its first statement and applies each
+    // row once.
+    exec(*db, "CREATE TABLE absent_table (id INTEGER NOT NULL PRIMARY KEY)");
+    CHECK_NOTHROW(schemata::migrate(*db, seed));
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM seeded"), std::int64_t{2});
+    CHECK_EQ(text(*db, "SELECT name FROM seeded WHERE id = 1"), std::string{"b"});
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM absent_table"), std::int64_t{1});
+
+    const auto finished = schemata::applied_migrations(*db);
+    CHECK_EQ(finished.size(), std::size_t{1});
+    CHECK_EQ(finished.front().steps, std::size_t{4});
+    CHECK(finished.front().complete);
+}
+
+inline void a_data_only_migration_resumes_old_progress_atomically(const OpenFn& open) {
+    // A history an earlier release left: a seed recorded as two statements
+    // in. The rest runs as one transaction from statement three, so the two
+    // that committed then are not run again, and a failure in the rest keeps
+    // the recorded two.
+    auto db = open();
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        return;  // a failed run leaves no progress there to resume
+    }
+    exec(*db, "CREATE TABLE seeded (id INTEGER NOT NULL PRIMARY KEY)");
+
+    const std::vector<Migration> seed{
+        Migration{"0001_seed", "",
+                  {"INSERT INTO seeded (id) VALUES (1)", "INSERT INTO seeded (id) VALUES (2)",
+                   "INSERT INTO seeded (id) VALUES (3)",
+                   "INSERT INTO absent_table (id) VALUES (1)"}}};
+
+    // Make the history table, then write the partial record by hand.
+    schemata::migrate(*db, {Migration{"0000_start", "", {}}});
+    exec(*db, "INSERT INTO seeded (id) VALUES (1)");
+    exec(*db, "INSERT INTO seeded (id) VALUES (2)");
+    {
+        auto stmt = db->prepare("INSERT INTO __schemata_migrations "
+                                "(id, applied_at, checksum, steps, complete) "
+                                "VALUES ('0001_seed', '2026-01-01 00:00:00.000000', ?, 2, 0)");
+        const auto checksum = schemata::migration_checksum(seed.front());
+        stmt->bind(0, std::string_view{checksum});
+        (void)stmt->step();
+    }
+
+    CHECK_THROWS_AS(schemata::migrate(*db, seed), schemata::database_error);
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM seeded"), std::int64_t{2});
+    CHECK_EQ(schemata::applied_migrations(*db).back().steps, std::size_t{2});
+
+    exec(*db, "CREATE TABLE absent_table (id INTEGER NOT NULL PRIMARY KEY)");
+    CHECK_NOTHROW(schemata::migrate(*db, seed));
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM seeded"), std::int64_t{3});
+    CHECK(schemata::applied_migrations(*db).back().complete);
 }
 
 inline void a_migration_shortened_below_its_progress_completes(const OpenFn& open) {

@@ -49,7 +49,8 @@ struct AppliedMigration {
     /// How many statements have been recorded as run.
     ///
     /// Only ever 0 or all of them on SQLite, where the whole run is one
-    /// transaction. On the MySQL family DDL commits as it goes, so this is
+    /// transaction, and for a data-only migration on the MySQL family, which
+    /// runs as one. Otherwise on the MySQL family DDL commits as it goes, so this is
     /// what lets a migration that died partway pick up where it stopped. It
     /// counts statements *recorded*, which trails statements *executed* by at
     /// most one -- see the note on `migrate()`.
@@ -178,6 +179,17 @@ inline constexpr std::string_view migrations_table = "__schemata_migrations";
 /// `WHERE`). There is no way to close that window from the client side: a
 /// statement and the record of it are two round trips, and DDL will not sit
 /// inside a transaction with them.
+///
+/// **A data-only migration is the exception.** When every statement of one
+/// migration reads or writes rows -- INSERT, UPDATE, DELETE, REPLACE, SELECT,
+/// WITH -- nothing in it commits implicitly, so on the MySQL family it runs in
+/// one transaction with its completion recorded inside it. A seed that fails
+/// at statement 150 of 260 leaves none of its rows and no record claiming
+/// them, and a process killed partway leaves the same. Detected per migration
+/// from each statement's leading keyword; one DDL statement, CALL or SET puts
+/// the whole migration back on the per-statement path. Keep seeds and backfills
+/// in migrations of their own to get this, and keep their tables on InnoDB --
+/// a rollback cannot undo rows written to a MyISAM table.
 ///
 /// Either way a migration is only marked complete once all of its statements
 /// have run.

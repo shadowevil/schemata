@@ -388,7 +388,9 @@ Each migration runs once, in id order, and is recorded in
 run is reported rather than ignored. On SQLite a migration runs in a
 transaction; on MySQL and MariaDB, where DDL commits as it goes, progress is
 recorded per statement and a migration that died partway resumes from where
-it stopped.
+it stopped -- except a migration of data statements alone (INSERT, UPDATE,
+DELETE and the like), which runs there as one transaction with its record, so
+a seed that fails leaves nothing behind. Keep seeds in migrations of their own.
 
 ### Scaffolding
 

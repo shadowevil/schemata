@@ -3,6 +3,22 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## Unreleased
+
+### Migrations
+
+- **A migration of data statements alone runs as one transaction on MySQL and
+  MariaDB.** When every statement of a migration is an INSERT, UPDATE, DELETE,
+  REPLACE, SELECT or WITH, `migrate()` runs the statements and records the
+  migration complete inside one transaction. A seed that failed at statement
+  150 of 260 used to leave 149 statements' rows committed and a world half
+  written; it now leaves none, and running it again starts from the first
+  statement. The window the per-statement path has -- a process killed between
+  a statement and the record of it -- is not there either. Detected per
+  migration, from each statement's leading keyword; a migration with one DDL
+  statement, CALL or SET in it records progress per statement as before. Asked
+  for by the pilot (its R10).
+
 ## v0.1.0-rc.7 -- 2026-09-29
 
 ### Upgrading from rc.6

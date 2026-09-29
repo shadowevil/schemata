@@ -503,6 +503,50 @@ void guard_list(const std::vector<Migration>& migrations,
     }
 }
 
+/// Whether every statement of a migration only reads or writes rows.
+///
+/// Such a migration can run inside one transaction on the MySQL family, where
+/// one holding DDL cannot: nothing in a data statement commits implicitly.
+/// Classified by leading keyword, the same way the driver decides what a
+/// failed statement did to its transaction. Anything else -- DDL, a CALL, a
+/// SET, a SAVEPOINT, a word nobody here knows -- keeps the migration on the
+/// per-statement path, which is always safe and only less atomic.
+[[nodiscard]] bool only_touches_rows(const Migration& migration) {
+    return !migration.statements.empty() &&
+           std::all_of(migration.statements.begin(), migration.statements.end(),
+                       [](const std::string& statement) {
+                           return driver::statement_kind(statement) ==
+                                  driver::StatementKind::rows;
+                       });
+}
+
+/// Run the statements and record completion inside one transaction.
+///
+/// For a data-only migration on the MySQL family. The progress row is written
+/// in the same transaction as the rows, so a seed that fails at statement 150
+/// leaves neither 149 rows nor a record claiming them, and a process killed
+/// before COMMIT leaves both undone together -- the window the per-statement
+/// path cannot close is not there.
+std::size_t apply_atomically(driver::Connection& c, const Migration& migration,
+                             std::size_t from) {
+    c.begin();
+    try {
+        for (std::size_t i = from; i < migration.statements.size(); ++i) {
+            c.execute(migration.statements[i]);
+        }
+        record_progress(c, migration.id, migration.statements.size(), true);
+        c.commit();
+    } catch (...) {
+        try {
+            c.rollback();
+        } catch (...) {
+            // The original failure is the one worth reporting.
+        }
+        throw;
+    }
+    return migration.statements.size() - from;
+}
+
 /// Run one migration's remaining statements.
 ///
 /// \param from the statement to start at, which is how a migration that died
@@ -529,6 +573,10 @@ std::size_t apply_one(driver::Connection& c, const Migration& migration, std::si
         }
         record_progress(c, migration.id, migration.statements.size(), true);
         return ran;
+    }
+
+    if (only_touches_rows(migration)) {
+        return apply_atomically(c, migration, from);
     }
 
     // DDL on the MySQL family commits as it goes, so a transaction here would
