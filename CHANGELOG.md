@@ -3,7 +3,24 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## Unreleased
+## v0.1.0-rc.10 -- 2026-09-29
+
+The rest of the pilot's second list: R15, R18, R20, R21, R22, R24 and the R14
+addendum.
+
+### Upgrading from rc.9
+
+- **The history table gains two nullable columns**, `note` and `applied_by`,
+  the first time `migrate()` runs. On MySQL and MariaDB that needs ALTER; a
+  user without it migrates as before and records neither. Nothing recorded
+  is changed, and no fingerprint moves: a database rc.9 recorded one for is
+  not read again. rc.9 joins the upgrade baselines.
+- **A NOT NULL column with no default is refused on a table with rows**,
+  before anything runs, naming the column. SQLite used to fail partway
+  through `ensure_schema()`; MySQL and MariaDB refused it as destructive, and
+  under `allow_destructive` still fill each row with the type's zero.
+- **`ensure_schema()` asks each such table whether it has rows**, one
+  `SELECT 1 ... LIMIT 1` per table, and only for those operations.
 
 ### Schemas
 

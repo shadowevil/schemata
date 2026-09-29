@@ -27,6 +27,7 @@ find_package(Git REQUIRED)
 #            changed how every MySQL key is read
 #   2f62d20  v0.1.0-rc.7, the release the pilot moved onto a MySQL server with
 #   8f169a9  v0.1.0-rc.8, the last before migrations had a phase
+#   b06fa7d  v0.1.0-rc.9, the last before the history table had notes
 #
 # A cache variable, so a build directory configured before a baseline was
 # added keeps its old list until it is given the new one.
@@ -38,6 +39,7 @@ set(SCHEMATA_UPGRADE_BASELINES
     "656d6411b163b6502866452c27cc86c264a0de39"
     "2f62d209d6a86baccf4452fa306e1c6550ba918b"
     "8f169a9c2b04ffa738430bf1c340d118a1c960a7"
+    "b06fa7dbfe6e1ab3c362c434d5cdcc3a14a01ce4"
     CACHE STRING "Commits whose databases this build must take over")
 
 set(_upgrade_root "${CMAKE_BINARY_DIR}/upgrade")
