@@ -758,6 +758,45 @@ inline void a_list_that_builds_the_old_shape_still_carries_it(const OpenFn& open
           std::vector<std::string>{"0003_seed_maps"});
 }
 
+inline void a_list_may_leave_out_what_has_run(const OpenFn& open) {
+    // The pilot hands migrate() its newest baseline onward, never the files
+    // the baseline replaced.
+    auto db = open();
+    const Migration m1{"0001_a", "", {"CREATE TABLE lo_a (id INTEGER NOT NULL PRIMARY KEY)"}};
+    const Migration m2{"0002_b", "", {"CREATE TABLE lo_b (id INTEGER NOT NULL PRIMARY KEY)"}};
+    const Migration m3{"0003_c", "", {"CREATE TABLE lo_c (id INTEGER NOT NULL PRIMARY KEY)"}};
+    schemata::migrate(*db, {m1, m2});
+
+    // Recorded {0001, 0002}, given {0003}: 0003 applies, the others are left
+    // alone.
+    const auto later = schemata::migrate(*db, {m3});
+    CHECK(later.applied == std::vector<std::string>{"0003_c"});
+    CHECK_EQ(schemata::applied_migrations(*db).size(), std::size_t{3});
+
+    // Recorded 0003, given an edited 0003: refused as ever.
+    Migration edited = m3;
+    edited.statements.front() = "CREATE TABLE lo_c2 (id INTEGER NOT NULL PRIMARY KEY)";
+    CHECK_THROWS_AS(schemata::migrate(*db, {edited}), schemata::migration_history_error);
+
+    // Given an id below the recorded highest, which the list does not hold:
+    // refused, unless the order is declared not to matter.
+    const Migration m0{"0000_z", "", {"CREATE TABLE lo_z (id INTEGER NOT NULL PRIMARY KEY)"}};
+    CHECK_THROWS_AS(schemata::migrate(*db, {m0}), schemata::migration_history_error);
+    schemata::MigrateOptions any_order;
+    any_order.allow_out_of_order = true;
+    CHECK(schemata::migrate(*db, {m0}, any_order).applied ==
+          std::vector<std::string>{"0000_z"});
+}
+
+inline void a_baseline_alone_builds_a_new_database(const OpenFn& open) {
+    auto db = open();
+    const Migration baseline{"0003_baseline", "",
+                             {"CREATE TABLE lo_base (id INTEGER NOT NULL PRIMARY KEY)"}};
+    CHECK(schemata::migrate(*db, {baseline}).applied ==
+          std::vector<std::string>{"0003_baseline"});
+    CHECK(has_table(*db, "lo_base"));
+}
+
 inline void a_data_only_migration_resumes_old_progress_atomically(const OpenFn& open) {
     // A history an earlier release left: a seed recorded as two statements
     // in. The rest runs as one transaction from statement three, so the two

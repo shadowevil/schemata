@@ -3,6 +3,26 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## Unreleased
+
+### Schemas
+
+- **`table_exists(conn, table, schema = {})` and `schema_exists(conn, name)`**
+  (the pilot's R22 and its R14 addendum), one catalog query each and allowed
+  inside a transaction. A base table only -- on MariaDB a system-versioned one
+  counts -- never a view or a session's temporary table; names compare as the
+  engine compares them. `schema_exists` and a named schema are MySQL and
+  MariaDB only. A key into another schema now finds a system-versioned table
+  there as well.
+
+### Migrations
+
+- **The list need not hold what has run** (the pilot's R21), now documented
+  on `migrate()` and tested: a recorded migration the list leaves out is not
+  run or checked again, so a project may squash its history into a baseline
+  and hand over only the baseline onward. It still anchors the order rule. A
+  baseline alone builds a new database.
+
 ## v0.1.0-rc.9 -- 2026-09-29
 
 What the pilot's P4 move is blocked on: R16, R17 and R19.

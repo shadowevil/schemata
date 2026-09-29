@@ -409,6 +409,7 @@ SQLITE_SCHEMA_TEST(a_text_key_a_foreign_key_references_can_be_lengthened)
 SQLITE_SCHEMA_TEST(a_table_renamed_by_case_only_keeps_its_foreign_keys)
 SQLITE_SCHEMA_TEST(a_first_build_reads_every_index_back_as_declared)
 SQLITE_SCHEMA_TEST(a_new_table_can_reference_a_key_the_same_run_widens)
+SQLITE_SCHEMA_TEST(table_exists_answers_for_base_tables_only)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine
@@ -3002,6 +3003,8 @@ SQLITE_MIGRATION_TEST(a_split_body_migrates_as_one_statement)
 SQLITE_MIGRATION_TEST(a_failed_data_only_migration_can_be_corrected)
 SQLITE_MIGRATION_TEST(a_reshape_runs_before_the_schema_and_keeps_its_rows)
 SQLITE_MIGRATION_TEST(a_reshape_is_recorded_but_inert_on_a_new_database)
+SQLITE_MIGRATION_TEST(a_list_may_leave_out_what_has_run)
+SQLITE_MIGRATION_TEST(a_baseline_alone_builds_a_new_database)
 SQLITE_MIGRATION_TEST(a_list_that_builds_the_old_shape_still_carries_it)
 SQLITE_MIGRATION_TEST(a_migration_shortened_below_its_progress_completes)
 SQLITE_MIGRATION_TEST(ids_that_differ_only_in_case_are_refused)

@@ -2875,4 +2875,30 @@ inline void the_schema_lock_is_released_by_the_name_it_was_taken_under(std::stri
     CHECK(!lock_of(s.name()));
 }
 
+inline void schema_and_table_exists_look_in_a_named_schema(std::string_view p,
+                                                           std::uint16_t port,
+                                                           const ConnectFn& c) {
+    auto        s  = scratch(p, port, c);
+    auto&       db = s.db();
+    auto        options = scratch_options(p, port, s);
+    const ExtraDatabase y(options, c, make_scratch_name() + "_y");
+
+    CHECK(schemata::schema_exists(db, s.name()));
+    CHECK(!schemata::schema_exists(db, y.name()));
+    (void)schemata::ensure_database(db, y.name());
+    CHECK(schemata::schema_exists(db, y.name()));
+
+    db.execute("CREATE TABLE " + y.name() + ".te_remote (id INT PRIMARY KEY)");
+    CHECK(schemata::table_exists(db, "te_remote", y.name()));
+    CHECK(!schemata::table_exists(db, "te_remote"));
+    CHECK(!schemata::table_exists(db, "te_remote", "schemata_test_no_such_schema"));
+    CHECK_EQ(current_schema(db), s.name());
+
+    // No default schema: one has to be named.
+    options.database.clear();
+    auto bare = c(options);
+    CHECK(schemata::table_exists(*bare, "te_remote", y.name()));
+    CHECK_THROWS_AS((void)schemata::table_exists(*bare, "te_remote"), schemata::schema_error);
+}
+
 } // namespace sch_test::mysql_family

@@ -392,6 +392,12 @@ schemata::ensure_database(*admin, "hb_world", "utf8mb4_0900_bin");
 The default applies to the tables Schemata creates; one already there keeps
 its own.
 
+To ask before moving anything, `schemata::schema_exists(conn, "hb_world")` and
+`schemata::table_exists(conn, "spawns", "hb_world")` answer in one catalog
+query each. `table_exists` counts base tables only -- not views, not the
+session's temporary tables -- compares names as the engine does, and without
+a schema looks in the session's own.
+
 ### Migrations
 
 `ensure_schema` handles everything a differ can work out from two schemas.

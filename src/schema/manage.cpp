@@ -786,7 +786,7 @@ void guard_referenced_tables(driver::Connection& c, const SchemaSnapshot& snapsh
         if (r.schema) {
             auto stmt = c.prepare("SELECT ENGINE FROM information_schema.TABLES "
                                   "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? "
-                                  "AND TABLE_TYPE = 'BASE TABLE'");
+                                  "AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED')");
             stmt->bind(0, std::string_view{schema});
             stmt->bind(1, std::string_view{table});
             if (stmt->step()) {
@@ -1740,6 +1740,54 @@ EnsureDatabaseResult ensure_database(driver::Connection& connection, std::string
         result.default_changed = true;
     }
     return result;
+}
+
+bool schema_exists(driver::Connection& connection, std::string_view name) {
+    if (!is_mysql_family(connection.dialect())) {
+        throw schema_error(
+            "schemata: schema_exists() is for MySQL and MariaDB. A SQLite connection is one "
+            "database, and table_exists() answers for what is in it.");
+    }
+    auto stmt =
+        connection.prepare("SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?");
+    stmt->bind(0, name);
+    return stmt->step();
+}
+
+bool table_exists(driver::Connection& connection, std::string_view table,
+                  std::string_view schema) {
+    if (!is_mysql_family(connection.dialect())) {
+        if (!schema.empty()) {
+            throw schema_error(std::format(
+                "schemata: table_exists() was given schema '{}', and a schema is a MySQL and "
+                "MariaDB setting -- a SQLite connection is one database",
+                schema));
+        }
+        // `main` alone, as an unqualified sqlite_master is: a TEMP table is the
+        // connection's, and an attached database is somebody else's.
+        auto stmt = connection.prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE");
+        stmt->bind(0, table);
+        return stmt->step();
+    }
+
+    std::string in(schema);
+    if (in.empty()) {
+        auto stmt = connection.prepare("SELECT DATABASE()");
+        if (!stmt->step() || stmt->is_null(0)) {
+            throw schema_error(std::format(
+                "schemata: table_exists('{}') was asked on a connection with no default "
+                "schema; name the schema to look in",
+                table));
+        }
+        in = stmt->get_string(0);
+    }
+    auto stmt = connection.prepare(
+        "SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? "
+        "AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED')");
+    stmt->bind(0, std::string_view{in});
+    stmt->bind(1, table);
+    return stmt->step();
 }
 
 } // namespace schemata

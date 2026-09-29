@@ -1667,4 +1667,27 @@ inline void a_first_build_reads_every_index_back_as_declared(const OpenFn& open)
                     schemata::constraint_violation);
 }
 
+inline void table_exists_answers_for_base_tables_only(const OpenFn& open) {
+    auto db = open();
+    db->execute("CREATE TABLE te_items (id INTEGER NOT NULL PRIMARY KEY)");
+    db->execute("CREATE VIEW te_view AS SELECT id FROM te_items");
+    db->execute("CREATE TEMPORARY TABLE te_scratch (id INTEGER)");
+
+    CHECK(schemata::table_exists(*db, "te_items"));
+    CHECK(!schemata::table_exists(*db, "te_view"));
+    CHECK(!schemata::table_exists(*db, "te_scratch"));
+    CHECK(!schemata::table_exists(*db, "te_missing"));
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        CHECK(schemata::table_exists(*db, "TE_ITEMS"));
+        CHECK_THROWS_AS((void)schemata::table_exists(*db, "te_items", "main"),
+                        schemata::schema_error);
+        CHECK_THROWS_AS((void)schemata::schema_exists(*db, "main"), schemata::schema_error);
+    }
+
+    // Only reads, so a transaction is no obstacle.
+    db->begin();
+    CHECK(schemata::table_exists(*db, "te_items"));
+    db->rollback();
+}
+
 } // namespace sch_test::schema_roundtrip

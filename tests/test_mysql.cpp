@@ -79,6 +79,7 @@ MYSQL_TEST(two_schemas_keep_their_own_migration_history)
 MYSQL_TEST(a_target_schema_needs_a_session_schema_to_return_to)
 MYSQL_TEST(a_lost_transaction_still_gets_its_schema_back)
 MYSQL_TEST(the_schema_lock_is_released_by_the_name_it_was_taken_under)
+MYSQL_TEST(schema_and_table_exists_look_in_a_named_schema)
 
 // Foreign keys into another schema. MySQL only, so registered here alone.
 #include "cross_schema_tests.h"
@@ -165,6 +166,7 @@ MYSQL_SCHEMA_TEST(a_text_key_a_foreign_key_references_can_be_lengthened)
 MYSQL_SCHEMA_TEST(a_table_renamed_by_case_only_keeps_its_foreign_keys)
 MYSQL_SCHEMA_TEST(a_first_build_reads_every_index_back_as_declared)
 MYSQL_SCHEMA_TEST(a_new_table_can_reference_a_key_the_same_run_widens)
+MYSQL_SCHEMA_TEST(table_exists_answers_for_base_tables_only)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine
@@ -368,6 +370,8 @@ MYSQL_MIGRATION_TEST(a_split_body_migrates_as_one_statement)
 MYSQL_MIGRATION_TEST(a_failed_data_only_migration_can_be_corrected)
 MYSQL_MIGRATION_TEST(a_reshape_runs_before_the_schema_and_keeps_its_rows)
 MYSQL_MIGRATION_TEST(a_reshape_is_recorded_but_inert_on_a_new_database)
+MYSQL_MIGRATION_TEST(a_list_may_leave_out_what_has_run)
+MYSQL_MIGRATION_TEST(a_baseline_alone_builds_a_new_database)
 MYSQL_MIGRATION_TEST(a_list_that_builds_the_old_shape_still_carries_it)
 MYSQL_MIGRATION_TEST(a_migration_shortened_below_its_progress_completes)
 MYSQL_MIGRATION_TEST(ids_that_differ_only_in_case_are_refused)
