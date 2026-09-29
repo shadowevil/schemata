@@ -415,6 +415,30 @@ it stopped -- except a migration of data statements alone (INSERT, UPDATE,
 DELETE and the like), which runs there as one transaction with its record, so
 a seed that fails leaves nothing behind. Keep seeds in migrations of their own.
 
+Some steps have to run before the schema changes and some after. A migration
+says which with its `phase`, and the startup runs three passes over the same
+list:
+
+```cpp
+using schemata::MigrationPhase;
+schemata::Migration reshape{"0004_spawn_map_id", "map_name -> map_id", {
+    "ALTER TABLE spawns ADD COLUMN map_id INT NULL",
+    "UPDATE spawns s JOIN maps m ON m.name = s.map_name SET s.map_id = m.id",
+    "ALTER TABLE spawns MODIFY map_id INT NOT NULL",
+    "ALTER TABLE spawns DROP COLUMN map_name"}};
+reshape.phase = MigrationPhase::before_schema;   // carries the rows across
+seed.phase    = MigrationPhase::after_schema;    // needs the model's tables
+
+schemata::migrate(*db, all, {.phase = MigrationPhase::before_schema});
+schemata::ensure_schema(*db, model);
+schemata::migrate(*db, all, {.phase = MigrationPhase::after_schema});
+```
+
+On a database with no tables yet a `before_schema` migration has nothing to
+carry, so it is recorded as run without running (`MigrateResult::inert`) and
+`ensure_schema()` builds the new shape. A migration without a phase runs in
+the first pass, as every migration did before phases.
+
 A seed kept as a `.sql` file becomes a migration through `split_script()`,
 which splits where the engine's own client would -- never inside a literal,
 a quoted name or a comment, honouring `DELIMITER` on MySQL and a trigger's

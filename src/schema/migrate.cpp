@@ -398,13 +398,19 @@ void record_restart(driver::Connection& c, const std::string& id,
 /// Those that have not completely run, in the order they would run in.
 ///
 /// A migration that died partway is pending: it still has statements left.
+///
+/// With a phase, only that pass's: its own and those of `any`.
 [[nodiscard]] std::vector<const Migration*> pending_from(
     const std::vector<Migration>&                  migrations,
-    const std::map<std::string, AppliedMigration>& records) {
+    const std::map<std::string, AppliedMigration>& records,
+    std::optional<MigrationPhase>                  phase = std::nullopt) {
     std::vector<const Migration*> pending;
     for (const auto& migration : migrations) {
         const auto record = records.find(migration.id);
         if (record != records.end() && record->second.complete) {
+            continue;
+        }
+        if (phase && migration.phase != MigrationPhase::any && migration.phase != *phase) {
             continue;
         }
         pending.push_back(&migration);
@@ -543,14 +549,30 @@ void guard_list(const std::vector<Migration>& migrations,
     // A new migration that sorts before one already applied would run against
     // a database the later one has already changed, leaving a state a fresh
     // build never produces.
+    //
+    // Within a phase, since a new database runs every before_schema migration,
+    // then the schema, then every after_schema one: a seed may sort before a
+    // reshape that has run. A recorded migration the list does not include is
+    // of no phase anyone can say, and counts for all of them.
     if (!options.allow_out_of_order) {
-        std::string highest;
-        for (const auto& [id, record] : records) {
-            if (record.complete && id > highest) {
-                highest = id;
-            }
-        }
+        std::map<std::string, MigrationPhase> phase_of;
         for (const auto& migration : migrations) {
+            phase_of.emplace(migration.id, migration.phase);
+        }
+        const auto same_pass = [](MigrationPhase a, MigrationPhase b) {
+            return a == b || a == MigrationPhase::any || b == MigrationPhase::any;
+        };
+        for (const auto& migration : migrations) {
+            std::string highest;
+            for (const auto& [id, record] : records) {
+                if (!record.complete || id <= highest) {
+                    continue;
+                }
+                const auto listed = phase_of.find(id);
+                if (listed == phase_of.end() || same_pass(listed->second, migration.phase)) {
+                    highest = id;
+                }
+            }
             if (highest.empty() || migration.id >= highest) {
                 continue;
             }
@@ -784,6 +806,20 @@ std::vector<std::string> pending_migrations(driver::Connection&           c,
     return ids;
 }
 
+/// Whether the schema holds no table or view but Schemata's own.
+///
+/// What decides that a `before_schema` migration has nothing to carry. Views
+/// count, so a schema holding only views is not taken for a new one.
+[[nodiscard]] bool database_is_new(driver::Connection& c) {
+    auto stmt = c.prepare(
+        is_mysql_family(c.dialect())
+            ? "SELECT COUNT(*) FROM information_schema.TABLES "
+              "WHERE TABLE_SCHEMA = DATABASE() AND LEFT(TABLE_NAME, 11) <> '__schemata_'"
+            : "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table', 'view') "
+              "AND substr(name, 1, 7) <> 'sqlite_' AND substr(name, 1, 11) <> '__schemata_'");
+    return stmt->step() && stmt->get_int64(0) == 0;
+}
+
 /// Everything `migrate()` does once it holds the lock.
 ///
 /// Split out so the lock and the transaction have one place to be taken and
@@ -791,6 +827,11 @@ std::vector<std::string> pending_migrations(driver::Connection&           c,
 MigrateResult migrate_locked(driver::Connection& c, const std::vector<Migration>& migrations,
                              const MigrateOptions& options) {
     MigrateResult result;
+
+    // Asked once, before anything this call creates -- the history table among
+    // it -- and before any migration runs, so it describes the database the
+    // call was given rather than one an earlier migration of the list began.
+    const bool fresh = database_is_new(c);
 
     create_history_table(c);
     upgrade_history_key(c);
@@ -817,9 +858,21 @@ MigrateResult migrate_locked(driver::Connection& c, const std::vector<Migration>
         }
     }
 
-    for (const Migration* migration : pending_from(migrations, records)) {
+    for (const Migration* migration : pending_from(migrations, records, options.phase)) {
         const auto  record = records.find(migration->id);
         std::size_t from   = 0;
+
+        if (fresh && migration->phase == MigrationPhase::before_schema) {
+            // Nothing to carry: recorded as run, with no statement run.
+            if (record == records.end()) {
+                insert_record(c, *migration);
+            } else if (record->second.checksum != migration_checksum(*migration)) {
+                record_restart(c, migration->id, migration_checksum(*migration));
+            }
+            record_progress(c, *migration, 0, true);
+            result.inert.push_back(migration->id);
+            continue;
+        }
 
         if (record == records.end()) {
             insert_record(c, *migration);
@@ -887,8 +940,13 @@ MigrateResult migrate(driver::Connection& c, const std::vector<Migration>& migra
         // already in progress.
         const auto records = history(c);
         guard_list(migrations, records, options);
-        for (const Migration* migration : pending_from(migrations, records)) {
-            result.applied.push_back(migration->id);
+        const bool fresh = database_is_new(c);
+        for (const Migration* migration : pending_from(migrations, records, options.phase)) {
+            if (fresh && migration->phase == MigrationPhase::before_schema) {
+                result.inert.push_back(migration->id);
+            } else {
+                result.applied.push_back(migration->id);
+            }
         }
         return result;
     }

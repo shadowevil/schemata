@@ -142,6 +142,21 @@ of truth, and a worse one than the database itself. The two are meant to run
 together: `migrate()` for the steps only a person could know about, then
 `ensure_schema()` for everything derivable.
 
+Some of those steps need the schema first -- a seed inserts into tables the
+model makes -- and some have to happen before it: a column replaced by one
+computed from a join has to be carried while the old column still exists,
+and the differ would only drop it. So a migration has a phase. The startup is
+`migrate()` for `before_schema`, `ensure_schema()`, `migrate()` for
+`after_schema`, each given the whole list, and a migration of phase `any` --
+every migration written before phases, and the default -- runs in whichever
+pass comes first. A `before_schema` migration exists to carry an old shape's
+rows into the new one, and a database with no tables has neither, so there it
+is recorded as run without running and `ensure_schema()` builds the new shape
+directly. Deciding that once, from whether the database was empty when the
+call began, is what keeps a new database and an upgraded one arriving at the
+same schema by the only two routes they can take. The order rule follows the
+passes: a new migration may not sort before a recorded one of its own pass.
+
 **Safety rail.** Destructive operations -- `DROP COLUMN`, `DROP TABLE`,
 narrowing a type, moving the primary key -- are refused by default and
 reported. `ensure_schema()` can only add and widen unless destruction is

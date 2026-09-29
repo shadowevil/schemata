@@ -30,6 +30,17 @@ versioning, with the caveat that everything before 1.0 may change.
   name the file, wait or retry without reading the message.
 - **`Migration::origin`**, say the file a migration was read from, is quoted
   beside its id in every refusal about it. Not recorded and not hashed.
+- **Migrations have a phase** (the pilot's R16): `before_schema` to carry an
+  existing database's rows into the shape the model is about to take -- a
+  column replaced by one computed from a join -- and `after_schema` for seeds
+  that need the model's tables. `MigrateOptions::phase` picks the pass, and a
+  startup runs before_schema, `ensure_schema()`, after_schema over the same
+  list. On a database with no tables a before_schema migration is recorded as
+  run without running (`MigrateResult::inert`, zero steps), so a new database
+  and an upgraded one reach the same schema. The order rule holds within a
+  pass. `MigrationPhase::any`, the default, runs whenever `migrate()` is
+  called, as every migration did before; nothing changes for a list that
+  sets no phase.
 
 ## v0.1.0-rc.8 -- 2026-09-29
 

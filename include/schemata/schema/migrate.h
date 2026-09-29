@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,7 +21,28 @@ namespace schemata {
 /// why a migration here is plain SQL rather than a second schema definition.
 /// The usual shape of a startup is both, in order: migrations first for the
 /// steps only a person could know about, then `ensure_schema()` to build and
-/// heal the rest.
+/// heal the rest. A migration that needs the schema to be there first -- a
+/// seed -- says so with its `phase`, and runs in a second pass after it.
+///
+/// When a migration runs, relative to `ensure_schema()`.
+enum class MigrationPhase {
+    /// Whenever `migrate()` is called, in any pass, and on a new database
+    /// like any other. What every migration was before phases existed.
+    any,
+
+    /// Before `ensure_schema()`, to carry an existing database's rows into the
+    /// shape the model is about to take: a column replaced by one computed
+    /// from a join, say, which no differ can do because it cannot know the
+    /// join. On a database with no tables yet there are no rows to carry and
+    /// no old shape to carry them from, so there it is recorded as run without
+    /// running -- `ensure_schema()` builds the new shape directly.
+    before_schema,
+
+    /// After `ensure_schema()`: seeds and backfills that need the model's
+    /// tables and columns to exist.
+    after_schema,
+};
+
 struct Migration {
     /// Identity and order in one. Sorted as text, so a numeric prefix is the
     /// usual shape: "0001_initial", "0002_split_display_name".
@@ -40,6 +62,10 @@ struct Migration {
     /// every refusal about this migration, so the message names the file to
     /// open. Empty says nothing.
     std::string origin{};
+
+    /// Which pass it runs in. See `MigrationPhase`; not hashed, so giving a
+    /// migration that has run a phase does not make it an edit.
+    MigrationPhase phase = MigrationPhase::any;
 };
 
 /// A migration as the database has it.
@@ -112,6 +138,23 @@ struct MigrateOptions {
     /// server does not have is refused by name. MySQL and MariaDB only, and the
     /// connection needs a default schema of its own to go back to.
     std::string schema{};
+
+    /// The pass to run: only pending migrations of this phase, and those of
+    /// `MigrationPhase::any`. Unset runs every pending migration, whatever its
+    /// phase, in id order.
+    ///
+    /// The phased startup is three calls, with the whole list each time:
+    ///
+    ///     migrate(db, all, {.phase = MigrationPhase::before_schema});
+    ///     ensure_schema(db, model);
+    ///     migrate(db, all, {.phase = MigrationPhase::after_schema});
+    ///
+    /// The order rule -- a new migration may not sort before one that has
+    /// run -- holds within a phase, since that is the order a new database
+    /// runs them in: every before_schema one, then the schema, then every
+    /// after_schema one. A recorded migration the list does not include
+    /// counts for both.
+    std::optional<MigrationPhase> phase{};
 };
 
 struct MigrateResult {
@@ -120,6 +163,10 @@ struct MigrateResult {
 
     /// Statements actually executed. Zero for a dry run.
     std::size_t statements = 0;
+
+    /// `before_schema` migrations recorded as run without running, because
+    /// the database had no tables when this call began. Not in `applied`.
+    std::vector<std::string> inert{};
 };
 
 /// The longest id the history table can hold, in bytes.

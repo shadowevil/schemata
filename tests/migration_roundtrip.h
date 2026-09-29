@@ -21,9 +21,58 @@
 
 #include <schemata/core/error.h>
 #include <schemata/driver/driver.h>
+#include <schemata/model/entity.h>
+#include <schemata/schema/manage.h>
 #include <schemata/schema/migrate.h>
 #include <schemata/schema/snapshot.h>
 #include <schemata/sql/script.h>
+
+namespace sch_test::migration_roundtrip {
+
+// The pilot's reshape: spawns named their map by text, and now carry its id.
+struct RsMap {
+    std::int32_t id = 0;
+    std::string  name;
+};
+struct RsSpawnOld {
+    std::int32_t id = 0;
+    std::string  map_name;
+    std::int32_t x = 0;
+};
+struct RsSpawn {
+    std::int32_t id     = 0;
+    std::int32_t map_id = 0;
+    std::int32_t x      = 0;
+};
+
+} // namespace sch_test::migration_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::migration_roundtrip::RsMap> {
+    static void describe(schemata::EntityBuilder<sch_test::migration_roundtrip::RsMap>& e) {
+        e.table("rs_maps");
+        SCH_KEY(e, id);
+        SCH_PROP(e, name).max_length(40);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::migration_roundtrip::RsSpawnOld> {
+    static void describe(schemata::EntityBuilder<sch_test::migration_roundtrip::RsSpawnOld>& e) {
+        e.table("rs_spawns");
+        SCH_KEY(e, id);
+        SCH_PROP(e, map_name).max_length(40);
+        SCH_PROP(e, x);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::migration_roundtrip::RsSpawn> {
+    static void describe(schemata::EntityBuilder<sch_test::migration_roundtrip::RsSpawn>& e) {
+        e.table("rs_spawns");
+        SCH_KEY(e, id);
+        SCH_PROP(e, map_id);
+        SCH_PROP(e, x);
+    }
+};
 
 namespace sch_test::migration_roundtrip {
 
@@ -569,6 +618,112 @@ inline void a_failed_data_only_migration_can_be_corrected(const OpenFn& open) {
     CHECK_EQ(history.size(), std::size_t{1});
     CHECK(history.front().complete);
     CHECK_EQ(history.front().checksum, schemata::migration_checksum(fixed.front()));
+}
+
+/// The reshape as a before_schema migration, and a seed that sorts before it
+/// as an after_schema one.
+inline std::vector<Migration> reshape_list(schemata::Dialect dialect) {
+    using schemata::MigrationPhase;
+    Migration reshape{"0004_spawn_map_id", "map_name -> map_id", {}};
+    reshape.phase = MigrationPhase::before_schema;
+    if (dialect == schemata::Dialect::sqlite) {
+        // A rebuild by hand, which every SQLite back to 3.34 can do, in the
+        // transaction migrate() runs the whole call in.
+        reshape.statements = {
+            "CREATE TABLE rs_spawns_new (id INTEGER NOT NULL PRIMARY KEY, "
+            "map_id INTEGER NOT NULL, x INTEGER NOT NULL)",
+            "INSERT INTO rs_spawns_new (id, map_id, x) SELECT s.id, m.id, s.x "
+            "FROM rs_spawns s JOIN rs_maps m ON m.name = s.map_name",
+            "DROP TABLE rs_spawns",
+            "ALTER TABLE rs_spawns_new RENAME TO rs_spawns"};
+    } else {
+        reshape.statements = {
+            "ALTER TABLE rs_spawns ADD COLUMN map_id INT NULL AFTER id",
+            "UPDATE rs_spawns s JOIN rs_maps m ON m.name = s.map_name SET s.map_id = m.id",
+            "ALTER TABLE rs_spawns MODIFY map_id INT NOT NULL",
+            "ALTER TABLE rs_spawns DROP COLUMN map_name"};
+    }
+
+    Migration seed{"0003_seed_maps", "", {"INSERT INTO rs_maps (id, name) VALUES (3, 'middleland')"}};
+    seed.phase = MigrationPhase::after_schema;
+    return {seed, reshape};
+}
+
+/// The phased startup: before_schema, the schema, after_schema.
+inline schemata::MigrateResult start_up(schemata::driver::Connection& db,
+                                        const std::vector<Migration>& list,
+                                        const schemata::Model& model,
+                                        std::vector<std::string>& seeded) {
+    schemata::MigrateOptions before;
+    before.phase      = schemata::MigrationPhase::before_schema;
+    const auto result = schemata::migrate(db, list, before);
+    (void)schemata::ensure_schema(db, model);
+    schemata::MigrateOptions after;
+    after.phase = schemata::MigrationPhase::after_schema;
+    seeded      = schemata::migrate(db, list, after).applied;
+    return result;
+}
+
+inline void a_reshape_runs_before_the_schema_and_keeps_its_rows(const OpenFn& open) {
+    auto db = open();
+
+    schemata::Model old_model;
+    old_model.add<RsMap>().add<RsSpawnOld>();
+    (void)schemata::ensure_schema(*db, old_model);
+    exec(*db, "INSERT INTO rs_maps (id, name) VALUES (1, 'aresden'), (2, 'elvine')");
+    exec(*db, "INSERT INTO rs_spawns (id, map_name, x) VALUES (10, 'elvine', 5), "
+              "(11, 'aresden', 7)");
+
+    schemata::Model model;
+    model.add<RsMap>().add<RsSpawn>();
+    const auto list = reshape_list(db->dialect());
+
+    std::vector<std::string> seeded;
+    const auto before = start_up(*db, list, model, seeded);
+    CHECK(before.applied == std::vector<std::string>{"0004_spawn_map_id"});
+    CHECK(before.inert.empty());
+    CHECK(seeded == std::vector<std::string>{"0003_seed_maps"});
+
+    CHECK_EQ(scalar(*db, "SELECT map_id FROM rs_spawns WHERE id = 10"), std::int64_t{2});
+    CHECK_EQ(scalar(*db, "SELECT map_id FROM rs_spawns WHERE id = 11"), std::int64_t{1});
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM rs_maps"), std::int64_t{3});
+    const auto drift = schemata::verify_schema(*db, model);
+    if (!drift.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__, "unexpected drift: " + drift.report());
+    }
+
+    // The next start does nothing in either pass.
+    CHECK(start_up(*db, list, model, seeded).applied.empty());
+    CHECK(seeded.empty());
+}
+
+inline void a_reshape_is_recorded_but_inert_on_a_new_database(const OpenFn& open) {
+    auto db = open();
+
+    schemata::Model model;
+    model.add<RsMap>().add<RsSpawn>();
+    const auto list = reshape_list(db->dialect());
+
+    std::vector<std::string> seeded;
+    const auto before = start_up(*db, list, model, seeded);
+    CHECK(before.applied.empty());
+    CHECK(before.inert == std::vector<std::string>{"0004_spawn_map_id"});
+    CHECK(seeded == std::vector<std::string>{"0003_seed_maps"});
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM rs_maps"), std::int64_t{1});
+    CHECK(schemata::verify_schema(*db, model).empty());
+
+    const auto history = schemata::applied_migrations(*db);
+    CHECK_EQ(history.size(), std::size_t{2});
+    for (const auto& record : history) {
+        CHECK(record.complete);
+    }
+    CHECK_EQ(history.back().id, std::string{"0004_spawn_map_id"});
+    CHECK_EQ(history.back().steps, std::size_t{0});
+
+    // A migration of no phase still runs on a new database, as it always did.
+    const auto plain = schemata::migrate(
+        *db, {Migration{"0005_plain", "", {"INSERT INTO rs_maps (id, name) VALUES (4, 'x')"}}});
+    CHECK_EQ(plain.applied.size(), std::size_t{1});
 }
 
 inline void a_data_only_migration_resumes_old_progress_atomically(const OpenFn& open) {
