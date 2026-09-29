@@ -133,9 +133,11 @@ inline void migrate_without_alter(std::string_view engine, std::string_view pref
                     "Give every entry without a note one",
                     {"UPDATE upgrade_entries SET note = 'none' WHERE note IS NULL"}});
 
+    schemata::MigrateOptions by;
+    by.applied_by = "limited";
     schemata::MigrateResult ran;
     try {
-        ran = schemata::migrate(*limited, more);
+        ran = schemata::migrate(*limited, more, by);
     } catch (const std::exception& e) {
         ::sch_test::fail(__FILE__, __LINE__,
                          at + "migrate refused a data migration it ran before: " + e.what());
@@ -144,12 +146,23 @@ inline void migrate_without_alter(std::string_view engine, std::string_view pref
            "the new migration did not run");
     expect(history_key_type(*admin) != "varbinary",
            "the key was converted by a user who may not ALTER");
+    // No room for applied_by without ALTER, and nothing refused over it.
+    for (const auto& record : schemata::applied_migrations(*limited)) {
+        expect(record.applied_by.empty(), "applied_by was recorded without its column");
+    }
 
     // The first run by a user who may ALTER finishes the job.
     const auto finished = schemata::migrate(*admin, more);
     expect(finished.applied.empty(), "a migration ran twice");
     expect(history_key_type(*admin) == "varbinary",
            "a user who may ALTER did not convert the key");
+    {
+        auto stmt = admin->prepare(
+            "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
+            "AND TABLE_NAME = '__schemata_migrations' AND COLUMN_NAME IN ('note', 'applied_by')");
+        expect(stmt->step() && stmt->get_int64(0) == 2,
+               "a user who may ALTER did not add the note columns");
+    }
 }
 
 } // namespace sch_upgrade

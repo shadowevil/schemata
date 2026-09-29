@@ -198,9 +198,22 @@ inline void exercise_writes(schemata::driver::Connection& db, const std::string&
     more.push_back({"0003_note_the_silent",
                     "Give every entry without a note one",
                     {"UPDATE upgrade_entries SET note = 'none' WHERE note IS NULL"}});
-    const auto third = schemata::migrate(db, more);
+    more.back().note = "every entry has a note";
+    schemata::MigrateOptions by;
+    by.applied_by    = "upgrade-test";
+    const auto third = schemata::migrate(db, more, by);
     expect(third.applied == std::vector<std::string>{"0003_note_the_silent"},
            "a new migration did not apply over the baseline's history");
+
+    // The history table gained its note columns in place: the baseline's rows
+    // read as having none, the new one carries both.
+    for (const auto& record : schemata::applied_migrations(db)) {
+        const bool fresh = record.id == "0003_note_the_silent";
+        expect(record.note == (fresh ? "every entry has a note" : ""),
+               "the note of " + record.id + " reads back wrong");
+        expect(record.applied_by == (fresh ? "upgrade-test" : ""),
+               "applied_by of " + record.id + " reads back wrong");
+    }
     for (const auto& row : load_entries(db)) {
         expect(row.note.has_value(), "migration 0003 did not reach entry " + row.digest.substr(0, 1));
     }

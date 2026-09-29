@@ -22,6 +22,13 @@ versioning, with the caveat that everything before 1.0 may change.
   run or checked again, so a project may squash its history into a baseline
   and hand over only the baseline onward. It still anchors the order rule. A
   baseline alone builds a new database.
+- **The history table records a note and who ran it** (the pilot's R20):
+  `Migration::note` and `MigrateOptions::applied_by`, at most 255 bytes each,
+  written when a migration is first started and read back on
+  `AppliedMigration`. Neither is hashed. A history table made by an earlier
+  release gains the two nullable columns the next time `migrate()` runs; on
+  MySQL and MariaDB a user without ALTER migrates as before and records
+  neither, until one who may ALTER runs.
 
 ## v0.1.0-rc.9 -- 2026-09-29
 

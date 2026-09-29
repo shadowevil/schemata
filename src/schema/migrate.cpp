@@ -26,6 +26,18 @@ namespace {
 /// earlier release converts without truncating anything it recorded.
 constexpr std::string_view history_key_type = "VARBINARY(760)";
 
+/// The `note` and `applied_by` columns' type on the MySQL family: 255
+/// characters, so `max_migration_note_length` bytes always fit.
+constexpr std::string_view history_note_type = "VARCHAR(255)";
+
+/// What a run records beside each migration it starts.
+struct Ledger {
+    /// Whether the history table has room for it.
+    bool notes = false;
+
+    std::string_view applied_by;
+};
+
 /// Create the history table if it is not there.
 ///
 /// Named columns rather than a blob: the point of this table is that a
@@ -39,6 +51,8 @@ void create_history_table(driver::Connection& c) {
     const auto checksum = quote_identifier("checksum", d);
     const auto steps    = quote_identifier("steps", d);
     const auto complete = quote_identifier("complete", d);
+    const auto note     = quote_identifier("note", d);
+    const auto by       = quote_identifier("applied_by", d);
 
     if (is_mysql_family(d)) {
         // The id is binary so the server compares it as bytes, as the library
@@ -47,17 +61,75 @@ void create_history_table(driver::Connection& c) {
             "CREATE TABLE IF NOT EXISTS {} ("
             "{} {} NOT NULL, {} VARCHAR(32) NOT NULL, "
             "{} VARCHAR(32) NOT NULL, {} INT NOT NULL, {} TINYINT(1) NOT NULL, "
+            "{} {} NULL, {} {} NULL, "
             "PRIMARY KEY ({})"
             ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
-            table, id, history_key_type, applied, checksum, steps, complete, id));
+            table, id, history_key_type, applied, checksum, steps, complete, note,
+            history_note_type, by, history_note_type, id));
         return;
     }
 
     c.execute(std::format(
         "CREATE TABLE IF NOT EXISTS {} ("
         "{} TEXT NOT NULL PRIMARY KEY, {} TEXT NOT NULL, {} TEXT NOT NULL, "
-        "{} INTEGER NOT NULL, {} INTEGER NOT NULL){}",
-        table, id, applied, checksum, steps, complete, detail::sqlite_strict_suffix(c)));
+        "{} INTEGER NOT NULL, {} INTEGER NOT NULL, {} TEXT, {} TEXT){}",
+        table, id, applied, checksum, steps, complete, note, by,
+        detail::sqlite_strict_suffix(c)));
+}
+
+/// Whether the history table has the `note` and `applied_by` columns.
+///
+/// A table made before rc.10 has neither until `add_history_notes()` has run
+/// against it, and a MySQL-family user without ALTER may never get them.
+[[nodiscard]] bool history_has_notes(driver::Connection& c) {
+    auto stmt = c.prepare(
+        is_mysql_family(c.dialect())
+            ? "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
+              "AND TABLE_NAME = ? AND COLUMN_NAME IN ('note', 'applied_by')"
+            : "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name IN ('note', 'applied_by')");
+    stmt->bind(0, std::string_view{migrations_table});
+    return stmt->step() && stmt->get_int64(0) == 2;
+}
+
+/// Give a history table made before rc.10 its `note` and `applied_by`.
+///
+/// Nullable, so every row already there reads as having neither. Refused
+/// ALTER on the MySQL family is tolerated as `upgrade_history_key()` tolerates
+/// it: the run records no notes, and the first user who may ALTER adds them.
+/// \returns whether the columns are there now.
+[[nodiscard]] bool add_history_notes(driver::Connection& c) {
+    if (history_has_notes(c)) {
+        return true;
+    }
+    const auto d     = c.dialect();
+    const auto table = quote_identifier(migrations_table, d);
+    const auto type  = is_mysql_family(d) ? std::string{history_note_type} + " NULL"
+                                          : std::string{"TEXT"};
+    try {
+        for (const char* column : {"note", "applied_by"}) {
+            bool present = false;
+            {
+                auto stmt = c.prepare(
+                    is_mysql_family(d)
+                        ? "SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = "
+                          "DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?"
+                        : "SELECT 1 FROM pragma_table_info(?) WHERE name = ?");
+                stmt->bind(0, std::string_view{migrations_table});
+                stmt->bind(1, std::string_view{column});
+                present = stmt->step();
+            }
+            if (!present) {
+                c.execute(std::format("ALTER TABLE {} ADD COLUMN {} {}", table,
+                                      quote_identifier(column, d), type));
+            }
+        }
+    } catch (const database_error& e) {
+        if (!is_mysql_family(d) || e.native_code() != 1142) {  // ER_TABLEACCESS_DENIED_ERROR
+            throw;
+        }
+        return false;
+    }
+    return true;
 }
 
 /// Bring a history table made by an earlier release up to a bytewise key.
@@ -307,13 +379,21 @@ void upgrade_history_key(driver::Connection& c) {
 
 /// \param complete true only for a migration recorded as run without
 ///        running, which has no statement to record progress after.
-void insert_record(driver::Connection& c, const Migration& migration, bool complete = false) {
+void insert_record(driver::Connection& c, const Migration& migration, const Ledger& ledger,
+                   bool complete = false) {
     const auto d = c.dialect();
-    auto stmt = c.prepare(std::format(
-        "INSERT INTO {} ({}, {}, {}, {}, {}) VALUES (?, ?, ?, ?, ?)",
-        quote_identifier(migrations_table, d), quote_identifier("id", d),
-        quote_identifier("applied_at", d), quote_identifier("checksum", d),
-        quote_identifier("steps", d), quote_identifier("complete", d)));
+    auto stmt = c.prepare(
+        ledger.notes
+            ? std::format("INSERT INTO {} ({}, {}, {}, {}, {}, {}, {}) "
+                          "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                          quote_identifier(migrations_table, d), quote_identifier("id", d),
+                          quote_identifier("applied_at", d), quote_identifier("checksum", d),
+                          quote_identifier("steps", d), quote_identifier("complete", d),
+                          quote_identifier("note", d), quote_identifier("applied_by", d))
+            : std::format("INSERT INTO {} ({}, {}, {}, {}, {}) VALUES (?, ?, ?, ?, ?)",
+                          quote_identifier(migrations_table, d), quote_identifier("id", d),
+                          quote_identifier("applied_at", d), quote_identifier("checksum", d),
+                          quote_identifier("steps", d), quote_identifier("complete", d)));
 
     const auto timestamp = now_utc();
     const auto checksum  = migration_checksum(migration);
@@ -323,6 +403,18 @@ void insert_record(driver::Connection& c, const Migration& migration, bool compl
     stmt->bind(2, std::string_view{checksum});
     stmt->bind(3, std::int64_t{0});
     stmt->bind(4, complete ? std::int64_t{1} : std::int64_t{0});
+    if (ledger.notes) {
+        // Empty is NULL: nothing was said, which is not the same as saying "".
+        const auto text = [&](int at, std::string_view value) {
+            if (value.empty()) {
+                stmt->bind_null(at);
+            } else {
+                stmt->bind(at, value);
+            }
+        };
+        text(5, migration.note);
+        text(6, ledger.applied_by);
+    }
     (void)stmt->step();
 }
 
@@ -498,6 +590,14 @@ void guard_list(const std::vector<Migration>& migrations,
                             "table records at most {}. SQLite would take it and the MySQL "
                             "family would refuse it partway through the run.",
                             label(migration), migration.id.size(), max_migration_id_length),
+                MigrationRefusal::malformed, migration.id);
+        }
+
+        if (migration.note.size() > max_migration_note_length) {
+            throw migration_history_error(
+                std::format("schemata: migration {} has a note of {} bytes; the history table "
+                            "records at most {}",
+                            label(migration), migration.note.size(), max_migration_note_length),
                 MigrationRefusal::malformed, migration.id);
         }
 
@@ -786,11 +886,15 @@ std::vector<AppliedMigration> applied_migrations(driver::Connection& c, std::str
         return records;
     }
 
-    const auto d = c.dialect();
+    const auto d     = c.dialect();
+    const bool notes = history_has_notes(c);
     auto stmt = c.prepare(std::format(
-        "SELECT {}, {}, {}, {}, {} FROM {}", quote_identifier("id", d),
+        "SELECT {}, {}, {}, {}, {}{} FROM {}", quote_identifier("id", d),
         quote_identifier("applied_at", d), quote_identifier("checksum", d),
         quote_identifier("steps", d), quote_identifier("complete", d),
+        notes ? std::format(", {}, {}", quote_identifier("note", d),
+                            quote_identifier("applied_by", d))
+              : std::string{},
         quote_identifier(migrations_table, d)));
 
     while (stmt->step()) {
@@ -800,6 +904,10 @@ std::vector<AppliedMigration> applied_migrations(driver::Connection& c, std::str
         record.checksum   = stmt->get_string(2);
         record.steps      = static_cast<std::size_t>(stmt->get_int64(3));
         record.complete   = stmt->get_int64(4) != 0;
+        if (notes) {
+            record.note       = stmt->is_null(5) ? std::string{} : stmt->get_string(5);
+            record.applied_by = stmt->is_null(6) ? std::string{} : stmt->get_string(6);
+        }
         records.push_back(std::move(record));
     }
 
@@ -866,6 +974,7 @@ MigrateResult migrate_locked(driver::Connection& c, const std::vector<Migration>
 
     create_history_table(c);
     upgrade_history_key(c);
+    const Ledger ledger{add_history_notes(c), options.applied_by};
 
     // Read after the lock is held, never before. History read outside the
     // lock is a description of what some other process was partway through
@@ -899,7 +1008,7 @@ MigrateResult migrate_locked(driver::Connection& c, const std::vector<Migration>
         if (fresh && migration->phase == MigrationPhase::before_schema) {
             // Nothing to carry: recorded as run, with no statement run.
             if (record == records.end()) {
-                insert_record(c, *migration, true);
+                insert_record(c, *migration, ledger, true);
             } else {
                 record_inert(c, *migration);
             }
@@ -908,7 +1017,7 @@ MigrateResult migrate_locked(driver::Connection& c, const std::vector<Migration>
         }
 
         if (record == records.end()) {
-            insert_record(c, *migration);
+            insert_record(c, *migration, ledger);
         } else {
             const auto checksum = migration_checksum(*migration);
             if (record->second.checksum == checksum) {
@@ -956,6 +1065,12 @@ void refuse_inside_a_transaction(const driver::Connection& connection) {
 MigrateResult migrate(driver::Connection& c, const std::vector<Migration>& migrations,
                       const MigrateOptions& options) {
     refuse_inside_a_transaction(c);
+    if (options.applied_by.size() > max_migration_note_length) {
+        throw schema_error(std::format(
+            "schemata: MigrateOptions::applied_by is {} bytes; the history table records at "
+            "most {}",
+            options.applied_by.size(), max_migration_note_length));
+    }
 
     // Before the history is read, and outliving the lock below, which is the
     // target's. Before the empty-list return too, so a schema that would be

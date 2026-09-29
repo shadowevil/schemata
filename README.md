@@ -443,6 +443,10 @@ schemata::ensure_schema(*db, model);
 schemata::migrate(*db, all, {.phase = MigrationPhase::after_schema});
 ```
 
+Each migration's row in `__schemata_migrations` can carry a line for whoever
+reads it later -- `Migration::note` -- and who ran it,
+`MigrateOptions::applied_by`; `applied_migrations()` reads both back.
+
 On a database with no tables yet a `before_schema` migration has nothing to
 carry, so it is recorded as run without running (`MigrateResult::inert`) and
 `ensure_schema()` builds the new shape. Once an earlier migration of the same

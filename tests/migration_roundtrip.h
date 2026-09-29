@@ -797,6 +797,77 @@ inline void a_baseline_alone_builds_a_new_database(const OpenFn& open) {
     CHECK(has_table(*db, "lo_base"));
 }
 
+inline void a_note_and_who_ran_it_are_recorded(const OpenFn& open) {
+    auto db = open();
+    Migration first{"0001_a", "", {"CREATE TABLE ln_a (id INTEGER NOT NULL PRIMARY KEY)"}};
+    first.note = "ticket 42";
+    const Migration second{"0002_b", "", {"CREATE TABLE ln_b (id INTEGER NOT NULL PRIMARY KEY)"}};
+    schemata::MigrateOptions by;
+    by.applied_by = "deploy 7 on host-a";
+    (void)schemata::migrate(*db, {first, second}, by);
+
+    const auto history = schemata::applied_migrations(*db);
+    CHECK_EQ(history.size(), std::size_t{2});
+    CHECK_EQ(history[0].note, std::string{"ticket 42"});
+    CHECK_EQ(history[0].applied_by, std::string{"deploy 7 on host-a"});
+    CHECK(history[1].note.empty());
+    CHECK_EQ(history[1].applied_by, std::string{"deploy 7 on host-a"});
+
+    // Not hashed: a reworded note is not an edit.
+    first.note = "ticket 42, reworded";
+    CHECK(schemata::migrate(*db, {first, second}).applied.empty());
+
+    // Refused before anything runs when the table could not hold it.
+    Migration wordy{"0003_c", "", {"CREATE TABLE ln_c (id INTEGER NOT NULL PRIMARY KEY)"}};
+    wordy.note.assign(schemata::max_migration_note_length + 1, 'x');
+    CHECK_THROWS_AS(schemata::migrate(*db, {first, second, wordy}),
+                    schemata::migration_history_error);
+    schemata::MigrateOptions long_by;
+    long_by.applied_by.assign(schemata::max_migration_note_length + 1, 'x');
+    wordy.note.clear();
+    CHECK_THROWS_AS(schemata::migrate(*db, {wordy}, long_by), schemata::schema_error);
+    CHECK(!has_table(*db, "ln_c"));
+}
+
+inline void a_history_table_without_notes_gains_them(const OpenFn& open) {
+    auto db = open();
+    const Migration old{"0001_old", "", {"CREATE TABLE ln_old (id INTEGER NOT NULL PRIMARY KEY)"}};
+    exec(*db, "CREATE TABLE ln_old (id INTEGER NOT NULL PRIMARY KEY)");
+    // The history table every release before rc.10 made.
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        exec(*db, "CREATE TABLE __schemata_migrations (id TEXT NOT NULL PRIMARY KEY, "
+                  "applied_at TEXT NOT NULL, checksum TEXT NOT NULL, steps INTEGER NOT NULL, "
+                  "complete INTEGER NOT NULL)");
+    } else {
+        exec(*db, "CREATE TABLE __schemata_migrations (id VARBINARY(760) NOT NULL, "
+                  "applied_at VARCHAR(32) NOT NULL, checksum VARCHAR(32) NOT NULL, "
+                  "steps INT NOT NULL, complete TINYINT(1) NOT NULL, PRIMARY KEY (id)) "
+                  "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    }
+    {
+        auto stmt = db->prepare("INSERT INTO __schemata_migrations "
+                                "VALUES ('0001_old', '2026-01-01 00:00:00.000000', ?, 1, 1)");
+        const auto checksum = schemata::migration_checksum(old);
+        stmt->bind(0, std::string_view{checksum});
+        (void)stmt->step();
+    }
+    CHECK_EQ(schemata::applied_migrations(*db).size(), std::size_t{1});
+
+    Migration next{"0002_new", "", {"CREATE TABLE ln_new (id INTEGER NOT NULL PRIMARY KEY)"}};
+    next.note = "after the upgrade";
+    schemata::MigrateOptions by;
+    by.applied_by = "ci";
+    CHECK(schemata::migrate(*db, {old, next}, by).applied == std::vector<std::string>{"0002_new"});
+
+    const auto history = schemata::applied_migrations(*db);
+    CHECK_EQ(history.size(), std::size_t{2});
+    CHECK(history[0].note.empty());
+    CHECK(history[0].applied_by.empty());
+    CHECK(history[0].complete);
+    CHECK_EQ(history[1].note, std::string{"after the upgrade"});
+    CHECK_EQ(history[1].applied_by, std::string{"ci"});
+}
+
 inline void a_data_only_migration_resumes_old_progress_atomically(const OpenFn& open) {
     // A history an earlier release left: a seed recorded as two statements
     // in. The rest runs as one transaction from statement three, so the two

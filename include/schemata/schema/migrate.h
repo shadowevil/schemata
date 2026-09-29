@@ -69,6 +69,12 @@ struct Migration {
     /// Which pass it runs in. See `MigrationPhase`; not hashed, so giving a
     /// migration that has run a phase does not make it an edit.
     MigrationPhase phase = MigrationPhase::any;
+
+    /// A line for whoever reads the history table later: why it ran, the
+    /// ticket it belongs to. Recorded when the migration is first started, at
+    /// most `max_migration_note_length` bytes; not hashed, so a note may be
+    /// added or reworded without the migration reading as edited.
+    std::string note{};
 };
 
 /// A migration as the database has it.
@@ -92,6 +98,12 @@ struct AppliedMigration {
     std::size_t steps = 0;
 
     bool complete = false;
+
+    /// `Migration::note` and `MigrateOptions::applied_by` as they were when it
+    /// was first started. Empty where none was given, and for a migration
+    /// recorded before the history table had room for them.
+    std::string note{};
+    std::string applied_by{};
 };
 
 struct MigrateOptions {
@@ -159,6 +171,11 @@ struct MigrateOptions {
     /// after_schema one. A recorded migration the list does not include
     /// counts for both.
     std::optional<MigrationPhase> phase{};
+
+    /// Who or what is running this: a deploy id, a host, a user. Recorded
+    /// beside each migration this call starts, at most
+    /// `max_migration_note_length` bytes. Empty records nothing.
+    std::string applied_by{};
 };
 
 struct MigrateResult {
@@ -195,6 +212,15 @@ struct MigrateResult {
 /// rejected by the MySQL family, which is a divergence worth catching before
 /// anything has run.
 inline constexpr std::size_t max_migration_id_length = 190;
+
+/// The longest `Migration::note` or `MigrateOptions::applied_by` the history
+/// table records, in bytes.
+///
+/// The columns holding them were added in rc.10. A history table made earlier
+/// gains them the next time `migrate()` runs; on the MySQL family that needs
+/// the ALTER privilege, and a user without it migrates as before, recording
+/// neither, until a user who may ALTER runs.
+inline constexpr std::size_t max_migration_note_length = 255;
 
 /// The table recording which migrations have run.
 ///
@@ -294,8 +320,11 @@ inline constexpr std::string_view migrations_table = "__schemata_migrations";
 ///         a pending id matches a recorded one except in case, when an id is
 ///         empty or too long to record, or when a statement string holds more
 ///         than one statement -- carrying `kind()`, `id()` and, for an edit,
-///         both checksums. Each names the migration's `origin` if it has one.
-/// \throws schema_error when another process holds the lock, when the target
+///         both checksums, or when a note is longer than
+///         `max_migration_note_length`. Each names the migration's `origin` if
+///         it has one.
+/// \throws schema_error when `applied_by` is longer than
+///         `max_migration_note_length`, when another process holds the lock, when the target
 ///         schema is refused (see `MigrateOptions::schema`), or when a history
 ///         row vanishes while its migration runs.
 /// \throws query_error (a `database_error`) when a statement fails, carrying
