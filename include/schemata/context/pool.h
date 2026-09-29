@@ -75,7 +75,10 @@ struct PoolOptions {
     /// `USE` inside a stored procedure or a multi-statement string,
     /// `mysql_select_db()` on a raw handle -- has to be followed by
     /// `clear_statement_cache()`, or the next borrower's cached statements
-    /// read the schema before it.
+    /// read the schema before it. DDL sent through the connection empties it
+    /// too; DDL from another connection is not seen, and a column renamed
+    /// there keeps its old name in statements cached here until the cache is
+    /// cleared.
     bool reset_session_on_return = true;
 
     /// The statement cache each connection the pool opens gets. Off by

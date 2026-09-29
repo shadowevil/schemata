@@ -4434,9 +4434,11 @@ TEST(sqlite, the_statement_cache_lends_one_statement_per_caller) {
     CHECK_EQ(rows, 3);
     CHECK_EQ(db->cached_statements(), std::size_t{2});
 
-    // The table goes and comes back another shape: kept statements neither
-    // block the DROP nor run against the old table.
+    // The table goes and comes back another shape: kept statements do not
+    // block the DROP, which then empties the cache, so none runs against the
+    // old table.
     db->execute("DROP TABLE sc");
+    CHECK_EQ(db->cached_statements(), std::size_t{0});
     db->execute("CREATE TABLE sc (id INTEGER PRIMARY KEY, extra TEXT, v INTEGER)");
     (void)schemata::execute_sql(*db, "INSERT INTO sc (id, v) VALUES (?, ?)",
                                 {schemata::Value(std::int64_t{7}),
@@ -4462,6 +4464,7 @@ TEST(sqlite, a_statement_lent_across_a_clear_is_not_kept) {
     // session reset or a switch of schema -- a statement may have been
     // prepared under what the clear was for, and is closed as it comes back.
     auto db = schemata::sqlite(":memory:");
+    db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
     schemata::driver::StatementCacheOptions cache;
     cache.max_statements = 4;
     db->set_statement_cache(cache);
@@ -4484,7 +4487,6 @@ TEST(sqlite, a_statement_lent_across_a_clear_is_not_kept) {
     CHECK_EQ(db->cached_statements(), std::size_t{1});
 
     // And one whose step threw is closed rather than kept.
-    db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
     const std::string_view insert = "INSERT INTO t (id) VALUES (?)";
     (void)schemata::execute_sql(*db, insert, {schemata::Value(std::int64_t{1})});
     CHECK_EQ(db->cached_statements(), std::size_t{2});
@@ -4494,4 +4496,72 @@ TEST(sqlite, a_statement_lent_across_a_clear_is_not_kept) {
     CHECK_EQ(db->cached_statements(), std::size_t{1});
     (void)schemata::execute_sql(*db, insert, {schemata::Value(std::int64_t{2})});
     CHECK_EQ(db->cached_statements(), std::size_t{2});
+}
+
+TEST(sqlite, ddl_sent_through_the_connection_empties_the_statement_cache) {
+    using schemata::driver::changes_schema;
+    CHECK(changes_schema("CREATE TABLE t (id INT)"));
+    CHECK(changes_schema("  -- a note\n alter table t add column v int"));
+    CHECK(changes_schema("/* first */ DROP TABLE t"));
+    CHECK(changes_schema("RENAME TABLE t TO u"));
+    CHECK(changes_schema("truncate t"));
+    CHECK(changes_schema("/*!40101 ALTER TABLE t ENGINE=InnoDB */"));
+    CHECK(!changes_schema("SELECT * FROM t"));
+    CHECK(!changes_schema("INSERT INTO t VALUES (1)"));
+    CHECK(!changes_schema("UPDATE t SET v = 1"));
+    CHECK(!changes_schema("DELETE FROM t"));
+    CHECK(!changes_schema("USE other"));
+    CHECK(!changes_schema("GRANT SELECT ON t TO someone"));
+    CHECK(!changes_schema("-- CREATE TABLE t\nSELECT 1"));
+    CHECK(!changes_schema("CREATED"));
+
+    auto db = schemata::sqlite(":memory:");
+    db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)");
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 8;
+    db->set_statement_cache(cache);
+
+    std::int64_t next = 0;
+    const auto   fill = [&] {
+        ++next;
+        (void)schemata::execute_sql(*db, "INSERT INTO t (id) VALUES (?)",
+                                    {schemata::Value(next)});
+        (void)schemata::execute_sql(*db, "UPDATE t SET id = id WHERE id = ?",
+                                    {schemata::Value(next)});
+        auto stmt = db->prepare_cached("SELECT id FROM t ORDER BY id");
+        CHECK(stmt->step());
+    };
+
+    // Rows only: nothing is emptied, by a cached statement or by execute().
+    fill();
+    CHECK_EQ(db->cached_statements(), std::size_t{3});
+    db->execute("INSERT INTO t (id) VALUES (100)");
+    db->execute("UPDATE t SET a = 1");
+    db->execute("DELETE FROM t WHERE id = 100");
+    db->execute("SELECT id FROM t");
+    CHECK_EQ(db->cached_statements(), std::size_t{3});
+
+    // DDL through execute(), past a comment and in lower case.
+    db->execute("CREATE INDEX t_a ON t (a)");
+    CHECK_EQ(db->cached_statements(), std::size_t{0});
+    fill();
+    CHECK_EQ(db->cached_statements(), std::size_t{3});
+    db->execute("/* rename */ alter table t rename column a to b");
+    CHECK_EQ(db->cached_statements(), std::size_t{0});
+
+    // DDL through a prepared statement.
+    fill();
+    CHECK_EQ(db->cached_statements(), std::size_t{3});
+    {
+        auto drop = db->prepare("DROP INDEX t_a");
+        CHECK(!drop->step());
+    }
+    CHECK_EQ(db->cached_statements(), std::size_t{0});
+
+    // DDL the library sends itself: migrate() goes through the same watch.
+    fill();
+    CHECK_EQ(db->cached_statements(), std::size_t{3});
+    (void)schemata::migrate(
+        *db, {schemata::Migration{"0001_m", "", {"CREATE TABLE m (id INTEGER)"}}});
+    CHECK_EQ(db->cached_statements(), std::size_t{0});
 }

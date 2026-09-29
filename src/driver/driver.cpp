@@ -435,8 +435,12 @@ void Connection::before_statement() {
 void Connection::after_statement(std::string_view sql) {
     // A statement prepared on the MySQL family keeps the default schema it
     // was prepared under, so one kept across a USE would go on reading the
-    // schema the session has left.
-    if (switches_schema(sql)) {
+    // schema the session has left. It keeps its columns' names as well, so
+    // one kept across DDL would go on naming a renamed column as it was --
+    // and `from_sql()`, which maps by name, would read two that swapped names
+    // into each other's fields. SQLite prepares again on its own; the rule is
+    // one for every engine all the same.
+    if (switches_schema(sql) || changes_schema(sql)) {
         clear_statement_cache();
     }
     if (!in_transaction_ || loss_ != TransactionLoss::none) {

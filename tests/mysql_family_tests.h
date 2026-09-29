@@ -3082,7 +3082,8 @@ inline void a_pool_keeping_sessions_keeps_prepared_statements(std::string_view p
 
 /// A cached statement run again after its table changed reads the result as
 /// the server now describes it: a column retyped, and one more under
-/// `SELECT *`.
+/// `SELECT *`. The DDL comes from another connection, since DDL through this
+/// one would empty the cache.
 inline void a_cached_statement_reads_the_table_as_it_is_now(std::string_view p,
                                                             std::uint16_t port,
                                                             const ConnectFn& c) {
@@ -3090,6 +3091,7 @@ inline void a_cached_statement_reads_the_table_as_it_is_now(std::string_view p,
     auto& db = s.db();
     db.execute("CREATE TABLE t (id INT PRIMARY KEY, price INT)");
     db.execute("INSERT INTO t VALUES (1, 12)");
+    auto elsewhere = c(scratch_options(p, port, s));
     schemata::driver::StatementCacheOptions cache;
     cache.max_statements = 4;
     db.set_statement_cache(cache);
@@ -3100,8 +3102,9 @@ inline void a_cached_statement_reads_the_table_as_it_is_now(std::string_view p,
         return stmt->get_string(0);
     };
     CHECK_EQ(price(), std::string{"12"});
-    db.execute("ALTER TABLE t MODIFY price DECIMAL(10,2)");
+    elsewhere->execute("ALTER TABLE t MODIFY price DECIMAL(10,2)");
     db.execute("UPDATE t SET price = 12.50 WHERE id = 1");
+    CHECK_EQ(db.cached_statements(), std::size_t{1});
     CHECK_EQ(price(), std::string{"12.50"});
     {
         auto stmt = db.prepare_cached("SELECT price FROM t WHERE id = 1");
@@ -3119,7 +3122,7 @@ inline void a_cached_statement_reads_the_table_as_it_is_now(std::string_view p,
         return names;
     };
     CHECK_EQ(columns().size(), std::size_t{2});
-    db.execute("ALTER TABLE t ADD COLUMN note VARCHAR(10) NOT NULL DEFAULT 'x'");
+    elsewhere->execute("ALTER TABLE t ADD COLUMN note VARCHAR(10) NOT NULL DEFAULT 'x'");
     const auto now = columns();
     CHECK_EQ(now.size(), std::size_t{3});
     if (now.size() == 3) {
@@ -3200,16 +3203,19 @@ inline void a_statement_refused_for_a_new_column_leaves_the_connection_usable(
     CHECK(!stmt->failed());
 }
 
-/// A cached `SELECT *` over a table whose column was renamed since -- the
-/// same number of columns, of the same type -- still names the column as it
-/// was prepared: neither client takes the new name from the execute. Once the
-/// cache is cleared, the statement is prepared afresh and has it.
-inline void a_cached_statement_keeps_the_name_of_a_renamed_column(
+/// A column renamed through the connection that cached a `SELECT *` is named
+/// anew at once: the DDL empties the cache, whether sent by `execute()` or
+/// through a prepared statement. One renamed through another connection --
+/// the same number of columns, of the same type -- is still named as it was
+/// prepared, since neither client takes the new name from the execute, until
+/// the cache is cleared and the statement prepared afresh.
+inline void a_cached_statement_sees_a_rename_only_through_its_own_connection(
     std::string_view p, std::uint16_t port, const ConnectFn& c) {
     auto  s  = scratch(p, port, c);
     auto& db = s.db();
     db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT)");
     db.execute("INSERT INTO t VALUES (1, 10)");
+    auto elsewhere = c(scratch_options(p, port, s));
     schemata::driver::StatementCacheOptions cache;
     cache.max_statements = 4;
     db.set_statement_cache(cache);
@@ -3220,12 +3226,25 @@ inline void a_cached_statement_keeps_the_name_of_a_renamed_column(
         return stmt->column_name(1) + "=" + stmt->get_string(1);
     };
     CHECK_EQ(second(), std::string{"a=10"});
+    CHECK_EQ(db.cached_statements(), std::size_t{1});
+
     db.execute("ALTER TABLE t RENAME COLUMN a TO b");
-    CHECK_EQ(second(), std::string{"a=10"});
+    CHECK_EQ(db.cached_statements(), std::size_t{0});
+    CHECK_EQ(second(), std::string{"b=10"});
+
+    {
+        auto rename = db.prepare("ALTER TABLE t RENAME COLUMN b TO c");
+        CHECK(!rename->step());
+    }
+    CHECK_EQ(db.cached_statements(), std::size_t{0});
+    CHECK_EQ(second(), std::string{"c=10"});
+
+    elsewhere->execute("ALTER TABLE t RENAME COLUMN c TO d");
+    CHECK_EQ(second(), std::string{"c=10"});
     CHECK_EQ(db.cached_statements(), std::size_t{1});
 
     db.clear_statement_cache();
-    CHECK_EQ(second(), std::string{"b=10"});
+    CHECK_EQ(second(), std::string{"d=10"});
 }
 
 /// MariaDB's `INSERT ... RETURNING *` over a table that gained a column is
@@ -3296,10 +3315,13 @@ inline void the_statement_cache_lends_one_statement_per_caller(std::string_view 
     CHECK_EQ(rows, 3);
     CHECK_EQ(db.cached_statements(), std::size_t{2});
 
-    // The table goes and comes back another shape: the kept statement is
+    // The table goes and comes back another shape, through another
+    // connection, whose DDL leaves this cache as it is: the kept statement is
     // prepared again by the server and reads the new table.
-    db.execute("DROP TABLE sc");
-    db.execute("CREATE TABLE sc (id INT PRIMARY KEY, extra TEXT, v INT)");
+    auto elsewhere = c(scratch_options(p, port, s));
+    elsewhere->execute("DROP TABLE sc");
+    elsewhere->execute("CREATE TABLE sc (id INT PRIMARY KEY, extra TEXT, v INT)");
+    CHECK_EQ(db.cached_statements(), std::size_t{2});
     (void)schemata::execute_sql(db, "INSERT INTO sc (id, v) VALUES (?, ?)",
                                 {schemata::Value(std::int64_t{7}),
                                  schemata::Value(std::int64_t{70})});

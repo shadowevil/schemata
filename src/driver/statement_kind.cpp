@@ -201,6 +201,11 @@ bool switches_schema(std::string_view sql) noexcept {
     return is(next_word(sql, at), "USE");
 }
 
+bool changes_schema(std::string_view sql) noexcept {
+    std::size_t at = 0;
+    return is_any(next_word(sql, at), {"ALTER", "CREATE", "DROP", "RENAME", "TRUNCATE"});
+}
+
 bool is_select(std::string_view sql) noexcept {
     std::size_t at = 0;
     return is_any(next_word(sql, at), {"SELECT", "TABLE", "VALUES"});

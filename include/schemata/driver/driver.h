@@ -61,6 +61,16 @@ enum class StatementKind : unsigned char {
 /// cache; see `Connection::prepare_cached()`.
 [[nodiscard]] bool switches_schema(std::string_view sql) noexcept;
 
+/// Whether `sql` is an ALTER, CREATE, DROP, RENAME or TRUNCATE, read as
+/// `statement_kind()` reads its keyword.
+///
+/// A statement prepared on the MySQL family keeps the names its columns had
+/// when it was prepared, so a connection sending DDL empties its statement
+/// cache; see `Connection::prepare_cached()`. Narrower than
+/// `StatementKind::schema`, which counts GRANT, LOCK TABLES, FLUSH and the rest
+/// of what commits implicitly: none of those renames a column.
+[[nodiscard]] bool changes_schema(std::string_view sql) noexcept;
+
 /// Whether `sql` is a SELECT, TABLE or VALUES statement: true when its first
 /// keyword, past whitespace and comments, is one of the three. A `WITH ...
 /// SELECT` or a parenthesised SELECT is not one.
@@ -153,7 +163,8 @@ public:
 
     [[nodiscard]] virtual int         column_count() const      = 0;
     /// On the MySQL family, the name the column had when the statement was
-    /// prepared; see `Connection::prepare_cached()` for one renamed since.
+    /// prepared; see `Connection::prepare_cached()` for one renamed since,
+    /// by this connection or by another.
     [[nodiscard]] virtual std::string column_name(int index) const = 0;
 
     [[nodiscard]] virtual bool         is_null(int index) const    = 0;
@@ -312,7 +323,8 @@ public:
     /// statements go on reading the schema before it.
     ///
     /// A statement kept this way runs again against its tables as they are
-    /// then. On the MySQL family a result that changed its number of columns
+    /// then, which another connection may have changed; DDL through this one
+    /// empties the cache, below. On the MySQL family a result that changed its number of columns
     /// since the statement was prepared -- a column added under `SELECT *` --
     /// cannot be read through it, and by the time the server says so it has
     /// run the statement. One that `is_select()` is prepared again and sent
@@ -322,11 +334,20 @@ public:
     /// statement is left fit to run again.
     ///
     /// A column renamed since the statement was prepared, with the number of
-    /// columns unchanged, cannot be seen: both MySQL-family clients take a
-    /// column's new type from the execute but keep its prepared name, so
-    /// `column_name()` gives the old one. `from_sql()` maps by that name;
-    /// after a rename, `clear_statement_cache()` has the statement prepared
-    /// afresh.
+    /// columns unchanged, cannot be seen by the statement: both MySQL-family
+    /// clients take a column's new type from the execute but keep its
+    /// prepared name, so `column_name()` gives the old one, and `from_sql()`,
+    /// which maps by that name, would read two columns that swapped names
+    /// into each other's fields. So the cache is also emptied by DDL sent
+    /// through this connection -- an ALTER, CREATE, DROP, RENAME or TRUNCATE
+    /// (`changes_schema()`), through `execute()` or a prepared statement, on
+    /// every engine -- which covers `ensure_schema()` and `migrate()`. DDL
+    /// from another connection is not seen: a statement cached here before
+    /// it keeps its old column names, while a changed number of columns or
+    /// type is caught by the driver as above. Follow such a change with
+    /// `clear_statement_cache()`. A pool left at its default
+    /// `reset_session_on_return = true` empties the cache on every return, so
+    /// there it lasts one lease at most.
     [[nodiscard]] CachedStatement prepare_cached(std::string_view sql);
 
     /// Turn the statement cache on, resize it, or turn it off.
