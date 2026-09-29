@@ -423,10 +423,18 @@ public:
     /// the table is created `COLLATE=` that, and so is every column in it that
     /// does not name a collation of its own, including one added later.
     ///
-    /// Only what Schemata creates. A table already there keeps its default
-    /// and its columns keep theirs: a column that declares no collation is
-    /// never compared, and re-collating one is a rebuild of every index on
-    /// it, which is a change to ask for per column with `collation()`.
+    /// Every table of the model: one created gets it, and one already there
+    /// under another default is reported by `verify_schema()` and given it by
+    /// `ensure_schema()` -- `ALTER TABLE ... COLLATE=`, which changes the
+    /// default and nothing else. Columns keep theirs: a column that declares
+    /// no collation is never compared, and re-collating one is a rebuild of
+    /// every index on it, which is a change to ask for per column with
+    /// `collation()`.
+    ///
+    /// Not Schemata's own `__schemata_meta` and `__schemata_migrations`,
+    /// which stay under utf8mb4's own default whatever the model or the
+    /// database says: their keys are binary or fixed ASCII, compared by the
+    /// library, and no collation changes an answer they give.
     ///
     /// Must be a `utf8mb4_` collation, mapped for each server the model runs
     /// on; `validate()` says so. SQLite has no table default and ignores it.

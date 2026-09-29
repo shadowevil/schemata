@@ -83,6 +83,9 @@ MYSQL_TEST(schema_and_table_exists_look_in_a_named_schema)
 MYSQL_TEST(rerunning_a_statement_sends_no_reset)
 MYSQL_TEST(the_statement_cache_prepares_once)
 MYSQL_TEST(a_pool_keeping_sessions_keeps_prepared_statements)
+MYSQL_TEST(a_table_under_another_default_collation_is_healed)
+// MariaDB refuses a key into another schema, so this one is MySQL's alone.
+MYSQL_TEST(a_default_collation_survives_schema_bindings)
 
 // Foreign keys into another schema. MySQL only, so registered here alone.
 #include "cross_schema_tests.h"

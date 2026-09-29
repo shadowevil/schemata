@@ -946,15 +946,21 @@ names anywhere stops the change -- because deciding it properly means
 resolving names through every join the view contains. Drop or change the view
 first.
 
-### A table's default collation is not modelled
+### A table's default collation is modelled once, for the whole model
 
-Schemata models a *column's* collation and not a table's. Every table it
-creates declares `DEFAULT CHARSET=utf8mb4` and says nothing about the
-collation, so the server picks its own: `utf8mb4_0900_ai_ci` on MySQL 8,
-`utf8mb4_uca1400_ai_ci` on recent MariaDB, `utf8mb4_general_ci` on older
-ones. The same model therefore sorts text differently depending on which
-server built the table -- unless the columns that matter say what they want,
-which is what `.collation()` is for.
+Every table Schemata creates declares `DEFAULT CHARSET=utf8mb4`, and a table
+that names its character set takes that set's own default collation, never
+the database's: `utf8mb4_0900_ai_ci` on MySQL 8, `utf8mb4_uca1400_ai_ci` on
+recent MariaDB, `utf8mb4_general_ci` on older ones. Left there, the same model
+sorts text differently depending on which server built the table.
+
+`Model::default_collation()` says it once for every table. It is a
+table-level setting and is diffed as one: a table under another default is
+drift, healed by `ALTER TABLE ... COLLATE=`, which moves the default a new
+column takes and touches no column or row already there. A column's own
+collation stays per column, with `.collation()`, because re-collating one
+rebuilds every index over it. A model that gives no default leaves every
+table's alone, as before.
 
 The scaffolder follows the same line. A column that merely inherits its
 table's default is not making a claim and is scaffolded silently; a column

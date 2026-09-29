@@ -5,6 +5,19 @@ versioning, with the caveat that everything before 1.0 may change.
 
 ## Unreleased
 
+### Schemas
+
+- **`Model::default_collation()` reaches every table** (the pilot's R25). A
+  model with a key into another schema lost it when its schema aliases were
+  bound, so every table was created under utf8mb4's own default. It is now
+  also diffed: a table under another default is reported by
+  `verify_schema()` and given the model's by `ensure_schema()` with `ALTER
+  TABLE ... COLLATE=`, which changes no column or row (new
+  `OperationKind::alter_table_collation`). The fingerprint of a model with a
+  default moves, so a database an earlier release built is read once and
+  healed. The `__schemata_*` tables stay under utf8mb4's own default; their
+  keys are binary or fixed ASCII.
+
 ### Connections
 
 - **Re-running a prepared statement is one round trip on MySQL and MariaDB**

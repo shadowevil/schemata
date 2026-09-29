@@ -35,6 +35,10 @@ enum class OperationKind {
     /// Drop a CHECK the model retired, MySQL family only. SQLite rebuilds the
     /// table instead. See `EntityBuilder::retire_check`.
     drop_check,
+
+    /// Set a table's default collation to the model's, MySQL family only.
+    /// See `Model::default_collation`.
+    alter_table_collation,
 };
 
 [[nodiscard]] std::string_view to_string(OperationKind kind) noexcept;

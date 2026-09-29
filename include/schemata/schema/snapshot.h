@@ -254,8 +254,9 @@ struct SnapshotTable {
 
     /// The table's default collation, as the engine spells it.
     ///
-    /// Read for the scaffolder alone, and never diffed: Schemata models a
-    /// column's collation, not a table's. What it buys is judgement about
+    /// Diffed only where the model gives a default of its own
+    /// (`Model::default_collation`); otherwise read for the scaffolder. What
+    /// it buys the scaffolder is judgement about
     /// which columns are worth scaffolding a collation for -- a column that
     /// merely inherits its table's default is not making a claim, and
     /// reproducing it explicitly would turn three deliberate columns into

@@ -764,6 +764,39 @@ struct RebuildReason {
     return static_cast<int>(a) >= static_cast<int>(b) ? a : b;
 }
 
+/// A table whose default collation is not the one the model gives.
+///
+/// The MySQL family only, and only where the model gives one. What moves is
+/// the default a column that names no collation of its own is created with:
+/// `ALTER TABLE ... COLLATE=` touches no column already there and no row,
+/// so it is additive. A column's own collation is `diff_columns`' business.
+void diff_table_default(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
+                        Dialect dialect, const Collations& aliases) {
+    const auto& alias = aliases.table_default();
+    if (alias.empty() || !is_mysql_family(dialect) || actual.collation.empty()) {
+        return;
+    }
+    // Compared the way a column's collation is: the server reports the name
+    // as it was given (MariaDB's UCA-14 names included), in whatever case.
+    const std::string* name = aliases.find(alias, dialect);
+    if (name == nullptr ||
+        comparable_collation(actual.collation, dialect) == comparable_collation(*name, dialect)) {
+        return;  // unmapped is validate()'s to refuse
+    }
+    SchemaOperation op;
+    op.kind     = OperationKind::alter_table_collation;
+    op.severity = Severity::additive;
+    op.table    = wanted.name;
+    op.object   = *name;
+    op.statements.push_back(std::format("ALTER TABLE {} DEFAULT CHARSET=utf8mb4 COLLATE={}",
+                                        quote_identifier(wanted.name, dialect), *name));
+    op.description =
+        std::format("set the default collation of '{}' to {} (it is {}); no column or row "
+                    "changes",
+                    wanted.name, *name, actual.collation);
+    diff.operations.push_back(std::move(op));
+}
+
 void add_create_table(SchemaDiff& diff, const Table& table, Dialect dialect,
                       const Collations& aliases, bool include_foreign_keys) {
     // No live table to carry anything over from: a new table's collations are
@@ -2159,6 +2192,7 @@ std::string_view to_string(OperationKind kind) noexcept {
         case OperationKind::rebuild_table:    return "rebuild_table";
         case OperationKind::alter_primary_key: return "alter_primary_key";
         case OperationKind::drop_check:       return "drop_check";
+        case OperationKind::alter_table_collation: return "alter_table_collation";
     }
     return "unknown";
 }
@@ -2318,6 +2352,7 @@ std::vector<const Table*> creation_order(const Model&              model,
             return 1;
         case OperationKind::drop_index:
         case OperationKind::drop_check:  // before a column it names can go
+        case OperationKind::alter_table_collation:  // before a column takes it up
             return 2;
 
         // The column work itself, and table-level work, which never shares a
@@ -3071,8 +3106,14 @@ namespace {
             "DiffOptions::schema_bindings, e.g. {{\"world\", \"hb_dev_world\"}}",
             unbound));
     }
+    // Everything the model says about collations goes across, the tables'
+    // default among it: left behind, every table of a model with a key into
+    // another schema was created under the character set's own default.
     for (const auto& entry : desired.collations().entries()) {
         bound.collation(entry.alias, entry.dialect, entry.name);
+    }
+    if (const auto& alias = desired.collations().table_default(); !alias.empty()) {
+        bound.default_collation(alias);
     }
     return bound;
 }
@@ -3196,6 +3237,7 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
         diff_checks(table_diff, table, *live, dialect, desired.collations(), rebuild);
         diff_triggers(table_diff, table, *live, dialect);
         diff_foreign_keys(table_diff, table, *live, actual, dialect, rebuild);
+        diff_table_default(table_diff, table, *live, dialect, desired.collations());
 
         // Only towards STRICT. A model that does not declare it says nothing
         // about it, and a STRICT table is left STRICT -- until a rebuild for

@@ -81,6 +81,7 @@ MARIADB_TEST(schema_and_table_exists_look_in_a_named_schema)
 MARIADB_TEST(rerunning_a_statement_sends_no_reset)
 MARIADB_TEST(the_statement_cache_prepares_once)
 MARIADB_TEST(a_pool_keeping_sessions_keeps_prepared_statements)
+MARIADB_TEST(a_table_under_another_default_collation_is_healed)
 
 namespace sch_test::mysql_family {
 

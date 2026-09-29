@@ -395,8 +395,11 @@ std::string Model::fingerprint() const {
     }
 
     // Only when set, so every model that sets none hashes as it always did.
+    // "D2" since the default became something the differ checks: a database
+    // an earlier release recorded under "D" is read once more, so a table it
+    // created without the default is found and given it.
     if (!collations_.table_default().empty()) {
-        h.add("D");
+        h.add("D2");
         h.add(collations_.table_default());
     }
 

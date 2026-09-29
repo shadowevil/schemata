@@ -3047,4 +3047,117 @@ inline void a_pool_keeping_sessions_keeps_prepared_statements(std::string_view p
     CHECK_EQ(after.executes - before.executes, std::int64_t{1 + 1});
 }
 
+struct DcParent {
+    std::int32_t id = 0;
+    std::string  name;
+};
+struct DcChild {
+    std::int32_t id        = 0;
+    std::int32_t parent_id = 0;
+};
+
+} // namespace sch_test::mysql_family
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::DcParent> {
+    static void describe(schemata::EntityBuilder<sch_test::mysql_family::DcParent>& e) {
+        e.table("dcx_parent");
+        SCH_KEY(e, id);
+        SCH_PROP(e, name).max_length(20);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::mysql_family::DcChild> {
+    static void describe(schemata::EntityBuilder<sch_test::mysql_family::DcChild>& e) {
+        e.table("dcx_child");
+        SCH_KEY(e, id);
+        SCH_PROP(e, parent_id);
+        e.references({"parent_id"}, "world", "dcx_parent", {"id"});
+    }
+};
+
+namespace sch_test::mysql_family {
+
+/// The model's default collation for a table, per server: MariaDB's under
+/// one of its UCA-14 names, so the comparison is seen to hold for those too.
+inline schemata::Model& with_default_collation(schemata::Model& model) {
+    model.collation("dc", schemata::Dialect::mysql, "utf8mb4_0900_bin")
+        .collation("dc", schemata::Dialect::mariadb, "utf8mb4_uca1400_as_cs")
+        .default_collation("dc");
+    return model;
+}
+
+inline std::string default_collation_for(schemata::driver::Connection& db) {
+    return db.dialect() == schemata::Dialect::mysql ? "utf8mb4_0900_bin"
+                                                    : "utf8mb4_uca1400_as_cs";
+}
+
+/// A table under another default than the model's is drift: reported by
+/// verify_schema(), additive, and healed by ensure_schema() without touching
+/// a row. Nothing else about the table is different, so nothing else moves.
+inline void a_table_under_another_default_collation_is_healed(std::string_view p,
+                                                              std::uint16_t port,
+                                                              const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    const std::string wanted = default_collation_for(db);
+
+    schemata::Model model;
+    model.add<DcParent>();
+    with_default_collation(model);
+
+    (void)schemata::ensure_schema(db, model);
+    CHECK_EQ(table_collation(db, "dcx_parent"), wanted);
+    CHECK(schemata::verify_schema(db, model).empty());
+
+    db.execute("INSERT INTO dcx_parent (id, name) VALUES (1, 'a')");
+    db.execute("ALTER TABLE dcx_parent DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
+    const auto drift = schemata::verify_schema(db, model);
+    CHECK(drift.report().find("default collation of 'dcx_parent'") != std::string::npos);
+    CHECK_EQ(drift.operations.size(), std::size_t{1});
+    CHECK(!drift.has_destructive());
+
+    // The recorded fingerprint still matches, so ensure_schema() would trust
+    // it; a heal is asked for.
+    schemata::DiffOptions heal;
+    heal.ignore_fingerprint = true;
+    (void)schemata::ensure_schema(db, model, heal);
+    CHECK_EQ(table_collation(db, "dcx_parent"), wanted);
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM dcx_parent"), std::int64_t{1});
+    CHECK(schemata::verify_schema(db, model).empty());
+}
+
+/// The pilot's R25: a model with a key into another schema -- here an alias
+/// bound to this one -- lost its default collation when the alias was bound,
+/// and every table was created under the character set's own default.
+///
+/// MySQL only: MariaDB refuses a key into another schema at validate().
+inline void a_default_collation_survives_schema_bindings(std::string_view p, std::uint16_t port,
+                                                         const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    const std::string wanted = default_collation_for(db);
+
+    schemata::Model model;
+    model.add<DcParent>().add<DcChild>();
+    with_default_collation(model);
+    schemata::DiffOptions options;
+    options.schema_bindings = {{"world", s.name()}};
+
+    (void)schemata::ensure_schema(db, model, options);
+    CHECK_EQ(table_collation(db, "dcx_parent"), wanted);
+    CHECK_EQ(table_collation(db, "dcx_child"), wanted);
+    CHECK(schemata::verify_schema(db, model, options.schema_bindings).empty());
+
+    db.execute("ALTER TABLE dcx_child DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
+    CHECK(schemata::verify_schema(db, model, options.schema_bindings)
+              .report()
+              .find("default collation of 'dcx_child'") != std::string::npos);
+    schemata::DiffOptions heal = options;
+    heal.ignore_fingerprint    = true;
+    (void)schemata::ensure_schema(db, model, heal);
+    CHECK_EQ(table_collation(db, "dcx_child"), wanted);
+    CHECK(schemata::verify_schema(db, model, options.schema_bindings).empty());
+}
+
 } // namespace sch_test::mysql_family
