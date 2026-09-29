@@ -300,6 +300,16 @@ public:
 
     [[nodiscard]] virtual std::unique_ptr<Statement> prepare(std::string_view sql) = 0;
 
+    /// The most parameters one statement may bind on this connection.
+    ///
+    /// SQLite's `SQLITE_LIMIT_VARIABLE_NUMBER` as this handle has it: 32766
+    /// from 3.32, 999 before that and wherever a build lowered it. 65,535 on
+    /// the MySQL family, whose protocol counts a statement's parameters in two
+    /// bytes. What the multi-row writes of `<schemata/query/bulk.h>` size a
+    /// statement by. A driver that does not say answers 999, the least any of
+    /// the three has had.
+    [[nodiscard]] virtual std::size_t max_parameters() const { return 999; }
+
     /// A prepared statement for `sql`, from this connection's cache.
     ///
     /// With the cache on, the first call for a piece of SQL prepares it and

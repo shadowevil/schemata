@@ -27,6 +27,7 @@
 #include <schemata/model/model.h>
 #include <schemata/context/context.h>
 #include <schemata/context/pool.h>
+#include <schemata/query/bulk.h>
 #include <schemata/query/materialise.h>
 #include <schemata/query/plan.h>
 #include <schemata/query/query.h>

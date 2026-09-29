@@ -1169,6 +1169,10 @@ public:
                                                 &status_, std::string(sql));
     }
 
+    /// The protocol's own bound: COM_STMT_PREPARE's reply counts parameters
+    /// in two bytes, and both servers refuse a statement past it (1390).
+    [[nodiscard]] std::size_t max_parameters() const override { return 65535; }
+
     void execute(std::string_view sql) override {
         before_statement();
 

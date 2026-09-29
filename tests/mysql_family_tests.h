@@ -18,6 +18,7 @@
 #include <schemata/model/model.h>
 
 #include "sample_model.h"
+#include "bulk_roundtrip.h"
 
 #include <schemata/context/context.h>
 #include <schemata/context/pool.h>
@@ -3574,6 +3575,197 @@ inline void a_default_collation_survives_schema_bindings(std::string_view p, std
     (void)schemata::ensure_schema(db, model, heal);
     CHECK_EQ(table_collation(db, "dcx_child"), wanted);
     CHECK(schemata::verify_schema(db, model, options.schema_bindings).empty());
+}
+
+// ---------------------------------------------------------------------------
+// Multi-row writes: what the MySQL family alone does with them. What every
+// engine does is in bulk_roundtrip.h.
+// ---------------------------------------------------------------------------
+
+/// ON DUPLICATE KEY UPDATE fires on any unique key, so an upsert must key on
+/// one the table has -- as the model has it, or as the server reports it.
+inline void a_bulk_upsert_keys_only_on_a_unique_key(std::string_view p, std::uint16_t port,
+                                                    const ConnectFn& c) {
+    namespace bulk = sch_test::bulk_roundtrip;
+    using schemata::Value;
+
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    (void)schemata::ensure_schema(db, bulk::model());
+    CHECK_EQ(schemata::insert_many(db, bulk::model(), bulk::items(1, 2)), std::int64_t{2});
+
+    // The model's: a column that is no unique key is refused, naming why.
+    schemata::BulkOptions by_name;
+    by_name.key_columns = {"name"};
+    const auto refused  = bulk::message_of<schemata::query_build_error>([&] {
+        (void)schemata::upsert_many(db, bulk::model(), bulk::items(1, 1), by_name);
+    });
+    CHECK(refused.find("ON DUPLICATE KEY UPDATE fires on a collision with any unique key") !=
+          std::string::npos);
+
+    // A unique column is a key: the row with that code is found and renamed.
+    schemata::BulkOptions by_code;
+    by_code.key_columns    = {"code"};
+    by_code.update_columns = std::vector<std::string>{"name"};
+    std::vector<bulk::Item> renamed{bulk::item(50, "found by code")};
+    renamed[0].code = "c1";
+    CHECK_EQ(schemata::upsert_many(db, bulk::model(), renamed, by_code), std::int64_t{2});
+    CHECK_EQ(bulk::find(db, 1)->name, std::string("found by code"));
+    CHECK_EQ(bulk::count(db, "bulk_items"), std::int64_t{2});
+
+    // The server's, for a table the model does not hold. A prefix index is
+    // unique over less than its column, so it is not a key to name.
+    db.execute("CREATE TABLE raw_people (id INT PRIMARY KEY, email VARCHAR(64), v INT, "
+               "handle VARCHAR(64), UNIQUE KEY u_email (email), UNIQUE KEY u_handle "
+               "(handle(4)))");
+    db.execute("INSERT INTO raw_people VALUES (1, 'a@x', 1, 'aaaa1'), (2, 'b@x', 2, 'bbbb2')");
+    const std::vector<std::string> columns{"id", "email", "v", "handle"};
+
+    for (const std::vector<std::string>& keys :
+         {std::vector<std::string>{"v"}, std::vector<std::string>{"handle"},
+          std::vector<std::string>{"id", "email"}}) {
+        schemata::BulkOptions options;
+        options.key_columns = keys;
+        CHECK_THROWS_AS(schemata::upsert_rows(db, "raw_people", columns,
+                                              {{Value(std::int64_t{3}), Value("c@x"),
+                                                Value(std::int64_t{3}), Value("cccc3")}},
+                                              options),
+                        schemata::query_build_error);
+    }
+    CHECK_EQ(bulk::count(db, "raw_people"), std::int64_t{2});
+
+    schemata::BulkOptions by_email;
+    by_email.key_columns    = {"EMAIL"};
+    by_email.update_columns = std::vector<std::string>{"v"};
+    (void)schemata::upsert_rows(db, "raw_people", columns,
+                                {{Value(std::int64_t{9}), Value("b@x"),
+                                  Value(std::int64_t{20}), Value("zzzz9")}},
+                                by_email);
+    CHECK_EQ(session_int(db, "SELECT v FROM raw_people WHERE id = 2"), std::int64_t{20});
+
+    // What the engine does and no check can stop: keyed on the id, a row that
+    // collides on the email instead overwrites the row holding that email.
+    schemata::BulkOptions by_id;
+    by_id.key_columns    = {"id"};
+    by_id.update_columns = std::vector<std::string>{"v"};
+    (void)schemata::upsert_rows(db, "raw_people", columns,
+                                {{Value(std::int64_t{3}), Value("a@x"),
+                                  Value(std::int64_t{30}), Value("cccc3")}},
+                                by_id);
+    CHECK_EQ(bulk::count(db, "raw_people"), std::int64_t{2});
+    CHECK_EQ(session_int(db, "SELECT v FROM raw_people WHERE id = 1"), std::int64_t{30});
+}
+
+/// With found_rows, a row an upsert leaves as it was counts one, not none.
+inline void a_bulk_upsert_counts_an_unchanged_row_under_found_rows(std::string_view p,
+                                                                   std::uint16_t    port,
+                                                                   const ConnectFn& c) {
+    namespace bulk = sch_test::bulk_roundtrip;
+
+    auto s = scratch(p, port, c);
+    (void)schemata::ensure_schema(s.db(), bulk::model());
+    CHECK_EQ(schemata::insert_many(s.db(), bulk::model(), bulk::items(1, 2)), std::int64_t{2});
+
+    auto options       = scratch_options(p, port, s);
+    options.found_rows = true;
+    auto db            = c(options);
+
+    // One unchanged, one overwritten, one inserted.
+    std::vector<bulk::Item> rows{bulk::item(1, "item 1", 10), bulk::item(2, "two", 20),
+                                 bulk::item(3, "three", 30)};
+    CHECK_EQ(schemata::upsert_many(*db, bulk::model(), rows), std::int64_t{1 + 2 + 1});
+    CHECK_EQ(schemata::upsert_many(s.db(), bulk::model(), rows), std::int64_t{0});
+}
+
+/// Every full statement has the same text, so the statement cache prepares
+/// it once; the short one at the end is prepared and closed on its own.
+inline void a_bulk_write_prepares_its_full_statements_once(std::string_view p,
+                                                           std::uint16_t    port,
+                                                           const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE sc (id INT PRIMARY KEY, v INT)");
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 4;
+    db.set_statement_cache(cache);
+
+    const auto rows_from = [](std::int64_t first) {
+        std::vector<std::vector<schemata::Value>> rows;
+        for (std::int64_t id = first; id < first + 35; ++id) {
+            rows.push_back({schemata::Value(id), schemata::Value(id)});
+        }
+        return rows;
+    };
+    schemata::BulkOptions options;
+    options.max_rows_per_statement = 10;
+
+    // Each count also takes in stmt_counts' own statement: a prepare and an
+    // execute before it reads, and its close after.
+    const auto a = stmt_counts(db);
+    CHECK_EQ(schemata::insert_rows(db, "sc", {"id", "v"}, rows_from(1), options),
+             std::int64_t{35});
+    const auto b = stmt_counts(db);
+    // max_allowed_packet, the full statement, the short one.
+    CHECK_EQ(b.prepares - a.prepares, std::int64_t{1 + 1 + 1 + 1});
+    CHECK_EQ(b.executes - a.executes, std::int64_t{1 + 3 + 1 + 1});
+    CHECK_EQ(b.closes - a.closes, std::int64_t{1 + 1});
+
+    CHECK_EQ(schemata::insert_rows(db, "sc", {"id", "v"}, rows_from(101), options),
+             std::int64_t{35});
+    const auto d = stmt_counts(db);
+    // Only the short statement is prepared again.
+    CHECK_EQ(d.prepares - b.prepares, std::int64_t{1 + 1});
+    CHECK_EQ(d.executes - b.executes, std::int64_t{1 + 3 + 1 + 1});
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM sc"), std::int64_t{70});
+}
+
+/// A write larger than the server's max_allowed_packet is cut to fit it, and
+/// a row that fits in no statement is refused, named, with nothing sent.
+///
+/// The packet cannot be lowered for one session -- its session value is read
+/// only -- so this writes a quarter more than the server's own; the cut
+/// itself is pinned against small budgets in test_bulk.cpp.
+inline void a_bulk_write_is_cut_to_the_packet(std::string_view p, std::uint16_t port,
+                                              const ConnectFn& c) {
+    auto       s      = scratch(p, port, c);
+    auto&      db     = s.db();
+    const auto packet = session_int(db, "SELECT @@max_allowed_packet");
+    if (packet > std::int64_t{64} * 1024 * 1024) {
+        SKIP(std::format("max_allowed_packet is {}; this writes a quarter more than it",
+                         packet));
+    }
+    db.execute("CREATE TABLE big (id INT PRIMARY KEY, b LONGBLOB)");
+
+    constexpr std::size_t row_bytes = 256 * 1024;
+    const auto            count     = static_cast<std::size_t>(packet) / row_bytes * 5 / 4 + 1;
+    const schemata::Blob  payload(row_bytes, std::byte{0x5A});
+
+    std::vector<std::vector<schemata::Value>> rows;
+    for (std::size_t i = 0; i < count; ++i) {
+        rows.push_back(
+            {schemata::Value(static_cast<std::int64_t>(i)), schemata::Value(payload)});
+    }
+
+    const auto a = stmt_counts(db);
+    CHECK_EQ(schemata::insert_rows(db, "big", {"id", "b"}, rows),
+             static_cast<std::int64_t>(count));
+    const auto b = stmt_counts(db);
+    // max_allowed_packet, at least two statements, and stmt_counts itself.
+    CHECK(b.executes - a.executes >= std::int64_t{1 + 2 + 1});
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM big"), static_cast<std::int64_t>(count));
+    CHECK_EQ(session_int(db, "SELECT SUM(LENGTH(b)) FROM big"),
+             static_cast<std::int64_t>(count * row_bytes));
+
+    // A row the packet cannot carry at all.
+    std::vector<std::vector<schemata::Value>> oversized{
+        {schemata::Value(std::int64_t{-1}), schemata::Value(payload)},
+        {schemata::Value(std::int64_t{-2}),
+         schemata::Value(schemata::Blob(static_cast<std::size_t>(packet), std::byte{0x5A}))}};
+    const auto refused = sch_test::bulk_roundtrip::message_of<schemata::query_build_error>(
+        [&] { (void)schemata::insert_rows(db, "big", {"id", "b"}, oversized); });
+    CHECK(refused.find("row 1 ") != std::string::npos);
+    CHECK(refused.find("max_allowed_packet") != std::string::npos);
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM big"), static_cast<std::int64_t>(count));
 }
 
 } // namespace sch_test::mysql_family

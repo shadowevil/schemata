@@ -1148,6 +1148,33 @@ another schema holds is not this schema's to drop: a change the server refuses
 while that key stands is refused before anything runs, naming the key,
 whatever `allow_destructive` says.
 
+### An upsert keys on any unique key on the MySQL family
+
+SQLite's `ON CONFLICT (k) DO UPDATE` names the key it keys on, and a row that
+collides on some other unique key raises `unique_violation`. MySQL's and
+MariaDB's `ON DUPLICATE KEY UPDATE` names none: it fires on a collision with
+any unique key of the table, and overwrites the row it collided with there. No
+spelling of the statement narrows it. So `upsert_many()` and `upsert_rows()`
+check, before anything is sent, that the key named is the primary key or a
+unique index -- as the model has the table, or as `information_schema` reports
+one the model does not hold -- because keying on anything else would be keyed
+on something other than what the call says. What the check cannot stop is the
+case it is documented for: keyed on the id, a row whose unique email collides
+with another row's overwrites that row on the servers and fails on SQLite.
+
+The two count differently too: SQLite one for each row inserted or
+overwritten, the servers two for an overwrite and none for a row sent with the
+values it already had -- one, under `MySqlOptions::found_rows`.
+
+A multi-row write runs as one transaction, or under a savepoint inside the
+caller's, because a call cut into several statements would otherwise leave the
+statements before a failure applied: every engine rolls back the statement
+that failed and nothing before it. And it reads no generated key back. MySQL
+reports the first id of a multi-row insert, SQLite the last, and under
+InnoDB's default `innodb_autoinc_lock_mode` = 2 the ids of one statement need
+not be consecutive, so which row got which cannot be told from either. The
+tracker's one-row inserts are the path for a caller who needs the keys.
+
 ## Settled, for now
 
 ### Licence -- none, all rights reserved

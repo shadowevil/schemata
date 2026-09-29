@@ -10,10 +10,11 @@ entities back out of a database that already exists.
 > **Status: usable, not yet stable.** Drivers, model, DDL, schema reader and
 > differ, `ensure_schema`/`verify_schema`, the query DSL -- filters,
 > `include()`, projection, aggregates and grouping, relationship filters,
-> set-based writes and a typed raw-SQL escape hatch -- the materialiser, the
-> change tracker, the connection pool and `Context`, and the scaffolder all
-> work and are tested against live SQLite, MySQL and MariaDB, including the
-> SQLite table rebuild and the migration history.
+> set-based writes, multi-row inserts and upserts, and a typed raw-SQL escape
+> hatch -- the materialiser, the change tracker, the connection pool and
+> `Context`, and the scaffolder all work and are tested against live SQLite,
+> MySQL and MariaDB, including the SQLite table rebuild and the migration
+> history.
 > See [docs/plans](docs/plans).
 
 ## Why
@@ -266,6 +267,34 @@ and tracked writes are two ways of owning the same row, and a row wants one
 of them. Assigning to a key column is refused: a set-based key rewrite cannot
 be tracked, and where foreign keys are not enforced it silently orphans
 related rows.
+
+### Multi-row inserts and upserts
+
+```cpp
+std::vector<Post> posts = load_import();
+ctx.insert_many(posts);                        // INSERT ... VALUES (...), (...), ...
+
+schemata::BulkOptions titles;
+titles.update_columns = std::vector<std::string>{"title", "view_count"};
+ctx.upsert_many(posts, titles);                // keyed on the primary key
+
+schemata::BulkOptions by_sku;
+by_sku.key_columns = {"sku"};
+ctx.upsert_rows("stock", {"sku", "qty"},       // a table no entity maps
+                {{schemata::Value("A-1"), schemata::Value(std::int64_t{4})}},
+                by_sku);
+```
+
+As many rows to a statement as the engine takes: bounded by
+`max_rows_per_statement`, by the parameters one statement may bind (32766 on
+SQLite, 65,535 on MySQL and MariaDB), and on the servers by nine tenths of
+`max_allowed_packet`. A call is all or nothing -- in a transaction of its own,
+or under a savepoint in one already open. SQLite upserts with `ON CONFLICT ...
+DO UPDATE`, MySQL with `ON DUPLICATE KEY UPDATE` and a row alias, MariaDB with
+`VALUE()`; on those two the key must be the primary key or a unique index,
+since the server fires on any unique key. Like the set-based writes they
+bypass the change tracker, and a generated key is not read back into the
+entities. See `<schemata/query/bulk.h>`.
 
 ### When the builder is not enough
 

@@ -12,6 +12,7 @@
 
 add_executable(sch_tests
     main.cpp
+    test_bulk.cpp
     test_check_expr.cpp
     test_cross_schema.cpp
     test_server_check_rules.cpp

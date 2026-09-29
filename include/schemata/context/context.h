@@ -16,6 +16,7 @@
 #include <schemata/core/error.h>
 #include <schemata/driver/driver.h>
 #include <schemata/model/model.h>
+#include <schemata/query/bulk.h>
 #include <schemata/query/query.h>
 #include <schemata/query/tracker.h>
 #include <schemata/schema/differ.h>
@@ -241,6 +242,41 @@ public:
     template <typename T>
     void forget(T& entity) {
         tracker_.forget(entity);
+    }
+
+    /// Insert many entities with multi-row statements, on this context's
+    /// connection and inside whatever transaction it is in.
+    ///
+    /// Bypasses the change tracker, and reads no generated key back: see
+    /// `BulkOptions` for both, for how the rows are cut into statements, and
+    /// for the transaction a call runs in -- one of its own, or under a
+    /// savepoint in a `Scope` already open.
+    template <detail::EntityRange R>
+    std::int64_t insert_many(const R& entities, const BulkOptions& options = {}) {
+        return schemata::insert_many(*connection_, *model_, entities, options);
+    }
+
+    /// Insert many entities, or overwrite the rows already there under their
+    /// key. See `schemata::upsert_many()`.
+    template <detail::EntityRange R>
+    std::int64_t upsert_many(const R& entities, const BulkOptions& options = {}) {
+        return schemata::upsert_many(*connection_, *model_, entities, options);
+    }
+
+    /// Insert rows of values into a table, the model checking one it holds.
+    /// See `schemata::insert_rows()`.
+    std::int64_t insert_rows(std::string_view table, const std::vector<std::string>& columns,
+                             const std::vector<std::vector<Value>>& rows,
+                             const BulkOptions&                     options = {}) {
+        return schemata::insert_rows(*connection_, *model_, table, columns, rows, options);
+    }
+
+    /// Insert rows of values, or overwrite the rows already there under their
+    /// key. See `schemata::upsert_rows()`.
+    std::int64_t upsert_rows(std::string_view table, const std::vector<std::string>& columns,
+                             const std::vector<std::vector<Value>>& rows,
+                             const BulkOptions&                     options = {}) {
+        return schemata::upsert_rows(*connection_, *model_, table, columns, rows, options);
     }
 
     /// Apply every pending change.

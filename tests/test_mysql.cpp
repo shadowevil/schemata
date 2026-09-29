@@ -453,3 +453,29 @@ MYSQL_COLLATION_TEST(the_collated_schema_does_not_drift)
 MYSQL_COLLATION_TEST(a_collation_this_model_does_not_map_is_refused)
 MYSQL_COLLATION_TEST(an_unrelated_change_keeps_a_collation_the_model_never_knew)
 MYSQL_COLLATION_TEST(changing_a_declared_collation_is_destructive)
+
+// ---------------------------------------------------------------------------
+// Multi-row inserts and upserts, run identically against every engine
+// ---------------------------------------------------------------------------
+
+#include "bulk_roundtrip.h"
+
+#define MYSQL_BULK_TEST(name) TEST(mysql, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MYSQL_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::bulk_roundtrip::name([&scratch] { return scratch.connect(); }); }
+
+MYSQL_BULK_TEST(insert_many_spans_several_statements)
+MYSQL_BULK_TEST(insert_many_leaves_generated_keys_to_the_engine)
+MYSQL_BULK_TEST(insert_rows_past_the_parameter_limit)
+MYSQL_BULK_TEST(upsert_many_inserts_and_overwrites)
+MYSQL_BULK_TEST(upsert_overwrites_only_the_update_columns)
+MYSQL_BULK_TEST(upsert_with_no_update_columns_leaves_rows_alone)
+MYSQL_BULK_TEST(upsert_rows_writes_a_table_the_model_does_not_hold)
+MYSQL_BULK_TEST(a_failure_in_a_later_statement_writes_nothing)
+MYSQL_BULK_TEST(a_call_inside_a_transaction_joins_it)
+MYSQL_BULK_TEST(a_bad_call_is_refused_with_nothing_sent)
+MYSQL_BULK_TEST(a_context_writes_many_rows)
+
+// What the MySQL family alone does with them.
+MYSQL_TEST(a_bulk_upsert_keys_only_on_a_unique_key)
+MYSQL_TEST(a_bulk_upsert_counts_an_unchanged_row_under_found_rows)
+MYSQL_TEST(a_bulk_write_prepares_its_full_statements_once)
+MYSQL_TEST(a_bulk_write_is_cut_to_the_packet)

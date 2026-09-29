@@ -365,6 +365,13 @@ public:
         return std::make_unique<SqliteStatement>(handle_, stmt, *this);
     }
 
+    [[nodiscard]] std::size_t max_parameters() const override {
+        // A negative new value only asks: the handle's own limit, which a
+        // build may have lowered below the compile-time default.
+        const int limit = sqlite3_limit(handle_, SQLITE_LIMIT_VARIABLE_NUMBER, -1);
+        return limit > 0 ? static_cast<std::size_t>(limit) : std::size_t{999};
+    }
+
     void execute(std::string_view sql) override {
         before_statement();
 

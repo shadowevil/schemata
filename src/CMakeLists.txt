@@ -14,6 +14,7 @@ add_library(sch_core STATIC
     driver/driver.cpp
     driver/statement_kind.cpp
     model/model.cpp
+    query/bulk.cpp
     query/materialise.cpp
     query/plan.cpp
     query/query.cpp
@@ -76,6 +77,7 @@ target_sources(sch_core PUBLIC
         "${PROJECT_SOURCE_DIR}/include/schemata/driver/driver.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/model/entity.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/model/model.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/query/bulk.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/query/materialise.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/query/plan.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/query/query.h"

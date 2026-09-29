@@ -1,0 +1,709 @@
+#include <schemata/query/bulk.h>
+
+#include <algorithm>
+#include <cmath>
+#include <format>
+#include <string>
+#include <utility>
+#include <variant>
+
+#include <schemata/core/identifier.h>
+#include <schemata/query/query.h>
+#include <schemata/sql/expr.h>
+
+namespace schemata {
+namespace {
+
+/// The savepoint a call that joins the caller's transaction runs under.
+constexpr std::string_view bulk_savepoint = "schemata_bulk";
+
+/// Two column names the engines would call the same, without regard to ASCII
+/// case: none of the three tells column names apart by case.
+[[nodiscard]] bool same_name(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    const auto fold = [](char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (fold(a[i]) != fold(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool contains(const std::vector<std::string>& names, std::string_view name) {
+    return std::any_of(names.begin(), names.end(),
+                       [&](const std::string& held) { return same_name(held, name); });
+}
+
+/// The same columns, in any order. Neither list holds a name twice.
+[[nodiscard]] bool same_columns(const std::vector<std::string>& a,
+                                const std::vector<std::string>& b) {
+    return a.size() == b.size() &&
+           std::all_of(a.begin(), a.end(), [&](const std::string& name) {
+               return contains(b, name);
+           });
+}
+
+[[nodiscard]] std::string listed(const std::vector<std::string>& names) {
+    std::string out;
+    for (const auto& name : names) {
+        if (!out.empty()) {
+            out += ", ";
+        }
+        out += name;
+    }
+    return out;
+}
+
+[[nodiscard]] const Column* mapped_column(const Table& table, std::string_view name) {
+    for (const Column& column : table.columns) {
+        if (same_name(column.name, name)) {
+            return &column;
+        }
+    }
+    return nullptr;
+}
+
+void require_distinct(const std::vector<std::string>& names, std::string_view what,
+                      std::string_view table) {
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        for (std::size_t j = i + 1; j < names.size(); ++j) {
+            if (same_name(names[i], names[j])) {
+                throw query_build_error(std::format(
+                    "schemata: {} for '{}' names '{}' twice -- as '{}' and '{}', which no "
+                    "engine tells apart",
+                    what, table, names[j], names[i], names[j]));
+            }
+        }
+    }
+}
+
+/// What one call writes, once its arguments have been checked.
+struct Write {
+    std::string              table;
+    const Table*             modelled = nullptr;
+    std::vector<std::string> columns;
+
+    /// Parallel to `columns` where the model holds the table; empty otherwise.
+    std::vector<const Column*> mapped;
+
+    bool               upsert = false;
+    detail::BulkUpsert plan;
+};
+
+/// The key an upsert names, or the primary key the model gives the table.
+[[nodiscard]] std::vector<std::string> upsert_keys(const Table*       modelled,
+                                                   std::string_view   table,
+                                                   const BulkOptions& options) {
+    if (!options.key_columns.empty()) {
+        return options.key_columns;
+    }
+    std::vector<std::string> keys;
+    if (modelled != nullptr) {
+        for (const Column* key : modelled->key_columns()) {
+            keys.push_back(key->name);
+        }
+    }
+    if (keys.empty()) {
+        throw query_build_error(std::format(
+            "schemata: an upsert into '{}' needs BulkOptions::key_columns: {}, so there is "
+            "no primary key to key on by default",
+            table,
+            modelled != nullptr ? "the model gives the table none"
+                                : "the model does not hold the table"));
+    }
+    return keys;
+}
+
+/// Check the options against the kind of write, and settle an upsert's key and
+/// the columns it overwrites.
+void plan_upsert(Write& write, const BulkOptions& options) {
+    if (!write.upsert) {
+        if (!options.key_columns.empty() || options.update_columns.has_value()) {
+            throw query_build_error(
+                "schemata: key_columns and update_columns say how an upsert treats a row "
+                "that is already there, and insert_many() and insert_rows() only insert. "
+                "Call upsert_many() or upsert_rows() to overwrite rows under their key.");
+        }
+        return;
+    }
+
+    auto keys = upsert_keys(write.modelled, write.table, options);
+    require_distinct(keys, "key_columns", write.table);
+    for (const auto& key : keys) {
+        if (write.modelled != nullptr && mapped_column(*write.modelled, key) == nullptr) {
+            throw query_build_error(std::format(
+                "schemata: the upsert into '{}' keys on '{}', which the model does not map "
+                "as a column of it",
+                write.table, key));
+        }
+        if (!contains(write.columns, key)) {
+            throw query_build_error(std::format(
+                "schemata: the upsert into '{}' keys on '{}', which is not one of the columns "
+                "written. A row's key has to be sent for the engine to find the row it "
+                "collides with.",
+                write.table, key));
+        }
+    }
+
+    std::vector<std::string> updates;
+    if (options.update_columns.has_value()) {
+        updates = *options.update_columns;
+        require_distinct(updates, "update_columns", write.table);
+        for (const auto& name : updates) {
+            if (contains(keys, name)) {
+                throw query_build_error(std::format(
+                    "schemata: update_columns names '{}', a key column of the upsert into "
+                    "'{}'. The key is what finds the row, so it is not overwritten.",
+                    name, write.table));
+            }
+            if (!contains(write.columns, name)) {
+                throw query_build_error(std::format(
+                    "schemata: update_columns names '{}', which is not one of the columns "
+                    "written to '{}'. An upsert overwrites a column with the value the row "
+                    "was sent with, so it has to be sent.",
+                    name, write.table));
+            }
+        }
+    } else {
+        for (const auto& column : write.columns) {
+            if (!contains(keys, column)) {
+                updates.push_back(column);
+            }
+        }
+    }
+
+    write.plan.keys    = std::move(keys);
+    write.plan.updates = std::move(updates);
+}
+
+/// Refuse a value no engine stores alike, as a save refuses it.
+void require_storable_row(const Write& write, const std::vector<Value>& row) {
+    for (std::size_t i = 0; i < row.size(); ++i) {
+        if (!write.mapped.empty()) {
+            detail::require_storable(row[i], *write.modelled, *write.mapped[i]);
+            continue;
+        }
+        // Tested first, so the message is only formatted for a value refused.
+        if (std::holds_alternative<double>(row[i].storage()) &&
+            !std::isfinite(row[i].as_real())) {
+            detail::require_storable(row[i],
+                                     std::format("'{}.{}'", write.table, write.columns[i]));
+        }
+    }
+}
+
+/// The column sets `ON DUPLICATE KEY UPDATE` can fire on: the primary key and
+/// every unique index, as the model has them or, for a table it does not
+/// hold, as the server reports them.
+[[nodiscard]] std::vector<std::vector<std::string>> unique_keys(driver::Connection& connection,
+                                                                const Write&        write) {
+    std::vector<std::vector<std::string>> keys;
+    if (write.modelled != nullptr) {
+        std::vector<std::string> primary;
+        for (const Column* key : write.modelled->key_columns()) {
+            primary.push_back(key->name);
+        }
+        if (!primary.empty()) {
+            keys.push_back(std::move(primary));
+        }
+        for (const Column& column : write.modelled->columns) {
+            if (column.unique) {
+                keys.push_back({column.name});
+            }
+        }
+        for (const Index& index : write.modelled->indexes) {
+            if (index.unique) {
+                keys.push_back(index.columns);
+            }
+        }
+        return keys;
+    }
+
+    // A prefix index (SUB_PART) or a functional one (no COLUMN_NAME) is unique
+    // over something other than the columns, so naming them is not keying on
+    // it: two rows that differ past the prefix still collide.
+    auto stmt = connection.prepare_cached(
+        "SELECT INDEX_NAME, COLUMN_NAME, SUB_PART FROM information_schema.STATISTICS "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND NON_UNIQUE = 0 "
+        "ORDER BY INDEX_NAME, SEQ_IN_INDEX");
+    stmt->bind(0, std::string_view{write.table});
+
+    std::vector<std::string> names;
+    std::vector<bool>        usable;
+    while (stmt->step()) {
+        const auto name = stmt->get_string(0);
+        if (names.empty() || names.back() != name) {
+            names.push_back(name);
+            keys.emplace_back();
+            usable.push_back(true);
+        }
+        if (stmt->is_null(1) || !stmt->is_null(2)) {
+            usable.back() = false;
+            continue;
+        }
+        keys.back().push_back(stmt->get_string(1));
+    }
+
+    std::vector<std::vector<std::string>> whole;
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (usable[i]) {
+            whole.push_back(std::move(keys[i]));
+        }
+    }
+    return whole;
+}
+
+/// Refuse a MySQL-family upsert whose key is not one the server keys on.
+void require_unique_key(driver::Connection& connection, const Write& write) {
+    const auto keys = unique_keys(connection, write);
+    for (const auto& key : keys) {
+        if (same_columns(key, write.plan.keys)) {
+            return;
+        }
+    }
+
+    std::string known;
+    for (const auto& key : keys) {
+        known += known.empty() ? "(" : ", (";
+        known += listed(key);
+        known += ")";
+    }
+    throw query_build_error(std::format(
+        "schemata: the upsert into '{}' keys on ({}), which is neither the primary key nor a "
+        "unique index of the table{}. MySQL and MariaDB cannot be told what to key on: ON "
+        "DUPLICATE KEY UPDATE fires on a collision with any unique key of the table, so the "
+        "rows would be matched on {} and never on the columns named. Name the columns of the "
+        "primary key or of a unique index.",
+        write.table, listed(write.plan.keys),
+        write.modelled != nullptr ? " as the model has it" : "",
+        known.empty() ? "nothing -- it has no unique key, and every row would be inserted"
+                      : std::format("its unique keys, {},", known)));
+}
+
+/// The server's `max_allowed_packet`, for this session.
+[[nodiscard]] std::size_t max_allowed_packet(driver::Connection& connection) {
+    auto stmt = connection.prepare_cached("SELECT @@max_allowed_packet");
+    if (!stmt->step() || stmt->is_null(0)) {
+        return 0;
+    }
+    const auto bytes = stmt->get_int64(0);
+    return bytes > 0 ? static_cast<std::size_t>(bytes) : 0;
+}
+
+/// Send every statement, in order, and add up what the engine counted.
+[[nodiscard]] std::int64_t run_statements(driver::Connection&                    connection,
+                                          const detail::BulkSql&                 sql,
+                                          const std::vector<std::vector<Value>>& rows,
+                                          const std::vector<std::size_t>&        chunks,
+                                          std::size_t per_statement) {
+    std::int64_t       total = 0;
+    std::size_t        next  = 0;
+    std::string        full;
+    std::vector<Value> params;
+
+    for (const std::size_t count : chunks) {
+        params.clear();
+        for (std::size_t i = next; i < next + count; ++i) {
+            params.insert(params.end(), rows[i].begin(), rows[i].end());
+        }
+        next += count;
+
+        // Every full statement has the same text, so it is prepared once and
+        // kept; one cut short has a text of its own, and is not worth a place
+        // in the cache.
+        if (count == per_statement) {
+            if (full.empty()) {
+                full = sql.text(count);
+            }
+            auto stmt = connection.prepare_cached(full);
+            bind_params(*stmt, params);
+            while (stmt->step()) {
+            }
+        } else {
+            auto stmt = connection.prepare(sql.text(count));
+            bind_params(*stmt, params);
+            while (stmt->step()) {
+            }
+        }
+        total += connection.affected_rows();
+    }
+    return total;
+}
+
+[[nodiscard]] std::int64_t run(driver::Connection& connection, const Write& write,
+                               const std::vector<std::vector<Value>>& rows,
+                               const BulkOptions&                     options) {
+    if (write.columns.empty()) {
+        // An entity whose only column is its generated key: there is nothing to
+        // put in a row, and the engines spell a row of defaults differently.
+        throw query_build_error(std::format(
+            "schemata: '{}' has no column to write but its generated key, so a multi-row "
+            "insert has nothing to put in a row. Save such rows one at a time.",
+            write.table));
+    }
+
+    // Everything that can be refused without the server is refused first, so a
+    // bad row late in the list leaves nothing written ahead of it.
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i].size() != write.columns.size()) {
+            throw query_build_error(std::format(
+                "schemata: row {} of the write to '{}' holds {} value(s), and {} column(s) "
+                "are named",
+                i, write.table, rows[i].size(), write.columns.size()));
+        }
+        require_storable_row(write, rows[i]);
+    }
+    if (rows.empty()) {
+        return 0;
+    }
+
+    const bool joining = connection.in_transaction();
+    if (joining) {
+        // Before anything is sent: joining a transaction the server has ended
+        // would run each statement on its own, committed at once.
+        connection.require_live_transaction("a multi-row write");
+    }
+
+    const Dialect dialect = connection.dialect();
+    if (write.upsert && is_mysql_family(dialect)) {
+        require_unique_key(connection, write);
+    }
+
+    const ServerVersion version = dialect == Dialect::mysql
+                                      ? parse_server_version(connection.server_version())
+                                      : ServerVersion{};
+    const auto sql = detail::bulk_sql(dialect, version, write.table, write.columns,
+                                      write.upsert ? &write.plan : nullptr);
+
+    detail::BulkChunkLimits limits;
+    limits.columns        = write.columns.size();
+    limits.max_rows       = options.max_rows_per_statement;
+    limits.max_parameters = connection.max_parameters();
+    limits.fixed_bytes    = sql.head.size() + sql.tail.size();
+    limits.row_text_bytes = sql.row.size() + 2;
+    limits.table          = write.table;
+    if (is_mysql_family(dialect)) {
+        limits.packet_budget = max_allowed_packet(connection) / 10 * 9;
+    }
+
+    const auto per_statement = detail::bulk_rows_per_statement(limits);
+    const auto chunks        = detail::plan_bulk_chunks(rows, limits);
+
+    // One statement is atomic on its own, on every engine.
+    if (chunks.size() == 1) {
+        return run_statements(connection, sql, rows, chunks, per_statement);
+    }
+
+    std::int64_t total = 0;
+    if (!joining) {
+        connection.begin();
+        try {
+            total = run_statements(connection, sql, rows, chunks, per_statement);
+        } catch (...) {
+            try {
+                connection.rollback();
+            } catch (...) {
+                // The failure that brought us here is the one worth reporting.
+            }
+            throw;
+        }
+        connection.commit();
+        return total;
+    }
+
+    // Inside the caller's transaction, under a savepoint of its own: a failed
+    // statement is undone by every engine, the statements before it are not.
+    connection.savepoint(bulk_savepoint);
+    try {
+        total = run_statements(connection, sql, rows, chunks, per_statement);
+        connection.release_savepoint(bulk_savepoint);
+    } catch (...) {
+        try {
+            // Refused before it is sent if the failure took the whole
+            // transaction with it, which leaves nothing to roll back to.
+            connection.rollback_to(bulk_savepoint);
+            connection.release_savepoint(bulk_savepoint);
+        } catch (...) {
+            // The failure that brought us here is the one worth reporting.
+        }
+        throw;
+    }
+    return total;
+}
+
+[[nodiscard]] std::int64_t bulk_rows(driver::Connection& connection, const Model* model,
+                                     std::string_view table,
+                                     const std::vector<std::string>&        columns,
+                                     const std::vector<std::vector<Value>>& rows,
+                                     const BulkOptions& options, bool upsert) {
+    Write write;
+    write.table   = std::string(table);
+    write.columns = columns;
+    write.upsert  = upsert;
+
+    if (columns.empty()) {
+        throw query_build_error(
+            std::format("schemata: the write to '{}' names no columns", table));
+    }
+    require_distinct(columns, "the column list", table);
+
+    write.modelled = model != nullptr ? model->find_table(table) : nullptr;
+    if (write.modelled != nullptr) {
+        for (const auto& name : columns) {
+            const Column* column = mapped_column(*write.modelled, name);
+            if (column == nullptr) {
+                throw query_build_error(std::format(
+                    "schemata: the model maps no column '{}' on '{}'", name, table));
+            }
+            write.mapped.push_back(column);
+        }
+    }
+
+    plan_upsert(write, options);
+    return run(connection, write, rows, options);
+}
+
+} // namespace
+
+namespace detail {
+
+std::string BulkSql::text(std::size_t rows) const {
+    std::string out;
+    out.reserve(head.size() + tail.size() + rows * (row.size() + 2));
+    out += head;
+    for (std::size_t i = 0; i < rows; ++i) {
+        if (i != 0) {
+            out += ", ";
+        }
+        out += row;
+    }
+    out += tail;
+    return out;
+}
+
+BulkSql bulk_sql(Dialect dialect, ServerVersion version, std::string_view table,
+                 const std::vector<std::string>& columns, const BulkUpsert* upsert) {
+    BulkSql out;
+    out.head = "INSERT INTO ";
+    out.head += quote_identifier(table, dialect);
+    out.head += " (";
+    out.row = "(";
+    for (std::size_t i = 0; i < columns.size(); ++i) {
+        if (i != 0) {
+            out.head += ", ";
+            out.row += ", ";
+        }
+        out.head += quote_identifier(columns[i], dialect);
+        out.row += "?";
+    }
+    out.head += ") VALUES ";
+    out.row += ")";
+
+    if (upsert == nullptr) {
+        return out;
+    }
+
+    if (dialect == Dialect::sqlite) {
+        out.tail = " ON CONFLICT (";
+        for (std::size_t i = 0; i < upsert->keys.size(); ++i) {
+            out.tail += i == 0 ? "" : ", ";
+            out.tail += quote_identifier(upsert->keys[i], dialect);
+        }
+        out.tail += ") DO ";
+        if (upsert->updates.empty()) {
+            out.tail += "NOTHING";
+            return out;
+        }
+        out.tail += "UPDATE SET ";
+        for (std::size_t i = 0; i < upsert->updates.size(); ++i) {
+            const auto column = quote_identifier(upsert->updates[i], dialect);
+            out.tail += i == 0 ? "" : ", ";
+            out.tail += column + " = excluded." + column;
+        }
+        return out;
+    }
+
+    out.tail = " ON DUPLICATE KEY UPDATE ";
+    if (upsert->updates.empty()) {
+        // Setting the first key column to itself changes nothing, and unlike
+        // INSERT IGNORE it leaves every other error of the statement an error.
+        const auto key = quote_identifier(upsert->keys.front(), dialect);
+        out.tail += key + " = " + key;
+        return out;
+    }
+
+    // MySQL 8.0.19 names the new row with an alias and deprecates VALUES() in
+    // 8.0.20; MariaDB has no alias and takes VALUE(), its own name for it.
+    const bool alias = dialect == Dialect::mysql &&
+                       (!version.known() || version >= ServerVersion{8, 0, 19});
+    std::string row_alias = "schemata_row";
+    while (same_name(row_alias, table)) {
+        row_alias += "_";
+    }
+    if (alias) {
+        out.tail = " AS " + quote_identifier(row_alias, dialect) + out.tail;
+    }
+    for (std::size_t i = 0; i < upsert->updates.size(); ++i) {
+        const auto column = quote_identifier(upsert->updates[i], dialect);
+        out.tail += i == 0 ? "" : ", ";
+        if (alias) {
+            out.tail += column + " = " + quote_identifier(row_alias, dialect) + "." + column;
+        } else {
+            out.tail += column + (dialect == Dialect::mariadb ? " = VALUE(" : " = VALUES(") +
+                        column + ")";
+        }
+    }
+    return out;
+}
+
+std::size_t bulk_value_bytes(const Value& value) noexcept {
+    // Two bytes of type and a byte of null map, more than either costs, and a
+    // length prefix of the most the protocol spends on one.
+    constexpr std::size_t around = 3;
+    constexpr std::size_t prefix = 9;
+
+    const auto& storage = value.storage();
+    if (const auto* text = std::get_if<std::string>(&storage)) {
+        return text->size() + prefix + around;
+    }
+    if (const auto* blob = std::get_if<Blob>(&storage)) {
+        return blob->size() + prefix + around;
+    }
+    if (std::holds_alternative<std::monostate>(storage)) {
+        return around;
+    }
+    if (std::holds_alternative<bool>(storage)) {
+        return 1 + around;
+    }
+    return 8 + around;
+}
+
+std::size_t bulk_rows_per_statement(const BulkChunkLimits& limits) {
+    const std::size_t by_parameters =
+        limits.columns == 0 ? limits.max_parameters : limits.max_parameters / limits.columns;
+    if (by_parameters == 0) {
+        throw query_build_error(std::format(
+            "schemata: a row of {} columns for '{}' needs more parameters than one statement "
+            "may bind on this connection ({})",
+            limits.columns, limits.table, limits.max_parameters));
+    }
+    return limits.max_rows == 0 ? by_parameters : std::min(limits.max_rows, by_parameters);
+}
+
+std::vector<std::size_t> plan_bulk_chunks(const std::vector<std::vector<Value>>& rows,
+                                          const BulkChunkLimits&                 limits) {
+    const std::size_t        per_statement = bulk_rows_per_statement(limits);
+    std::vector<std::size_t> chunks;
+
+    for (std::size_t next = 0; next < rows.size();) {
+        std::size_t count = 0;
+        std::size_t bytes = limits.fixed_bytes;
+        while (next + count < rows.size() && count < per_statement) {
+            if (limits.packet_budget != 0) {
+                std::size_t row_bytes = limits.row_text_bytes;
+                for (const Value& value : rows[next + count]) {
+                    row_bytes += bulk_value_bytes(value);
+                }
+                if (bytes + row_bytes > limits.packet_budget) {
+                    if (count == 0) {
+                        throw query_build_error(std::format(
+                            "schemata: row {} of the write to '{}' comes to about {} bytes "
+                            "with its statement, more than one statement may carry: nine "
+                            "tenths of the server's max_allowed_packet is {}. Raise "
+                            "max_allowed_packet, or write that row some other way. Nothing "
+                            "was sent.",
+                            next, limits.table, bytes + row_bytes, limits.packet_budget));
+                    }
+                    break;
+                }
+                bytes += row_bytes;
+            }
+            ++count;
+        }
+        chunks.push_back(count);
+        next += count;
+    }
+    return chunks;
+}
+
+std::int64_t bulk_entities(driver::Connection& connection, const Model& model,
+                           std::type_index entity, const std::vector<const void*>& entities,
+                           const BulkOptions& options, bool upsert) {
+    const Table* table = model.find(entity);
+    if (table == nullptr) {
+        throw query_build_error(
+            "schemata: this entity is not registered in the model; call add<T>() first");
+    }
+
+    Write write;
+    write.table    = table->name;
+    write.modelled = table;
+    write.upsert   = upsert;
+
+    // A generated key is the engine's to fill, as on a tracked insert -- unless
+    // it is what an upsert keys on, when the row cannot be found without it.
+    const auto keys = upsert ? upsert_keys(table, table->name, options)
+                             : std::vector<std::string>{};
+    for (const Column& column : table->columns) {
+        if (column.identity && !contains(keys, column.name)) {
+            continue;
+        }
+        write.columns.push_back(column.name);
+        write.mapped.push_back(&column);
+    }
+    plan_upsert(write, options);
+
+    std::vector<std::vector<Value>> rows;
+    rows.reserve(entities.size());
+    for (const void* item : entities) {
+        std::vector<Value> row;
+        row.reserve(write.mapped.size());
+        for (const Column* column : write.mapped) {
+            if (!column->get) {
+                throw query_build_error(std::format(
+                    "schemata: column '{}' has no accessor and cannot be written",
+                    column->name));
+            }
+            row.push_back(column->get(item));
+        }
+        rows.push_back(std::move(row));
+    }
+    return run(connection, write, rows, options);
+}
+
+} // namespace detail
+
+std::int64_t insert_rows(driver::Connection& connection, std::string_view table,
+                         const std::vector<std::string>&        columns,
+                         const std::vector<std::vector<Value>>& rows,
+                         const BulkOptions&                     options) {
+    return bulk_rows(connection, nullptr, table, columns, rows, options, false);
+}
+
+std::int64_t insert_rows(driver::Connection& connection, const Model& model,
+                         std::string_view table, const std::vector<std::string>& columns,
+                         const std::vector<std::vector<Value>>& rows,
+                         const BulkOptions&                     options) {
+    return bulk_rows(connection, &model, table, columns, rows, options, false);
+}
+
+std::int64_t upsert_rows(driver::Connection& connection, std::string_view table,
+                         const std::vector<std::string>&        columns,
+                         const std::vector<std::vector<Value>>& rows,
+                         const BulkOptions&                     options) {
+    return bulk_rows(connection, nullptr, table, columns, rows, options, true);
+}
+
+std::int64_t upsert_rows(driver::Connection& connection, const Model& model,
+                         std::string_view table, const std::vector<std::string>& columns,
+                         const std::vector<std::vector<Value>>& rows,
+                         const BulkOptions&                     options) {
+    return bulk_rows(connection, &model, table, columns, rows, options, true);
+}
+
+} // namespace schemata

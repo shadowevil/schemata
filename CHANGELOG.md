@@ -57,6 +57,33 @@ versioning, with the caveat that everything before 1.0 may change.
   keys before the ones they reference, and the model's default collation
   reaches tables already there.
 
+### Bulk writes
+
+- **Multi-row inserts and upserts** (the pilot's R28), in new
+  `<schemata/query/bulk.h>`: `insert_many()` and `upsert_many()` for
+  entities, `insert_rows()` and `upsert_rows()` for a table named with its
+  columns and rows of `Value`s (an overload taking a `Model` checks a table it
+  holds), and the same four on `Context`. `BulkOptions` carries
+  `max_rows_per_statement`, and for an upsert `key_columns` (the primary key by
+  default) and `update_columns` (every column written that is not a key, by
+  default; empty leaves rows that are there alone). SQLite upserts with `ON
+  CONFLICT (k) DO UPDATE SET c = excluded.c` or `DO NOTHING`; MySQL 8.0.19 and
+  later with `... AS schemata_row ON DUPLICATE KEY UPDATE c = schemata_row.c`,
+  older MySQL with `VALUES(c)`, MariaDB with `VALUE(c)`, and nothing to
+  overwrite as `k = k` on the first key column rather than `INSERT IGNORE`. On
+  those two the key must be the primary key or a unique index -- the server
+  fires on any unique key -- and anything else is refused before it is sent.
+  Rows go as many to a statement as `max_rows_per_statement`, the parameters a
+  statement may bind (new `Connection::max_parameters()`: SQLite's
+  `SQLITE_LIMIT_VARIABLE_NUMBER`, 65,535 on the MySQL family) and, on the
+  servers, nine tenths of `max_allowed_packet` allow; a row too large for any
+  statement is refused, named. Full statements share one text and are
+  prepared once through the statement cache. A call is all or nothing: in a
+  transaction of its own, or under a savepoint named `schemata_bulk` in one
+  already open. The change tracker is bypassed, and generated keys are not
+  read back into the entities. Each engine's affected-row count is documented
+  on `upsert_many()`.
+
 ### Connections
 
 - **Re-running a prepared statement is one round trip on MySQL and MariaDB**

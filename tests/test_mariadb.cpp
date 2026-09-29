@@ -615,3 +615,29 @@ MARIADB_COLLATION_TEST(the_collated_schema_does_not_drift)
 MARIADB_COLLATION_TEST(a_collation_this_model_does_not_map_is_refused)
 MARIADB_COLLATION_TEST(an_unrelated_change_keeps_a_collation_the_model_never_knew)
 MARIADB_COLLATION_TEST(changing_a_declared_collation_is_destructive)
+
+// ---------------------------------------------------------------------------
+// Multi-row inserts and upserts, run identically against every engine
+// ---------------------------------------------------------------------------
+
+#include "bulk_roundtrip.h"
+
+#define MARIADB_BULK_TEST(name) TEST(mariadb, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MARIADB_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::bulk_roundtrip::name([&scratch] { return scratch.connect(); }); }
+
+MARIADB_BULK_TEST(insert_many_spans_several_statements)
+MARIADB_BULK_TEST(insert_many_leaves_generated_keys_to_the_engine)
+MARIADB_BULK_TEST(insert_rows_past_the_parameter_limit)
+MARIADB_BULK_TEST(upsert_many_inserts_and_overwrites)
+MARIADB_BULK_TEST(upsert_overwrites_only_the_update_columns)
+MARIADB_BULK_TEST(upsert_with_no_update_columns_leaves_rows_alone)
+MARIADB_BULK_TEST(upsert_rows_writes_a_table_the_model_does_not_hold)
+MARIADB_BULK_TEST(a_failure_in_a_later_statement_writes_nothing)
+MARIADB_BULK_TEST(a_call_inside_a_transaction_joins_it)
+MARIADB_BULK_TEST(a_bad_call_is_refused_with_nothing_sent)
+MARIADB_BULK_TEST(a_context_writes_many_rows)
+
+// What the MySQL family alone does with them.
+MARIADB_TEST(a_bulk_upsert_keys_only_on_a_unique_key)
+MARIADB_TEST(a_bulk_upsert_counts_an_unchanged_row_under_found_rows)
+MARIADB_TEST(a_bulk_write_prepares_its_full_statements_once)
+MARIADB_TEST(a_bulk_write_is_cut_to_the_packet)

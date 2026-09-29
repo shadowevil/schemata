@@ -4565,3 +4565,23 @@ TEST(sqlite, ddl_sent_through_the_connection_empties_the_statement_cache) {
         *db, {schemata::Migration{"0001_m", "", {"CREATE TABLE m (id INTEGER)"}}});
     CHECK_EQ(db->cached_statements(), std::size_t{0});
 }
+
+// ---------------------------------------------------------------------------
+// Multi-row inserts and upserts, run identically against every engine
+// ---------------------------------------------------------------------------
+
+#include "bulk_roundtrip.h"
+
+#define SQLITE_BULK_TEST(name) TEST(sqlite, name) { sch_test::bulk_roundtrip::name([] { return schemata::sqlite(":memory:"); }); }
+
+SQLITE_BULK_TEST(insert_many_spans_several_statements)
+SQLITE_BULK_TEST(insert_many_leaves_generated_keys_to_the_engine)
+SQLITE_BULK_TEST(insert_rows_past_the_parameter_limit)
+SQLITE_BULK_TEST(upsert_many_inserts_and_overwrites)
+SQLITE_BULK_TEST(upsert_overwrites_only_the_update_columns)
+SQLITE_BULK_TEST(upsert_with_no_update_columns_leaves_rows_alone)
+SQLITE_BULK_TEST(upsert_rows_writes_a_table_the_model_does_not_hold)
+SQLITE_BULK_TEST(a_failure_in_a_later_statement_writes_nothing)
+SQLITE_BULK_TEST(a_call_inside_a_transaction_joins_it)
+SQLITE_BULK_TEST(a_bad_call_is_refused_with_nothing_sent)
+SQLITE_BULK_TEST(a_context_writes_many_rows)
