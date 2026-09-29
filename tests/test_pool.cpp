@@ -11,14 +11,18 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <type_traits>
+#include <utility>
 
 #include <schemata/context/context.h>
 #include <schemata/context/pool.h>
@@ -34,17 +38,55 @@ struct Ledger {
     std::atomic<int> closed{0};
 };
 
+/// A statement with no rows, for a statement cache to keep.
+class FakeStatement final : public driver::Statement {
+public:
+    void               bind_null(int) override {}
+    void               bind(int, bool) override {}
+    void               bind(int, std::int64_t) override {}
+    void               bind(int, std::uint64_t) override {}
+    void               bind(int, double) override {}
+    void               bind(int, std::string_view) override {}
+    void               bind(int, std::span<const std::byte>) override {}
+    [[nodiscard]] int  parameter_count() const override { return 0; }
+    [[nodiscard]] bool step() override { return false; }
+    void               reset() override {}
+
+    [[nodiscard]] int                    column_count() const override { return 0; }
+    [[nodiscard]] std::string            column_name(int) const override { return {}; }
+    [[nodiscard]] bool                   is_null(int) const override { return true; }
+    [[nodiscard]] bool                   get_bool(int) const override { return false; }
+    [[nodiscard]] std::int64_t           get_int64(int) const override { return 0; }
+    [[nodiscard]] double                 get_double(int) const override { return 0; }
+    [[nodiscard]] std::string            get_string(int) const override { return {}; }
+    [[nodiscard]] std::vector<std::byte> get_blob(int) const override { return {}; }
+};
+
 class FakeConnection final : public driver::Connection {
 public:
     explicit FakeConnection(Ledger& ledger) : ledger_(&ledger) { ++ledger_->opened; }
-    ~FakeConnection() override { ++ledger_->closed; }
+    ~FakeConnection() override {
+        clear_statement_cache();
+        ++ledger_->closed;
+    }
 
     [[nodiscard]] Dialect     dialect() const noexcept override { return reported; }
     [[nodiscard]] std::string server_version() const override { return "fake"; }
 
     [[nodiscard]] std::unique_ptr<driver::Statement> prepare(std::string_view) override {
+        if (preparable) {
+            return std::make_unique<FakeStatement>();
+        }
         throw std::logic_error("fake connection cannot prepare");
     }
+
+    /// What a driver does once the engine has finished `sql`: DDL empties the
+    /// statement cache and is counted.
+    void ran(std::string_view sql) { after_statement(sql); }
+
+    /// Whether `prepare()` hands out a `FakeStatement` rather than throwing.
+    bool preparable = false;
+
     void                       execute(std::string_view) override {}
     [[nodiscard]] std::int64_t affected_rows() const override { return 0; }
     [[nodiscard]] std::int64_t last_insert_id() const override { return 0; }
@@ -742,4 +784,145 @@ TEST(core, a_pool_may_keep_the_session_across_a_return) {
         fake       = static_cast<FakeConnection*>(&lease.get());
     }
     CHECK_EQ(fake->session_resets, 1);
+}
+
+namespace {
+
+/// A pool of two that keeps sessions, over fakes that can prepare, each with
+/// a statement cache.
+ConnectionPool keeping_pool(Ledger& ledger) {
+    PoolOptions options;
+    options.max_size                       = 2;
+    options.reset_session_on_return        = false;
+    options.statement_cache.max_statements = 4;
+    return ConnectionPool(
+        [counters = &ledger] {
+            auto fake        = std::make_unique<FakeConnection>(*counters);
+            fake->preparable = true;
+            return fake;
+        },
+        options);
+}
+
+/// Both of the pool's connections, each with one statement cached.
+std::pair<FakeConnection*, FakeConnection*> both_cached(ConnectionPool& pool) {
+    auto one = pool.acquire();
+    auto two = pool.acquire();
+    (void)one->prepare_cached("SELECT 1");
+    (void)two->prepare_cached("SELECT 1");
+    CHECK_EQ(one->cached_statements(), std::size_t{1});
+    CHECK_EQ(two->cached_statements(), std::size_t{1});
+    return {static_cast<FakeConnection*>(&*one), static_cast<FakeConnection*>(&*two)};
+}
+
+} // namespace
+
+TEST(core, a_connection_counts_the_ddl_it_ran) {
+    Ledger         ledger;
+    FakeConnection f(ledger);
+    f.ran("SELECT 1");
+    f.ran("USE other");
+    CHECK_EQ(f.schema_changes_seen(), std::uint64_t{0});
+    f.ran("ALTER TABLE t RENAME COLUMN a TO b");
+    f.ran("CREATE TEMPORARY TABLE scratch (id INT)");
+    CHECK_EQ(f.schema_changes_seen(), std::uint64_t{2});
+    f.clear_statement_cache();
+    f.reset_session();
+    CHECK_EQ(f.schema_changes_seen(), std::uint64_t{2});
+}
+
+TEST(core, a_pool_keeping_sessions_empties_the_others_caches_after_ddl) {
+    Ledger         ledger;
+    ConnectionPool pool = keeping_pool(ledger);
+
+    FakeConnection* ddl   = nullptr;
+    FakeConnection* other = nullptr;
+    {
+        auto a = pool.acquire();
+        auto b = pool.acquire();
+        (void)a->prepare_cached("SELECT 1");
+        (void)b->prepare_cached("SELECT 1");
+        ddl   = static_cast<FakeConnection*>(&*a);
+        other = static_cast<FakeConnection*>(&*b);
+
+        ddl->ran("ALTER TABLE t RENAME COLUMN a TO b");
+        CHECK_EQ(ddl->cached_statements(), std::size_t{0});
+        (void)a->prepare_cached("SELECT 1");
+        // Held, the other lease keeps what it has until it is taken again.
+        CHECK_EQ(other->cached_statements(), std::size_t{1});
+    }
+    {
+        auto x = pool.acquire();
+        auto y = pool.acquire();
+        CHECK_EQ(ledger.opened.load(), 2);
+        // The other connection is emptied at its checkout; the one that ran
+        // the DDL, which emptied its own then, keeps what it cached since.
+        CHECK_EQ(other->cached_statements(), std::size_t{0});
+        CHECK_EQ(ddl->cached_statements(), std::size_t{1});
+    }
+    {
+        // Once caught up, neither is emptied again.
+        (void)both_cached(pool);
+        auto x = pool.acquire();
+        auto y = pool.acquire();
+        CHECK_EQ(other->cached_statements(), std::size_t{1});
+        CHECK_EQ(ddl->cached_statements(), std::size_t{1});
+    }
+}
+
+TEST(core, a_pool_keeping_sessions_keeps_the_caches_without_ddl) {
+    Ledger         ledger;
+    ConnectionPool pool = keeping_pool(ledger);
+
+    const auto [first, second] = both_cached(pool);
+    {
+        auto lease = pool.acquire();
+        auto fake  = static_cast<FakeConnection*>(&*lease);
+        fake->ran("INSERT INTO t VALUES (1)");
+        // A USE changes this session alone, and empties this cache alone.
+        fake->ran("USE other");
+        CHECK_EQ(fake->cached_statements(), std::size_t{0});
+    }
+    auto x = pool.acquire();
+    auto y = pool.acquire();
+    CHECK_EQ(first->cached_statements() + second->cached_statements(), std::size_t{1});
+}
+
+TEST(core, clear_statement_caches_empties_every_connection_at_its_next_checkout) {
+    Ledger         ledger;
+    ConnectionPool pool = keeping_pool(ledger);
+
+    FakeConnection* first  = nullptr;
+    FakeConnection* second = nullptr;
+    {
+        // Idle and leased alike: these two are held while it is called.
+        auto a = pool.acquire();
+        auto b = pool.acquire();
+        (void)a->prepare_cached("SELECT 1");
+        (void)b->prepare_cached("SELECT 1");
+        first  = static_cast<FakeConnection*>(&*a);
+        second = static_cast<FakeConnection*>(&*b);
+        pool.clear_statement_caches();
+        CHECK_EQ(first->cached_statements(), std::size_t{1});
+        CHECK_EQ(second->cached_statements(), std::size_t{1});
+    }
+    CHECK_EQ(pool.idle(), std::size_t{2});
+    {
+        auto x = pool.acquire();
+        CHECK_EQ(x->cached_statements(), std::size_t{0});
+        (void)x->prepare_cached("SELECT 1");
+        auto y = pool.acquire();
+        CHECK_EQ(y->cached_statements(), std::size_t{0});
+    }
+    {
+        // Emptied once, not at every checkout after.
+        auto x = pool.acquire();
+        auto y = pool.acquire();
+        CHECK_EQ(first->cached_statements() + second->cached_statements(), std::size_t{1});
+    }
+
+    pool.clear_statement_caches();
+    auto x = pool.acquire();
+    auto y = pool.acquire();
+    CHECK_EQ(first->cached_statements() + second->cached_statements(), std::size_t{0});
 }

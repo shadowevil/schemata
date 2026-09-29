@@ -439,8 +439,13 @@ void Connection::after_statement(std::string_view sql) {
     // one kept across DDL would go on naming a renamed column as it was --
     // and `from_sql()`, which maps by name, would read two that swapped names
     // into each other's fields. SQLite prepares again on its own; the rule is
-    // one for every engine all the same.
-    if (switches_schema(sql) || changes_schema(sql)) {
+    // one for every engine all the same. DDL is counted besides, so that a
+    // pool can have its other connections empty theirs; a USE changes only
+    // this session, and leaves theirs as good as they were.
+    if (changes_schema(sql)) {
+        clear_statement_cache();
+        ++schema_changes_seen_;
+    } else if (switches_schema(sql)) {
         clear_statement_cache();
     }
     if (!in_transaction_ || loss_ != TransactionLoss::none) {

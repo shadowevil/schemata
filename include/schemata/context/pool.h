@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 
@@ -75,16 +76,28 @@ struct PoolOptions {
     /// `USE` inside a stored procedure or a multi-statement string,
     /// `mysql_select_db()` on a raw handle -- has to be followed by
     /// `clear_statement_cache()`, or the next borrower's cached statements
-    /// read the schema before it. DDL sent through the connection empties it
-    /// too; DDL from another connection is not seen, and a column renamed
-    /// there keeps its old name in statements cached here until the cache is
-    /// cleared.
+    /// read the schema before it.
+    ///
+    /// DDL empties it too. DDL sent through one lease empties that
+    /// connection's cache at once, and every other connection's at its next
+    /// checkout: a lease that returns with its connection's
+    /// `schema_changes_seen()` moved moves the pool on. CREATE and DROP
+    /// TEMPORARY TABLE count, so borrowers that make a temporary table per
+    /// request empty every connection's cache each time. DDL the pool cannot
+    /// see -- from another process, a migration tool or a connection opened
+    /// without the pool, or inside a `CALL`, a compound statement, an
+    /// `EXECUTE` or a later statement of a multi-statement string -- has to
+    /// be followed by `ConnectionPool::clear_statement_caches()`, or a column
+    /// renamed there keeps its old name in statements cached here. With this
+    /// true none of that arises: the reset empties the cache on every return.
     bool reset_session_on_return = true;
 
     /// The statement cache each connection the pool opens gets. Off by
     /// default. See `driver::Connection::prepare_cached()`, which says why a
-    /// switch of schema the library cannot see must be followed by
-    /// `clear_statement_cache()`.
+    /// switch of schema or DDL the library cannot see must be followed by
+    /// `clear_statement_cache()` -- for a pool, by
+    /// `ConnectionPool::clear_statement_caches()` -- and, above, what a pool
+    /// that keeps sessions does with the DDL it can see.
     driver::StatementCacheOptions statement_cache{};
 };
 
@@ -189,11 +202,19 @@ public:
         friend class ConnectionPool;
         struct State;
 
-        Lease(std::shared_ptr<State> state, std::unique_ptr<driver::Connection> connection);
+        Lease(std::shared_ptr<State> state, std::unique_ptr<driver::Connection> connection,
+              std::uint64_t generation);
 
         std::shared_ptr<State>              state_;
         std::unique_ptr<driver::Connection> connection_;
         bool                                poisoned_ = false;
+
+        /// The pool's generation the connection's statement cache had caught
+        /// up with when it was handed out.
+        std::uint64_t generation_ = 0;
+
+        /// The connection's `schema_changes_seen()` when it was handed out.
+        std::uint64_t schema_changes_ = 0;
     };
 
     /// Take a connection, opening one if the pool is below `max_size`.
@@ -216,6 +237,19 @@ public:
 
     /// Close every idle connection. Leased ones are closed when returned.
     void close_idle();
+
+    /// Empty every connection's statement cache, each at its next checkout --
+    /// the ones idle now and the ones leased out alike.
+    ///
+    /// For DDL the pool cannot see: made from outside it -- another process,
+    /// a migration tool, a connection opened without the pool -- or hidden
+    /// from `driver::changes_schema()` behind another keyword, inside a
+    /// `CALL`, a compound statement, an `EXECUTE` or a later statement of a
+    /// multi-statement string. A statement prepared before a column was
+    /// renamed keeps its old name; see `driver::Connection::prepare_cached()`.
+    /// A lease already held keeps its cache until it is returned and taken
+    /// again; call its own `clear_statement_cache()` for that.
+    void clear_statement_caches();
 
 private:
     std::shared_ptr<Lease::State> state_;

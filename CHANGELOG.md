@@ -92,17 +92,23 @@ versioning, with the caveat that everything before 1.0 may change.
   time, and the connection is left free for its next statement. A column
   renamed under a kept `SELECT *`, with the number of columns unchanged,
   keeps its old name in `column_name()` on both clients, and `from_sql()`,
-  which maps by name, would read two same-typed columns that swapped names
-  into each other's fields. So DDL sent through the connection -- an ALTER,
-  CREATE, DROP, RENAME or TRUNCATE (new `driver::changes_schema()`), through
+  which maps by name, would read two columns that swapped names into each
+  other's fields. So DDL sent through the connection -- an ALTER, CREATE,
+  DROP, RENAME or TRUNCATE (new `driver::changes_schema()`), through
   `execute()` or a prepared statement, on every engine, `ensure_schema()`'s
-  and `migrate()`'s among it -- empties the cache as a `USE` does. DDL from
-  another connection is not seen: a statement cached before it keeps its old
-  column names (a changed number of columns or type is caught by the driver
-  as above), so follow such a change with `clear_statement_cache()`. With
-  the pool's default `reset_session_on_return = true` the cache is emptied
-  on every return, so this lasts one lease at most.
-  A kept result buffer gives back anything past 64 KiB at the next run.
+  and `migrate()`'s among it -- empties the cache as a `USE` does. CREATE
+  and DROP TEMPORARY TABLE are DDL too, so code making a temporary table per
+  request empties the whole cache each time (on SQLite as well, which would
+  not need it). Only the first keyword is read, so DDL inside a `CALL` or a
+  compound statement (`BEGIN NOT ATOMIC ... END`), run by `EXECUTE` or
+  MariaDB's `EXECUTE IMMEDIATE`, or in a later statement of a
+  multi-statement string is not seen; nor is DDL from another connection: a
+  statement cached before it keeps its old column names (a changed number of
+  columns or type is caught by the driver as above). Follow any of these
+  with `clear_statement_cache()`, or `ConnectionPool::clear_statement_caches()`
+  below. With the pool's default `reset_session_on_return = true` the cache
+  is emptied on every return, so this lasts one lease at most. A kept result
+  buffer grown past 64 KiB is released at the next run.
 - **Pool options for what a checkout and a return cost** (N6-N10):
   `PoolOptions::validate_after` skips the ping for a connection returned
   recently; `connect_backoff` stops `acquire()` retrying a failed factory
@@ -111,8 +117,13 @@ versioning, with the caveat that everything before 1.0 may change.
   inside the window;
   `reset_session_on_return = false` keeps the session, and with it prepared
   statements, across a return, rolling back only an open transaction; and
-  `statement_cache` is given to every connection the pool opens. The
-  defaults are unchanged. `pool.h` now says what each costs in round trips,
+  `statement_cache` is given to every connection the pool opens. With the
+  session kept, DDL one lease sent (counted by new
+  `Connection::schema_changes_seen()`) empties every other connection's
+  cache at its next checkout, and new `ConnectionPool::clear_statement_caches()`
+  does the same for DDL the pool cannot see -- from another process, a
+  migration tool or a connection opened without the pool, or hidden as
+  above. The defaults are unchanged. `pool.h` now says what each costs in round trips,
   and that a held lease is not checked again.
 
 ## v0.1.0-rc.10 -- 2026-09-29

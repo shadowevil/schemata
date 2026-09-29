@@ -324,14 +324,14 @@ public:
     ///
     /// A statement kept this way runs again against its tables as they are
     /// then, which another connection may have changed; DDL through this one
-    /// empties the cache, below. On the MySQL family a result that changed its number of columns
-    /// since the statement was prepared -- a column added under `SELECT *` --
-    /// cannot be read through it, and by the time the server says so it has
-    /// run the statement. One that `is_select()` is prepared again and sent
-    /// again, so it runs twice: a SELECT that assigns a user variable, calls a
-    /// function that writes, or takes `GET_LOCK()` does that twice. Anything
-    /// else fails, run once, with an error saying the server ran it, and the
-    /// statement is left fit to run again.
+    /// empties the cache, below. On the MySQL family a result that changed
+    /// its number of columns since the statement was prepared -- a column
+    /// added under `SELECT *` -- cannot be read through it, and by the time
+    /// the server says so it has run the statement. One that `is_select()` is
+    /// prepared again and sent again, so it runs twice: a SELECT that assigns
+    /// a user variable, calls a function that writes, or takes `GET_LOCK()`
+    /// does that twice. Anything else fails, run once, with an error saying
+    /// the server ran it, and the statement is left fit to run again.
     ///
     /// A column renamed since the statement was prepared, with the number of
     /// columns unchanged, cannot be seen by the statement: both MySQL-family
@@ -341,13 +341,25 @@ public:
     /// into each other's fields. So the cache is also emptied by DDL sent
     /// through this connection -- an ALTER, CREATE, DROP, RENAME or TRUNCATE
     /// (`changes_schema()`), through `execute()` or a prepared statement, on
-    /// every engine -- which covers `ensure_schema()` and `migrate()`. DDL
-    /// from another connection is not seen: a statement cached here before
-    /// it keeps its old column names, while a changed number of columns or
-    /// type is caught by the driver as above. Follow such a change with
-    /// `clear_statement_cache()`. A pool left at its default
+    /// every engine -- which covers `ensure_schema()` and `migrate()`. CREATE
+    /// and DROP TEMPORARY TABLE are DDL too, so code that makes a temporary
+    /// table per request empties the whole cache each time -- on SQLite as
+    /// well, which would not need it.
+    ///
+    /// `changes_schema()` reads only the first keyword, so DDL behind another
+    /// one is not seen: inside a stored procedure (`CALL`) or a compound
+    /// statement (`BEGIN NOT ATOMIC ... END`), in a server-side prepared
+    /// statement run by `EXECUTE` or MariaDB's `EXECUTE IMMEDIATE`, or in a
+    /// later statement of a multi-statement string. Nor is DDL from another
+    /// connection: a statement cached here before it keeps its old column
+    /// names, while a changed number of columns or type is caught by the
+    /// driver as above. Follow any of these with `clear_statement_cache()`,
+    /// or with `ConnectionPool::clear_statement_caches()` for every
+    /// connection of a pool. A pool left at its default
     /// `reset_session_on_return = true` empties the cache on every return, so
-    /// there it lasts one lease at most.
+    /// there it lasts one lease at most; set to false, DDL sent through one
+    /// lease empties the other connections' caches at their next checkout,
+    /// see `schema_changes_seen()`.
     [[nodiscard]] CachedStatement prepare_cached(std::string_view sql);
 
     /// Turn the statement cache on, resize it, or turn it off.
@@ -369,6 +381,19 @@ public:
     /// Close every cached statement, keeping the cache's settings. One lent
     /// out now is closed when it is given back, rather than kept.
     void clear_statement_cache() noexcept;
+
+    /// How many times this connection has emptied its statement cache for DDL
+    /// it ran (`changes_schema()`), whether the cache is on or not. Not moved
+    /// by a `USE`, which changes this session alone, nor by
+    /// `clear_statement_cache()` or `reset_session()`.
+    ///
+    /// Other connections to the same server keep what they cached before the
+    /// DDL. A pool that keeps sessions across a return compares this at the
+    /// lease's start and end, and where it moved has every other connection
+    /// empty its cache at its next checkout.
+    [[nodiscard]] std::uint64_t schema_changes_seen() const noexcept {
+        return schema_changes_seen_;
+    }
 
     /// Run a statement that returns no rows.
     ///
@@ -672,6 +697,7 @@ private:
     bool            in_transaction_         = false;
     std::uint64_t   transaction_generation_ = 0;
     TransactionLoss loss_                   = TransactionLoss::none;
+    std::uint64_t   schema_changes_seen_    = 0;
 
     /// Null until `set_statement_cache()` turns it on.
     std::unique_ptr<StatementCache, StatementCacheDeleter> statement_cache_;

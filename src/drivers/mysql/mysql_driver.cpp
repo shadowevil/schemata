@@ -704,10 +704,17 @@ private:
 
     void execute_once() {
         if (stmt_ == nullptr) {
+            // Only a SELECT is one to send again as it stands; anything else
+            // has already done whatever it does, once.
             throw query_error(
-                std::format("schemata: '{}' could not be prepared again after its result "
-                            "changed shape, and cannot be run; prepare it afresh",
-                            sql_),
+                std::format("schemata: '{}' could not be prepared again after the server ran "
+                            "it and its result changed shape, and cannot be run through this "
+                            "statement; {}",
+                            sql_,
+                            driver::is_select(sql_)
+                                ? "prepare it afresh"
+                                : "it has already run, so check what it did before preparing "
+                                  "it afresh"),
                 dialect_, 0);
         }
         before_statement(*owner_);
@@ -737,8 +744,10 @@ private:
             // run twice, and fails saying it ran; the client's own message
             // says to execute it again, which would do it twice.
             const auto refused = Failure::of(stmt_);
-            prepare_again(refused);
-            if (!driver::is_select(sql_)) {
+            const bool select  = driver::is_select(sql_);
+            prepare_again(refused, "the server ran it",
+                          select ? std::string_view{} : " -- do not run it again");
+            if (!select) {
                 raise_failure(refused,
                               "executing statement (the server ran it; its result changed "
                               "shape and was discarded -- do not run it again)");
@@ -750,7 +759,7 @@ private:
                 // statement on the connection. No third attempt.
                 const auto again = Failure::of(stmt_);
                 if (again.code == kNewStmtMetadata) {
-                    prepare_again(again);
+                    prepare_again(again, "the server ran it twice", {});
                 }
                 raise_failure(again,
                               "executing statement again (the server ran it once already; "
@@ -867,9 +876,11 @@ private:
     ///
     /// Closing reads the refused result off the connection, which is busy
     /// until it goes. Should the prepare fail, the statement is left with
-    /// none, and refuses to run; the error raised says the statement ran
-    /// before it was refused, with `refused`'s message.
-    void prepare_again(const Failure& refused) {
+    /// none, and refuses to run; the error raised says what the server did
+    /// before the refusal -- `ran`, "the server ran it" or "... twice" --
+    /// with `refused`'s message, and then `advice`, which for a statement
+    /// that may have written says not to run it again.
+    void prepare_again(const Failure& refused, std::string_view ran, std::string_view advice) {
         mysql_stmt_close(std::exchange(stmt_, nullptr));
         MYSQL_STMT* fresh = mysql_stmt_init(handle_);
         if (fresh == nullptr) {
@@ -880,9 +891,9 @@ private:
             const auto failure = Failure::of(fresh);
             mysql_stmt_close(fresh);
             raise_failure(failure,
-                          std::format("preparing '{}' again, after the server ran it and its "
-                                      "result was refused for a changed shape ({})",
-                                      sql_, refused.message));
+                          std::format("preparing '{}' again, after {} and its result was "
+                                      "refused for a changed shape ({}){}",
+                                      sql_, ran, refused.message, advice));
         }
         stmt_ = fresh;
     }

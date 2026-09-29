@@ -1,6 +1,7 @@
 #include <schemata/context/pool.h>
 
 #include <condition_variable>
+#include <cstdint>
 #include <format>
 #include <exception>
 #include <mutex>
@@ -29,9 +30,18 @@ struct ConnectionPool::Lease::State {
     struct Idle {
         std::unique_ptr<driver::Connection>   connection;
         std::chrono::steady_clock::time_point returned_at;
+
+        /// The `generation` this connection's statement cache last caught up
+        /// with.
+        std::uint64_t generation = 0;
     };
 
     std::vector<Idle> idle;
+
+    /// Moved on by DDL a lease saw and by `clear_statement_caches()`. A
+    /// connection behind it empties its statement cache at checkout: a
+    /// statement it prepared before the DDL keeps its columns' old names.
+    std::uint64_t generation = 0;
 
     /// Leased out plus idle. The cap applies to both together, because an
     /// idle connection is still a connection the server is holding open.
@@ -71,13 +81,19 @@ struct ConnectionPool::Lease::State {
 // ---------------------------------------------------------------------------
 
 ConnectionPool::Lease::Lease(std::shared_ptr<State>              state,
-                             std::unique_ptr<driver::Connection> connection)
-    : state_(std::move(state)), connection_(std::move(connection)) {}
+                             std::unique_ptr<driver::Connection> connection,
+                             std::uint64_t                       generation)
+    : state_(std::move(state)),
+      connection_(std::move(connection)),
+      generation_(generation),
+      schema_changes_(connection_->schema_changes_seen()) {}
 
 ConnectionPool::Lease::Lease(Lease&& other) noexcept
     : state_(std::move(other.state_)),
       connection_(std::move(other.connection_)),
-      poisoned_(other.poisoned_) {
+      poisoned_(other.poisoned_),
+      generation_(other.generation_),
+      schema_changes_(other.schema_changes_) {
     other.poisoned_ = false;
 }
 
@@ -87,6 +103,8 @@ ConnectionPool::Lease& ConnectionPool::Lease::operator=(Lease&& other) noexcept 
         state_          = std::move(other.state_);
         connection_     = std::move(other.connection_);
         poisoned_       = other.poisoned_;
+        generation_     = other.generation_;
+        schema_changes_ = other.schema_changes_;
         other.poisoned_ = false;
     }
     return *this;
@@ -110,6 +128,11 @@ void ConnectionPool::Lease::release() {
     auto state    = std::move(state_);
     auto owned    = std::move(connection_);
     bool poisoned = std::exchange(poisoned_, false);
+
+    // DDL this lease sent went past every statement the other connections
+    // cached before it, and counts whether or not this connection goes back.
+    const bool changed_schema =
+        owned != nullptr && owned->schema_changes_seen() != schema_changes_;
 
     // This lease's session goes no further than this lease. A transaction left
     // open would otherwise be joined by the next borrower without a word --
@@ -137,6 +160,16 @@ void ConnectionPool::Lease::release() {
         if (owned == nullptr) {
             return;
         }
+        auto generation = generation_;
+        if (changed_schema) {
+            // This connection emptied its own cache at the DDL, so it is
+            // caught up with the move it makes -- unless the pool had moved
+            // on already while it was leased.
+            if (generation == state->generation) {
+                ++generation;
+            }
+            ++state->generation;
+        }
         if (poisoned) {
             // Closed rather than returned: whatever went wrong on it, the
             // connection's state is no longer known, and handing it to the
@@ -144,7 +177,8 @@ void ConnectionPool::Lease::release() {
             --state->total;
             owned.reset();
         } else {
-            state->idle.push_back({std::move(owned), std::chrono::steady_clock::now()});
+            state->idle.push_back(
+                {std::move(owned), std::chrono::steady_clock::now(), generation});
         }
     }
 
@@ -220,15 +254,23 @@ ConnectionPool::Lease ConnectionPool::acquire() {
             // came back too recently to be worth the round trip.
             const bool recent = std::chrono::steady_clock::now() - entry.returned_at <
                                 state->options.validate_after;
+            // DDL through another lease since this one was last out, or
+            // `clear_statement_caches()`: what it cached before is emptied
+            // along with the idle statements.
+            const auto generation = state->generation;
+            const bool behind     = entry.generation != generation;
             lock.unlock();
             const bool alive = recent || entry.connection->is_alive();
             if (alive) {
+                if (behind) {
+                    entry.connection->clear_statement_cache();
+                }
                 entry.connection->evict_idle_statements();
             }
             lock.lock();
 
             if (alive) {
-                return Lease(state, std::move(entry.connection));
+                return Lease(state, std::move(entry.connection), generation);
             }
             // Dead: the server hung up while it was idle, which MySQL does
             // after wait_timeout without telling anyone. Drop it and look
@@ -247,8 +289,10 @@ ConnectionPool::Lease ConnectionPool::acquire() {
             }
 
             // Reserve the slot before releasing the lock, so two threads
-            // cannot both decide there is room for the last connection.
+            // cannot both decide there is room for the last connection. A new
+            // connection has cached nothing, so it is caught up as it opens.
             ++state->total;
+            const auto generation = state->generation;
             lock.unlock();
 
             // The slot goes back on every way out short of a lease -- the
@@ -291,7 +335,7 @@ ConnectionPool::Lease ConnectionPool::acquire() {
                 give_back_slot();
                 throw;
             }
-            return Lease(state, std::move(opened));
+            return Lease(state, std::move(opened), generation);
         }
 
         if (state->available.wait_until(lock, deadline) == std::cv_status::timeout &&
@@ -321,6 +365,11 @@ void ConnectionPool::close_idle() {
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->total -= state_->idle.size();
     state_->idle.clear();
+}
+
+void ConnectionPool::clear_statement_caches() {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    ++state_->generation;
 }
 
 } // namespace schemata

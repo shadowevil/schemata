@@ -3247,6 +3247,50 @@ inline void a_cached_statement_sees_a_rename_only_through_its_own_connection(
     CHECK_EQ(second(), std::string{"d=10"});
 }
 
+/// A pool keeping sessions passes a rename one lease made on to its other
+/// connections, at their next checkout; `clear_statement_caches()` does the
+/// same for a rename made outside the pool.
+inline void a_pool_keeping_sessions_passes_a_rename_on(std::string_view p, std::uint16_t port,
+                                                       const ConnectFn& c) {
+    auto       s       = scratch(p, port, c);
+    const auto options = scratch_options(p, port, s);
+    s.db().execute("CREATE TABLE t (id INT PRIMARY KEY, a INT)");
+    s.db().execute("INSERT INTO t VALUES (1, 10)");
+
+    schemata::PoolOptions pool_options;
+    pool_options.max_size                       = 2;
+    pool_options.reset_session_on_return        = false;
+    pool_options.statement_cache.max_statements = 4;
+    schemata::ConnectionPool pool([&] { return c(options); }, pool_options);
+
+    const auto second = [](schemata::driver::Connection& db) {
+        auto stmt = db.prepare_cached("SELECT * FROM t");
+        CHECK(stmt->step());
+        return stmt->column_name(1) + "=" + stmt->get_string(1);
+    };
+    const auto both = [&](const std::string& expected) {
+        auto one = pool.acquire();
+        auto two = pool.acquire();
+        CHECK(&*one != &*two);
+        CHECK_EQ(second(*one), expected);
+        CHECK_EQ(second(*two), expected);
+        CHECK_EQ(one->cached_statements(), std::size_t{1});
+        CHECK_EQ(two->cached_statements(), std::size_t{1});
+    };
+    both("a=10");
+
+    {
+        auto renaming = pool.acquire();
+        renaming->execute("ALTER TABLE t RENAME COLUMN a TO b");
+    }
+    both("b=10");
+
+    auto elsewhere = c(options);
+    elsewhere->execute("ALTER TABLE t RENAME COLUMN b TO c");
+    pool.clear_statement_caches();
+    both("c=10");
+}
+
 /// MariaDB's `INSERT ... RETURNING *` over a table that gained a column is
 /// refused by the client after the server ran it: the error says so, the row
 /// is there, and the connection runs its next statement.
