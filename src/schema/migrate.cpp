@@ -377,6 +377,22 @@ void upgrade_history_key(driver::Connection& c) {
         std::chrono::system_clock::now()));
 }
 
+/// The hash of a migration's statements, which is what every migration was
+/// recorded under before `content_hash` and what one without it still is.
+///
+/// The id is hashed with the statements, so moving a body of SQL to a
+/// different id reads as a different migration rather than as the same one
+/// edited.
+[[nodiscard]] std::string statements_checksum(std::string_view                id,
+                                              const std::vector<std::string>& statements) {
+    detail::Fnv1a hash;
+    hash.add(id);
+    for (const auto& statement : statements) {
+        hash.add(statement);
+    }
+    return hash.hex();
+}
+
 /// \param complete true only for a migration recorded as run without
 ///        running, which has no statement to record progress after.
 void insert_record(driver::Connection& c, const Migration& migration, const Ledger& ledger,
@@ -559,6 +575,75 @@ void record_inert(driver::Connection& c, const Migration& migration) {
     return records;
 }
 
+/// Refuse a statement string holding more than one statement.
+void refuse_joined_statements(const Migration& migration) {
+    for (const auto& statement : migration.statements) {
+        if (holds_multiple_statements(statement)) {
+            throw migration_history_error(
+                std::format("schemata: a statement of migration {} holds more than one "
+                            "statement. SQLite would run them all and the MySQL family "
+                            "would reject the string outright; split them into separate "
+                            "entries so both engines do the same thing and the recorded "
+                            "step count means what it says.",
+                            label(migration)),
+                MigrationRefusal::malformed, migration.id);
+        }
+    }
+}
+
+/// Migrations whose statements a loader produced, by id.
+using Loaded = std::map<std::string, Migration>;
+
+/// The migration with its statements, loading them the first time.
+const Migration& with_statements(const Migration& migration, Loaded& loaded) {
+    if (!migration.load_statements) {
+        return migration;
+    }
+    if (const auto it = loaded.find(migration.id); it != loaded.end()) {
+        return it->second;
+    }
+    Migration copy       = migration;
+    copy.statements      = migration.load_statements();
+    copy.load_statements = nullptr;
+    refuse_joined_statements(copy);
+    return loaded.emplace(migration.id, std::move(copy)).first->second;
+}
+
+/// Move records made under a migration's statements' hash to its content hash.
+///
+/// A migration that gains a `content_hash` would otherwise read as edited on
+/// the first run after, since what was recorded is the hash of its
+/// statements. Where those statements still hash to the record, the record
+/// was of this content, and it takes the new hash. Anything else is left for
+/// `guard_list` to refuse.
+///
+/// \param write false for a dry run, which changes only what it was handed.
+void move_to_content_hashes(driver::Connection& c, const std::vector<Migration>& migrations,
+                            std::map<std::string, AppliedMigration>& records, Loaded& loaded,
+                            bool write) {
+    for (const auto& migration : migrations) {
+        if (migration.content_hash.empty()) {
+            continue;
+        }
+        const auto record = records.find(migration.id);
+        if (record == records.end()) {
+            continue;
+        }
+        const auto content = migration_checksum(migration);
+        if (record->second.checksum == content) {
+            continue;
+        }
+        const auto& full = with_statements(migration, loaded);
+        if (statements_checksum(migration.id, full.statements) != record->second.checksum) {
+            continue;
+        }
+        if (write) {
+            record_checksum(c, migration.id, content);
+        }
+        record->second.checksum = content;
+    }
+}
+
 /// Refuse a list that cannot be applied, before anything is applied.
 ///
 /// Checked up front rather than as each migration comes round, so a run
@@ -593,6 +678,22 @@ void guard_list(const std::vector<Migration>& migrations,
                 MigrationRefusal::malformed, migration.id);
         }
 
+        if (migration.load_statements && migration.content_hash.empty()) {
+            throw migration_history_error(
+                std::format("schemata: migration {} loads its statements but has no "
+                            "content_hash. Without one the only way to check it against what "
+                            "ran is to load it every time, which is what a loader is for "
+                            "avoiding.",
+                            label(migration)),
+                MigrationRefusal::malformed, migration.id);
+        }
+        if (migration.load_statements && !migration.statements.empty()) {
+            throw migration_history_error(
+                std::format("schemata: migration {} has both statements and a loader for "
+                            "them; give it one or the other",
+                            label(migration)),
+                MigrationRefusal::malformed, migration.id);
+        }
         if (migration.note.size() > max_migration_note_length) {
             throw migration_history_error(
                 std::format("schemata: migration {} has a note of {} bytes; the history table "
@@ -621,18 +722,7 @@ void guard_list(const std::vector<Migration>& migrations,
                 MigrationRefusal::duplicate, migration.id);
         }
 
-        for (const auto& statement : migration.statements) {
-            if (holds_multiple_statements(statement)) {
-                throw migration_history_error(
-                    std::format("schemata: a statement of migration {} holds more than one "
-                                "statement. SQLite would run them all and the MySQL family "
-                                "would reject the string outright; split them into separate "
-                                "entries so both engines do the same thing and the recorded "
-                                "step count means what it says.",
-                                label(migration)),
-                    MigrationRefusal::malformed, migration.id);
-            }
-        }
+        refuse_joined_statements(migration);
     }
 
     // A migration with no history row whose id is a recorded one in another
@@ -862,15 +952,16 @@ std::size_t apply_one(driver::Connection& c, const Migration& migration, std::si
 // ---------------------------------------------------------------------------
 
 std::string migration_checksum(const Migration& migration) {
-    // The id is hashed with the statements, so moving a body of SQL to a
-    // different id reads as a different migration rather than as the same
-    // one edited.
-    detail::Fnv1a hash;
-    hash.add(migration.id);
-    for (const auto& statement : migration.statements) {
-        hash.add(statement);
+    if (!migration.content_hash.empty()) {
+        // Prefixed, so no list of statements can hash to what a content hash
+        // does.
+        detail::Fnv1a hash;
+        hash.add("content:");
+        hash.add(migration.id);
+        hash.add(migration.content_hash);
+        return hash.hex();
     }
-    return hash.hex();
+    return statements_checksum(migration.id, migration.statements);
 }
 
 std::vector<AppliedMigration> applied_migrations(driver::Connection& c, std::string_view schema) {
@@ -979,8 +1070,17 @@ MigrateResult migrate_locked(driver::Connection& c, const std::vector<Migration>
     // Read after the lock is held, never before. History read outside the
     // lock is a description of what some other process was partway through
     // changing.
-    const auto records = history(c);
+    auto   records = history(c);
+    Loaded loaded;
+    move_to_content_hashes(c, migrations, records, loaded, true);
     guard_list(migrations, records, options);
+
+    // Every pending loader runs before any migration does, so statements it
+    // returns that break the rules stop the run while it has changed nothing.
+    const auto pending = pending_from(migrations, records, options.phase);
+    for (const Migration* migration : pending) {
+        (void)with_statements(*migration, loaded);
+    }
 
     if (options.allow_changed) {
         // A migration that has already finished is not going to run again, so
@@ -998,9 +1098,10 @@ MigrateResult migrate_locked(driver::Connection& c, const std::vector<Migration>
         }
     }
 
-    for (const Migration* migration : pending_from(migrations, records, options.phase)) {
-        const auto  record = records.find(migration->id);
-        std::size_t from   = 0;
+    for (const Migration* listed : pending) {
+        const Migration* migration = &with_statements(*listed, loaded);
+        const auto       record    = records.find(migration->id);
+        std::size_t      from      = 0;
 
         if (fresh && migration->phase == MigrationPhase::before_schema && result.statements > 0) {
             fresh = database_is_new(c);
@@ -1088,7 +1189,9 @@ MigrateResult migrate(driver::Connection& c, const std::vector<Migration>& migra
         // a thing that changes the database, and must not block on a run
         // already in progress. Newness is judged once, at the start: a dry
         // run cannot see what the list's own migrations would build.
-        const auto records = history(c);
+        auto   records = history(c);
+        Loaded loaded;
+        move_to_content_hashes(c, migrations, records, loaded, false);
         guard_list(migrations, records, options);
         const bool fresh = database_is_new(c);
         for (const Migration* migration : pending_from(migrations, records, options.phase)) {

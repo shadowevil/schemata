@@ -29,6 +29,15 @@ versioning, with the caveat that everything before 1.0 may change.
   release gains the two nullable columns the next time `migrate()` runs; on
   MySQL and MariaDB a user without ALTER migrates as before and records
   neither, until one who may ALTER runs.
+- **A migration can be checked without being read** (the pilot's R18).
+  `Migration::content_hash`, worked out by the caller -- a file's hash --
+  is what the history records and compares when set, and
+  `Migration::load_statements` produces the statements only when the
+  migration has to run. Every pending loader runs before any migration does,
+  and what it returns is held to the usual rules. A migration recorded under
+  its statements' hash moves to its content hash quietly the first time,
+  where the statements still match the record; otherwise it reads as the
+  edit it is. A loader needs a content hash and no statements beside it.
 
 ## v0.1.0-rc.9 -- 2026-09-29
 

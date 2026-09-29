@@ -443,6 +443,12 @@ schemata::ensure_schema(*db, model);
 schemata::migrate(*db, all, {.phase = MigrationPhase::after_schema});
 ```
 
+A seed too large to read on every start can be given as a hash and a loader
+instead of its statements: `m.content_hash = sha256_of(path)` and
+`m.load_statements = [path] { return schemata::split_script(read(path),
+schemata::Dialect::mysql); }`. The history compares the hash, and the file is
+read only when the migration has to run.
+
 Each migration's row in `__schemata_migrations` can carry a line for whoever
 reads it later -- `Migration::note` -- and who ran it,
 `MigrateOptions::applied_by`; `applied_migrations()` reads both back.

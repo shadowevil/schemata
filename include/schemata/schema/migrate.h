@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -75,6 +76,26 @@ struct Migration {
     /// most `max_migration_note_length` bytes; not hashed, so a note may be
     /// added or reworded without the migration reading as edited.
     std::string note{};
+
+    /// What the migration's content hashes to, worked out by the caller --
+    /// a hash of the file it is read from, say. When set, this rather than the
+    /// statements is what the history records and compares, so a migration
+    /// that has run need never be read again to be checked: change the
+    /// content, change the hash, and the edit is refused as ever.
+    ///
+    /// A migration recorded under its statements' hash, before it had one of
+    /// these, is moved over quietly the first time: its statements are hashed
+    /// once more, and where they match what was recorded the record takes the
+    /// new hash instead of reading as edited.
+    std::string content_hash{};
+
+    /// Produces the statements, for a migration too large to hold in every
+    /// list: called only when the migration has to run, or once to move a
+    /// record over as above. Needs `content_hash`, since there are no
+    /// statements to hash without calling it, and leaves `statements` empty.
+    /// What it returns is held to the same rules as `statements`, before any
+    /// migration of the run starts.
+    std::function<std::vector<std::string>()> load_statements{};
 };
 
 /// A migration as the database has it.
@@ -227,9 +248,11 @@ inline constexpr std::size_t max_migration_note_length = 255;
 /// Excluded from every snapshot, so the differ never proposes dropping it.
 inline constexpr std::string_view migrations_table = "__schemata_migrations";
 
-/// The hash recorded for a migration's statements.
+/// The hash recorded for a migration: of its `content_hash` where it has one,
+/// of its statements otherwise.
 ///
-/// Exposed so a tool can show why a migration is reported as changed.
+/// Exposed so a tool can show why a migration is reported as changed. Never
+/// calls `load_statements`.
 [[nodiscard]] std::string migration_checksum(const Migration& migration);
 
 /// Every migration the database has a record of, in id order.

@@ -868,6 +868,102 @@ inline void a_history_table_without_notes_gains_them(const OpenFn& open) {
     CHECK_EQ(history[1].applied_by, std::string{"ci"});
 }
 
+inline void a_loader_runs_only_when_its_migration_has_to(const OpenFn& open) {
+    auto db    = open();
+    int  loads = 0;
+    Migration big{"0001_big", "", {}};
+    big.content_hash    = "sha256:aa";
+    big.load_statements = [&loads] {
+        ++loads;
+        return std::vector<std::string>{"CREATE TABLE ch_big (id INTEGER NOT NULL PRIMARY KEY)",
+                                        "INSERT INTO ch_big (id) VALUES (1)"};
+    };
+    CHECK(schemata::migrate(*db, {big}).applied == std::vector<std::string>{"0001_big"});
+    CHECK_EQ(loads, 1);
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM ch_big"), std::int64_t{1});
+    CHECK_EQ(schemata::applied_migrations(*db).front().checksum,
+             schemata::migration_checksum(big));
+
+    // Every later start checks it by its hash alone.
+    CHECK(schemata::migrate(*db, {big}).applied.empty());
+    CHECK(schemata::pending_migrations(*db, {big}).empty());
+    CHECK_EQ(loads, 1);
+
+    // New content, new hash: an edit, refused as one.
+    big.content_hash = "sha256:bb";
+    try {
+        (void)schemata::migrate(*db, {big});
+        ::sch_test::fail(__FILE__, __LINE__, "a changed content hash was not refused");
+    } catch (const schemata::migration_history_error& e) {
+        CHECK(e.kind() == schemata::MigrationRefusal::changed);
+    }
+}
+
+inline void a_recorded_migration_moves_to_a_content_hash_quietly(const OpenFn& open) {
+    auto db = open();
+    const std::vector<std::string> body{
+        "CREATE TABLE ch_moved (id INTEGER NOT NULL PRIMARY KEY)"};
+    Migration plain{"0001_moved", "", body};
+    (void)schemata::migrate(*db, {plain});
+
+    // The same statements, now behind a loader and a hash.
+    int       loads = 0;
+    Migration hashed{"0001_moved", "", {}};
+    hashed.content_hash    = "file:1";
+    hashed.load_statements = [&] {
+        ++loads;
+        return body;
+    };
+    CHECK(schemata::migrate(*db, {hashed}).applied.empty());
+    CHECK_EQ(loads, 1);
+    CHECK_EQ(schemata::applied_migrations(*db).front().checksum,
+             schemata::migration_checksum(hashed));
+    CHECK(schemata::migrate(*db, {hashed}).applied.empty());
+    CHECK_EQ(loads, 1);
+
+    // Different statements behind the hash are not moved over, and read as the
+    // edit they are.
+    Migration other{"0002_other", "", {"CREATE TABLE ch_other (id INTEGER NOT NULL PRIMARY KEY)"}};
+    (void)schemata::migrate(*db, {hashed, other});
+    other.statements.front() = "CREATE TABLE ch_other2 (id INTEGER NOT NULL PRIMARY KEY)";
+    other.content_hash       = "file:2";
+    CHECK_THROWS_AS(schemata::migrate(*db, {hashed, other}), schemata::migration_history_error);
+}
+
+inline void a_loader_is_held_to_the_rules_before_anything_runs(const OpenFn& open) {
+    auto db = open();
+    const auto kind_of = [&](const std::vector<Migration>& list) {
+        try {
+            (void)schemata::migrate(*db, list);
+        } catch (const schemata::migration_history_error& e) {
+            return e.kind();
+        }
+        ::sch_test::fail(__FILE__, __LINE__, "the list was not refused");
+        return schemata::MigrationRefusal::changed;
+    };
+    const auto loader = [] {
+        return std::vector<std::string>{"CREATE TABLE ch_x (id INTEGER NOT NULL PRIMARY KEY)"};
+    };
+
+    Migration no_hash{"0001_no_hash", "", {}};
+    no_hash.load_statements = loader;
+    CHECK(kind_of({no_hash}) == schemata::MigrationRefusal::malformed);
+
+    Migration both{"0001_both", "", {"SELECT 1"}};
+    both.content_hash    = "h";
+    both.load_statements = loader;
+    CHECK(kind_of({both}) == schemata::MigrationRefusal::malformed);
+
+    const Migration first{"0001_first", "", {"CREATE TABLE ch_first (id INTEGER NOT NULL PRIMARY KEY)"}};
+    Migration joined{"0002_joined", "", {}};
+    joined.content_hash    = "h";
+    joined.load_statements = [] {
+        return std::vector<std::string>{"INSERT INTO ch_first VALUES (1); INSERT INTO ch_first VALUES (2)"};
+    };
+    CHECK(kind_of({first, joined}) == schemata::MigrationRefusal::malformed);
+    CHECK(!has_table(*db, "ch_first"));
+}
+
 inline void a_data_only_migration_resumes_old_progress_atomically(const OpenFn& open) {
     // A history an earlier release left: a seed recorded as two statements
     // in. The rest runs as one transaction from statement three, so the two
