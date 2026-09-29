@@ -20,6 +20,40 @@
 #include <schemata/sql/ddl.h>
 
 namespace schemata {
+
+namespace detail {
+
+std::string binding_record(const Model& model, const SchemaBindings& bindings,
+                           bool folds_names) {
+    std::map<std::string, std::string> used;
+    for (const auto& table : model.tables()) {
+        for (const auto& fk : table.foreign_keys) {
+            if (fk.referenced_schema.empty()) {
+                continue;
+            }
+            const auto it = bindings.find(fk.referenced_schema);
+            auto name = it == bindings.end() ? std::string{} : it->second.name;
+            if (folds_names) {
+                // ASCII only, as the server folds a name and as
+                // SchemaSnapshot::same_table_name matches one.
+                for (char& ch : name) {
+                    if (ch >= 'A' && ch <= 'Z') {
+                        ch = static_cast<char>(ch - 'A' + 'a');
+                    }
+                }
+            }
+            used[fk.referenced_schema] = std::move(name);
+        }
+    }
+    std::string out;
+    for (const auto& [alias, name] : used) {
+        out += std::format("{}={}\n", alias, name);
+    }
+    return out;
+}
+
+} // namespace detail
+
 namespace {
 
 constexpr std::string_view fingerprint_key = "model_fingerprint";
@@ -115,24 +149,16 @@ void settle_alignment(driver::Connection& c, const Alignment& wanted) {
     });
 }
 
-/// The bindings this model's keys use, one `alias=name` a line in alias
-/// order, or empty when no key names another schema.
-[[nodiscard]] std::string binding_record(const Model& model, const SchemaBindings& bindings) {
-    std::map<std::string, std::string> used;
-    for (const auto& table : model.tables()) {
-        for (const auto& fk : table.foreign_keys) {
-            if (fk.referenced_schema.empty()) {
-                continue;
-            }
-            const auto it = bindings.find(fk.referenced_schema);
-            used[fk.referenced_schema] = it == bindings.end() ? std::string{} : it->second.name;
-        }
+/// Whether this server folds schema and table names to lower case.
+///
+/// Asked only for a model with keys into other schemas, whose binding record
+/// is the one thing written before the snapshot, which knows it too, is read.
+[[nodiscard]] bool server_folds_names(driver::Connection& c) {
+    if (!is_mysql_family(c.dialect())) {
+        return true;  // SQLite folds ASCII case, and has no other schema anyway
     }
-    std::string out;
-    for (const auto& [alias, name] : used) {
-        out += std::format("{}={}\n", alias, name);
-    }
-    return out;
+    auto stmt = c.prepare("SELECT @@lower_case_table_names");
+    return stmt->step() && !stmt->is_null(0) && stmt->get_int64(0) != 0;
 }
 
 /// Settle each operation that needs an empty table, by asking the table.
@@ -1684,9 +1710,11 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
     // drift.
     guard_folded_table_names(connection, model);
 
-    const Alignment wanted{model.fingerprint(), reaches_other_schemas(model)
-                                                    ? binding_record(model, options.schema_bindings)
-                                                    : std::string{}};
+    const Alignment wanted{model.fingerprint(),
+                           reaches_other_schemas(model)
+                               ? detail::binding_record(model, options.schema_bindings,
+                                                        server_folds_names(connection))
+                               : std::string{}};
     if (fingerprint_matches(connection, wanted, options)) {
         // The schema was last brought in line with this exact model, so there
         // is nothing to read and nothing to do.

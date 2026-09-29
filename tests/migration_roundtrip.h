@@ -899,6 +899,11 @@ inline void a_loader_runs_only_when_its_migration_has_to(const OpenFn& open) {
         ::sch_test::fail(__FILE__, __LINE__, "a changed content hash was not refused");
     } catch (const schemata::migration_history_error& e) {
         CHECK(e.kind() == schemata::MigrationRefusal::changed);
+        // Its content, by the hash it gives -- not statements nobody loaded.
+        const std::string what = e.what();
+        CHECK(what.find("its content has changed since (content_hash is now 'sha256:bb')") !=
+              std::string::npos);
+        CHECK(what.find("statements") == std::string::npos);
     }
 }
 

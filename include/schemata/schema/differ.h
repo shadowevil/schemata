@@ -219,6 +219,15 @@ struct DiffOptions {
     /// The schema a key refers into has to be there before the key can be: on
     /// a first build, ensure the schemas in the order their keys run -- the one
     /// referenced first -- and drop them in the reverse.
+    ///
+    /// `ensure_schema()` records the bindings its model's keys used in
+    /// `__schemata_meta`, as their own row beside the fingerprint -- which
+    /// they never reach -- and trusts the fingerprint only while both match:
+    /// a schema aligned with `world` bound to one name is not aligned with it
+    /// bound to another. Where the server folds names
+    /// (`lower_case_table_names` non-zero) the names are recorded lower-cased,
+    /// as the server keeps them, so `World_X` on one run and `world_x` on the
+    /// next is one binding; where it keeps names as written, they are two.
     SchemaBindings schema_bindings{};
 
     /// The schema to work on, when it is not the session's own: a physical

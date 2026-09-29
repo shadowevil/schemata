@@ -17,6 +17,18 @@ versioning, with the caveat that everything before 1.0 may change.
   default moves, so a database an earlier release built is read once and
   healed. The `__schemata_*` tables stay under utf8mb4's own default; their
   keys are binary or fixed ASCII.
+- **A schema binding is recorded as the server keeps its name** (the pilot's
+  N5). Under `lower_case_table_names` = 1 or 2 the binding a model's keys
+  used is recorded in `__schemata_meta` lower-cased, so binding `world` to
+  `World_X` on one run and `world_x` on the next no longer reads as a move
+  and a reason to read the whole schema again. A record an earlier release
+  wrote with upper case in it is read once and rewritten.
+
+### Migrations
+
+- **A content-hashed migration that changed says its content changed** (the
+  pilot's N1). The refusal named its statements, which were never looked at;
+  it now says the content changed and quotes the `content_hash` it has now.
 
 ### Connections
 

@@ -7,6 +7,7 @@
 // MySQL suite proves the statements against a server.
 
 #include "harness.h"
+#include "schema/bookkeeping.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -297,6 +298,30 @@ TEST(core, the_fingerprint_carries_the_alias_and_never_a_binding) {
     CHECK(elsewhere.fingerprint() != a.fingerprint());
 }
 
+
+// The bindings are recorded beside the fingerprint as the server keeps the
+// names: folded where lower_case_table_names folds them, so a binding spelt
+// `World_X` on one run and `world_x` on the next is not a move there -- and is
+// one where the server keeps names as written.
+TEST(core, a_binding_is_recorded_as_the_server_keeps_its_name) {
+    Model model;
+    model.add<XsPlayerItem>();
+    const SchemaBindings upper{{"world", "Hb_Dev_World"}};
+    const SchemaBindings lower{{"world", "hb_dev_world"}};
+
+    const auto nl = std::string{static_cast<char>(10)};
+    CHECK_EQ(detail::binding_record(model, upper, true), "world=hb_dev_world" + nl);
+    CHECK_EQ(detail::binding_record(model, upper, true),
+             detail::binding_record(model, lower, true));
+    CHECK_EQ(detail::binding_record(model, upper, false), "world=Hb_Dev_World" + nl);
+    CHECK(detail::binding_record(model, upper, false) !=
+          detail::binding_record(model, lower, false));
+
+    // A model whose keys stay home records nothing, bound or not.
+    Model local;
+    local.add<XsItem>();
+    CHECK(detail::binding_record(local, upper, true).empty());
+}
 
 TEST(core, the_referenced_table_is_qualified_part_by_part) {
     ForeignKey fk;

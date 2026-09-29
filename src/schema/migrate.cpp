@@ -892,13 +892,21 @@ void guard_list(const std::vector<Migration>& migrations,
         }
 
         if (record->second.complete) {
+            // A migration with a content hash is checked by that hash alone:
+            // its statements were never looked at, so saying they changed
+            // would send whoever reads it to compare the wrong thing.
+            const auto what =
+                migration.content_hash.empty()
+                    ? std::string{"its statements have changed since"}
+                    : std::format("its content has changed since (content_hash is now '{}')",
+                                  migration.content_hash);
             throw migration_history_error(
-                std::format("schemata: migration {} has already run, but its statements have "
-                            "changed since ({} recorded, {} now). The database holds what it "
-                            "used to say and nothing will ever apply the difference: write a "
-                            "new migration, or set MigrateOptions::allow_changed if the edit "
-                            "genuinely changes nothing.",
-                            label(migration), record->second.checksum, checksum),
+                std::format("schemata: migration {} has already run, but {} ({} recorded, {} "
+                            "now). The database holds what it used to say and nothing will "
+                            "ever apply the difference: write a new migration, or set "
+                            "MigrateOptions::allow_changed if the edit genuinely changes "
+                            "nothing.",
+                            label(migration), what, record->second.checksum, checksum),
                 MigrationRefusal::changed, migration.id, record->second.checksum, checksum);
         }
 

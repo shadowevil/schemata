@@ -1,8 +1,11 @@
 #pragma once
 
+#include <string>
 #include <string_view>
 
 #include <schemata/driver/driver.h>
+#include <schemata/model/model.h>
+#include <schemata/schema/differ.h>
 #include <schemata/sql/dialect.h>
 
 namespace schemata::detail {
@@ -25,5 +28,19 @@ namespace schemata::detail {
     const auto version = parse_server_version(c.server_version());
     return !version.known() || version >= ServerVersion{3, 37, 0} ? " STRICT" : "";
 }
+
+/// What `__schemata_meta` records of a model's schema bindings: one
+/// `alias=name` a line, in alias order, for every alias its keys name, or
+/// empty when no key names another schema. Compared whole by the
+/// fingerprint's fast path, so the database is read again when any alias has
+/// moved.
+///
+/// \param folds_names whether the server folds schema names
+///        (`lower_case_table_names` non-zero). The names are then recorded
+///        with ASCII upper case lowered, as the server stores and compares
+///        them, so `World_X` and `world_x` are one binding there and changing
+///        one spelling for the other is not a move.
+[[nodiscard]] std::string binding_record(const Model& model, const SchemaBindings& bindings,
+                                         bool folds_names);
 
 } // namespace schemata::detail
