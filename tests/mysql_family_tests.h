@@ -2901,4 +2901,41 @@ inline void schema_and_table_exists_look_in_a_named_schema(std::string_view p,
     CHECK_THROWS_AS((void)schemata::table_exists(*bare, "te_remote"), schemata::schema_error);
 }
 
+/// A reused statement is one Execute per run: reset() asks nothing of the
+/// server, so re-running one costs a round trip rather than two.
+inline void rerunning_a_statement_sends_no_reset(std::string_view p, std::uint16_t port,
+                                                 const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE rr (id INT PRIMARY KEY, v INT)");
+
+    const auto resets = [&] { return std::stoll(session_status(db, "Com_stmt_reset")); };
+    const auto before = resets();
+
+    auto insert = db.prepare("INSERT INTO rr (id, v) VALUES (?, ?)");
+    for (std::int64_t i = 1; i <= 3; ++i) {
+        insert->bind(0, i);
+        insert->bind(1, i * 10);
+        CHECK(!insert->step());
+        insert->reset();
+    }
+    auto select = db.prepare("SELECT v FROM rr WHERE id = ?");
+    for (std::int64_t i = 1; i <= 3; ++i) {
+        select->bind(0, i);
+        CHECK(select->step());
+        CHECK_EQ(select->get_int64(0), i * 10);
+        select->reset();
+    }
+    // Reset partway through a result, which is what a cache does with a
+    // statement whose caller stopped reading.
+    auto all = db.prepare("SELECT id FROM rr ORDER BY id");
+    CHECK(all->step());
+    all->reset();
+    CHECK(all->step());
+    CHECK_EQ(all->get_int64(0), std::int64_t{1});
+    all->reset();
+
+    CHECK_EQ(resets(), before);
+}
+
 } // namespace sch_test::mysql_family

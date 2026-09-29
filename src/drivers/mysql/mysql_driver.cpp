@@ -479,11 +479,21 @@ public:
         return false;
     }
 
+    /// Ready the statement to run again, without asking the server.
+    ///
+    /// `mysql_stmt_reset` is a round trip (COM_STMT_RESET, which waits for a
+    /// reply), and made re-running a prepared statement cost as many trips as
+    /// preparing a fresh one. What it clears on the server is long data sent
+    /// with `mysql_stmt_send_long_data` and an open cursor, and this driver
+    /// uses neither: every result is stored client-side at execute, so once
+    /// the rest of a procedure's results are drained and the stored one freed,
+    /// nothing is pending on the server and the next execute runs as the
+    /// first did. Both client libraries clear the statement's own error and
+    /// result state at execute.
     void reset() override {
         if (executed_) {
             drain_results();
             mysql_stmt_free_result(stmt_);
-            mysql_stmt_reset(stmt_);
             executed_ = false;
         }
         clear_parameters();
