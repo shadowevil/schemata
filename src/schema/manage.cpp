@@ -1637,6 +1637,45 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
     return ensure_sqlite(connection, model, options, wanted);
 }
 
+namespace {
+
+/// The character set a collation belongs to, or empty when the server has no
+/// collation of that name.
+///
+/// COLLATIONS answers for every MySQL collation and for most of MariaDB's.
+/// MariaDB 10.10 and later list their UCA-14 collations there once, by a
+/// short name with no character set -- `uca1400_ai_ci` -- and the full names
+/// a column or a database carries, `utf8mb4_uca1400_ai_ci` among them, only
+/// in COLLATION_CHARACTER_SET_APPLICABILITY. That table has no full name on
+/// MySQL or on an older MariaDB, so it is only asked when COLLATIONS had
+/// nothing, and asking it failing means the same as its having nothing.
+[[nodiscard]] std::string collation_charset(driver::Connection& connection,
+                                            std::string_view    collation) {
+    {
+        auto stmt = connection.prepare(
+            "SELECT CHARACTER_SET_NAME FROM information_schema.COLLATIONS "
+            "WHERE COLLATION_NAME = ? AND CHARACTER_SET_NAME IS NOT NULL");
+        stmt->bind(0, collation);
+        if (stmt->step()) {
+            return stmt->get_string(0);
+        }
+    }
+    if (connection.dialect() != Dialect::mariadb) {
+        return {};
+    }
+    try {
+        auto stmt = connection.prepare(
+            "SELECT CHARACTER_SET_NAME FROM information_schema.COLLATION_CHARACTER_SET_APPLICABILITY "
+            "WHERE FULL_COLLATION_NAME = ?");
+        stmt->bind(0, collation);
+        return stmt->step() ? stmt->get_string(0) : std::string{};
+    } catch (const query_error&) {
+        return {};
+    }
+}
+
+} // namespace
+
 EnsureDatabaseResult ensure_database(driver::Connection& connection, std::string_view name,
                                      std::string_view collation) {
     const auto dialect = connection.dialect();
@@ -1656,14 +1695,11 @@ EnsureDatabaseResult ensure_database(driver::Connection& connection, std::string
         if (const auto bad = collation_problem(collation)) {
             throw schema_error(std::format("schemata: database '{}': {}", name, *bad));
         }
-        auto stmt = connection.prepare("SELECT CHARACTER_SET_NAME FROM "
-                                       "information_schema.COLLATIONS WHERE COLLATION_NAME = ?");
-        stmt->bind(0, collation);
-        if (!stmt->step()) {
+        charset = collation_charset(connection, collation);
+        if (charset.empty()) {
             throw schema_error(std::format(
                 "schemata: database '{}': this server has no collation '{}'", name, collation));
         }
-        charset = stmt->get_string(0);
     }
 
     std::string current;

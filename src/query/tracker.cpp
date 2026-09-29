@@ -35,9 +35,10 @@ void run(driver::Connection& connection, const SqlFragment& fragment) {
 ///
 /// More than one, and not "anything but one": a statement that reaches no row
 /// is not an error, as `Context::save_changes` documents. The MySQL family
-/// counts the rows an UPDATE changed rather than the rows it matched, so there
-/// a second row already holding the new values goes uncounted -- which is also
-/// the one case where reaching it wrote nothing.
+/// counts the rows an UPDATE changed rather than the rows it matched, unless
+/// the connection was opened with `MySqlOptions::found_rows`, so there a second
+/// row already holding the new values goes uncounted -- which is also the one
+/// case where reaching it wrote nothing.
 void run_keyed(driver::Connection& connection, const SqlFragment& fragment, const Table& table,
                std::string_view what) {
     run(connection, fragment);

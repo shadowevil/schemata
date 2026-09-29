@@ -110,6 +110,13 @@ TEST(core, a_sqlite_trigger_runs_to_the_end_of_its_body) {
     CHECK_EQ(got[1], std::string{"SELECT 1"});
 }
 
+TEST(core, a_sqlite_trigger_never_closed_is_refused) {
+    CHECK_THROWS_AS((void)split_script("SELECT 1;\nCREATE TRIGGER tr AFTER INSERT ON a BEGIN\n"
+                                       "  UPDATE a SET y = 1;\nSELECT 2;",
+                                       Dialect::sqlite),
+                    query_build_error);
+}
+
 TEST(core, a_script_left_open_is_refused_naming_the_line) {
     for (const auto d : every_dialect) {
         CHECK_THROWS_AS((void)split_script("SELECT 1;\nSELECT 'abc", d), query_build_error);

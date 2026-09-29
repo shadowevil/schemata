@@ -115,8 +115,14 @@ struct MySqlOptions {
     /// fails the connection, as a `connection_error` naming it.
     ///
     /// A statement that opens, ends or changes the handling of a transaction
-    /// -- `BEGIN`, `COMMIT`, `SET autocommit` -- is refused: the connection
-    /// keeps count of its transactions and would stop being right about them.
+    /// -- `BEGIN`, `COMMIT`, `SET autocommit`, `SET completion_type` -- is
+    /// refused: the connection keeps count of its transactions and would stop
+    /// being right about them. A `CALL` is not looked inside, and a procedure
+    /// that does any of those things is the same mistake.
+    ///
+    /// A connection whose reset fails here is not one to go on using; the
+    /// session is put back to the server's defaults and the error raised, and
+    /// a `ConnectionPool` closes it rather than lend it again.
     std::vector<std::string> init_statements;
 };
 

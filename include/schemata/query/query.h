@@ -472,7 +472,9 @@ public:
     /// families count differently: SQLite reports rows *matched*, the MySQL
     /// family reports rows *changed*, so a row already holding the new values
     /// is counted by one and not the other. Do not use it as a test of
-    /// whether the rows were there.
+    /// whether the rows were there -- unless the MySQL-family connection was
+    /// opened with `MySqlOptions::found_rows`, which makes it count matched
+    /// rows too.
     template <typename... As>
         requires(sizeof...(As) > 0 && (std::same_as<std::decay_t<As>, Assignment> && ...))
     std::int64_t update(As&&... assignments) {

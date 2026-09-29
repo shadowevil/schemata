@@ -2470,6 +2470,25 @@ inline void session_statements_hold_across_a_reset(std::string_view p, std::uint
     CHECK_EQ(session_int(*db, "SELECT @schemata_marker"), std::int64_t{42});
 }
 
+/// A session statement that fails on a reset leaves the session as the server
+/// would have it, not with the statements before it applied and the rest not.
+inline void a_session_statement_failing_on_reset_leaves_a_plain_session(std::string_view p,
+                                                                        std::uint16_t port,
+                                                                        const ConnectFn& c) {
+    auto s = scratch(p, port, c);
+    s.db().execute("CREATE TABLE reset_probe (id INT PRIMARY KEY)");
+
+    auto options            = scratch_options(p, port, s);
+    options.init_statements = {"SET SESSION lock_wait_timeout = 7",
+                               "DO (SELECT COUNT(*) FROM reset_probe)"};
+    auto db = c(options);
+    CHECK_EQ(session_int(*db, "SELECT @@SESSION.lock_wait_timeout"), std::int64_t{7});
+
+    s.db().execute("DROP TABLE reset_probe");
+    CHECK_THROWS_AS(db->reset_session(), schemata::connection_error);
+    CHECK(session_int(*db, "SELECT @@SESSION.lock_wait_timeout") != 7);
+}
+
 inline void a_failing_session_statement_fails_the_connection(std::string_view p,
                                                              std::uint16_t port,
                                                              const ConnectFn& c) {
@@ -2491,7 +2510,8 @@ inline void a_transaction_statement_is_refused_as_a_session_statement(std::strin
                                                                       std::uint16_t,
                                                                       const ConnectFn& c) {
     for (const std::string_view sql : {"SET autocommit = 0", "START TRANSACTION", "BEGIN",
-                                       "COMMIT"}) {
+                                       "COMMIT", "SET SESSION completion_type = 'CHAIN'",
+                                       "set @@completion_type = 1"}) {
         MySqlOptions options;
         options.host            = "host.invalid";
         options.init_statements = {std::string(sql)};
@@ -2619,6 +2639,14 @@ inline void ensure_database_creates_and_sets_its_default(std::string_view p, std
     result = schemata::ensure_database(*admin, extra.name());
     CHECK(!result.created);
     CHECK(!result.default_changed);
+
+    // Each server's own utf8mb4 default. MariaDB lists its UCA-14 names only
+    // in COLLATION_CHARACTER_SET_APPLICABILITY.
+    const std::string native = admin->dialect() == Dialect::mariadb ? "utf8mb4_uca1400_ai_ci"
+                                                                     : "utf8mb4_0900_ai_ci";
+    result = schemata::ensure_database(*admin, extra.name(), native);
+    CHECK(result.default_changed);
+    CHECK_EQ(database_collation(*admin, extra.name()), native);
 
     CHECK_THROWS_AS((void)schemata::ensure_database(*admin, extra.name(), "no_such_collation_x"),
                     schemata::schema_error);

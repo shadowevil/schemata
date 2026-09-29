@@ -1055,8 +1055,16 @@ public:
         status_.note_success();
 
         // Every session variable is back at the server's default, so the
-        // settings the options asked for go on again.
-        initialise_session();
+        // settings the options asked for go on again. One failing leaves the
+        // others it already ran in place, so the session is reset once more
+        // before the error goes on: plainly the server's, rather than some of
+        // what was asked for.
+        try {
+            initialise_session();
+        } catch (...) {
+            (void)mysql_reset_connection(handle_);
+            throw;
+        }
     }
 
     /// Read straight from the status flags the server sends with every OK
@@ -1168,9 +1176,27 @@ constexpr Dialect connect_time_dialect =
 #endif
 
 /// Refuse options this archive cannot honour, before anything is opened.
+/// Whether a statement sets `completion_type`, in any case and however it is
+/// spelled around the name.
+///
+/// Not a transaction statement by its keyword -- it is a SET like any other --
+/// but it changes what every COMMIT does: CHAIN opens the next transaction
+/// behind the connection's back, and RELEASE disconnects.
+[[nodiscard]] bool sets_completion_type(std::string_view sql) {
+    std::string folded(sql);
+    for (char& ch : folded) {
+        if (ch >= 'a' && ch <= 'z') {
+            ch = static_cast<char>(ch - 'a' + 'A');
+        }
+    }
+    return driver::statement_kind(sql) == driver::StatementKind::other &&
+           folded.find("COMPLETION_TYPE") != std::string::npos;
+}
+
 void guard_options(const MySqlOptions& options) {
     for (const auto& sql : options.init_statements) {
-        if (driver::statement_kind(sql) == driver::StatementKind::transaction_control) {
+        if (driver::statement_kind(sql) == driver::StatementKind::transaction_control ||
+            sets_completion_type(sql)) {
             throw connection_error(
                 std::format("schemata: the session statement '{}' opens, ends or changes "
                             "the handling of a transaction. The connection keeps count of "

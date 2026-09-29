@@ -245,6 +245,11 @@ std::vector<std::string> split_script(std::string_view script, Dialect dialect) 
             ++i;
         }
     }
+    if (code && trigger.holds_open()) {
+        // Every semicolon after it was held for a body that never closed, so
+        // the rest of the script would come back as one statement.
+        unterminated(script, start, "a CREATE TRIGGER body without its END");
+    }
     finish(script.size(), script.size());
 
     return statements;

@@ -439,6 +439,67 @@ inline void a_split_seed_script_migrates_as_one_transaction(const OpenFn& open) 
     CHECK_EQ(text(*db, "SELECT name FROM seeded WHERE id = 2"), std::string{"it's"});
 }
 
+inline void a_split_body_migrates_as_one_statement(const OpenFn& open) {
+    // A trigger or procedure comes out of split_script() whole, semicolons
+    // and all, and migrate() has to take it as the one statement it is.
+    auto db = open();
+    exec(*db, "CREATE TABLE bodies (x INTEGER NOT NULL PRIMARY KEY, y INTEGER)");
+
+    const std::string script =
+        db->dialect() == schemata::Dialect::sqlite
+            ? "CREATE TRIGGER bodies_mark AFTER INSERT ON bodies BEGIN\n"
+              "  UPDATE bodies SET y = CASE WHEN new.x > 1 THEN 1 ELSE 0 END WHERE x = new.x;\n"
+              "  UPDATE bodies SET y = y + 10 WHERE x = new.x;\n"
+              "END;\n"
+              "INSERT INTO bodies (x) VALUES (2);\n"
+            : "DELIMITER $$\n"
+              "CREATE PROCEDURE bodies_fill(n INT) BEGIN\n"
+              "  IF n > 1 THEN\n"
+              "    INSERT INTO bodies (x, y) VALUES (n, CASE WHEN n > 1 THEN 1 ELSE 0 END);\n"
+              "  END IF;\n"
+              "  UPDATE bodies SET y = y + 10 WHERE x = n;\n"
+              "END$$\n"
+              "DELIMITER ;\n"
+              "CALL bodies_fill(2);\n";
+
+    const std::vector<Migration> list{
+        Migration{"0001_bodies", "", schemata::split_script(script, db->dialect())}};
+    CHECK_EQ(list.front().statements.size(), std::size_t{2});
+    CHECK_NOTHROW(schemata::migrate(*db, list));
+    CHECK_EQ(scalar(*db, "SELECT y FROM bodies WHERE x = 2"), std::int64_t{11});
+
+    // Still refused: two statements where no body holds them together.
+    const std::vector<Migration> two{
+        Migration{"0002_two", "",
+                  {"CREATE TABLE b1 (id INTEGER NOT NULL PRIMARY KEY); "
+                   "CREATE TABLE b2 (id INTEGER NOT NULL PRIMARY KEY)"}}};
+    CHECK_THROWS_AS(schemata::migrate(*db, two), schemata::schema_error);
+}
+
+inline void a_failed_data_only_migration_can_be_corrected(const OpenFn& open) {
+    // The usual recovery: fix the bad statement in the seed and run again.
+    // Nothing of it was recorded as run, so no allow_changed is needed, and
+    // every engine agrees.
+    auto db = open();
+    exec(*db, "CREATE TABLE seeded (id INTEGER NOT NULL PRIMARY KEY)");
+
+    const std::vector<Migration> bad{
+        Migration{"0001_seed", "",
+                  {"INSERT INTO seeded (id) VALUES (1)", "INSERT INTO seedd (id) VALUES (2)"}}};
+    CHECK_THROWS_AS(schemata::migrate(*db, bad), schemata::database_error);
+
+    const std::vector<Migration> fixed{
+        Migration{"0001_seed", "",
+                  {"INSERT INTO seeded (id) VALUES (1)", "INSERT INTO seeded (id) VALUES (2)"}}};
+    CHECK_NOTHROW(schemata::migrate(*db, fixed));
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM seeded"), std::int64_t{2});
+
+    const auto history = schemata::applied_migrations(*db);
+    CHECK_EQ(history.size(), std::size_t{1});
+    CHECK(history.front().complete);
+    CHECK_EQ(history.front().checksum, schemata::migration_checksum(fixed.front()));
+}
+
 inline void a_data_only_migration_resumes_old_progress_atomically(const OpenFn& open) {
     // A history an earlier release left: a seed recorded as two statements
     // in. The rest runs as one transaction from statement three, so the two

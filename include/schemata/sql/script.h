@@ -25,7 +25,9 @@ namespace schemata {
 ///   `NO_BACKSLASH_ESCAPES` turns off. `#` starts a line comment, and so does
 ///   `--` followed by a space, a control character or the end, but not
 ///   `--1`, which is minus minus one. `/*! ... */` is code to the server and
-///   kept, and a terminator inside one does not split it, as in a dump.
+///   kept whole, a terminator inside it included -- more lenient than the
+///   `mysql` client, which would split there and is why a dump wraps such a
+///   body in `DELIMITER ;;` as well.
 ///   `DELIMITER $$` on a line of its own changes the terminator until the
 ///   next one, as the `mysql` client does; that is how a procedure or a
 ///   trigger with a `BEGIN ... END` body is written in a script, and without
@@ -33,11 +35,16 @@ namespace schemata {
 /// - SQLite: `"..."` and `[...]` are identifiers, a backslash is an ordinary
 ///   character, and `--` always starts a comment. A `CREATE TRIGGER` runs to
 ///   the `END` closing its body, semicolons inside it included, with `CASE
-///   ... END` inside the body told apart from it.
+///   ... END` inside the body told apart from it. A trigger body the script
+///   never closes is refused, since everything after it would be one statement.
 ///
-/// \throws query_build_error when a literal, a quoted identifier or a block
-///         comment is still open at the end of the script, naming the line it
-///         opened on -- splitting such a script could only guess.
+/// A statement holding a `BEGIN ... END` body -- a trigger or procedure --
+/// comes back whole, and `migrate()` takes it as the one statement it is.
+///
+/// \throws query_build_error when a literal, a quoted identifier, a block
+///         comment or a SQLite trigger body is still open at the end of the
+///         script, naming the line it opened on -- splitting such a script
+///         could only guess.
 [[nodiscard]] std::vector<std::string> split_script(std::string_view script, Dialect dialect);
 
 } // namespace schemata

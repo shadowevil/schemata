@@ -182,12 +182,15 @@ inline constexpr std::string_view migrations_table = "__schemata_migrations";
 ///
 /// **A data-only migration is the exception.** When every statement of one
 /// migration reads or writes rows -- INSERT, UPDATE, DELETE, REPLACE, SELECT,
-/// WITH -- nothing in it commits implicitly, so on the MySQL family it runs in
+/// WITH, VALUES, TABLE, DO -- nothing in it commits implicitly, so on the MySQL
+/// family it runs in
 /// one transaction with its completion recorded inside it. A seed that fails
 /// at statement 150 of 260 leaves none of its rows and no record claiming
 /// them, and a process killed partway leaves the same. Detected per migration
-/// from each statement's leading keyword; one DDL statement, CALL or SET puts
-/// the whole migration back on the per-statement path. Keep seeds and backfills
+/// from each statement's leading keyword; one DDL statement, CALL, SET or
+/// executable comment (`/*! */`) puts the whole migration back on the
+/// per-statement path. Such a migration that failed has recorded no progress,
+/// so it may be corrected and run again without `allow_changed`, as on SQLite. Keep seeds and backfills
 /// in migrations of their own to get this, and keep their tables on InnoDB --
 /// a rollback cannot undo rows written to a MyISAM table.
 ///

@@ -138,11 +138,92 @@ void upgrade_history_key(driver::Connection& c) {
 /// rejects is one the two engines would disagree about, and disagreeing is
 /// the thing being prevented. `"` is a string on MySQL and an identifier on
 /// SQLite; either way its contents are not statement boundaries.
+///
+/// A compound body is one statement however many semicolons it holds: a
+/// trigger, procedure, function or event created with `BEGIN ... END`, and
+/// MariaDB's `BEGIN NOT ATOMIC ... END`. Both engines take such a body whole,
+/// and `split_script()` hands it over whole. Only a statement that starts
+/// with CREATE or BEGIN NOT is read that way, so `BEGIN; INSERT ...` is still
+/// two. Inside, an END closes the innermost CASE or BEGIN, and `END IF`,
+/// `END LOOP`, `END WHILE` and `END REPEAT` close nothing counted here.
 [[nodiscard]] bool holds_multiple_statements(std::string_view sql) {
     bool separated = false;
 
+    // Where a compound body stands. The first two words decide whether one
+    // can open at all.
+    std::string first;
+    std::string second;
+    int         words  = 0;
+    int         blocks = 0;  // open BEGINs
+    int         cases  = 0;  // open CASEs inside them
+
+    const auto is_word_char = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '_' || c == '$' || static_cast<unsigned char>(c) >= 0x80;
+    };
+    // The word starting at `at`, uppercased, and where it stops.
+    const auto word_at = [&](std::size_t at, std::size_t& stop) {
+        stop = at;
+        while (stop < sql.size() && is_word_char(sql[stop])) {
+            ++stop;
+        }
+        std::string word(sql.substr(at, stop - at));
+        for (char& c : word) {
+            if (c >= 'a' && c <= 'z') {
+                c = static_cast<char>(c - 'a' + 'A');
+            }
+        }
+        return word;
+    };
+
     for (std::size_t i = 0; i < sql.size(); ++i) {
         const char ch = sql[i];
+
+        if (is_word_char(ch)) {
+            if (separated) {
+                return true;
+            }
+            std::size_t stop = i;
+            const auto  word = word_at(i, stop);
+            i                = stop - 1;
+
+            if (words == 0) {
+                first = word;
+            } else if (words == 1) {
+                second = word;
+            }
+            ++words;
+
+            const bool compound = first == "CREATE" || (first == "BEGIN" && second == "NOT");
+            if (compound && word == "BEGIN") {
+                ++blocks;
+            } else if (compound && word == "CASE" && blocks > 0) {
+                ++cases;
+            } else if (compound && word == "END" && blocks > 0) {
+                // What it closes depends on the word after it: END IF and its
+                // kin close nothing counted, END CASE the statement form of
+                // CASE, and a bare END -- or one with a label -- the innermost
+                // CASE expression or BEGIN.
+                std::size_t next = stop;
+                while (next < sql.size() && (sql[next] == ' ' || sql[next] == '\t' ||
+                                             sql[next] == '\r' || sql[next] == '\n')) {
+                    ++next;
+                }
+                std::size_t after_stop = next;
+                const auto  after      = word_at(next, after_stop);
+                if (after == "IF" || after == "LOOP" || after == "WHILE" || after == "REPEAT") {
+                    i = after_stop - 1;
+                } else if (after == "CASE") {
+                    cases = cases > 0 ? cases - 1 : 0;
+                    i     = after_stop - 1;
+                } else if (cases > 0) {
+                    --cases;
+                } else {
+                    --blocks;
+                }
+            }
+            continue;
+        }
 
         if (ch == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
             while (i < sql.size() && sql[i] != '\n') {
@@ -195,7 +276,9 @@ void upgrade_history_key(driver::Connection& c) {
         }
 
         if (ch == ';') {
-            separated = true;
+            if (blocks == 0) {
+                separated = true;
+            }
             continue;
         }
 
@@ -488,6 +571,15 @@ void guard_list(const std::vector<Migration>& migrations,
                 migration.id, record->second.checksum, checksum));
         }
 
+        // Stopped before any statement was recorded: a data-only migration
+        // whose transaction rolled back, or one whose first statement failed.
+        // There is no progress for the edit to contradict, so it restarts as
+        // the new version -- which is also what SQLite does, where the failed
+        // run left no record at all.
+        if (record->second.steps == 0) {
+            continue;
+        }
+
         // Partly applied, and edited since. Resuming would start at a
         // statement index counted against a version that no longer exists,
         // so the index means nothing and skipping that many statements would
@@ -511,12 +603,19 @@ void guard_list(const std::vector<Migration>& migrations,
 /// failed statement did to its transaction. Anything else -- DDL, a CALL, a
 /// SET, a SAVEPOINT, a word nobody here knows -- keeps the migration on the
 /// per-statement path, which is always safe and only less atomic.
+///
+/// A statement holding an executable comment is not counted as data, whatever
+/// it starts with. `/*!NNNNN ... */` and `/*M! ... */` are code on one server
+/// and a comment on another, so the keyword the classifier reads through one
+/// may not be the statement the server runs.
 [[nodiscard]] bool only_touches_rows(const Migration& migration) {
     return !migration.statements.empty() &&
            std::all_of(migration.statements.begin(), migration.statements.end(),
                        [](const std::string& statement) {
-                           return driver::statement_kind(statement) ==
-                                  driver::StatementKind::rows;
+                           return statement.find("/*!") == std::string::npos &&
+                                  statement.find("/*M!") == std::string::npos &&
+                                  driver::statement_kind(statement) ==
+                                      driver::StatementKind::rows;
                        });
 }
 
@@ -703,8 +802,9 @@ MigrateResult migrate_locked(driver::Connection& c, const std::vector<Migration>
                 // Resuming exactly where it stopped.
                 from = std::min(record->second.steps, migration->statements.size());
             } else {
-                // Only reachable with allow_changed, which guard_list has
-                // already checked. The recorded progress counts statements of
+                // Reachable with allow_changed, or for a migration that
+                // stopped before recording any statement, which guard_list
+                // lets through without it. The recorded progress counts statements of
                 // a version that no longer exists, so the record is put back
                 // to nothing and the migration starts again from its first
                 // statement. Resetting the progress is the load-bearing half:
