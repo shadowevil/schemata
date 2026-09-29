@@ -33,22 +33,28 @@ namespace schemata {
 ///   MySQL family);
 /// - on the MySQL family, no more than fit in nine tenths of the server's
 ///   `max_allowed_packet`, read once per call, with each row's size estimated
-///   from its values: a string or a blob by its length in bytes, a number at
-///   its full width, and a few bytes of overhead for each. A row that does not
-///   fit on its own is refused, naming it, before anything is sent.
+///   from its values: a string or a blob by its length in bytes, a number --
+///   a bool included, which is bound as a BIGINT -- at its full width, and a
+///   few bytes of overhead for each. A row that does not fit on its own is
+///   refused, naming it, before anything is sent.
 ///
 /// Every full statement has the same SQL, so it is prepared once through the
 /// connection's statement cache (`Connection::prepare_cached()`) and run once
 /// per statement; a statement cut short -- the last, or one the packet ended
 /// early -- is prepared and closed on its own.
 ///
-/// **A call is all or nothing.** With no transaction open it runs in one of
-/// its own, committed at the end and rolled back if any statement fails. Inside
-/// an open transaction it joins it, under a savepoint named `schemata_bulk`
-/// that a failure rolls back to -- so a caller who catches the error and goes
-/// on finds none of the call's rows, and the caller's own work before it
+/// **A call is all or nothing, on a table that keeps transactions** -- InnoDB,
+/// and every SQLite table. With no transaction open it runs in one of its own,
+/// committed at the end and rolled back if any statement fails. Inside an open
+/// transaction it joins it, under a savepoint of its own -- `schemata_bulk_`
+/// and a number no other call has had, so a savepoint of the caller's is never
+/// replaced -- that a failure rolls back to: a caller who catches the error and
+/// goes on finds none of the call's rows, and the caller's own work before it
 /// untouched. A call that fits in one statement sends it alone, which is
-/// atomic by itself on every engine.
+/// atomic by itself. On a MySQL table that keeps none -- MyISAM, MEMORY and
+/// the other non-transactional engines -- `BEGIN`, `ROLLBACK` and savepoints
+/// undo nothing, and the rows written before a failure stay written, those of
+/// the failing statement ahead of the row it failed on included.
 ///
 /// **It bypasses the change tracker**, as `Query::update()` does: nothing is
 /// tracked or snapshotted, and an entity a `Context` tracks keeps the values it
@@ -122,7 +128,8 @@ struct BulkUpsert {
 
 /// The bytes one value is counted as against `max_allowed_packet`.
 ///
-/// Its payload -- a string's or a blob's length, eight for any number -- and
+/// Its payload -- a string's or a blob's length, eight for any number, a bool
+/// included, since the MySQL driver binds one as `MYSQL_TYPE_LONGLONG` -- and
 /// the most the protocol spends around it: a length prefix, the type, a bit
 /// of the null map.
 [[nodiscard]] std::size_t bulk_value_bytes(const Value& value) noexcept;
@@ -211,7 +218,8 @@ template <EntityRange R>
 /// \returns the rows inserted, as the engines count them.
 /// \throws  query_build_error for an entity the model does not hold, or when
 ///          `options` names key or update columns; whatever the driver raises
-///          otherwise, with nothing of the call's left written.
+///          otherwise, with nothing of the call's left written on a table
+///          that keeps transactions.
 template <detail::EntityRange R>
 std::int64_t insert_many(driver::Connection& connection, const Model& model, const R& entities,
                          const BulkOptions& options = {}) {
@@ -222,11 +230,14 @@ std::int64_t insert_many(driver::Connection& connection, const Model& model, con
 ///
 /// The key is `BulkOptions::key_columns`, the primary key by default. The
 /// columns written are every mapped column but a generated key, which is
-/// written too where it is one of the key columns -- as the entity holds it,
-/// so a zero there is sent as a zero, which SQLite stores as the key 0 and the
-/// MySQL family, unless `NO_AUTO_VALUE_ON_ZERO` is set, takes as asking for a
-/// new one. Where the key is another unique key, a generated one is left out:
-/// a row inserted is given one, a row overwritten keeps its own.
+/// written too where it is one of the key columns. An entity already saved
+/// sends the key it holds, and finds its row by it. A new one -- holding the
+/// zero of an entity never saved -- sends NULL there, so the row is inserted
+/// with a key the engine generates, on every engine and whatever the MySQL
+/// family's `sql_mode` (`NO_AUTO_VALUE_ON_ZERO` included); as on
+/// `insert_many()`, that key is not read back into the entity. Where the key is
+/// another unique key, a generated one is left out: a row inserted is given
+/// one, a row overwritten keeps its own.
 ///
 /// SQL per engine, with `k` the key and `c` a column overwritten:
 ///
@@ -254,11 +265,18 @@ std::int64_t upsert_many(driver::Connection& connection, const Model& model, con
 /// Insert rows of values into `table`, one value per column of `columns` in
 /// each row.
 ///
-/// For a table no entity maps, or rows that are not entities. The names are
-/// quoted as the model's are, and every value is a bound parameter. A row of
-/// the wrong width is refused naming it, and so is a column named twice --
-/// in any case, since no engine tells column names apart by case. No rows
-/// returns 0 with nothing sent.
+/// For a table no entity maps, or rows that are not entities. These and
+/// `upsert_rows()` (and their `Context` forwarders) are the one place the
+/// library takes a table or column name from the caller rather than the
+/// model: each is quoted by the same `quote_identifier()` as the model's, and
+/// an empty one, or one holding a NUL, is refused with `query_build_error`.
+/// Every value is a bound parameter. A row of the wrong width is refused
+/// naming it, and so is a column named twice -- in any case, since no engine
+/// tells column names apart by case. No rows returns 0 with nothing sent.
+///
+/// `table` is a bare name, of a table in the connection's default schema. A
+/// schema-qualified `db.t` is not supported: it is quoted as one name, dot and
+/// all, and names a table called that.
 ///
 /// The overload taking a `Model` checks a table it holds: a column it does not
 /// map is refused, and each value is held to its column as a save holds it.
@@ -281,8 +299,9 @@ std::int64_t insert_rows(driver::Connection& connection, const Model& model,
 /// As `upsert_many()`, and as `insert_rows()` for the rows. The key has to be
 /// named for a table the model does not hold; on the MySQL family it is then
 /// checked against the table's unique indexes as the server reports them
-/// (`information_schema.STATISTICS`), a prefix or functional index not
-/// counting.
+/// (`SHOW INDEX`, which sees a `TEMPORARY` table and takes the name exactly),
+/// a prefix or functional index not counting. A table the server does not
+/// find there is refused with `query_build_error`, nothing sent.
 std::int64_t upsert_rows(driver::Connection& connection, std::string_view table,
                          const std::vector<std::string>&        columns,
                          const std::vector<std::vector<Value>>& rows,

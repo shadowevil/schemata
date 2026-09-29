@@ -483,10 +483,15 @@ nobody can heal.
 SQL cannot parameterise a table or column name. Identifiers are therefore
 the only place text reaches the server as syntax rather than as data.
 
-Schemata closes this structurally: no public API accepts a caller-supplied
-identifier, every identifier originates in the model, and every identifier
-is delimiter-quoted on emit. Values are bound, always; there is no
-interpolation path in the query API at all.
+Schemata closes this structurally: every identifier is delimiter-quoted on
+emit, and every identifier originates in the model -- with one exception.
+`insert_rows()` and `upsert_rows()`, and their `Context` forwarders, write to
+a table no entity need map, so they take the table and column names from the
+caller. Those go through the same `quote_identifier()` as the model's, and an
+empty name or one holding a NUL is refused as the caller's mistake
+(`query_build_error`), not reported as a defect in the model. No other public
+API accepts a caller-supplied identifier. Values are bound, always; there is
+no interpolation path in the query API at all.
 
 A name the library makes up -- `FK_`, `IX_`, `UX_` and `CK_`, built from table
 and column names -- is held to 64 characters on every engine, SQLite included,
@@ -1156,8 +1161,8 @@ MariaDB's `ON DUPLICATE KEY UPDATE` names none: it fires on a collision with
 any unique key of the table, and overwrites the row it collided with there. No
 spelling of the statement narrows it. So `upsert_many()` and `upsert_rows()`
 check, before anything is sent, that the key named is the primary key or a
-unique index -- as the model has the table, or as `information_schema` reports
-one the model does not hold -- because keying on anything else would be keyed
+unique index -- as the model has the table, or as `SHOW INDEX` reports one the
+model does not hold -- because keying on anything else would be keyed
 on something other than what the call says. What the check cannot stop is the
 case it is documented for: keyed on the id, a row whose unique email collides
 with another row's overwrites that row on the servers and fails on SQLite.
@@ -1169,11 +1174,24 @@ values it already had -- one, under `MySqlOptions::found_rows`.
 A multi-row write runs as one transaction, or under a savepoint inside the
 caller's, because a call cut into several statements would otherwise leave the
 statements before a failure applied: every engine rolls back the statement
-that failed and nothing before it. And it reads no generated key back. MySQL
-reports the first id of a multi-row insert, SQLite the last, and under
-InnoDB's default `innodb_autoinc_lock_mode` = 2 the ids of one statement need
-not be consecutive, so which row got which cannot be told from either. The
-tracker's one-row inserts are the path for a caller who needs the keys.
+that failed and nothing before it. That holds on a table that keeps
+transactions -- InnoDB, and SQLite's. On MyISAM, MEMORY and the MySQL family's
+other non-transactional engines, `BEGIN`, `ROLLBACK` and savepoints undo
+nothing, so the rows written before a failure stay, those the failing
+statement wrote ahead of it included. The savepoint's name is
+`schemata_bulk_` and a number of the call's own, because MySQL replaces a
+savepoint of the same name: a fixed one would take the caller's.
+
+An upsert keyed on a generated key sends NULL for an entity that holds the
+zero of one never saved, so each such row gets a key of the engine's. Sent as
+0, the new rows of one call would all be the row with key 0 on SQLite, and on
+the servers under `NO_AUTO_VALUE_ON_ZERO`.
+
+No multi-row write reads a generated key back. MySQL reports the first id of a
+multi-row insert, SQLite the last, and under InnoDB's default
+`innodb_autoinc_lock_mode` = 2 the ids of one statement need not be
+consecutive, so which row got which cannot be told from either. The tracker's
+one-row inserts are the path for a caller who needs the keys.
 
 ## Settled, for now
 

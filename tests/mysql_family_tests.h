@@ -3768,4 +3768,87 @@ inline void a_bulk_write_is_cut_to_the_packet(std::string_view p, std::uint16_t 
     CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM big"), static_cast<std::int64_t>(count));
 }
 
+/// For a table the model does not hold, the unique keys are the ones of the
+/// table a statement would write: a TEMPORARY table's, which
+/// information_schema does not list. A table that is not there is said to be
+/// missing, not to have no unique key.
+inline void a_bulk_upsert_finds_the_table_a_statement_would(std::string_view p,
+                                                            std::uint16_t    port,
+                                                            const ConnectFn& c) {
+    using schemata::Value;
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    db.execute("CREATE TEMPORARY TABLE tmp_codes (id INT PRIMARY KEY, code VARCHAR(16), "
+               "v INT, UNIQUE KEY u_code (code))");
+    db.execute("INSERT INTO tmp_codes VALUES (1, 'a', 1), (2, 'b', 2)");
+
+    schemata::BulkOptions by_code;
+    by_code.key_columns    = {"code"};
+    by_code.update_columns = std::vector<std::string>{"v"};
+    (void)schemata::upsert_rows(db, "tmp_codes", {"id", "code", "v"},
+                                {{Value(std::int64_t{9}), Value("b"), Value(std::int64_t{20})},
+                                 {Value(std::int64_t{3}), Value("c"), Value(std::int64_t{3})}},
+                                by_code);
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM tmp_codes"), std::int64_t{3});
+    CHECK_EQ(session_int(db, "SELECT v FROM tmp_codes WHERE id = 2"), std::int64_t{20});
+
+    // Still keyed only on a unique key of it.
+    schemata::BulkOptions by_v;
+    by_v.key_columns = {"v"};
+    CHECK_THROWS_AS(schemata::upsert_rows(db, "tmp_codes", {"id", "code", "v"},
+                                          {{Value(std::int64_t{4}), Value("d"),
+                                            Value(std::int64_t{4})}},
+                                          by_v),
+                    schemata::query_build_error);
+
+    schemata::BulkOptions by_id;
+    by_id.key_columns = {"id"};
+    const std::vector<std::vector<Value>> row{{Value(std::int64_t{1})}};
+    const auto missing = sch_test::bulk_roundtrip::message_of<schemata::query_build_error>(
+        [&] { (void)schemata::upsert_rows(db, "no_such_table", {"id"}, row, by_id); });
+    CHECK(missing.find("found no table of that name in the connection's default schema") !=
+          std::string::npos);
+    CHECK(missing.find("schema-qualified") == std::string::npos);
+
+    // A schema-qualified name is one name, and the message says so.
+    const auto qualified = sch_test::bulk_roundtrip::message_of<schemata::query_build_error>(
+        [&] { (void)schemata::upsert_rows(db, "mysql.user", {"id"}, row, by_id); });
+    CHECK(qualified.find("found no table of that name") != std::string::npos);
+    CHECK(qualified.find("schema-qualified name is not supported") != std::string::npos);
+}
+
+/// A call inside the caller's transaction runs under a savepoint of its own
+/// name, so the caller's savepoints -- one named as a call's once was
+/// included -- are there after it, to roll back to.
+inline void a_bulk_write_leaves_the_callers_savepoints_alone(std::string_view p,
+                                                             std::uint16_t    port,
+                                                             const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE sp (id INT PRIMARY KEY, v INT)");
+
+    std::vector<std::vector<schemata::Value>> rows;
+    for (std::int64_t id = 1; id <= 10; ++id) {
+        rows.push_back({schemata::Value(id), schemata::Value(id)});
+    }
+    schemata::BulkOptions options;
+    options.max_rows_per_statement = 3;  // several statements, so the savepoint
+
+    db.begin();
+    db.execute("INSERT INTO sp VALUES (100, 100)");
+    db.savepoint("schemata_bulk");
+    db.savepoint("mine");
+    CHECK_EQ(schemata::insert_rows(db, "sp", {"id", "v"}, rows, options), std::int64_t{10});
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM sp"), std::int64_t{11});
+
+    db.rollback_to("mine");
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM sp"), std::int64_t{1});
+    CHECK_EQ(schemata::insert_rows(db, "sp", {"id", "v"}, rows, options), std::int64_t{10});
+    db.rollback_to("schemata_bulk");
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM sp"), std::int64_t{1});
+    db.commit();
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM sp"), std::int64_t{1});
+}
+
 } // namespace sch_test::mysql_family

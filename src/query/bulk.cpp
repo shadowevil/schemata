@@ -1,7 +1,9 @@
 #include <schemata/query/bulk.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <format>
 #include <string>
 #include <utility>
@@ -14,8 +16,14 @@
 namespace schemata {
 namespace {
 
-/// The savepoint a call that joins the caller's transaction runs under.
-constexpr std::string_view bulk_savepoint = "schemata_bulk";
+/// The savepoint a call that joins the caller's transaction runs under:
+/// `schemata_bulk_` and a number no other call in the process has had. MySQL
+/// replaces a savepoint of the same name, so a fixed one would have taken the
+/// caller's own of that name and then released it.
+[[nodiscard]] std::string bulk_savepoint() {
+    static std::atomic<std::uint64_t> calls{0};
+    return std::format("schemata_bulk_{}", calls.fetch_add(1, std::memory_order_relaxed) + 1);
+}
 
 /// Two column names the engines would call the same, without regard to ASCII
 /// case: none of the three tells column names apart by case.
@@ -79,6 +87,36 @@ void require_distinct(const std::vector<std::string>& names, std::string_view wh
                     what, table, names[j], names[i], names[j]));
             }
         }
+    }
+}
+
+/// What a generated key holds before its entity is first saved: the zero a
+/// tracked insert leaves unsent and replaces with the key the engine gave.
+[[nodiscard]] bool is_unsaved_key(const Value& value) {
+    const auto& storage = value.storage();
+    if (const auto* signed_key = std::get_if<std::int64_t>(&storage)) {
+        return *signed_key == 0;
+    }
+    if (const auto* unsigned_key = std::get_if<std::uint64_t>(&storage)) {
+        return *unsigned_key == 0;
+    }
+    return false;
+}
+
+/// Refuse a table or column name `quote_identifier()` cannot quote: an empty
+/// one, or one holding a NUL.
+void require_quotable(std::string_view name, std::string_view what, std::string_view table) {
+    if (name.empty()) {
+        throw query_build_error(std::format(
+            "schemata: a multi-row write names an empty {} name{}, and no engine has one",
+            what, what == "table" ? std::string{} : std::format(" for '{}'", table)));
+    }
+    if (name.find('\0') != std::string_view::npos) {
+        // Printed up to the NUL alone, so the message stays a C string.
+        throw query_build_error(std::format(
+            "schemata: a multi-row write names the {} '{}', which holds a NUL byte; no "
+            "identifier can",
+            what, name.substr(0, name.find('\0'))));
     }
 }
 
@@ -224,29 +262,82 @@ void require_storable_row(const Write& write, const std::vector<Value>& row) {
         return keys;
     }
 
-    // A prefix index (SUB_PART) or a functional one (no COLUMN_NAME) is unique
-    // over something other than the columns, so naming them is not keying on
-    // it: two rows that differ past the prefix still collide.
-    auto stmt = connection.prepare_cached(
-        "SELECT INDEX_NAME, COLUMN_NAME, SUB_PART FROM information_schema.STATISTICS "
-        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND NON_UNIQUE = 0 "
-        "ORDER BY INDEX_NAME, SEQ_IN_INDEX");
-    stmt->bind(0, std::string_view{write.table});
-
+    // SHOW INDEX rather than information_schema.STATISTICS: it finds the table
+    // as a statement would, by its exact name and a TEMPORARY table first,
+    // where STATISTICS lists no temporary table and MariaDB matches its name
+    // there without regard to case -- `Foo` and `foo` as one table under
+    // lower_case_table_names=0. And a table that is not there is an error,
+    // not a table without a unique key.
     std::vector<std::string> names;
     std::vector<bool>        usable;
-    while (stmt->step()) {
-        const auto name = stmt->get_string(0);
-        if (names.empty() || names.back() != name) {
-            names.push_back(name);
-            keys.emplace_back();
-            usable.push_back(true);
+    try {
+        auto stmt = connection.prepare(
+            "SHOW INDEX FROM " + quote_identifier(write.table, connection.dialect()));
+
+        // By name: MySQL adds Visible and Expression, MariaDB Ignored.
+        int non_unique = -1;
+        int key_name   = -1;
+        int column     = -1;
+        int sub_part   = -1;
+        int expression = -1;
+        for (int i = 0; i < stmt->column_count(); ++i) {
+            const auto name = stmt->column_name(i);
+            for (auto [wanted, slot] : {std::pair{"Non_unique", &non_unique},
+                                        std::pair{"Key_name", &key_name},
+                                        std::pair{"Column_name", &column},
+                                        std::pair{"Sub_part", &sub_part},
+                                        std::pair{"Expression", &expression}}) {
+                if (same_name(name, wanted)) {
+                    *slot = i;
+                }
+            }
         }
-        if (stmt->is_null(1) || !stmt->is_null(2)) {
-            usable.back() = false;
-            continue;
+        if (non_unique < 0 || key_name < 0 || column < 0 || sub_part < 0) {
+            throw query_build_error(std::format(
+                "schemata: SHOW INDEX FROM '{}' did not report the columns the upsert's key "
+                "is checked against (Non_unique, Key_name, Column_name, Sub_part)",
+                write.table));
         }
-        keys.back().push_back(stmt->get_string(1));
+
+        while (stmt->step()) {
+            if (stmt->get_int64(non_unique) != 0) {
+                continue;
+            }
+            const auto name = stmt->get_string(key_name);
+            auto       at   = std::find(names.begin(), names.end(), name);
+            if (at == names.end()) {
+                names.push_back(name);
+                keys.emplace_back();
+                usable.push_back(true);
+                at = names.end() - 1;
+            }
+            const auto i = static_cast<std::size_t>(at - names.begin());
+
+            // A prefix part (Sub_part) or a functional one (an Expression, and
+            // no Column_name) is unique over something other than the column,
+            // so naming the columns is not keying on it: two rows that differ
+            // past the prefix still collide.
+            if (stmt->is_null(column) || !stmt->is_null(sub_part) ||
+                (expression >= 0 && !stmt->is_null(expression))) {
+                usable[i] = false;
+                continue;
+            }
+            keys[i].push_back(stmt->get_string(column));
+        }
+    } catch (const database_error& e) {
+        // ER_NO_SUCH_TABLE.
+        if (e.native_code() != 1146) {
+            throw;
+        }
+        throw query_build_error(std::format(
+            "schemata: the upsert into '{}' found no table of that name in the connection's "
+            "default schema, so there is no unique key to check its key against.{}",
+            write.table,
+            write.table.find('.') == std::string::npos
+                ? std::string{}
+                : std::format(" A schema-qualified name is not supported: '{}' is quoted as "
+                              "one name, dot and all, not as a schema and a table in it.",
+                              write.table)));
     }
 
     std::vector<std::vector<std::string>> whole;
@@ -301,18 +392,24 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
                                           const std::vector<std::vector<Value>>& rows,
                                           const std::vector<std::size_t>&        chunks,
                                           std::size_t per_statement) {
-    std::int64_t       total = 0;
-    std::size_t        next  = 0;
-    std::string        full;
-    std::vector<Value> params;
+    std::int64_t total = 0;
+    std::size_t  next  = 0;
+    std::string  full;
+
+    // Bound from the rows where they are: the driver copies what it keeps of
+    // a string or a blob, and a copy here as well would hold every payload of
+    // the statement twice.
+    const auto bind_chunk = [&](driver::Statement& stmt, std::size_t first,
+                                std::size_t count) {
+        int index = 0;
+        for (std::size_t i = first; i < first + count; ++i) {
+            for (const Value& value : rows[i]) {
+                detail::bind_value(stmt, index++, value);
+            }
+        }
+    };
 
     for (const std::size_t count : chunks) {
-        params.clear();
-        for (std::size_t i = next; i < next + count; ++i) {
-            params.insert(params.end(), rows[i].begin(), rows[i].end());
-        }
-        next += count;
-
         // Every full statement has the same text, so it is prepared once and
         // kept; one cut short has a text of its own, and is not worth a place
         // in the cache.
@@ -321,15 +418,16 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
                 full = sql.text(count);
             }
             auto stmt = connection.prepare_cached(full);
-            bind_params(*stmt, params);
+            bind_chunk(*stmt, next, count);
             while (stmt->step()) {
             }
         } else {
             auto stmt = connection.prepare(sql.text(count));
-            bind_params(*stmt, params);
+            bind_chunk(*stmt, next, count);
             while (stmt->step()) {
             }
         }
+        next += count;
         total += connection.affected_rows();
     }
     return total;
@@ -394,7 +492,8 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
     const auto per_statement = detail::bulk_rows_per_statement(limits);
     const auto chunks        = detail::plan_bulk_chunks(rows, limits);
 
-    // One statement is atomic on its own, on every engine.
+    // One statement is atomic on its own, on every engine, where the table
+    // keeps transactions.
     if (chunks.size() == 1) {
         return run_statements(connection, sql, rows, chunks, per_statement);
     }
@@ -418,16 +517,18 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
 
     // Inside the caller's transaction, under a savepoint of its own: a failed
     // statement is undone by every engine, the statements before it are not.
-    connection.savepoint(bulk_savepoint);
+    // On a table that keeps no transaction -- MyISAM, MEMORY -- neither is.
+    const auto savepoint = bulk_savepoint();
+    connection.savepoint(savepoint);
     try {
         total = run_statements(connection, sql, rows, chunks, per_statement);
-        connection.release_savepoint(bulk_savepoint);
+        connection.release_savepoint(savepoint);
     } catch (...) {
         try {
             // Refused before it is sent if the failure took the whole
             // transaction with it, which leaves nothing to roll back to.
-            connection.rollback_to(bulk_savepoint);
-            connection.release_savepoint(bulk_savepoint);
+            connection.rollback_to(savepoint);
+            connection.release_savepoint(savepoint);
         } catch (...) {
             // The failure that brought us here is the one worth reporting.
         }
@@ -446,9 +547,15 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
     write.columns = columns;
     write.upsert  = upsert;
 
+    // The one place a caller hands the library a name to quote, so a name
+    // quoting cannot take is the caller's mistake, not the model's defect.
+    require_quotable(table, "table", table);
     if (columns.empty()) {
         throw query_build_error(
             std::format("schemata: the write to '{}' names no columns", table));
+    }
+    for (const auto& name : columns) {
+        require_quotable(name, "column", table);
     }
     require_distinct(columns, "the column list", table);
 
@@ -577,9 +684,8 @@ std::size_t bulk_value_bytes(const Value& value) noexcept {
     if (std::holds_alternative<std::monostate>(storage)) {
         return around;
     }
-    if (std::holds_alternative<bool>(storage)) {
-        return 1 + around;
-    }
+    // Any number, a bool included: the MySQL driver binds a bool as a
+    // MYSQL_TYPE_LONGLONG, eight bytes like the rest.
     return 8 + around;
 }
 
@@ -647,6 +753,7 @@ std::int64_t bulk_entities(driver::Connection& connection, const Model& model,
 
     // A generated key is the engine's to fill, as on a tracked insert -- unless
     // it is what an upsert keys on, when the row cannot be found without it.
+    // Even then a new entity's is left to the engine, below.
     const auto keys = upsert ? upsert_keys(table, table->name, options)
                              : std::vector<std::string>{};
     for (const Column& column : table->columns) {
@@ -669,7 +776,16 @@ std::int64_t bulk_entities(driver::Connection& connection, const Model& model,
                     "schemata: column '{}' has no accessor and cannot be written",
                     column->name));
             }
-            row.push_back(column->get(item));
+            Value value = column->get(item);
+            // A generated key the upsert keys on, holding the zero of an
+            // entity never saved: sent as NULL, which every engine fills with
+            // a new key whatever its mode. Sent as 0 it would be the key 0 on
+            // SQLite, and on the MySQL family under NO_AUTO_VALUE_ON_ZERO,
+            // and the new rows of one call would all collide on it.
+            if (column->identity && is_unsaved_key(value)) {
+                value = Value{};
+            }
+            row.push_back(std::move(value));
         }
         rows.push_back(std::move(row));
     }

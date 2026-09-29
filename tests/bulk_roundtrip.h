@@ -218,6 +218,50 @@ inline void upsert_many_inserts_and_overwrites(const OpenFn& open) {
              mysql_family ? std::int64_t{0} : std::int64_t{1});
 }
 
+/// Keyed on a generated key, an entity never saved is inserted with a key of
+/// the engine's, and one already saved overwrites its row. A zero sent as a
+/// zero would make the new ones one row with the key 0 -- on SQLite, and on
+/// the MySQL family under NO_AUTO_VALUE_ON_ZERO, which is set here to show
+/// the sql_mode does not matter.
+inline void upsert_many_gives_new_entities_generated_keys(const OpenFn& open) {
+    auto db = open_with_schema(open);
+    if (schemata::is_mysql_family(db->dialect())) {
+        db->execute("SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@sql_mode, ''), "
+                    "'NO_AUTO_VALUE_ON_ZERO')");
+    }
+
+    std::vector<Logged> saved(1);
+    saved[0].label = "saved";
+    CHECK_EQ(schemata::insert_many(*db, model(), saved), std::int64_t{1});
+    const auto existing =
+        schemata::rows_from_sql<std::int64_t>(*db, "SELECT id FROM bulk_logged").front();
+    CHECK(existing != 0);
+
+    std::vector<Logged> rows(4);
+    rows[0].label = "new a";
+    rows[1].id    = existing;
+    rows[1].label = "overwritten";
+    rows[2].label = "new b";
+    rows[3].label = "new c";
+    (void)schemata::upsert_many(*db, model(), rows);
+
+    CHECK_EQ(count(*db, "bulk_logged"), std::int64_t{4});
+    CHECK_EQ(schemata::rows_from_sql<std::string>(
+                 *db, std::format("SELECT label FROM bulk_logged WHERE id = {}", existing))
+                 .front(),
+             std::string("overwritten"));
+    CHECK_EQ(schemata::rows_from_sql<std::int64_t>(
+                 *db, std::format("SELECT COUNT(DISTINCT id) FROM bulk_logged WHERE id > 0 "
+                                  "AND id <> {} AND label LIKE 'new %'",
+                                  existing))
+                 .front(),
+             std::int64_t{3});
+
+    // Not read back: the new entities still hold the zero they were sent with.
+    CHECK_EQ(rows[0].id, std::int64_t{0});
+    CHECK_EQ(rows[3].id, std::int64_t{0});
+}
+
 /// Only the columns named are overwritten.
 inline void upsert_overwrites_only_the_update_columns(const OpenFn& open) {
     auto db = open_with_schema(open);
@@ -381,6 +425,19 @@ inline void a_bad_call_is_refused_with_nothing_sent(const OpenFn& open) {
     overwrite_key.update_columns = std::vector<std::string>{"id", "name"};
     CHECK_THROWS_AS(schemata::upsert_many(*db, model(), items(1, 1), overwrite_key),
                     schemata::query_build_error);
+
+    // A name no identifier can be, table or column: the caller's mistake, so a
+    // query_build_error, where quote_identifier() would call it the model's.
+    const std::vector<std::vector<Value>> one{{Value(std::int64_t{1})}};
+    CHECK_THROWS_AS(schemata::insert_rows(*db, "", {"id"}, one), schemata::query_build_error);
+    CHECK_THROWS_AS(schemata::insert_rows(*db, "bulk_items", {""}, one),
+                    schemata::query_build_error);
+    CHECK_THROWS_AS(schemata::insert_rows(*db, std::string("bulk\0items", 10), {"id"}, one),
+                    schemata::query_build_error);
+    CHECK_THROWS_AS(schemata::upsert_rows(*db, "bulk_items", {std::string("i\0d", 3)}, one),
+                    schemata::query_build_error);
+    // Even with no rows to write: the name is wrong whatever is sent.
+    CHECK_THROWS_AS(schemata::insert_rows(*db, "", {"id"}, {}), schemata::query_build_error);
 
     // A table the model does not hold has no primary key to default to.
     CHECK_THROWS_AS(schemata::upsert_rows(*db, "bulk_items", {"id"},

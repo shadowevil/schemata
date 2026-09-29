@@ -65,6 +65,10 @@ template <typename Row, std::size_t... I>
 /// \throws query_build_error, and nothing is sent.
 void require_no_transaction_control(driver::Connection& connection, std::string_view sql);
 
+/// Bind one value to parameter `index`, as `bind_params()` binds each of its
+/// own. For a caller whose values are not held in one vector.
+void bind_value(driver::Statement& stmt, int index, const Value& value);
+
 } // namespace detail
 
 /// Bind a fragment's parameters to a prepared statement, in order.

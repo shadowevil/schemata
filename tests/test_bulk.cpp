@@ -167,7 +167,8 @@ TEST(core, a_row_too_large_for_any_statement_is_refused_naming_it) {
 
 TEST(core, a_value_is_counted_at_its_full_width) {
     CHECK_EQ(detail::bulk_value_bytes(Value()), std::size_t{3});
-    CHECK_EQ(detail::bulk_value_bytes(Value(true)), std::size_t{4});
+    // Bound as a BIGINT, so eight bytes like any number.
+    CHECK_EQ(detail::bulk_value_bytes(Value(true)), std::size_t{11});
     CHECK_EQ(detail::bulk_value_bytes(Value(std::int64_t{1})), std::size_t{11});
     CHECK_EQ(detail::bulk_value_bytes(Value(std::uint64_t{1})), std::size_t{11});
     CHECK_EQ(detail::bulk_value_bytes(Value(1.5)), std::size_t{11});

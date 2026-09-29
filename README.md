@@ -288,8 +288,12 @@ ctx.upsert_rows("stock", {"sku", "qty"},       // a table no entity maps
 As many rows to a statement as the engine takes: bounded by
 `max_rows_per_statement`, by the parameters one statement may bind (32766 on
 SQLite, 65,535 on MySQL and MariaDB), and on the servers by nine tenths of
-`max_allowed_packet`. A call is all or nothing -- in a transaction of its own,
-or under a savepoint in one already open. SQLite upserts with `ON CONFLICT ...
+`max_allowed_packet`. A call is all or nothing on a table that keeps
+transactions (InnoDB, SQLite) -- in a transaction of its own, or under a
+savepoint in one already open; on MyISAM, MEMORY and the other
+non-transactional MySQL engines the rows written before a failure stay. An
+upsert keyed on a generated key inserts a new entity (key 0) with a key the
+engine generates. SQLite upserts with `ON CONFLICT ...
 DO UPDATE`, MySQL with `ON DUPLICATE KEY UPDATE` and a row alias, MariaDB with
 `VALUE()`; on those two the key must be the primary key or a unique index,
 since the server fires on any unique key. Like the set-based writes they

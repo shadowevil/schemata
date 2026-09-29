@@ -93,11 +93,11 @@ struct PoolOptions {
     /// time. DDL the pool cannot see -- from another process, a migration
     /// tool or a connection opened without the pool, run by a factory that
     /// then fails (throws or returns nothing), or inside a `CALL`, a compound
-    /// statement, an `EXECUTE` or a later statement of a multi-statement
-    /// string -- has to be followed by
-    /// `ConnectionPool::clear_statement_caches()`, or a column renamed there
-    /// keeps its old name in statements cached here. With this true none of
-    /// that arises: the reset empties the cache on every return.
+    /// statement, an `EXECUTE` or a later statement of a multi-statement string
+    /// -- has to be followed by `ConnectionPool::clear_statement_caches()`, or
+    /// a column renamed there keeps its old name in statements cached here.
+    /// With this true none of that arises: the reset empties the cache on
+    /// every return.
     bool reset_session_on_return = true;
 
     /// The statement cache each connection the pool opens gets. Off by

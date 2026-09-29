@@ -72,17 +72,32 @@ versioning, with the caveat that everything before 1.0 may change.
   older MySQL with `VALUES(c)`, MariaDB with `VALUE(c)`, and nothing to
   overwrite as `k = k` on the first key column rather than `INSERT IGNORE`. On
   those two the key must be the primary key or a unique index -- the server
-  fires on any unique key -- and anything else is refused before it is sent.
-  Rows go as many to a statement as `max_rows_per_statement`, the parameters a
-  statement may bind (new `Connection::max_parameters()`: SQLite's
-  `SQLITE_LIMIT_VARIABLE_NUMBER`, 65,535 on the MySQL family) and, on the
-  servers, nine tenths of `max_allowed_packet` allow; a row too large for any
-  statement is refused, named. Full statements share one text and are
-  prepared once through the statement cache. A call is all or nothing: in a
-  transaction of its own, or under a savepoint named `schemata_bulk` in one
-  already open. The change tracker is bypassed, and generated keys are not
-  read back into the entities. Each engine's affected-row count is documented
-  on `upsert_many()`.
+  fires on any unique key -- and anything else is refused before it is sent;
+  for a table the model does not hold, the server's are read with `SHOW
+  INDEX`, which sees a `TEMPORARY` table, and a table not found in the
+  connection's default schema is refused as such (`table` is a bare name; a
+  schema-qualified `db.t` is not supported). An upsert keyed on a generated
+  key sends NULL for a new entity (key 0), so each is inserted with a key the
+  engine generates, whatever the `sql_mode`. Rows go as many to a statement
+  as `max_rows_per_statement`, the parameters a statement may bind (new
+  `Connection::max_parameters()`: SQLite's `SQLITE_LIMIT_VARIABLE_NUMBER`,
+  65,535 on the MySQL family) and, on the servers, nine tenths of
+  `max_allowed_packet` allow; a row too large for any statement is refused,
+  named. Full statements share one text and are prepared once through the
+  statement cache. A call is all or nothing on a table that keeps
+  transactions (InnoDB, SQLite): in a transaction of its own, or under a
+  savepoint of its own (`schemata_bulk_` and a number, so a caller's
+  savepoint is never replaced) in one already open. On MyISAM, MEMORY and
+  the other non-transactional MySQL engines, rows written before a failure
+  stay, and `BEGIN`, `ROLLBACK` and savepoints undo nothing. The change
+  tracker is bypassed, and generated keys are not read back into the
+  entities. Each engine's affected-row count is documented on
+  `upsert_many()`. `insert_rows()` and `upsert_rows()` are the one API that
+  takes table and column names from the caller (D8 and
+  `<schemata/core/identifier.h>` now say so): they are quoted as the model's
+  are, and an empty one or one holding a NUL is a `query_build_error`.
+  `driver::Connection::max_parameters()` is a new virtual, so a driver built
+  outside this tree needs a rebuild (there is no ABI promise before 1.0).
 
 ### Connections
 

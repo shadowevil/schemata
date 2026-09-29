@@ -15,10 +15,14 @@ namespace schemata {
 /// reaches the server as syntax rather than as data, which makes them the
 /// real injection surface in any mapping library.
 ///
-/// Schemata closes that surface structurally rather than by filtering. No
-/// public API accepts a caller-supplied identifier string; every identifier
-/// originates in the model, and every identifier is quoted on emit by the
-/// functions below.
+/// Schemata closes that surface structurally rather than by filtering. Every
+/// identifier is quoted on emit by the functions below, and every one
+/// originates in the model -- with one exception, named: `insert_rows()` and
+/// `upsert_rows()` in `<schemata/query/bulk.h>`, and their `Context`
+/// forwarders, take a table and column names from the caller. Those are
+/// quoted by the same `quote_identifier()`, and an empty one or one holding a
+/// NUL is refused there as the caller's mistake (`query_build_error`) before
+/// it gets here. No other public API accepts a caller-supplied identifier.
 
 /// Quote an identifier for the given dialect.
 ///

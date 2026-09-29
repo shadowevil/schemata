@@ -62,55 +62,60 @@ std::int64_t execute_sql(driver::Connection& connection, std::string_view sql,
     return connection.affected_rows();
 }
 
+namespace detail {
+
+void bind_value(driver::Statement& stmt, int index, const Value& value) {
+    // Null first, and not through kind(): a null Value reports itself as
+    // text, since it carries no type of its own. Switching on kind()
+    // alone would bind an empty string for every NULL.
+    if (value.is_null()) {
+        stmt.bind_null(index);
+        return;
+    }
+
+    switch (value.kind()) {
+        case ColumnType::boolean:
+            stmt.bind(index, value.as_bool());
+            break;
+        case ColumnType::real:
+            // Every path that builds a value refuses NaN already, with a
+            // message that knows whether it was being compared or stored.
+            // This catches the paths that build none -- a parameter handed
+            // to from_sql() or rows_from_sql() -- where SQLite would bind
+            // NULL in its place and the MySQL family the value itself.
+            if (std::isnan(value.as_real())) {
+                throw query_build_error(
+                    "schemata: a NaN parameter cannot be bound. It is unequal to "
+                    "everything, itself included, and SQLite would bind NULL in its "
+                    "place, so the statement would not mean the same thing on every "
+                    "engine. Pass the condition the NaN stands for instead.");
+            }
+            stmt.bind(index, value.as_real());
+            break;
+        case ColumnType::blob:
+            stmt.bind(index, std::span<const std::byte>{value.as_blob()});
+            break;
+        case ColumnType::text:
+            stmt.bind(index, std::string_view{value.as_text()});
+            break;
+        case ColumnType::uint64:
+            // Its own binding, so the driver can tell the server the top
+            // bit is magnitude rather than sign.
+            stmt.bind(index, value.as_uint64());
+            break;
+        default:
+            // Every other kind reaches the driver as one of the
+            // alternatives above; only int64 lands here.
+            stmt.bind(index, value.as_int64());
+            break;
+    }
+}
+
+} // namespace detail
+
 void bind_params(driver::Statement& stmt, const std::vector<Value>& params) {
     for (std::size_t i = 0; i < params.size(); ++i) {
-        const auto  index = static_cast<int>(i);
-        const Value& value = params[i];
-
-        // Null first, and not through kind(): a null Value reports itself as
-        // text, since it carries no type of its own. Switching on kind()
-        // alone would bind an empty string for every NULL.
-        if (value.is_null()) {
-            stmt.bind_null(index);
-            continue;
-        }
-
-        switch (value.kind()) {
-            case ColumnType::boolean:
-                stmt.bind(index, value.as_bool());
-                break;
-            case ColumnType::real:
-                // Every path that builds a value refuses NaN already, with a
-                // message that knows whether it was being compared or stored.
-                // This catches the paths that build none -- a parameter handed
-                // to from_sql() or rows_from_sql() -- where SQLite would bind
-                // NULL in its place and the MySQL family the value itself.
-                if (std::isnan(value.as_real())) {
-                    throw query_build_error(
-                        "schemata: a NaN parameter cannot be bound. It is unequal to "
-                        "everything, itself included, and SQLite would bind NULL in its "
-                        "place, so the statement would not mean the same thing on every "
-                        "engine. Pass the condition the NaN stands for instead.");
-                }
-                stmt.bind(index, value.as_real());
-                break;
-            case ColumnType::blob:
-                stmt.bind(index, std::span<const std::byte>{value.as_blob()});
-                break;
-            case ColumnType::text:
-                stmt.bind(index, std::string_view{value.as_text()});
-                break;
-            case ColumnType::uint64:
-                // Its own binding, so the driver can tell the server the top
-                // bit is magnitude rather than sign.
-                stmt.bind(index, value.as_uint64());
-                break;
-            default:
-                // Every other kind reaches the driver as one of the
-                // alternatives above; only int64 lands here.
-                stmt.bind(index, value.as_int64());
-                break;
-        }
+        detail::bind_value(stmt, static_cast<int>(i), params[i]);
     }
 }
 
