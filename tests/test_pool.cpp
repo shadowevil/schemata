@@ -953,7 +953,7 @@ TEST(core, ddl_through_two_leases_at_once_empties_each_connection_once) {
             }
         }
         {
-            // Each cached after its own DDL and before the other's.
+            // The pool cannot tell which DDL each cached after, so both are emptied.
             auto x = pool.acquire();
             auto y = pool.acquire();
             CHECK_EQ(ledger.opened.load(), 2);
