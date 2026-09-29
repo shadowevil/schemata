@@ -23,6 +23,16 @@ versioning, with the caveat that everything before 1.0 may change.
   `allow_destructive` still has the server fill each row with the type's
   zero. `SchemaOperation::needs_empty_table` marks such an operation in a
   diff.
+- **A CHECK can be retired** (the pilot's R24): `e.retire_check("level >= 1")`
+  or by constraint name. A live CHECK the model does not declare is still
+  left alone, as the database's own rule, until the model retires it; then
+  `verify_schema()` reports it and `ensure_schema()` drops it as widening --
+  `DROP CHECK` on MySQL, `DROP CONSTRAINT` on MariaDB or, for one MariaDB
+  holds as a column's, a `MODIFY` of that column, and on SQLite a rebuild
+  that keeps every row and does not count the CHECK as lost. A rule the model
+  still declares is kept whatever the entry says. New `OperationKind::
+  drop_check`, and `SnapshotCheck::column_level` for MariaDB. A model that
+  retires nothing fingerprints as before.
 
 ### Migrations
 

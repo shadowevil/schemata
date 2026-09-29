@@ -505,6 +505,33 @@ public:
         table_->checks.push_back(TableCheck{std::move(name), std::move(expression)});
     }
 
+    /// Say that a CHECK the table may still hold is gone, by the constraint's
+    /// name or by its expression:
+    ///
+    ///     b.retire_check("id >= 1");
+    ///     b.retire_check("ck_booking_span");
+    ///
+    /// A CHECK the database has and the model does not declare is otherwise
+    /// left alone -- it may be a rule the database keeps for reasons of its
+    /// own -- so taking one away has to be said. `ensure_schema()` then drops
+    /// it: `DROP CHECK` on MySQL, `DROP CONSTRAINT` on MariaDB, and a rebuild
+    /// on SQLite, which keeps every row and does not count the CHECK as lost.
+    /// Relaxing a rule is widening, not destructive. `verify_schema()` reports
+    /// it until it is gone; after that the line does nothing, and may stay.
+    ///
+    /// An expression compares as the differ compares CHECKs, so spacing and
+    /// the engine's own rewriting do not matter. A rule the model still
+    /// declares is kept whatever this says.
+    void retire_check(std::string name_or_expression) {
+        if (name_or_expression.empty()) {
+            throw std::logic_error(std::format(
+                "schemata: retire_check() on table '{}' needs a constraint name or an "
+                "expression",
+                table_->name));
+        }
+        table_->retired_checks.push_back(std::move(name_or_expression));
+    }
+
     /// Create an index over one or more columns, named automatically when no
     /// name is given.
     void index(std::vector<std::string> columns, bool unique = false,

@@ -392,6 +392,11 @@ schemata::ensure_database(*admin, "hb_world", "utf8mb4_0900_bin");
 The default applies to the tables Schemata creates; one already there keeps
 its own.
 
+A CHECK the database holds and the model does not declare is left alone,
+since it may be a rule the database keeps for its own reasons. To take one
+away, say so on the entity -- `e.retire_check("level >= 1")`, or by the
+constraint's name -- and `ensure_schema()` drops it, keeping every row.
+
 To ask before moving anything, `schemata::schema_exists(conn, "hb_world")` and
 `schemata::table_exists(conn, "spawns", "hb_world")` answer in one catalog
 query each. `table_exists` counts base tables only -- not views, not the

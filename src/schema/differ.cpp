@@ -1040,6 +1040,49 @@ struct DesiredCheck {
                        [&](const std::string& term) { return enforced.contains(term); });
 }
 
+/// The live CHECKs the model retired and does not still declare.
+///
+/// By name, as the server spells it, or by expression, compared as every
+/// CHECK here is: term by term, after the engine's rewriting is undone. A
+/// live CHECK every term of which the model still declares is not retired,
+/// whatever the entry says -- the model's own rule wins.
+[[nodiscard]] std::vector<const SnapshotCheck*> retired_live_checks(const Table&         wanted,
+                                                                   const SnapshotTable& actual) {
+    std::vector<const SnapshotCheck*> out;
+    if (wanted.retired_checks.empty()) {
+        return out;
+    }
+    std::set<std::string> declared;
+    for (auto& check : desired_checks(wanted)) {
+        declared.insert(check.terms.begin(), check.terms.end());
+    }
+    for (const auto& live : actual.checks) {
+        const auto terms = detail::check_terms(live.expression);
+        const auto live_rule = detail::normalise_check(live.expression);
+        const bool retired =
+            std::any_of(wanted.retired_checks.begin(), wanted.retired_checks.end(),
+                        [&](const std::string& entry) {
+                            if (!live.name.empty() && same_name(live.name, entry)) {
+                                return true;
+                            }
+                            if (detail::normalise_check(entry) == live_rule) {
+                                return true;
+                            }
+                            const auto entry_terms = detail::check_terms(entry);
+                            return std::set<std::string>(entry_terms.begin(),
+                                                         entry_terms.end()) ==
+                                   std::set<std::string>(terms.begin(), terms.end());
+                        });
+        const bool still_declared =
+            std::all_of(terms.begin(), terms.end(),
+                        [&](const std::string& t) { return declared.contains(t); });
+        if (retired && !still_declared) {
+            out.push_back(&live);
+        }
+    }
+    return out;
+}
+
 /// The CHECKs the model declares and the table does not have.
 ///
 /// Only that direction. A CHECK the database has and the model does not is
@@ -1049,7 +1092,40 @@ struct DesiredCheck {
 /// it says. Where a rebuild would destroy one anyway, `rebuild_losses` names
 /// it, which is the only place one of these ever goes quietly.
 void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
-                 Dialect dialect, std::vector<RebuildReason>* rebuild) {
+                 Dialect dialect, const Collations& aliases,
+                 std::vector<RebuildReason>* rebuild) {
+    // The one way a live CHECK the model does not declare goes: retired by
+    // name. Relaxing a rule keeps every row valid, so it is widening.
+    for (const SnapshotCheck* live : retired_live_checks(wanted, actual)) {
+        auto description = std::format("drop retired CHECK ({}) from '{}'", live->expression,
+                                       wanted.name);
+        if (rebuild != nullptr) {
+            rebuild->push_back(RebuildReason{std::move(description), Severity::widening});
+            continue;
+        }
+        SchemaOperation op;
+        op.kind     = OperationKind::drop_check;
+        op.severity = Severity::widening;
+        op.table    = wanted.name;
+        op.object   = live->name;
+        if (dialect == Dialect::mariadb && live->column_level) {
+            // Named after its column, and only redefining the column drops
+            // it. The model's definition carries the model's own CHECK on the
+            // column, if it has one, and nothing else.
+            const Column* column = model_column(wanted, live->name);
+            if (column == nullptr) {
+                continue;  // the column goes, and the CHECK with it
+            }
+            op.statements.push_back(modify_column_sql(
+                wanted.name, *column, dialect,
+                collation_for(*column, actual.find_column(column->name), aliases, dialect)));
+        } else {
+            op.statements.push_back(drop_check_sql(wanted.name, live->name, dialect));
+        }
+        op.description = std::move(description);
+        diff.operations.push_back(std::move(op));
+    }
+
     const auto enforced = enforced_terms(actual, dialect);
     for (const auto& check : desired_checks(wanted)) {
         if (already_checked(enforced, check)) {
@@ -1727,7 +1803,12 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
             declared.insert(non_negative_rule(column.name));
         }
     }
+    // Nor is one the model retired: going is what was asked of it.
+    const auto retired = retired_live_checks(wanted, actual);
     for (const auto& check : actual.checks) {
+        if (std::find(retired.begin(), retired.end(), &check) != retired.end()) {
+            continue;
+        }
         const auto terms = detail::check_terms(check.expression);
         const bool kept  = std::all_of(terms.begin(), terms.end(), [&](const std::string& t) {
             return declared.contains(t);
@@ -2038,6 +2119,7 @@ std::string_view to_string(OperationKind kind) noexcept {
         case OperationKind::drop_trigger:     return "drop_trigger";
         case OperationKind::rebuild_table:    return "rebuild_table";
         case OperationKind::alter_primary_key: return "alter_primary_key";
+        case OperationKind::drop_check:       return "drop_check";
     }
     return "unknown";
 }
@@ -2196,6 +2278,7 @@ std::vector<const Table*> creation_order(const Model&              model,
         case OperationKind::drop_foreign_key:
             return 1;
         case OperationKind::drop_index:
+        case OperationKind::drop_check:  // before a column it names can go
             return 2;
 
         // The column work itself, and table-level work, which never shares a
@@ -3071,7 +3154,7 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
         diff_columns(table_diff, table, *live, dialect, desired.collations(), rebuild,
                      actual.drops_columns_in_place);
         diff_indexes(table_diff, table, *live, dialect);
-        diff_checks(table_diff, table, *live, dialect, rebuild);
+        diff_checks(table_diff, table, *live, dialect, desired.collations(), rebuild);
         diff_triggers(table_diff, table, *live, dialect);
         diff_foreign_keys(table_diff, table, *live, actual, dialect, rebuild);
 

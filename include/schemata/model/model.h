@@ -303,6 +303,10 @@ struct Table {
     /// Related entities reachable from this one. Not part of the schema.
     std::vector<Navigation> navigations;
 
+    /// CHECKs the database may still hold and the model says are gone, each
+    /// by constraint name or by expression. See `EntityBuilder::retire_check`.
+    std::vector<std::string> retired_checks;
+
     [[nodiscard]] const Column* find_column(std::string_view wanted) const;
     [[nodiscard]] const Navigation* find_navigation(const MemberKey& key) const;
     [[nodiscard]] const Column* find_member(const MemberKey& key) const;

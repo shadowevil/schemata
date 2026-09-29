@@ -412,6 +412,7 @@ SQLITE_SCHEMA_TEST(a_new_table_can_reference_a_key_the_same_run_widens)
 SQLITE_SCHEMA_TEST(table_exists_answers_for_base_tables_only)
 SQLITE_SCHEMA_TEST(a_not_null_column_goes_into_an_empty_table)
 SQLITE_SCHEMA_TEST(a_not_null_column_is_refused_on_a_table_with_rows)
+SQLITE_SCHEMA_TEST(a_retired_check_is_dropped_and_the_rows_kept)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine

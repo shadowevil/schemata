@@ -31,6 +31,10 @@ enum class OperationKind {
     /// PRIMARY KEY` in one statement, MySQL family only. SQLite rebuilds the
     /// table instead.
     alter_primary_key,
+
+    /// Drop a CHECK the model retired, MySQL family only. SQLite rebuilds the
+    /// table instead. See `EntityBuilder::retire_check`.
+    drop_check,
 };
 
 [[nodiscard]] std::string_view to_string(OperationKind kind) noexcept;

@@ -1909,6 +1909,29 @@ void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
 /// `TABLE_NAME`; MySQL's does not, and has to be joined back through
 /// `TABLE_CONSTRAINTS` to find out which table a constraint is on.
 void read_mysql_checks(driver::Connection& c, SnapshotTable& table, Dialect dialect) {
+    if (dialect == Dialect::mariadb) {
+        // LEVEL says whether a CHECK was written beside a column, which
+        // decides how it can be dropped. MariaDB before 10.5.10 has no such
+        // column, and every CHECK is read as a table's there.
+        try {
+            auto stmt = c.prepare("SELECT CONSTRAINT_NAME, CHECK_CLAUSE, LEVEL "
+                                  "FROM information_schema.CHECK_CONSTRAINTS "
+                                  "WHERE CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME = ? "
+                                  "ORDER BY CONSTRAINT_NAME");
+            stmt->bind(0, std::string_view{table.name});
+            std::vector<SnapshotCheck> read;
+            while (stmt->step()) {
+                SnapshotCheck check{stmt->get_string(0), {}, stmt->get_string(1)};
+                check.column_level = !stmt->is_null(2) && stmt->get_string(2) == "Column";
+                read.push_back(std::move(check));
+            }
+            table.checks.insert(table.checks.end(), read.begin(), read.end());
+            return;
+        } catch (const database_error&) {
+            // No LEVEL (1054), or no catalog the query below can read either;
+            // that one says which.
+        }
+    }
     try {
         auto stmt = c.prepare(
             dialect == Dialect::mariadb

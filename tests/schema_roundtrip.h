@@ -1774,4 +1774,83 @@ inline void a_not_null_column_is_refused_on_a_table_with_rows(const OpenFn& open
     }
 }
 
+struct RetiredBefore {
+    std::int32_t id    = 0;
+    std::int32_t level = 0;
+};
+struct RetiredSilent {
+    std::int32_t id    = 0;
+    std::int32_t level = 0;
+};
+struct RetiredAfter {
+    std::int32_t id    = 0;
+    std::int32_t level = 0;
+};
+
+} // namespace sch_test::schema_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RetiredBefore> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RetiredBefore>& e) {
+        e.table("rk_items");
+        SCH_KEY(e, id);
+        SCH_PROP(e, level).check("level >= 1");
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RetiredSilent> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RetiredSilent>& e) {
+        e.table("rk_items");
+        SCH_KEY(e, id);
+        SCH_PROP(e, level);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RetiredAfter> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RetiredAfter>& e) {
+        e.table("rk_items");
+        SCH_KEY(e, id);
+        SCH_PROP(e, level);
+        e.retire_check("level>=1");
+    }
+};
+
+namespace sch_test::schema_roundtrip {
+
+/// A CHECK the model stops declaring is kept -- it may be the database's own
+/// rule -- until the model retires it, and then it goes with every row kept.
+inline void a_retired_check_is_dropped_and_the_rows_kept(const OpenFn& open) {
+    auto db = open();
+    Model before;
+    before.add<RetiredBefore>();
+    (void)schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO rk_items (id, level) VALUES (1, 5)");
+    CHECK_THROWS_AS(db->execute("INSERT INTO rk_items (id, level) VALUES (2, 0)"),
+                    schemata::constraint_violation);
+
+    // Left out, it is left alone.
+    Model silent;
+    silent.add<RetiredSilent>();
+    CHECK(schemata::verify_schema(*db, silent).empty());
+
+    // Retired, it is reported before it goes, and not as destructive.
+    Model after;
+    after.add<RetiredAfter>();
+    CHECK(after.fingerprint() != silent.fingerprint());
+    const auto drift = schemata::verify_schema(*db, after);
+    CHECK(!drift.empty());
+    CHECK(!drift.has_destructive());
+    CHECK(drift.report().find("retired CHECK") != std::string::npos);
+
+    const auto result = schemata::ensure_schema(*db, after);
+    CHECK(result.applied > 0);
+    db->execute("INSERT INTO rk_items (id, level) VALUES (2, 0)");
+    auto stmt = db->prepare("SELECT level FROM rk_items WHERE id = 1");
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->get_int64(0), std::int64_t{5});
+    CHECK(schemata::read_schema(*db).find("rk_items")->checks.empty());
+    CHECK(schemata::verify_schema(*db, after).empty());
+    CHECK(schemata::ensure_schema(*db, after).skipped_by_fingerprint);
+}
+
 } // namespace sch_test::schema_roundtrip

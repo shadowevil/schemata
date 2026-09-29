@@ -229,6 +229,12 @@ struct SnapshotCheck {
     /// holds it -- which is not how it was written. See
     /// `schemata::Column::check`.
     std::string expression;
+
+    /// MariaDB only: written beside a column rather than as a table
+    /// constraint (`LEVEL = 'Column'` in its catalog). MariaDB names such a
+    /// CHECK after the column and will not `DROP CONSTRAINT` it; redefining
+    /// the column is what removes it.
+    bool column_level = false;
 };
 
 struct SnapshotTable {

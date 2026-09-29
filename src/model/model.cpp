@@ -321,6 +321,12 @@ std::string Model::fingerprint() const {
             h.add(check.name);
             h.add(check.expression);
         }
+        // Only when there are any, like `strict`: nothing else hashes
+        // differently for a feature it does not use.
+        for (const auto& retired : table->retired_checks) {
+            h.add("RK");
+            h.add(retired);
+        }
 
         // Indexes and foreign keys are hashed in name order: unlike columns,
         // the order they were declared in has no meaning.
