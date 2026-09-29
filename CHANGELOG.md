@@ -14,6 +14,15 @@ versioning, with the caveat that everything before 1.0 may change.
   engine compares them. `schema_exists` and a named schema are MySQL and
   MariaDB only. A key into another schema now finds a system-versioned table
   there as well.
+- **A NOT NULL column with no default is settled before anything runs**
+  (the pilot's R15). `ensure_schema()` asks the table: empty, the column goes
+  in -- on SQLite by a rebuild, since its ADD COLUMN refuses one with or
+  without rows -- and with rows it is refused, naming the column and the two
+  ways through, a DEFAULT or a before_schema migration that adds it
+  nullable, backfills and tightens it. On MySQL and MariaDB
+  `allow_destructive` still has the server fill each row with the type's
+  zero. `SchemaOperation::needs_empty_table` marks such an operation in a
+  diff.
 
 ### Migrations
 

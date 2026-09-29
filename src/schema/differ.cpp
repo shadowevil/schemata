@@ -693,6 +693,9 @@ namespace {
 struct RebuildReason {
     std::string description;
     Severity    severity = Severity::destructive;
+
+    /// See `SchemaOperation::needs_empty_table`.
+    bool needs_empty_table = false;
 };
 
 /// Whether SQLite would accept this default in an `ADD COLUMN`.
@@ -853,14 +856,29 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
                 continue;
             }
 
+            // A NOT NULL column with no default has nothing to give the rows
+            // already there. SQLite refuses the ADD COLUMN outright, rows or
+            // none, so it goes in by a rebuild -- which carries every row and
+            // loses nothing, and which ensure_schema() lets run only on an
+            // empty table.
+            const bool unfillable = !column.nullable && !column.default_sql;
+            if (rebuild != nullptr && unfillable) {
+                rebuild->push_back(RebuildReason{
+                    std::format("add column '{}.{}', NOT NULL with no default, which SQLite "
+                                "can add only by a rebuild and only to an empty table",
+                                wanted.name, column.name),
+                    Severity::widening, true});
+                continue;
+            }
+
             SchemaOperation op;
             op.kind     = OperationKind::add_column;
             op.table    = wanted.name;
             op.object   = column.name;
-            // A NOT NULL column with no default cannot be added to a table
-            // that already has rows.
-            op.severity = (!column.nullable && !column.default_sql) ? Severity::destructive
-                                                                   : Severity::additive;
+            // On the MySQL family the server would fill the rows with the
+            // type's zero value, which is a value nobody chose.
+            op.severity          = unfillable ? Severity::destructive : Severity::additive;
+            op.needs_empty_table = unfillable;
             // Spelled for the table as it is. A STRICT one refuses VARCHAR(n)
             // outright, whether or not the model knows the table is STRICT.
             op.statements.push_back(
@@ -1835,7 +1853,8 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
 
     std::string detail;
     for (const auto& reason : reasons) {
-        op.severity = worst(op.severity, reason.severity);
+        op.severity          = worst(op.severity, reason.severity);
+        op.needs_empty_table = op.needs_empty_table || reason.needs_empty_table;
         detail += detail.empty() ? "" : "; ";
         detail += reason.description;
     }

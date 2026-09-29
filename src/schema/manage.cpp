@@ -135,6 +135,55 @@ void settle_alignment(driver::Connection& c, const Alignment& wanted) {
     return out;
 }
 
+/// Settle each operation that needs an empty table, by asking the table.
+///
+/// Before the destructive guard, since the answer decides the severity: on an
+/// empty table a new NOT NULL column costs nothing, and the MySQL family's
+/// ADD COLUMN is additive there. On a table with rows it is refused here,
+/// naming the ways through -- unless the MySQL family was told
+/// `allow_destructive`, where the server's zero-filling is what was asked for.
+/// SQLite has no such fallback: its rebuild would copy the rows into a column
+/// that refuses them, so it is refused with rows whatever the options.
+void settle_empty_tables(driver::Connection& connection, SchemaDiff& diff,
+                         const DiffOptions& options) {
+    const auto  dialect = connection.dialect();
+    std::string refused;
+    for (auto& op : diff.operations) {
+        if (!op.needs_empty_table) {
+            continue;
+        }
+        bool rows = false;
+        {
+            auto stmt = connection.prepare(
+                std::format("SELECT 1 FROM {} LIMIT 1", quote_identifier(op.table, dialect)));
+            rows = stmt->step();
+        }
+        if (!rows) {
+            if (op.kind == OperationKind::add_column) {
+                op.severity = Severity::additive;
+            }
+            continue;
+        }
+        if (is_mysql_family(dialect) && options.allow_destructive) {
+            continue;
+        }
+        refused += std::format("  - {}\n", op.description);
+    }
+    if (refused.empty()) {
+        return;
+    }
+    throw schema_error(std::format(
+        "schemata: the model adds a NOT NULL column with no default to a table that has rows, "
+        "and there is nothing to fill them with:\n{}"
+        "Give the column a DEFAULT, or carry the rows across in a before_schema migration -- "
+        "add the column nullable, backfill it, then make it NOT NULL -- and run this again.{}",
+        refused,
+        is_mysql_family(dialect)
+            ? " DiffOptions::allow_destructive has the server fill every row with the type's "
+              "zero value instead."
+            : ""));
+}
+
 /// Refuse a diff that would destroy something without an explicit opt-in.
 void guard_destructive(const SchemaDiff& diff, const DiffOptions& options) {
     if (options.allow_destructive) {
@@ -1408,6 +1457,7 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
     guard_inbound_keys(snapshot, model, options.schema_bindings, result.diff);
     guard_referenced_tables(connection, snapshot, model, options.schema_bindings, result.diff);
 
+    settle_empty_tables(connection, result.diff, options);
     guard_destructive(result.diff, options);
 
     // DDL causes an implicit commit here, so a transaction would be a lie.
@@ -1494,6 +1544,7 @@ EnsureResult ensure_sqlite(driver::Connection& connection, const Model& model,
                 // Before the destructive guard, because this one is not about
                 // losing rows and no option lifts it.
                 guard_views(snapshot, model, result.diff);
+                settle_empty_tables(connection, result.diff, options);
                 guard_destructive(result.diff, options);
 
                 if (!suspended && suspends_foreign_keys(result.diff)) {

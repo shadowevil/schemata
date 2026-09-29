@@ -84,6 +84,19 @@ struct SchemaOperation {
     /// does not have to know which kinds need it. Always false on the MySQL
     /// family, which drops the constraints instead.
     bool suspends_foreign_keys = false;
+
+    /// True when the operation can only go through on a table with no rows:
+    /// it adds a NOT NULL column with no default, and there is nothing to
+    /// fill the rows already there with.
+    ///
+    /// `ensure_schema()` asks the table before anything runs. Empty, the
+    /// column goes in -- by a rebuild on SQLite, which cannot add one any
+    /// other way. With rows it is refused, naming the column and the two ways
+    /// through: a DEFAULT, or a `before_schema` migration that adds it
+    /// nullable, backfills and tightens it. On MySQL and MariaDB
+    /// `allow_destructive` lets it through instead, and the server fills each
+    /// row with the type's zero value.
+    bool needs_empty_table = false;
 };
 
 struct SchemaDiff {

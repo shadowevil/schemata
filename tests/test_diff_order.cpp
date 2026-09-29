@@ -300,6 +300,9 @@ TEST(diff_order, a_new_index_is_created_after_the_column_it_covers) {
     // The mirror of the teardown, and the reason the phases are ordered
     // rather than simply reversed: a build-up step depends on the column work
     // having happened, not on it not having happened.
+    //
+    // On MySQL: the column is NOT NULL with no default, which SQLite can add
+    // only by rebuilding the table, and a rebuild has no phases to order.
     SnapshotTable live;
     live.name = "doc";
     live.columns.push_back(snap_key());
@@ -308,7 +311,7 @@ TEST(diff_order, a_new_index_is_created_after_the_column_it_covers) {
     m.add<Doc>();
 
     const auto diff =
-        diff_schema(m, snapshot_of(live, Dialect::sqlite), Dialect::sqlite, DiffOptions{});
+        diff_schema(m, snapshot_of(live, Dialect::mysql), Dialect::mysql, DiffOptions{});
 
     const int added = position_of(diff, OperationKind::add_column);
     CHECK(added >= 0);

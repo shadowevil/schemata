@@ -1690,4 +1690,88 @@ inline void table_exists_answers_for_base_tables_only(const OpenFn& open) {
     db->rollback();
 }
 
+struct LevelBefore {
+    std::int32_t id = 0;
+    std::string  name;
+};
+struct LevelAfter {
+    std::int32_t id = 0;
+    std::string  name;
+    std::int32_t level = 0;
+};
+
+} // namespace sch_test::schema_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::LevelBefore> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::LevelBefore>& e) {
+        e.table("nn_levels");
+        SCH_KEY(e, id);
+        SCH_PROP(e, name).max_length(20);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::LevelAfter> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::LevelAfter>& e) {
+        e.table("nn_levels");
+        SCH_KEY(e, id);
+        SCH_PROP(e, name).max_length(20);
+        SCH_PROP(e, level);
+    }
+};
+
+namespace sch_test::schema_roundtrip {
+
+/// A NOT NULL column with no default has nothing to give rows already there.
+/// On an empty table it simply goes in -- SQLite, which refuses the ADD
+/// COLUMN outright, by a rebuild.
+inline void a_not_null_column_goes_into_an_empty_table(const OpenFn& open) {
+    auto db = open();
+    Model before;
+    before.add<LevelBefore>();
+    (void)schemata::ensure_schema(*db, before);
+
+    Model after;
+    after.add<LevelAfter>();
+    const auto result = schemata::ensure_schema(*db, after);
+    CHECK(result.applied > 0);
+    CHECK(schemata::verify_schema(*db, after).empty());
+    db->execute("INSERT INTO nn_levels (id, name, level) VALUES (1, 'a', 3)");
+}
+
+/// With rows it is refused before anything runs, naming the column and the
+/// ways through -- where the engine used to fail partway, or fill in zeros.
+inline void a_not_null_column_is_refused_on_a_table_with_rows(const OpenFn& open) {
+    auto db = open();
+    Model before;
+    before.add<LevelBefore>();
+    (void)schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO nn_levels (id, name) VALUES (1, 'a')");
+
+    Model after;
+    after.add<LevelAfter>();
+    std::string message;
+    try {
+        (void)schemata::ensure_schema(*db, after);
+    } catch (const schemata::schema_error& e) {
+        message = e.what();
+    }
+    CHECK(message.find("nn_levels.level") != std::string::npos);
+    CHECK(message.find("before_schema") != std::string::npos);
+    CHECK(schemata::read_schema(*db).find("nn_levels")->find_column("level") == nullptr);
+
+    // The MySQL family's own answer, asked for by name.
+    schemata::DiffOptions anyway;
+    anyway.allow_destructive = true;
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        CHECK_THROWS_AS((void)schemata::ensure_schema(*db, after, anyway),
+                        schemata::schema_error);
+    } else {
+        (void)schemata::ensure_schema(*db, after, anyway);
+        auto stmt = db->prepare("SELECT level FROM nn_levels WHERE id = 1");
+        CHECK(stmt->step());
+        CHECK_EQ(stmt->get_int64(0), std::int64_t{0});
+    }
+}
+
 } // namespace sch_test::schema_roundtrip
