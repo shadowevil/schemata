@@ -87,6 +87,7 @@ MARIADB_TEST(a_cached_statement_that_failed_is_not_kept)
 MARIADB_TEST(the_statement_cache_lends_one_statement_per_caller)
 MARIADB_TEST(a_cached_statement_follows_the_session_into_another_schema)
 MARIADB_TEST(a_table_under_another_default_collation_is_healed)
+MARIADB_TEST(a_default_collation_recorded_by_rc10_is_healed)
 
 namespace sch_test::mysql_family {
 

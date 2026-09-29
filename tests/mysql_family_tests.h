@@ -3332,6 +3332,45 @@ inline void a_table_under_another_default_collation_is_healed(std::string_view p
     CHECK(schemata::verify_schema(db, model).empty());
 }
 
+/// Upgrading from rc.10, which hashed a model's default collation under
+/// another tag and never gave a table already there the default: the record
+/// it left no longer matches, so the first ensure_schema() reads the schema
+/// and heals the table, and the next trusts the new record.
+inline void a_default_collation_recorded_by_rc10_is_healed(std::string_view p,
+                                                           std::uint16_t port,
+                                                           const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    const std::string wanted = default_collation_for(db);
+
+    schemata::Model model;
+    model.add<DcParent>();
+    with_default_collation(model);
+    (void)schemata::ensure_schema(db, model);
+    db.execute("INSERT INTO dcx_parent (id, name) VALUES (1, 'a')");
+    db.execute("ALTER TABLE dcx_parent DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
+
+    // What v0.1.0-rc.10 recorded for this model.
+    const std::string rc10 = "498e767ab596e852";
+    db.execute(std::format("UPDATE __schemata_meta SET `value` = '{}'"
+                           " WHERE `key` = 'model_fingerprint'",
+                           rc10));
+    CHECK(model.fingerprint() != rc10);
+
+    const auto healed = schemata::ensure_schema(db, model);
+    CHECK(!healed.skipped_by_fingerprint);
+    CHECK_EQ(healed.diff.operations.size(), std::size_t{1});
+    if (!healed.diff.operations.empty()) {
+        CHECK(healed.diff.operations.front().kind ==
+              schemata::OperationKind::alter_table_collation);
+    }
+    CHECK_EQ(table_collation(db, "dcx_parent"), wanted);
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM dcx_parent"), std::int64_t{1});
+
+    CHECK(schemata::ensure_schema(db, model).skipped_by_fingerprint);
+    CHECK(schemata::verify_schema(db, model).empty());
+}
+
 /// The pilot's R25: a model with a key into another schema -- here an alias
 /// bound to this one -- lost its default collation when the alias was bound,
 /// and every table was created under the character set's own default.

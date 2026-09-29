@@ -299,11 +299,11 @@ TEST(core, the_fingerprint_carries_the_alias_and_never_a_binding) {
 }
 
 
-// The bindings are recorded beside the fingerprint as the server keeps the
-// names: folded where lower_case_table_names folds them, so a binding spelt
-// `World_X` on one run and `world_x` on the next is not a move there -- and is
-// one where the server keeps names as written.
-TEST(core, a_binding_is_recorded_as_the_server_keeps_its_name) {
+// The bindings are recorded beside the fingerprint as the server compares
+// the names: folded where lower_case_table_names folds them, so a binding
+// spelt `World_X` on one run and `world_x` on the next is not a move there --
+// and is one where the server compares names as written.
+TEST(core, a_binding_is_recorded_as_the_server_compares_its_name) {
     Model model;
     model.add<XsPlayerItem>();
     const SchemaBindings upper{{"world", "Hb_Dev_World"}};

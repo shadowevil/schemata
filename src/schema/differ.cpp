@@ -803,8 +803,8 @@ void add_create_table(SchemaDiff& diff, const Table& table, Dialect dialect,
     // whatever the model asked for, and nothing where it asked for nothing.
     auto collations = table_collations(table, nullptr, aliases, dialect);
 
-    // And its default, where the model gives one. Only here: a table already
-    // there keeps the default it was made with.
+    // And its default, where the model gives one. A table already there is
+    // given it by `diff_table_default` instead.
     if (const auto& alias = aliases.table_default(); !alias.empty() && is_mysql_family(dialect)) {
         const std::string* name = aliases.find(alias, dialect);
         if (name == nullptr) {

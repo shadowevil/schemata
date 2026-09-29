@@ -5,6 +5,15 @@ versioning, with the caveat that everything before 1.0 may change.
 
 ## Unreleased
 
+### Upgrading from rc.10
+
+- **A model that sets `Model::default_collation()` has a new fingerprint**,
+  now that the default is diffed. The first `ensure_schema()` after the
+  upgrade reads the schema once and gives every table under another default
+  the model's, with `ALTER TABLE ... COLLATE=`: the table's default changes,
+  and no column or row does. A model that sets none keeps its fingerprint,
+  and its database is not read again.
+
 ### Schemas
 
 - **`Model::default_collation()` reaches every table** (the pilot's R25). A
@@ -17,11 +26,11 @@ versioning, with the caveat that everything before 1.0 may change.
   default moves, so a database an earlier release built is read once and
   healed. The `__schemata_*` tables stay under utf8mb4's own default; their
   keys are binary or fixed ASCII.
-- **A schema binding is recorded as the server keeps its name** (the pilot's
-  N5). Under `lower_case_table_names` = 1 or 2 the binding a model's keys
-  used is recorded in `__schemata_meta` lower-cased, so binding `world` to
-  `World_X` on one run and `world_x` on the next no longer reads as a move
-  and a reason to read the whole schema again. A record an earlier release
+- **A schema binding is recorded as the server compares its name** (the
+  pilot's N5). Under `lower_case_table_names` = 1 or 2 the binding a model's
+  keys used is recorded in `__schemata_meta` lower-cased, so binding `world`
+  to `World_X` on one run and `world_x` on the next no longer reads as a
+  move and a reason to read the whole schema again. A record an earlier release
   wrote with upper case in it is read once and rewritten.
 
 ### Migrations
