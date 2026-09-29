@@ -3,6 +3,89 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## v0.1.0-rc.7 -- 2026-09-29
+
+### Upgrading from rc.6
+
+- **The first run of this release reads every database once.** A foreign key
+  is now compared on the schema it references as well as its table, which is a
+  change to the rules a live schema is compared by, so the fingerprint's rules
+  number moved and no recorded fingerprint matches. Nothing else about an
+  existing database reads differently: every key into its own schema compares
+  as it did.
+
+### Keys into another schema
+
+- **A key can reference a table in another schema, on MySQL.** Asked for by the
+  pilot, which is moving three SQLite files onto one MySQL server so that the
+  references between them can be real foreign keys.
+
+  ```cpp
+  e.references({"item_id"}, "world", "items", {"id"});
+  e.references({"character_id", "account_id"}, "player", "characters",
+               {"id", "account_id"})
+      .on_delete(schemata::ReferentialAction::cascade);
+
+  schemata::DiffOptions options;
+  options.schema_bindings = {{"world", "hb_dev_world"}};
+  schemata::ensure_schema(*db, model, options);
+  schemata::verify_schema(*db, model, options.schema_bindings);
+  ```
+
+  - The model names the other schema by an alias. Which schema the alias means
+    is given per run in `DiffOptions::schema_bindings`, so one model runs
+    against `hb_dev_world` in one environment and `hbv_17_world` in the next.
+    An alias nobody bound is refused, naming it.
+  - The fingerprint hashes the alias and never the binding: one model has one
+    fingerprint everywhere. The binding is recorded beside it, so a database
+    whose keys were made against one schema is read again when bound to
+    another, rather than trusted.
+  - DDL writes ``REFERENCES `hb_dev_world`.`items` (`id`)``, each part quoted on
+    its own. The reader reports the referenced schema of every key, and
+    compares a key on its schema as well as its table, so a key into
+    `world.items` is no longer taken for one onto a local `items`. A key into
+    another schema that the model does not declare is proposed for dropping,
+    as any undeclared key is.
+  - Ensured out of order, the call says which schema to ensure first instead
+    of passing on MySQL's 1824. It also refuses, before anything runs, a pair
+    of integer columns of different width or signedness (3780), and a key onto
+    columns that are not the other table's primary key or a unique index over
+    exactly them, in that order (6125) -- the rule MySQL 8.4 applies by
+    default. Where `restrict_fk_on_non_standard_key` is off, or the server has
+    no such setting, as 8.0 has not, any index that begins with those columns
+    in that order will do (1822). A unique index over
+    `(account_id, id)` does not cover a key onto `(id, account_id)`. Bind the
+    other schema's model as well -- `{"world", {"hb_dev_world", &world_model}}`
+    -- and these are caught from the model before the server is asked anything.
+  - A key another schema holds is read too, from the table it references. A
+    change the server refuses while it stands -- dropping that table, dropping
+    a column or index under the key, moving the primary key it references, or
+    changing a referenced column's type, signedness, collation or
+    AUTO_INCREMENT -- is refused before anything runs, naming the key and the
+    schema it is in, whatever `allow_destructive` says. The key is not this
+    schema's to drop. A string lengthened under such a key goes through while
+    its length still fits the one byte that counts it, as MySQL allows:
+    `VARCHAR(16)` to `VARCHAR(40)` does, to `VARCHAR(300)` is refused (1833).
+    Each rule was tried against MySQL 8.4 rather than read from the manual.
+  - MySQL only. `validate()` refuses such a key for SQLite and for MariaDB.
+  - `references()` with an empty schema declares a key onto a table of this
+    model by name, which is how a composite key is declared on any engine.
+  - `verify_schema()` and `Context::verify_schema()` take the bindings as an
+    optional last argument, so a model with no key into another schema calls
+    both exactly as before.
+
+### Also
+
+- **`validate()` refuses two foreign keys of one name on MySQL and MariaDB**,
+  which keep a constraint name unique across the schema; the second `CREATE`
+  used to fail on 1826. It also names a key column the table does not have,
+  and a key by name onto a table the model does not map.
+- **Dropping an undeclared key on MySQL drops the index InnoDB made for it.**
+  `DROP FOREIGN KEY` leaves that index behind, under the key's name, and the
+  next run found it undeclared and dropped it -- a heal that took two runs.
+- **The upgrade tests take over a database rc.6 built**, as well as the four
+  older baselines, since this release changes how every MySQL key is read.
+
 ## v0.1.0-rc.6 -- 2026-09-17
 
 - **A column change says what changed.** `alter column
