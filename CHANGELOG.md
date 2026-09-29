@@ -3,7 +3,22 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## Unreleased
+## v0.1.0-rc.8 -- 2026-09-29
+
+The rest of the pilot's requirements for its move onto MySQL, R10 to R14.
+
+### Upgrading from rc.7
+
+- **Nothing reads differently.** No rules number moved, so a database rc.7
+  recorded a fingerprint for is not read again, and a model that uses none of
+  what follows fingerprints as it did. rc.7 joins the upgrade baselines.
+- **Tables are still created under utf8mb4's own default collation**, not the
+  database's -- see `default_collation()` below, which is new, rather than a
+  change. Check any table rc.7 or earlier created in a database you made with
+  a collation of its own.
+- **A data-only migration now fails whole on MySQL and MariaDB.** A seed
+  that stopped partway under rc.7 kept the progress it recorded and resumes
+  from there, in one transaction.
 
 ### Migrations
 
@@ -13,11 +28,18 @@ versioning, with the caveat that everything before 1.0 may change.
   migration complete inside one transaction. A seed that failed at statement
   150 of 260 used to leave 149 statements' rows committed and a world half
   written; it now leaves none, and running it again starts from the first
-  statement. The window the per-statement path has -- a process killed between
-  a statement and the record of it -- is not there either. Detected per
-  migration, from each statement's leading keyword; a migration with one DDL
-  statement, CALL or SET in it records progress per statement as before. Asked
-  for by the pilot (its R10).
+  statement -- corrected or not: a migration stopped before recording any
+  statement may be edited without `allow_changed`, as on SQLite. The window
+  the per-statement path has -- a process killed between a statement and the
+  record of it -- is not there either. Detected per migration, from each
+  statement's leading keyword (VALUES, TABLE and DO count as data too); a
+  migration with one DDL statement, CALL, SET or `/*! */` comment in it records
+  progress per statement as before. Asked for by the pilot (its R10).
+- **A trigger, procedure or `BEGIN NOT ATOMIC` body is one migration
+  statement.** The check that refuses `"A; B"` read every semicolon as a
+  separator, so a body with more than one statement in it could not be
+  migrated at all. It now counts `BEGIN ... END` in a statement that starts
+  with CREATE or BEGIN NOT.
 
 - **`split_script(text, dialect)` splits a script into statements** (the
   pilot's R13), in `<schemata/sql/script.h>`. A terminator counts only outside
@@ -27,7 +49,8 @@ versioning, with the caveat that everything before 1.0 may change.
   terminator as the `mysql` client does; on SQLite `"` and `[]` quote names, a
   backslash is a character, and a `CREATE TRIGGER` runs to the end of its body.
   Comments stay with the statement they precede, and a script left inside a
-  literal or comment is refused naming the line it opened on.
+  literal, a comment or a SQLite trigger body is refused naming the line it
+  opened on. What it returns goes straight into a `Migration`.
 
 ### Validation
 
@@ -58,7 +81,8 @@ versioning, with the caveat that everything before 1.0 may change.
 - **`ensure_database(connection, name, collation)`** creates a database if it
   is not there, under the character set of the collation given, and moves an
   existing one's default to it. Only the default: no table or column in it is
-  touched.
+  touched. MariaDB's UCA-14 names, `utf8mb4_uca1400_ai_ci` among them, are
+  found where MariaDB keeps them.
 
 ### Connections
 
@@ -75,8 +99,10 @@ versioning, with the caveat that everything before 1.0 may change.
     certificate is given, and its `verify_ca` checks the host name as well.
   - `init_statements`, run on every new session and again after every session
     reset -- which a pool does on each return and which puts session variables
-    back to the server's defaults. One that fails fails the connection; one
-    that begins, ends or changes the handling of a transaction is refused.
+    back to the server's defaults. One that fails fails the connection, and on
+    a reset leaves the session at the server's defaults; one that begins, ends
+    or changes the handling of a transaction, `SET completion_type` included,
+    is refused.
   - No reconnect option. A client library's automatic reconnect swaps in a
     fresh session without saying so, dropping the transaction and the settings
     above; a lost connection is reported, and replaced by the caller or by the
