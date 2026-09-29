@@ -100,7 +100,14 @@ struct SchemaOperation {
     /// nullable, backfills and tightens it. On MySQL and MariaDB
     /// `allow_destructive` lets it through instead, and the server fills each
     /// row with the type's zero value.
-    bool needs_empty_table = false;
+    ///
+    /// `severity` is what it costs on a table with rows -- destructive on
+    /// every engine -- and `severity_when_empty` what it costs on one without,
+    /// which is what `ensure_schema()` applies it at there. There is an
+    /// unavoidable window on the MySQL family: a row inserted between the
+    /// question and the `ALTER` is filled with the zero value.
+    bool     needs_empty_table   = false;
+    Severity severity_when_empty = Severity::additive;
 };
 
 struct SchemaDiff {

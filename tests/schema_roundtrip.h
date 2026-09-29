@@ -1853,4 +1853,62 @@ inline void a_retired_check_is_dropped_and_the_rows_kept(const OpenFn& open) {
     CHECK(schemata::ensure_schema(*db, after).skipped_by_fingerprint);
 }
 
+struct RangeBefore {
+    std::int32_t id    = 0;
+    std::int32_t level = 0;
+};
+struct RangeAfter {
+    std::int32_t id    = 0;
+    std::int32_t level = 0;
+};
+
+} // namespace sch_test::schema_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RangeBefore> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RangeBefore>& e) {
+        e.table("rk_range");
+        SCH_KEY(e, id);
+        SCH_PROP(e, level);
+        e.check("ck_range", "level >= 1 AND level <= 99");
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RangeAfter> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RangeAfter>& e) {
+        e.table("rk_range");
+        SCH_KEY(e, id);
+        SCH_PROP(e, level).check("level >= 1");
+        e.retire_check("ck_range");
+    }
+};
+
+namespace sch_test::schema_roundtrip {
+
+/// Retiring a compound CHECK drops the rule only it held and keeps the one
+/// the model still declares -- a table constraint on MariaDB, by name.
+inline void a_retired_compound_check_keeps_the_declared_rule(const OpenFn& open) {
+    auto db = open();
+    Model before;
+    before.add<RangeBefore>();
+    (void)schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO rk_range (id, level) VALUES (1, 50)");
+
+    Model after;
+    after.add<RangeAfter>();
+    (void)schemata::ensure_schema(*db, after);
+    db->execute("INSERT INTO rk_range (id, level) VALUES (2, 500)");
+    CHECK_THROWS_AS(db->execute("INSERT INTO rk_range (id, level) VALUES (3, 0)"),
+                    schemata::constraint_violation);
+    {
+        auto count = db->prepare("SELECT COUNT(*) FROM rk_range");
+        CHECK(count->step());
+        CHECK_EQ(count->get_int64(0), std::int64_t{2});
+    }
+    const auto drift = schemata::verify_schema(*db, after);
+    if (!drift.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__, "drift after retiring: " + drift.report());
+    }
+}
+
 } // namespace sch_test::schema_roundtrip

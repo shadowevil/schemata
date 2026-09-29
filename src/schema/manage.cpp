@@ -159,9 +159,7 @@ void settle_empty_tables(driver::Connection& connection, SchemaDiff& diff,
             rows = stmt->step();
         }
         if (!rows) {
-            if (op.kind == OperationKind::add_column) {
-                op.severity = Severity::additive;
-            }
+            op.severity = op.severity_when_empty;
             continue;
         }
         if (is_mysql_family(dialect) && options.allow_destructive) {
@@ -511,6 +509,13 @@ void guard_versioned_tables(const SchemaSnapshot& snapshot, const Model& model,
                 return true;
             case OperationKind::create_index:
                 return is_unique_index(op.table, op.object);
+            case OperationKind::drop_check:
+                // A CHECK MariaDB holds as a column's goes by redefining the
+                // column, which is a column change like any other.
+                return std::any_of(op.statements.begin(), op.statements.end(),
+                                   [](const std::string& sql) {
+                                       return sql.find(" MODIFY COLUMN ") != std::string::npos;
+                                   });
             default:
                 return false;
         }
@@ -1793,16 +1798,41 @@ EnsureDatabaseResult ensure_database(driver::Connection& connection, std::string
     return result;
 }
 
+namespace {
+
+/// Whether the name in column 0 is `wanted` as the server compares names:
+/// byte for byte under `lower_case_table_names` = 0 (column 1), and without
+/// regard to ASCII case otherwise. information_schema compares under a
+/// case-insensitive collation on MariaDB whatever the setting, so its match
+/// alone would say yes to `Foo` for a table the server only knows as `foo`.
+[[nodiscard]] bool named_as_the_server_compares(driver::Statement& stmt,
+                                                std::string_view   wanted) {
+    const auto stored = stmt.get_string(0);
+    if (!stmt.is_null(1) && stmt.get_int64(1) == 0) {
+        return stored == wanted;
+    }
+    return stored.size() == wanted.size() &&
+           std::equal(stored.begin(), stored.end(), wanted.begin(), [](char a, char b) {
+               const auto fold = [](char ch) {
+                   return ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch - 'A' + 'a') : ch;
+               };
+               return fold(a) == fold(b);
+           });
+}
+
+} // namespace
+
 bool schema_exists(driver::Connection& connection, std::string_view name) {
     if (!is_mysql_family(connection.dialect())) {
         throw schema_error(
             "schemata: schema_exists() is for MySQL and MariaDB. A SQLite connection is one "
             "database, and table_exists() answers for what is in it.");
     }
-    auto stmt =
-        connection.prepare("SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?");
+    auto stmt = connection.prepare(
+        "SELECT SCHEMA_NAME, @@lower_case_table_names FROM information_schema.SCHEMATA "
+        "WHERE SCHEMA_NAME = ?");
     stmt->bind(0, name);
-    return stmt->step();
+    return stmt->step() && named_as_the_server_compares(*stmt, name);
 }
 
 bool table_exists(driver::Connection& connection, std::string_view table,
@@ -1834,11 +1864,17 @@ bool table_exists(driver::Connection& connection, std::string_view table,
         in = stmt->get_string(0);
     }
     auto stmt = connection.prepare(
-        "SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? "
+        "SELECT TABLE_NAME, @@lower_case_table_names FROM information_schema.TABLES "
+        "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? "
         "AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED')");
     stmt->bind(0, std::string_view{in});
     stmt->bind(1, table);
-    return stmt->step();
+    while (stmt->step()) {
+        if (named_as_the_server_compares(*stmt, table)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace schemata

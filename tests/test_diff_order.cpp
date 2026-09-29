@@ -1786,3 +1786,39 @@ TEST(diff_order, a_new_tables_key_onto_a_column_this_run_retypes_waits_for_the_c
 }
 
 } // namespace
+
+TEST(diff_order, a_not_null_column_without_default_needs_an_empty_table_on_sqlite) {
+    // Destructive where the table has rows, on every engine; what it costs on
+    // an empty one is said beside it, for ensure_schema() to apply it at.
+    SnapshotTable live;
+    live.name = "doc";
+    live.columns.push_back(snap_key());
+
+    Model m;
+    m.add<Doc>();
+
+    const auto diff =
+        diff_schema(m, snapshot_of(live, Dialect::sqlite), Dialect::sqlite, DiffOptions{});
+    CHECK_EQ(diff.operations.size(), std::size_t{1});
+    CHECK(diff.operations[0].kind == OperationKind::rebuild_table);
+    CHECK(diff.operations[0].needs_empty_table);
+    CHECK(diff.operations[0].severity == Severity::destructive);
+    CHECK(diff.operations[0].severity_when_empty != Severity::destructive);
+}
+
+TEST(diff_order, an_identity_key_added_on_sqlite_does_not_need_an_empty_table) {
+    // The engine numbers the rows, so there is something to fill them with.
+    SnapshotTable live;
+    live.name = "doc";
+    live.columns.push_back(snap_column("title", ColumnType::text, false));
+
+    Model m;
+    m.add<Doc>();
+
+    const auto diff =
+        diff_schema(m, snapshot_of(live, Dialect::sqlite), Dialect::sqlite, DiffOptions{});
+    CHECK(!diff.empty());
+    for (const auto& op : diff.operations) {
+        CHECK(!op.needs_empty_table);
+    }
+}

@@ -139,10 +139,11 @@ EnsureDatabaseResult ensure_database(driver::Connection& connection, std::string
 
 /// Whether a table by this name exists.
 ///
-/// A base table only -- on MariaDB a system-versioned one counts. A view, a
-/// session's temporary table and Schemata's own bookkeeping tables are
-/// tables too, but a view is not, and a temporary table belongs to the
-/// session rather than to the schema, so neither answers yes.
+/// A base table only -- on MariaDB a system-versioned one counts. A view and
+/// a session's temporary table answer no: the one is not a table, and the
+/// other belongs to the session rather than to the schema. Schemata's own
+/// bookkeeping tables are base tables, and answer yes, as does SQLite's
+/// `sqlite_sequence`.
 ///
 /// Names compare as the engine compares them: without regard to case on
 /// SQLite, and on the MySQL family as `lower_case_table_names` says. One

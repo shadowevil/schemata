@@ -22,7 +22,10 @@ versioning, with the caveat that everything before 1.0 may change.
   nullable, backfills and tightens it. On MySQL and MariaDB
   `allow_destructive` still has the server fill each row with the type's
   zero. `SchemaOperation::needs_empty_table` marks such an operation in a
-  diff.
+  diff, which reports it destructive on every engine, with
+  `severity_when_empty` beside it. An identity column is not one: the engine
+  numbers the rows. On MySQL and MariaDB a row inserted between the question
+  and the ALTER is zero-filled; the window cannot be closed there.
 - **A CHECK can be retired** (the pilot's R24): `e.retire_check("level >= 1")`
   or by constraint name. A live CHECK the model does not declare is still
   left alone, as the database's own rule, until the model retires it; then
@@ -57,6 +60,11 @@ versioning, with the caveat that everything before 1.0 may change.
   its statements' hash moves to its content hash quietly the first time,
   where the statements still match the record; otherwise it reads as the
   edit it is. A loader needs a content hash and no statements beside it.
+  While a content-hashed migration is under way its record carries the hash
+  of the statements it is running, so one that stopped partway resumes only
+  if its loader still splits it the same way, and is refused as a partial
+  edit otherwise. A dry run loads what it would run; neither run loads a
+  before_schema migration recorded as inert.
 
 ## v0.1.0-rc.9 -- 2026-09-29
 

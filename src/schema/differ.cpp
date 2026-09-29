@@ -861,13 +861,15 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
             // none, so it goes in by a rebuild -- which carries every row and
             // loses nothing, and which ensure_schema() lets run only on an
             // empty table.
-            const bool unfillable = !column.nullable && !column.default_sql;
+            //
+            // An identity column is the exception: the engine numbers the rows.
+            const bool unfillable = !column.nullable && !column.default_sql && !column.identity;
             if (rebuild != nullptr && unfillable) {
                 rebuild->push_back(RebuildReason{
                     std::format("add column '{}.{}', NOT NULL with no default, which SQLite "
                                 "can add only by a rebuild and only to an empty table",
                                 wanted.name, column.name),
-                    Severity::widening, true});
+                    Severity::destructive, true});
                 continue;
             }
 
@@ -877,8 +879,9 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
             op.object   = column.name;
             // On the MySQL family the server would fill the rows with the
             // type's zero value, which is a value nobody chose.
-            op.severity          = unfillable ? Severity::destructive : Severity::additive;
-            op.needs_empty_table = unfillable;
+            op.severity            = unfillable ? Severity::destructive : Severity::additive;
+            op.needs_empty_table   = unfillable;
+            op.severity_when_empty = Severity::additive;
             // Spelled for the table as it is. A STRICT one refuses VARCHAR(n)
             // outright, whether or not the model knows the table is STRICT.
             op.statements.push_back(
@@ -1014,10 +1017,14 @@ struct DesiredCheck {
 /// On SQLite, `<column> >= 0` on an INTEGER is read back as the column being
 /// unsigned and never reaches `checks` at all. It is still enforced, and is
 /// put back here.
-[[nodiscard]] std::set<std::string> enforced_terms(const SnapshotTable& actual,
-                                                  Dialect              dialect) {
+[[nodiscard]] std::set<std::string> enforced_terms(
+    const SnapshotTable& actual, Dialect dialect,
+    const std::vector<const SnapshotCheck*>& dropping = {}) {
     std::set<std::string> out;
     for (const auto& check : actual.checks) {
+        if (std::find(dropping.begin(), dropping.end(), &check) != dropping.end()) {
+            continue;
+        }
         for (auto& term : detail::check_terms(check.expression)) {
             out.insert(std::move(term));
         }
@@ -1040,6 +1047,22 @@ struct DesiredCheck {
                        [&](const std::string& term) { return enforced.contains(term); });
 }
 
+/// Every rule the model's table enforces, one per top-level AND: its CHECKs,
+/// and the `>= 0` an unsigned integer carries where the engine has no unsigned
+/// type. What a regenerated table would hold.
+[[nodiscard]] std::set<std::string> declared_terms(const Table& wanted) {
+    std::set<std::string> declared;
+    for (auto& check : desired_checks(wanted)) {
+        declared.insert(check.terms.begin(), check.terms.end());
+    }
+    for (const auto& column : wanted.columns) {
+        if (is_integer(column.type) && unsigned_by_model(column)) {
+            declared.insert(non_negative_rule(column.name));
+        }
+    }
+    return declared;
+}
+
 /// The live CHECKs the model retired and does not still declare.
 ///
 /// By name, as the server spells it, or by expression, compared as every
@@ -1052,10 +1075,7 @@ struct DesiredCheck {
     if (wanted.retired_checks.empty()) {
         return out;
     }
-    std::set<std::string> declared;
-    for (auto& check : desired_checks(wanted)) {
-        declared.insert(check.terms.begin(), check.terms.end());
-    }
+    const auto declared = declared_terms(wanted);
     for (const auto& live : actual.checks) {
         const auto terms = detail::check_terms(live.expression);
         const auto live_rule = detail::normalise_check(live.expression);
@@ -1096,7 +1116,14 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
                  std::vector<RebuildReason>* rebuild) {
     // The one way a live CHECK the model does not declare goes: retired by
     // name. Relaxing a rule keeps every row valid, so it is widening.
-    for (const SnapshotCheck* live : retired_live_checks(wanted, actual)) {
+    //
+    // What goes no longer counts as enforced below, so a rule the model
+    // declares that only the retired CHECK held -- one clause of a compound
+    // one -- is added back. What a MariaDB MODIFY puts back, the column's own
+    // CHECK, does count, so it is not added twice.
+    const auto          retired = retired_live_checks(wanted, actual);
+    std::set<std::string> put_back;
+    for (const SnapshotCheck* live : retired) {
         auto description = std::format("drop retired CHECK ({}) from '{}'", live->expression,
                                        wanted.name);
         if (rebuild != nullptr) {
@@ -1119,6 +1146,11 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
             op.statements.push_back(modify_column_sql(
                 wanted.name, *column, dialect,
                 collation_for(*column, actual.find_column(column->name), aliases, dialect)));
+            if (column->check) {
+                for (auto& term : detail::check_terms(*column->check)) {
+                    put_back.insert(std::move(term));
+                }
+            }
         } else {
             op.statements.push_back(drop_check_sql(wanted.name, live->name, dialect));
         }
@@ -1126,11 +1158,19 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
         diff.operations.push_back(std::move(op));
     }
 
-    const auto enforced = enforced_terms(actual, dialect);
+    auto enforced = enforced_terms(actual, dialect, retired);
+    enforced.insert(put_back.begin(), put_back.end());
+    // What the table enforces now, retired CHECKs included: a rule it already
+    // holds every row to cannot fail on one, however it is re-added.
+    const auto held = enforced_terms(actual, dialect);
     for (const auto& check : desired_checks(wanted)) {
         if (already_checked(enforced, check)) {
             continue;
         }
+        // Rows already there may break a new rule, and then the ALTER fails
+        // with the table unchanged. That is a decision, not a detail.
+        const Severity severity =
+            already_checked(held, check) ? Severity::additive : Severity::destructive;
 
         auto description =
             std::format("add CHECK ({}) to '{}'", check.expression, wanted.name);
@@ -1138,15 +1178,13 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
         if (rebuild != nullptr) {
             // SQLite has no ALTER for a constraint: the table is built again
             // with the CHECK in its CREATE TABLE.
-            rebuild->push_back(RebuildReason{std::move(description), Severity::destructive});
+            rebuild->push_back(RebuildReason{std::move(description), severity});
             continue;
         }
 
         SchemaOperation op;
-        op.kind  = OperationKind::add_check;
-        // Rows already there may break the rule, and then the ALTER fails
-        // with the table unchanged. That is a decision, not a detail.
-        op.severity = Severity::destructive;
+        op.kind     = OperationKind::add_check;
+        op.severity = severity;
         op.table    = wanted.name;
         op.object   = check.name;
         op.statements.push_back(
@@ -1794,15 +1832,7 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
     // Term by term: a live CHECK is kept when the regenerated table enforces
     // every rule in it, however the model groups them -- including the `>= 0`
     // the table will carry for an unsigned member.
-    std::set<std::string> declared;
-    for (auto& check : desired_checks(wanted)) {
-        declared.insert(check.terms.begin(), check.terms.end());
-    }
-    for (const auto& column : wanted.columns) {
-        if (is_integer(column.type) && unsigned_by_model(column)) {
-            declared.insert(non_negative_rule(column.name));
-        }
-    }
+    const auto declared = declared_terms(wanted);
     // Nor is one the model retired: going is what was asked of it.
     const auto retired = retired_live_checks(wanted, actual);
     for (const auto& check : actual.checks) {
@@ -1932,10 +1962,16 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
     // refuse or answer by cascading the rows away.
     op.suspends_foreign_keys = true;
 
+    // What it costs on an empty table leaves out the reasons that need one,
+    // which cost nothing there, and keeps everything else.
+    Severity    when_empty = Severity::additive;
     std::string detail;
     for (const auto& reason : reasons) {
         op.severity          = worst(op.severity, reason.severity);
         op.needs_empty_table = op.needs_empty_table || reason.needs_empty_table;
+        if (!reason.needs_empty_table) {
+            when_empty = worst(when_empty, reason.severity);
+        }
         detail += detail.empty() ? "" : "; ";
         detail += reason.description;
     }
@@ -1943,6 +1979,7 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
     // rebuild that also drops a column is as destructive as the drop.
     for (const auto& other : superseded.operations) {
         op.severity = worst(op.severity, other.severity);
+        when_empty  = worst(when_empty, other.severity);
         detail += "; " + other.description;
     }
     op.description = std::format("rebuild table '{}' ({})", wanted.name, detail);
@@ -1951,8 +1988,10 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
     // every reason above was widening: the rows survive and a rule the
     // database has been keeping does not.
     const auto lost = rebuild_losses(wanted, actual);
+    op.severity_when_empty = when_empty;
     if (!lost.empty()) {
-        op.severity = Severity::destructive;
+        op.severity            = Severity::destructive;
+        op.severity_when_empty = Severity::destructive;
         op.description += std::format(" -- it would lose what the model cannot declare: {}",
                                       comma_list(lost));
     }

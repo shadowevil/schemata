@@ -826,6 +826,9 @@ inline void a_note_and_who_ran_it_are_recorded(const OpenFn& open) {
     long_by.applied_by.assign(schemata::max_migration_note_length + 1, 'x');
     wordy.note.clear();
     CHECK_THROWS_AS(schemata::migrate(*db, {wordy}, long_by), schemata::schema_error);
+    wordy.note = "caf\xE9";  // Latin-1, not UTF-8
+    CHECK_THROWS_AS(schemata::migrate(*db, {first, second, wordy}),
+                    schemata::migration_history_error);
     CHECK(!has_table(*db, "ln_c"));
 }
 
@@ -962,6 +965,76 @@ inline void a_loader_is_held_to_the_rules_before_anything_runs(const OpenFn& ope
     };
     CHECK(kind_of({first, joined}) == schemata::MigrationRefusal::malformed);
     CHECK(!has_table(*db, "ch_first"));
+}
+
+/// A content-hashed migration that stopped partway resumes only while its
+/// loader still splits it the way it was split when it stopped: the hash says
+/// what the file holds, not where statement 2 begins.
+inline void a_partial_content_hashed_migration_resumes_only_as_it_was_split(const OpenFn& open) {
+    auto db = open();
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        return;  // one transaction there: nothing is ever left partway
+    }
+    Migration part{"0001_part", "", {}};
+    part.content_hash    = "file:part";
+    part.load_statements = [] {
+        return std::vector<std::string>{"CREATE TABLE ch_part (id INT PRIMARY KEY)",
+                                        "INSERT INTO ch_dep (id) VALUES (1)"};
+    };
+    CHECK_THROWS_AS(schemata::migrate(*db, {part}), schemata::database_error);
+    exec(*db, "CREATE TABLE ch_dep (id INT PRIMARY KEY)");
+    CHECK(schemata::migrate(*db, {part}).applied == std::vector<std::string>{"0001_part"});
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM ch_dep"), std::int64_t{1});
+    const auto record = schemata::applied_migrations(*db).front();
+    CHECK(record.complete);
+    CHECK_EQ(record.checksum, schemata::migration_checksum(part));
+
+    // The same content, split differently after it stopped: refused.
+    Migration moved{"0002_moved", "", {}};
+    moved.content_hash    = "file:moved";
+    moved.load_statements = [] {
+        return std::vector<std::string>{"CREATE TABLE ch_moved (id INT PRIMARY KEY)",
+                                        "INSERT INTO ch_dep2 (id) VALUES (1)"};
+    };
+    CHECK_THROWS_AS(schemata::migrate(*db, {part, moved}), schemata::database_error);
+    moved.load_statements = [] {
+        return std::vector<std::string>{"CREATE TABLE IF NOT EXISTS ch_moved (id INT PRIMARY KEY)",
+                                        "SELECT 1", "INSERT INTO ch_dep2 (id) VALUES (1)"};
+    };
+    try {
+        (void)schemata::migrate(*db, {part, moved});
+        ::sch_test::fail(__FILE__, __LINE__, "a re-split partial migration was resumed");
+    } catch (const schemata::migration_history_error& e) {
+        CHECK(e.kind() == schemata::MigrationRefusal::partial);
+    }
+}
+
+/// A dry run loads what it would run, and neither run loads a before_schema
+/// migration a new database records as inert.
+inline void a_dry_run_loads_what_would_run_and_nothing_inert(const OpenFn& open) {
+    auto db    = open();
+    int  loads = 0;
+    Migration reshape{"0001_reshape", "", {}};
+    reshape.phase           = schemata::MigrationPhase::before_schema;
+    reshape.content_hash    = "file:reshape";
+    reshape.load_statements = [&loads] {
+        ++loads;
+        return std::vector<std::string>{"SELECT 1"};
+    };
+    schemata::MigrateOptions dry;
+    dry.dry_run = true;
+    CHECK(schemata::migrate(*db, {reshape}, dry).inert ==
+          std::vector<std::string>{"0001_reshape"});
+    CHECK(schemata::migrate(*db, {reshape}).inert == std::vector<std::string>{"0001_reshape"});
+    CHECK_EQ(loads, 0);
+
+    Migration joined{"0002_joined", "", {}};
+    joined.content_hash    = "file:joined";
+    joined.load_statements = [] {
+        return std::vector<std::string>{"SELECT 1; SELECT 2"};
+    };
+    CHECK_THROWS_AS(schemata::migrate(*db, {reshape, joined}, dry),
+                    schemata::migration_history_error);
 }
 
 inline void a_data_only_migration_resumes_old_progress_atomically(const OpenFn& open) {

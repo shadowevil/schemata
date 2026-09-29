@@ -413,6 +413,7 @@ SQLITE_SCHEMA_TEST(table_exists_answers_for_base_tables_only)
 SQLITE_SCHEMA_TEST(a_not_null_column_goes_into_an_empty_table)
 SQLITE_SCHEMA_TEST(a_not_null_column_is_refused_on_a_table_with_rows)
 SQLITE_SCHEMA_TEST(a_retired_check_is_dropped_and_the_rows_kept)
+SQLITE_SCHEMA_TEST(a_retired_compound_check_keeps_the_declared_rule)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine
@@ -3013,6 +3014,8 @@ SQLITE_MIGRATION_TEST(a_history_table_without_notes_gains_them)
 SQLITE_MIGRATION_TEST(a_loader_runs_only_when_its_migration_has_to)
 SQLITE_MIGRATION_TEST(a_recorded_migration_moves_to_a_content_hash_quietly)
 SQLITE_MIGRATION_TEST(a_loader_is_held_to_the_rules_before_anything_runs)
+SQLITE_MIGRATION_TEST(a_partial_content_hashed_migration_resumes_only_as_it_was_split)
+SQLITE_MIGRATION_TEST(a_dry_run_loads_what_would_run_and_nothing_inert)
 SQLITE_MIGRATION_TEST(a_list_that_builds_the_old_shape_still_carries_it)
 SQLITE_MIGRATION_TEST(a_migration_shortened_below_its_progress_completes)
 SQLITE_MIGRATION_TEST(ids_that_differ_only_in_case_are_refused)

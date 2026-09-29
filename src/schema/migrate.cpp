@@ -393,6 +393,20 @@ void upgrade_history_key(driver::Connection& c) {
     return hash.hex();
 }
 
+/// The hash a migration's record carries while it is under way.
+///
+/// For a migration with a content hash, the hash of the statements it is
+/// actually running, until it completes and takes its content hash. The
+/// content hash says what the migration holds, not how its loader split it,
+/// and a migration that stopped partway resumes by statement number: if the
+/// split changed, resuming would start at the wrong statement. Its record
+/// shows the difference, and the partial edit is refused as ever.
+[[nodiscard]] std::string progress_checksum(const Migration& migration) {
+    return migration.content_hash.empty()
+               ? migration_checksum(migration)
+               : statements_checksum(migration.id, migration.statements);
+}
+
 /// \param complete true only for a migration recorded as run without
 ///        running, which has no statement to record progress after.
 void insert_record(driver::Connection& c, const Migration& migration, const Ledger& ledger,
@@ -412,7 +426,7 @@ void insert_record(driver::Connection& c, const Migration& migration, const Ledg
                           quote_identifier("steps", d), quote_identifier("complete", d)));
 
     const auto timestamp = now_utc();
-    const auto checksum  = migration_checksum(migration);
+    const auto checksum  = complete ? migration_checksum(migration) : progress_checksum(migration);
 
     stmt->bind(0, std::string_view{migration.id});
     stmt->bind(1, std::string_view{timestamp});
@@ -575,6 +589,49 @@ void record_inert(driver::Connection& c, const Migration& migration) {
     return records;
 }
 
+/// Whether `text` is well-formed UTF-8: no stray continuation byte, no
+/// truncated or overlong sequence, no surrogate, nothing past U+10FFFF.
+[[nodiscard]] bool valid_utf8(std::string_view text) {
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const auto lead = static_cast<unsigned char>(text[i]);
+        std::size_t   length = 0;
+        std::uint32_t point  = 0;
+        if (lead < 0x80) {
+            ++i;
+            continue;
+        }
+        if ((lead & 0xE0) == 0xC0) {
+            length = 2;
+            point  = lead & 0x1F;
+        } else if ((lead & 0xF0) == 0xE0) {
+            length = 3;
+            point  = lead & 0x0F;
+        } else if ((lead & 0xF8) == 0xF0) {
+            length = 4;
+            point  = lead & 0x07;
+        } else {
+            return false;
+        }
+        if (i + length > text.size()) {
+            return false;
+        }
+        for (std::size_t k = 1; k < length; ++k) {
+            const auto next = static_cast<unsigned char>(text[i + k]);
+            if ((next & 0xC0) != 0x80) {
+                return false;
+            }
+            point = (point << 6) | (next & 0x3F);
+        }
+        const std::uint32_t least = length == 2 ? 0x80 : length == 3 ? 0x800 : 0x10000;
+        if (point < least || point > 0x10FFFF || (point >= 0xD800 && point <= 0xDFFF)) {
+            return false;
+        }
+        i += length;
+    }
+    return true;
+}
+
 /// Refuse a statement string holding more than one statement.
 void refuse_joined_statements(const Migration& migration) {
     for (const auto& statement : migration.statements) {
@@ -617,12 +674,23 @@ const Migration& with_statements(const Migration& migration, Loaded& loaded) {
 /// was of this content, and it takes the new hash. Anything else is left for
 /// `guard_list` to refuse.
 ///
-/// \param write false for a dry run, which changes only what it was handed.
-void move_to_content_hashes(driver::Connection& c, const std::vector<Migration>& migrations,
-                            std::map<std::string, AppliedMigration>& records, Loaded& loaded,
-                            bool write) {
+/// A migration that stopped partway keeps its statements' hash in the
+/// database until it completes -- see `progress_checksum` -- and is matched
+/// the same way, so it resumes where it stopped only when its statements are
+/// still the ones it stopped in.
+///
+/// Changes only what it was handed. \returns the finished migrations whose
+/// records are to take their content hash, written once the list has passed
+/// `guard_list`: a run it refuses changes nothing.
+[[nodiscard]] std::vector<const Migration*> move_to_content_hashes(
+    const std::vector<Migration>& migrations, std::map<std::string, AppliedMigration>& records,
+    Loaded& loaded) {
+    std::vector<const Migration*> finished;
     for (const auto& migration : migrations) {
-        if (migration.content_hash.empty()) {
+        // A loader beside statements, or without a hash, is guard_list's to
+        // refuse; it is not called here first.
+        if (migration.content_hash.empty() ||
+            (migration.load_statements && !migration.statements.empty())) {
             continue;
         }
         const auto record = records.find(migration.id);
@@ -637,11 +705,12 @@ void move_to_content_hashes(driver::Connection& c, const std::vector<Migration>&
         if (statements_checksum(migration.id, full.statements) != record->second.checksum) {
             continue;
         }
-        if (write) {
-            record_checksum(c, migration.id, content);
+        if (record->second.complete) {
+            finished.push_back(&migration);
         }
         record->second.checksum = content;
     }
+    return finished;
 }
 
 /// Refuse a list that cannot be applied, before anything is applied.
@@ -691,6 +760,13 @@ void guard_list(const std::vector<Migration>& migrations,
             throw migration_history_error(
                 std::format("schemata: migration {} has both statements and a loader for "
                             "them; give it one or the other",
+                            label(migration)),
+                MigrationRefusal::malformed, migration.id);
+        }
+        if (!valid_utf8(migration.note)) {
+            throw migration_history_error(
+                std::format("schemata: migration {} has a note that is not UTF-8; the history "
+                            "table stores text",
                             label(migration)),
                 MigrationRefusal::malformed, migration.id);
         }
@@ -953,8 +1029,8 @@ std::size_t apply_one(driver::Connection& c, const Migration& migration, std::si
 
 std::string migration_checksum(const Migration& migration) {
     if (!migration.content_hash.empty()) {
-        // Prefixed, so no list of statements can hash to what a content hash
-        // does.
+        // Prefixed, so a content hash and a list of statements do not hash
+        // alike by accident.
         detail::Fnv1a hash;
         hash.add("content:");
         hash.add(migration.id);
@@ -1070,16 +1146,23 @@ MigrateResult migrate_locked(driver::Connection& c, const std::vector<Migration>
     // Read after the lock is held, never before. History read outside the
     // lock is a description of what some other process was partway through
     // changing.
-    auto   records = history(c);
-    Loaded loaded;
-    move_to_content_hashes(c, migrations, records, loaded, true);
+    auto       records = history(c);
+    Loaded     loaded;
+    const auto moved = move_to_content_hashes(migrations, records, loaded);
     guard_list(migrations, records, options);
 
     // Every pending loader runs before any migration does, so statements it
     // returns that break the rules stop the run while it has changed nothing.
+    // Not one that would be recorded inert: it will not run, unless the list
+    // builds the old shape first, and then it is loaded when it comes round.
     const auto pending = pending_from(migrations, records, options.phase);
     for (const Migration* migration : pending) {
-        (void)with_statements(*migration, loaded);
+        if (!(fresh && migration->phase == MigrationPhase::before_schema)) {
+            (void)with_statements(*migration, loaded);
+        }
+    }
+    for (const Migration* migration : moved) {
+        record_checksum(c, migration->id, migration_checksum(*migration));
     }
 
     if (options.allow_changed) {
@@ -1099,23 +1182,24 @@ MigrateResult migrate_locked(driver::Connection& c, const std::vector<Migration>
     }
 
     for (const Migration* listed : pending) {
-        const Migration* migration = &with_statements(*listed, loaded);
-        const auto       record    = records.find(migration->id);
-        std::size_t      from      = 0;
+        const auto  record = records.find(listed->id);
+        std::size_t from   = 0;
 
-        if (fresh && migration->phase == MigrationPhase::before_schema && result.statements > 0) {
+        if (fresh && listed->phase == MigrationPhase::before_schema && result.statements > 0) {
             fresh = database_is_new(c);
         }
-        if (fresh && migration->phase == MigrationPhase::before_schema) {
+        if (fresh && listed->phase == MigrationPhase::before_schema) {
             // Nothing to carry: recorded as run, with no statement run.
             if (record == records.end()) {
-                insert_record(c, *migration, ledger, true);
+                insert_record(c, *listed, ledger, true);
             } else {
-                record_inert(c, *migration);
+                record_inert(c, *listed);
             }
-            result.inert.push_back(migration->id);
+            result.inert.push_back(listed->id);
             continue;
         }
+
+        const Migration* migration = &with_statements(*listed, loaded);
 
         if (record == records.end()) {
             insert_record(c, *migration, ledger);
@@ -1134,11 +1218,15 @@ MigrateResult migrate_locked(driver::Connection& c, const std::vector<Migration>
                 // leaving it would have the next run -- whose checksum now
                 // matches -- honour it as resume progress and skip that many
                 // statements of the new version that have never run.
-                record_restart(c, migration->id, checksum);
+                record_restart(c, migration->id, progress_checksum(*migration));
             }
         }
 
         result.statements += apply_one(c, *migration, from);
+        if (!migration->content_hash.empty()) {
+            // Finished: from here on it is checked by what it holds.
+            record_checksum(c, migration->id, migration_checksum(*migration));
+        }
         result.applied.push_back(migration->id);
     }
 
@@ -1166,6 +1254,10 @@ void refuse_inside_a_transaction(const driver::Connection& connection) {
 MigrateResult migrate(driver::Connection& c, const std::vector<Migration>& migrations,
                       const MigrateOptions& options) {
     refuse_inside_a_transaction(c);
+    if (!valid_utf8(options.applied_by)) {
+        throw schema_error(
+            "schemata: MigrateOptions::applied_by is not UTF-8; the history table stores text");
+    }
     if (options.applied_by.size() > max_migration_note_length) {
         throw schema_error(std::format(
             "schemata: MigrateOptions::applied_by is {} bytes; the history table records at "
@@ -1191,13 +1283,16 @@ MigrateResult migrate(driver::Connection& c, const std::vector<Migration>& migra
         // run cannot see what the list's own migrations would build.
         auto   records = history(c);
         Loaded loaded;
-        move_to_content_hashes(c, migrations, records, loaded, false);
+        (void)move_to_content_hashes(migrations, records, loaded);
         guard_list(migrations, records, options);
         const bool fresh = database_is_new(c);
         for (const Migration* migration : pending_from(migrations, records, options.phase)) {
             if (fresh && migration->phase == MigrationPhase::before_schema) {
                 result.inert.push_back(migration->id);
             } else {
+                // Loaded as a real run would, so a list it would refuse is
+                // refused here too.
+                (void)with_statements(*migration, loaded);
                 result.applied.push_back(migration->id);
             }
         }
