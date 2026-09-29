@@ -270,9 +270,10 @@ public:
     /// check -- treat zero affected rows as a lost update -- is not portable:
     /// the MySQL family reports rows *changed* rather than rows *matched*, so
     /// a row that is present and already holds the new values reports zero
-    /// there and one on SQLite. Distinguishing them means either a
-    /// connection flag that changes what `affected_rows()` means for every
-    /// caller, or a version column, which is a feature rather than a guard.
+    /// there and one on SQLite. `MySqlOptions::found_rows` is the connection
+    /// flag that makes the MySQL family count matched rows as SQLite does,
+    /// but it changes what `affected_rows()` means for every caller, so it is
+    /// the application's to set, and nothing here depends on it.
     ///
     /// Until there is one, express it in the model you already have: give the
     /// row a version or updated-at column and make the write conditional on

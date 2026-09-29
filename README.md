@@ -392,6 +392,30 @@ it stopped -- except a migration of data statements alone (INSERT, UPDATE,
 DELETE and the like), which runs there as one transaction with its record, so
 a seed that fails leaves nothing behind. Keep seeds in migrations of their own.
 
+### Connecting to a server
+
+```cpp
+schemata::MySqlOptions options;
+options.host     = "db.internal";
+options.user     = "game";
+options.password = secret;
+options.database = "hb_world";
+
+options.found_rows              = true;   // UPDATE counts matched rows, as SQLite does
+options.connect_timeout_seconds = 5;
+options.read_timeout_seconds    = 30;
+options.ssl_mode                = schemata::SslMode::verify_identity;
+options.ssl_ca                  = "ca.pem";
+options.init_statements         = {"SET SESSION lock_wait_timeout = 5"};
+
+schemata::ConnectionPool pool([options] { return schemata::mysql(options); });
+```
+
+Session statements run on every new session and again after each reset the
+pool does on return. There is no automatic reconnect: a lost connection is a
+`connection_error`, and the pool's ping on checkout replaces a dead one through
+the same options.
+
 ### Scaffolding
 
 Reverse-engineer entities from a database that already exists. The tool uses

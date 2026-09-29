@@ -2402,4 +2402,134 @@ inline void a_strict_table_is_an_ordinary_table_on_the_server(std::string_view p
     CHECK(seen.find("varchar(32);") != std::string::npos);
 }
 
+// ---------------------------------------------------------------------------
+// Connection options
+
+/// Options aimed at this test's scratch database, or a skip.
+inline MySqlOptions scratch_options(std::string_view p, std::uint16_t port,
+                                    const ScratchDatabase& s) {
+    auto options = server_options(p, port);
+    if (!options) {
+        SKIP(std::format("SCHEMATA_TEST_{}_USER not set", p));
+    }
+    options->database = s.name();
+    return *options;
+}
+
+inline std::string session_status(schemata::driver::Connection& db, std::string_view name) {
+    auto stmt = db.prepare(std::format("SHOW SESSION STATUS LIKE '{}'", name));
+    return stmt->step() ? stmt->get_string(1) : std::string{};
+}
+
+inline std::int64_t session_int(schemata::driver::Connection& db, std::string_view sql) {
+    auto stmt = db.prepare(sql);
+    return stmt->step() ? stmt->get_int64(0) : -1;
+}
+
+/// An UPDATE writing the values a row already holds reached that row, and
+/// with found_rows the count says so -- as it does on SQLite.
+inline void found_rows_counts_the_rows_an_update_matched(std::string_view p,
+                                                         std::uint16_t port,
+                                                         const ConnectFn& c) {
+    auto s = scratch(p, port, c);
+    s.db().execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+    s.db().execute("INSERT INTO t VALUES (1, 5), (2, 5)");
+
+    s.db().execute("UPDATE t SET v = 5");
+    CHECK_EQ(s.db().affected_rows(), std::int64_t{0});
+
+    auto options       = scratch_options(p, port, s);
+    options.found_rows = true;
+    auto db            = c(options);
+    db->execute("UPDATE t SET v = 5");
+    CHECK_EQ(db->affected_rows(), std::int64_t{2});
+
+    auto stmt = db->prepare("UPDATE t SET v = ? WHERE id = ?");
+    stmt->bind(0, std::int64_t{5});
+    stmt->bind(1, std::int64_t{1});
+    (void)stmt->step();
+    CHECK_EQ(db->affected_rows(), std::int64_t{1});
+}
+
+/// Session statements run on connect, and again after the reset a pool does
+/// on every return, which puts each session variable back to the default.
+inline void session_statements_hold_across_a_reset(std::string_view p, std::uint16_t port,
+                                                   const ConnectFn& c) {
+    auto s       = scratch(p, port, c);
+    auto options = scratch_options(p, port, s);
+    options.init_statements = {"SET SESSION lock_wait_timeout = 7",
+                               "SET @schemata_marker = 42"};
+    auto db = c(options);
+
+    CHECK_EQ(session_int(*db, "SELECT @@SESSION.lock_wait_timeout"), std::int64_t{7});
+    CHECK_EQ(session_int(*db, "SELECT @schemata_marker"), std::int64_t{42});
+
+    db->execute("SET SESSION lock_wait_timeout = 9");
+    db->reset_session();
+    CHECK_EQ(session_int(*db, "SELECT @@SESSION.lock_wait_timeout"), std::int64_t{7});
+    CHECK_EQ(session_int(*db, "SELECT @schemata_marker"), std::int64_t{42});
+}
+
+inline void a_failing_session_statement_fails_the_connection(std::string_view p,
+                                                             std::uint16_t port,
+                                                             const ConnectFn& c) {
+    auto s       = scratch(p, port, c);
+    auto options = scratch_options(p, port, s);
+    options.init_statements = {"SET SESSION no_such_variable_here = 1"};
+
+    bool named = false;
+    try {
+        (void)c(options);
+    } catch (const schemata::connection_error& e) {
+        named = std::string_view{e.what()}.find("no_such_variable_here") != std::string_view::npos;
+    }
+    CHECK(named);
+}
+
+/// Refused before any connection is attempted, so no server is needed.
+inline void a_transaction_statement_is_refused_as_a_session_statement(std::string_view,
+                                                                      std::uint16_t,
+                                                                      const ConnectFn& c) {
+    for (const std::string_view sql : {"SET autocommit = 0", "START TRANSACTION", "BEGIN",
+                                       "COMMIT"}) {
+        MySqlOptions options;
+        options.host            = "host.invalid";
+        options.init_statements = {std::string(sql)};
+        CHECK_THROWS_AS((void)c(options), schemata::connection_error);
+    }
+
+    MySqlOptions half;
+    half.host     = "host.invalid";
+    half.ssl_cert = "client-cert.pem";
+    CHECK_THROWS_AS((void)c(half), schemata::connection_error);
+}
+
+/// A read that outlasts its timeout ends the statement, and the connection
+/// with it, instead of waiting for as long as the server takes.
+inline void a_read_timeout_ends_a_statement_that_runs_long(std::string_view p,
+                                                           std::uint16_t port,
+                                                           const ConnectFn& c) {
+    auto s       = scratch(p, port, c);
+    auto options = scratch_options(p, port, s);
+    options.read_timeout_seconds    = 1;
+    options.connect_timeout_seconds = 5;
+    auto db = c(options);
+
+    const auto start = std::chrono::steady_clock::now();
+    CHECK_THROWS_AS(db->execute("DO SLEEP(30)"), schemata::connection_error);
+    const auto took = std::chrono::steady_clock::now() - start;
+    CHECK(took < std::chrono::seconds(15));
+    CHECK(!db->is_alive());
+}
+
+/// `required` encrypts on either archive against a server offering TLS, as
+/// both test servers do.
+inline void ssl_required_encrypts(std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto s       = scratch(p, port, c);
+    auto options = scratch_options(p, port, s);
+    options.ssl_mode = schemata::SslMode::required;
+    auto db = c(options);
+    CHECK(!session_status(*db, "Ssl_cipher").empty());
+}
+
 } // namespace sch_test::mysql_family

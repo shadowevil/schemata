@@ -1013,7 +1013,19 @@ variables. `autocommit` is the one that matters most -- a session left at
 `autocommit = 0` turns the next borrower's ordinary writes into a transaction
 nobody commits, and the borrower after that rolls them back. The character set
 is applied again afterwards, because it is negotiated during the handshake
-rather than set by a statement, so the reset drops it.
+rather than set by a statement, so the reset drops it. So are
+`MySqlOptions::init_statements`: a setting the application opened every
+session with -- a `lock_wait_timeout`, a `time_zone` -- is a session variable,
+and the reset would otherwise hand the next borrower the server's default in
+its place.
+
+There is no automatic reconnect. The client libraries' own
+(`MYSQL_OPT_RECONNECT`, deprecated in MySQL 8.0.34) replaces a lost session
+with a new one in the middle of whatever was running, and the statement that
+noticed is retried in a session with no transaction, no temporary tables and
+none of the settings above -- silently. A lost connection is reported as a
+`connection_error` instead, and the pool's ping on checkout is where a dead one
+is replaced, through the factory and so through the same options.
 
 The rollback goes first for the same reason: a session at `autocommit = 0` has
 a transaction open whether or not anybody said `BEGIN`, and it has to be ended

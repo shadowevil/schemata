@@ -65,6 +65,12 @@ MYSQL_TEST(a_check_is_matched_however_spelled_and_added_where_missing)
 MYSQL_TEST(a_check_the_rows_already_break_fails_the_alter)
 MYSQL_TEST(two_checks_match_one_conjunction)
 MYSQL_TEST(a_strict_table_is_an_ordinary_table_on_the_server)
+MYSQL_TEST(found_rows_counts_the_rows_an_update_matched)
+MYSQL_TEST(session_statements_hold_across_a_reset)
+MYSQL_TEST(a_failing_session_statement_fails_the_connection)
+MYSQL_TEST(a_transaction_statement_is_refused_as_a_session_statement)
+MYSQL_TEST(a_read_timeout_ends_a_statement_that_runs_long)
+MYSQL_TEST(ssl_required_encrypts)
 
 // Foreign keys into another schema. MySQL only, so registered here alone.
 #include "cross_schema_tests.h"
@@ -84,6 +90,22 @@ MYSQL_CROSS_SCHEMA_TEST(a_string_under_a_key_lengthens_while_its_length_fits_a_b
 TEST(mysql, reports_mysql_dialect) {
     sch_test::mysql_family::reports_expected_dialect(
         kPrefix, kPort, kConnect, schemata::Dialect::mysql);
+}
+
+// Oracle's client takes MySQL's SSL modes as they are, so all of them can be
+// shown here: disabled means a plain connection, and a certificate the server
+// made for itself, which no CA the client was given has signed, fails
+// verification rather than being trusted.
+TEST(mysql, ssl_modes_reach_the_client_as_asked) {
+    auto s       = sch_test::mysql_family::scratch(kPrefix, kPort, kConnect);
+    auto options = sch_test::mysql_family::scratch_options(kPrefix, kPort, s);
+
+    options.ssl_mode = schemata::SslMode::disabled;
+    auto plain       = kConnect(options);
+    CHECK(sch_test::mysql_family::session_status(*plain, "Ssl_cipher").empty());
+
+    options.ssl_mode = schemata::SslMode::verify_identity;
+    CHECK_THROWS_AS((void)kConnect(options), schemata::connection_error);
 }
 
 // ---------------------------------------------------------------------------

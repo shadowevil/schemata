@@ -63,6 +63,12 @@ MARIADB_TEST(a_check_is_matched_however_spelled_and_added_where_missing)
 MARIADB_TEST(a_check_the_rows_already_break_fails_the_alter)
 MARIADB_TEST(two_checks_match_one_conjunction)
 MARIADB_TEST(a_strict_table_is_an_ordinary_table_on_the_server)
+MARIADB_TEST(found_rows_counts_the_rows_an_update_matched)
+MARIADB_TEST(session_statements_hold_across_a_reset)
+MARIADB_TEST(a_failing_session_statement_fails_the_connection)
+MARIADB_TEST(a_transaction_statement_is_refused_as_a_session_statement)
+MARIADB_TEST(a_read_timeout_ends_a_statement_that_runs_long)
+MARIADB_TEST(ssl_required_encrypts)
 
 namespace sch_test::mysql_family {
 
@@ -229,6 +235,22 @@ TEST(mariadb, reports_mariadb_dialect) {
     // client API does not.
     sch_test::mysql_family::reports_expected_dialect(
         kPrefix, kPort, kConnect, schemata::Dialect::mariadb);
+}
+
+// Connector/C encrypts only when asked, and a CA file counts as asking, so
+// disabled has to leave one unused -- here, one that does not exist, which
+// would fail the handshake if it were read.
+TEST(mariadb, ssl_disabled_is_a_plain_connection) {
+    auto s       = sch_test::mysql_family::scratch(kPrefix, kPort, kConnect);
+    auto options = sch_test::mysql_family::scratch_options(kPrefix, kPort, s);
+    options.ssl_mode = schemata::SslMode::disabled;
+    options.ssl_ca   = "no-such-ca.pem";
+    auto plain       = kConnect(options);
+    CHECK(sch_test::mysql_family::session_status(*plain, "Ssl_cipher").empty());
+
+    // And the reason: under any other mode the missing file is read.
+    options.ssl_mode = schemata::SslMode::preferred;
+    CHECK_THROWS_AS((void)kConnect(options), schemata::connection_error);
 }
 
 TEST(mariadb, json_is_longtext_with_a_check) {

@@ -19,6 +19,31 @@ versioning, with the caveat that everything before 1.0 may change.
   statement, CALL or SET in it records progress per statement as before. Asked
   for by the pilot (its R10).
 
+### Connections
+
+- **`MySqlOptions` gained what a server deployment sets** (the pilot's R11).
+  All of it defaults to what a connection did before.
+  - `found_rows`: `CLIENT_FOUND_ROWS`, so an UPDATE reports the rows it
+    matched rather than the rows it changed -- as SQLite always does.
+  - `connect_timeout_seconds`, `read_timeout_seconds`,
+    `write_timeout_seconds`. A read that times out ends the statement with a
+    `connection_error` and the connection with it.
+  - `ssl_mode` (`SslMode`: MySQL's `--ssl-mode` values), `ssl_ca`, `ssl_cert`,
+    `ssl_key`. Oracle's client takes the modes as they are. Connector/C has
+    fewer switches: its `preferred` is a plain connection unless a CA or
+    certificate is given, and its `verify_ca` checks the host name as well.
+  - `init_statements`, run on every new session and again after every session
+    reset -- which a pool does on each return and which puts session variables
+    back to the server's defaults. One that fails fails the connection; one
+    that begins, ends or changes the handling of a transaction is refused.
+  - No reconnect option. A client library's automatic reconnect swaps in a
+    fresh session without saying so, dropping the transaction and the settings
+    above; a lost connection is reported, and replaced by the caller or by the
+    pool's ping on checkout. `mysql.h` shows the pattern.
+- **Any failure to connect is a `connection_error`.** A failed TLS handshake or
+  an unknown authentication plugin was reported as a `query_error`, by its
+  error code, though no query had been sent.
+
 ## v0.1.0-rc.7 -- 2026-09-29
 
 ### Upgrading from rc.6

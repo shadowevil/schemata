@@ -911,8 +911,30 @@ private:
 
 class MySqlConnection final : public driver::Connection {
 public:
-    MySqlConnection(MYSQL* handle, std::string charset)
-        : handle_(handle), dialect_(detect_dialect(handle)), charset_(std::move(charset)) {}
+    MySqlConnection(MYSQL* handle, std::string charset, std::vector<std::string> init_statements)
+        : handle_(handle),
+          dialect_(detect_dialect(handle)),
+          charset_(std::move(charset)),
+          init_statements_(std::move(init_statements)) {}
+
+    /// Run the options' session statements, in order.
+    ///
+    /// A failure is a connection failure: the session is not the one the
+    /// caller asked for, and handing it out anyway would have every later
+    /// statement run under settings nobody chose.
+    void initialise_session() {
+        for (const auto& sql : init_statements_) {
+            try {
+                execute(sql);
+            } catch (const database_error& e) {
+                throw connection_error(
+                    std::format("schemata: the session statement '{}' failed, so the "
+                                "connection is not the one asked for: {}",
+                                sql, e.what()),
+                    dialect_, e.native_code(), e.sqlstate());
+            }
+        }
+    }
 
     ~MySqlConnection() override { mysql_close(handle_); }
 
@@ -1031,6 +1053,10 @@ public:
         // The reset's own OK packet is the last word on the status flags, and
         // what it says is that no transaction is open.
         status_.note_success();
+
+        // Every session variable is back at the server's default, so the
+        // settings the options asked for go on again.
+        initialise_session();
     }
 
     /// Read straight from the status flags the server sends with every OK
@@ -1123,6 +1149,9 @@ private:
     /// rather than set by a statement, so a session reset loses it and it has
     /// to be applied again.
     std::string charset_;
+
+    /// `MySqlOptions::init_statements`, run on every new session.
+    std::vector<std::string> init_statements_;
 };
 
 /// What to report on a failure that happens before the server has spoken.
@@ -1138,7 +1167,78 @@ constexpr Dialect connect_time_dialect =
     Dialect::mysql;
 #endif
 
+/// Refuse options this archive cannot honour, before anything is opened.
+void guard_options(const MySqlOptions& options) {
+    for (const auto& sql : options.init_statements) {
+        if (driver::statement_kind(sql) == driver::StatementKind::transaction_control) {
+            throw connection_error(
+                std::format("schemata: the session statement '{}' opens, ends or changes "
+                            "the handling of a transaction. The connection keeps count of "
+                            "its transactions and would stop being right about them; begin "
+                            "and end transactions through the connection instead.",
+                            sql),
+                connect_time_dialect, 0);
+        }
+    }
+    if (options.ssl_cert.empty() != options.ssl_key.empty()) {
+        throw connection_error(
+            "schemata: MySqlOptions::ssl_cert and ssl_key go together; one without the "
+            "other is not a client certificate",
+            connect_time_dialect, 0);
+    }
+}
+
+void set_timeout(MYSQL* handle, mysql_option option, unsigned int seconds) {
+    if (seconds > 0) {
+        mysql_options(handle, option, &seconds);
+    }
+}
+
+/// Encryption, as far as each client library can be told it.
+///
+/// Oracle's client takes MySQL's modes directly. Connector/C has two switches
+/// -- encrypt or fail, and check the certificate -- and since 3.4 checks the
+/// certificate unless told not to, so `required` says so explicitly. It
+/// encrypts only when asked to, and being given a CA or a certificate counts
+/// as asking, so `disabled` gives it neither.
+void set_ssl(MYSQL* handle, const MySqlOptions& options) {
+#if defined(SCHEMATA_FLAVOUR_MARIADB)
+    if (options.ssl_mode == SslMode::disabled) {
+        return;
+    }
+#endif
+    if (!options.ssl_ca.empty()) {
+        mysql_options(handle, MYSQL_OPT_SSL_CA, options.ssl_ca.c_str());
+    }
+    if (!options.ssl_cert.empty()) {
+        mysql_options(handle, MYSQL_OPT_SSL_CERT, options.ssl_cert.c_str());
+        mysql_options(handle, MYSQL_OPT_SSL_KEY, options.ssl_key.c_str());
+    }
+    if (options.ssl_mode == SslMode::preferred) {
+        return;  // the library's own default, whatever this version makes it
+    }
+
+#if defined(SCHEMATA_FLAVOUR_MARIADB)
+    my_bool enforce = 1;
+    my_bool verify  = options.ssl_mode == SslMode::required ? 0 : 1;
+    mysql_options(handle, MYSQL_OPT_SSL_ENFORCE, &enforce);
+    mysql_options(handle, MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify);
+#else
+    unsigned int mode = SSL_MODE_PREFERRED;
+    switch (options.ssl_mode) {
+        case SslMode::preferred:       mode = SSL_MODE_PREFERRED; break;
+        case SslMode::disabled:        mode = SSL_MODE_DISABLED; break;
+        case SslMode::required:        mode = SSL_MODE_REQUIRED; break;
+        case SslMode::verify_ca:       mode = SSL_MODE_VERIFY_CA; break;
+        case SslMode::verify_identity: mode = SSL_MODE_VERIFY_IDENTITY; break;
+    }
+    mysql_options(handle, MYSQL_OPT_SSL_MODE, &mode);
+#endif
+}
+
 [[nodiscard]] std::unique_ptr<driver::Connection> connect(MySqlOptions options) {
+    guard_options(options);
+
     MYSQL* handle = mysql_init(nullptr);
     if (handle == nullptr) {
         throw connection_error("schemata: mysql_init failed (out of memory)",
@@ -1151,6 +1251,10 @@ constexpr Dialect connect_time_dialect =
     if (!options.charset.empty()) {
         mysql_options(handle, MYSQL_SET_CHARSET_NAME, options.charset.c_str());
     }
+    set_timeout(handle, MYSQL_OPT_CONNECT_TIMEOUT, options.connect_timeout_seconds);
+    set_timeout(handle, MYSQL_OPT_READ_TIMEOUT, options.read_timeout_seconds);
+    set_timeout(handle, MYSQL_OPT_WRITE_TIMEOUT, options.write_timeout_seconds);
+    set_ssl(handle, options);
 
     const bool  use_socket = !options.socket.empty();
     const char* socket     = use_socket ? options.socket.c_str() : nullptr;
@@ -1163,7 +1267,7 @@ constexpr Dialect connect_time_dialect =
                            options.database.empty() ? nullptr : options.database.c_str(),
                            use_socket ? 0 : options.port,
                            socket,
-                           0) == nullptr) {
+                           options.found_rows ? CLIENT_FOUND_ROWS : 0UL) == nullptr) {
         const auto code    = mysql_errno(handle);
         const auto state   = std::string(mysql_sqlstate(handle));
         const auto message = std::string(mysql_error(handle));
@@ -1173,11 +1277,20 @@ constexpr Dialect connect_time_dialect =
         const auto endpoint = options.socket.empty()
                                   ? std::format("{}:{}", options.host, options.port)
                                   : std::format("socket '{}'", options.socket);
-        raise(connect_time_dialect, code, state, message,
-              std::format("connecting to {} as '{}'", endpoint, options.user));
+        // Whatever the code, a connection that was never made is a
+        // connection_error. raise() maps by code and would have called a
+        // failed TLS handshake (2026) or an unknown auth plugin (2059) a
+        // query_error, though no query was ever sent.
+        throw connection_error(
+            std::format("schemata: connecting to {} as '{}': {} ({} {})", endpoint,
+                        options.user, message, to_string(connect_time_dialect), code),
+            connect_time_dialect, static_cast<int>(code), state);
     }
 
-    return std::make_unique<MySqlConnection>(handle, options.charset);
+    auto connection = std::make_unique<MySqlConnection>(handle, options.charset,
+                                                        std::move(options.init_statements));
+    connection->initialise_session();
+    return connection;
 }
 
 } // namespace
