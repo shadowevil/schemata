@@ -68,7 +68,14 @@ public:
     void release_savepoint(std::string_view) override {}
     void rollback_to(std::string_view) override {}
 
-    [[nodiscard]] bool is_alive() override { return alive; }
+    [[nodiscard]] bool is_alive() override {
+        ++pings;
+        return alive;
+    }
+    void do_reset_session() override { ++session_resets; }
+
+    int pings          = 0;
+    int session_resets = 0;
 
     [[nodiscard]] std::optional<bool> server_in_transaction() const override {
         return server_open;
@@ -649,3 +656,75 @@ constexpr bool from_accepts = requires(schemata::driver::Connection& c, M&& m) {
 
 static_assert(!from_accepts<schemata::Model>, "from<T>() must refuse a temporary Model");
 static_assert(from_accepts<const schemata::Model&>, "from<T>() over an lvalue Model must work");
+
+TEST(core, a_connection_returned_recently_is_not_pinged_again) {
+    Ledger      ledger;
+    PoolOptions options;
+    options.validate_after = std::chrono::minutes(1);
+    ConnectionPool pool([&] { return std::make_unique<FakeConnection>(ledger); }, options);
+
+    FakeConnection* fake = nullptr;
+    {
+        auto lease = pool.acquire();
+        fake       = static_cast<FakeConnection*>(&lease.get());
+    }
+    { auto again = pool.acquire(); }
+    CHECK_EQ(fake->pings, 0);
+
+    PoolOptions every;
+    ConnectionPool strict([&] { return std::make_unique<FakeConnection>(ledger); }, every);
+    {
+        auto lease = strict.acquire();
+        fake       = static_cast<FakeConnection*>(&lease.get());
+    }
+    { auto again = strict.acquire(); }
+    CHECK_EQ(fake->pings, 1);
+}
+
+TEST(core, a_failed_factory_is_not_tried_again_inside_the_backoff) {
+    Ledger      ledger;
+    int         attempts = 0;
+    PoolOptions options;
+    options.connect_backoff = std::chrono::minutes(1);
+    ConnectionPool pool(
+        [&]() -> std::unique_ptr<driver::Connection> {
+            ++attempts;
+            throw connection_error("fake: server is down", Dialect::mysql, 2003);
+        },
+        options);
+
+    CHECK_THROWS_AS((void)pool.acquire(), connection_error);
+    std::string second;
+    try {
+        (void)pool.acquire();
+    } catch (const connection_error& e) {
+        second = e.what();
+    }
+    CHECK_EQ(attempts, 1);
+    CHECK(second.find("server is down") != std::string::npos);
+    CHECK(second.find("connect_backoff") != std::string::npos);
+}
+
+TEST(core, a_pool_may_keep_the_session_across_a_return) {
+    Ledger      ledger;
+    PoolOptions options;
+    options.reset_session_on_return = false;
+    ConnectionPool pool([&] { return std::make_unique<FakeConnection>(ledger); }, options);
+
+    FakeConnection* fake = nullptr;
+    {
+        auto lease = pool.acquire();
+        fake       = static_cast<FakeConnection*>(&lease.get());
+        lease->begin();
+    }
+    // The transaction still goes; the session stays.
+    CHECK_EQ(fake->session_resets, 0);
+    CHECK_EQ(fake->rollbacks, 1);
+
+    ConnectionPool resetting([&] { return std::make_unique<FakeConnection>(ledger); });
+    {
+        auto lease = resetting.acquire();
+        fake       = static_cast<FakeConnection*>(&lease.get());
+    }
+    CHECK_EQ(fake->session_resets, 1);
+}

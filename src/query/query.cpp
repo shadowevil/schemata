@@ -51,7 +51,7 @@ std::int64_t execute_sql(driver::Connection& connection, std::string_view sql,
                                         "value being stored from one being compared,");
     }
 
-    auto stmt = connection.prepare(sql);
+    auto stmt = connection.prepare_cached(sql);
     bind_params(*stmt, params);
 
     // Stepped to completion rather than once: a statement that returns rows
@@ -325,7 +325,7 @@ void load_one(driver::Connection& connection, const Model& model, const Table& t
         // what it is handed until the statement executes.
         const std::vector<Value> chunk(wanted.begin() + first, wanted.begin() + first + count);
 
-        auto stmt = connection.prepare(sql);
+        auto stmt = connection.prepare_cached(sql);
         bind_params(*stmt, chunk);
 
         while (stmt->step()) {

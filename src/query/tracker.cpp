@@ -18,7 +18,7 @@ constexpr std::string_view save_within_savepoint = "schemata_save_within";
 
 /// Run one statement and its bindings.
 void run(driver::Connection& connection, const SqlFragment& fragment) {
-    auto stmt = connection.prepare(fragment.text);
+    auto stmt = connection.prepare_cached(fragment.text);
     bind_params(*stmt, fragment.params);
     (void)stmt->step();
 }

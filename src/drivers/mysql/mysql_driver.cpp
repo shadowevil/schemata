@@ -946,7 +946,10 @@ public:
         }
     }
 
-    ~MySqlConnection() override { mysql_close(handle_); }
+    ~MySqlConnection() override {
+        clear_statement_cache();  // each closes through the handle
+        mysql_close(handle_);
+    }
 
     [[nodiscard]] Dialect dialect() const noexcept override { return dialect_; }
 

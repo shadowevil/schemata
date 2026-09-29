@@ -2,7 +2,9 @@
 
 #include <condition_variable>
 #include <format>
+#include <exception>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -34,6 +36,10 @@ struct ConnectionPool::Lease::State {
     /// Leased out plus idle. The cap applies to both together, because an
     /// idle connection is still a connection the server is holding open.
     std::size_t total = 0;
+
+    /// When the factory last failed, and what it said, for `connect_backoff`.
+    std::chrono::steady_clock::time_point failed_at{};
+    std::string                           failure;
 
     /// Set once the pool object itself is gone.
     ///
@@ -115,7 +121,11 @@ void ConnectionPool::Lease::release() {
     // it is closed instead.
     if (owned != nullptr && !poisoned) {
         try {
-            owned->reset_session();
+            if (state->options.reset_session_on_return) {
+                owned->reset_session();
+            } else {
+                owned->reset_transaction();
+            }
         } catch (...) {
             poisoned = true;
         }
@@ -205,9 +215,15 @@ ConnectionPool::Lease ConnectionPool::acquire() {
             state->idle.pop_back();
 
             // Validated with the lock released, since is_alive() may talk to
-            // the server and must not stall every other thread.
+            // the server and must not stall every other thread -- unless it
+            // came back too recently to be worth the round trip.
+            const bool recent = std::chrono::steady_clock::now() - entry.returned_at <
+                                state->options.validate_after;
             lock.unlock();
-            const bool alive = entry.connection->is_alive();
+            const bool alive = recent || entry.connection->is_alive();
+            if (alive) {
+                entry.connection->evict_idle_statements();
+            }
             lock.lock();
 
             if (alive) {
@@ -221,6 +237,19 @@ ConnectionPool::Lease ConnectionPool::acquire() {
         }
 
         if (state->total < state->options.max_size) {
+            if (state->options.connect_backoff.count() > 0 && !state->failure.empty()) {
+                const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - state->failed_at);
+                if (since < state->options.connect_backoff) {
+                    throw connection_error(
+                        std::format("schemata: not connecting: the last attempt failed {} ms ago "
+                                    "and PoolOptions::connect_backoff is {} ms. It said: {}",
+                                    since.count(), state->options.connect_backoff.count(),
+                                    state->failure),
+                        Dialect::sqlite, 0);
+                }
+            }
+
             // Reserve the slot before releasing the lock, so two threads
             // cannot both decide there is room for the last connection.
             ++state->total;
@@ -229,9 +258,19 @@ ConnectionPool::Lease ConnectionPool::acquire() {
             std::unique_ptr<driver::Connection> opened;
             try {
                 opened = state->factory();
+            } catch (const std::exception& e) {
+                lock.lock();
+                --state->total;
+                state->failed_at = std::chrono::steady_clock::now();
+                state->failure   = e.what();
+                lock.unlock();
+                state->available.notify_one();
+                throw;
             } catch (...) {
                 lock.lock();
                 --state->total;
+                state->failed_at = std::chrono::steady_clock::now();
+                state->failure   = "an exception that is not a std::exception";
                 lock.unlock();
                 state->available.notify_one();
                 throw;
@@ -245,6 +284,11 @@ ConnectionPool::Lease ConnectionPool::acquire() {
                 throw connection_error("schemata: the connection factory returned nothing",
                                        Dialect::sqlite, 0);
             }
+            {
+                const std::lock_guard<std::mutex> relock(state->mutex);
+                state->failure.clear();
+            }
+            opened->set_statement_cache(state->options.statement_cache);
             return Lease(state, std::move(opened));
         }
 

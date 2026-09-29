@@ -321,6 +321,7 @@ public:
         : handle_(handle), busy_timeout_(busy_timeout), foreign_keys_(foreign_keys) {}
 
     ~SqliteConnection() override {
+        clear_statement_cache();  // finalised while the handle is open
         // close_v2 rather than close: it succeeds even with unfinalised
         // statements outstanding, deferring the actual close until the last
         // one is released. Destructors must not fail.

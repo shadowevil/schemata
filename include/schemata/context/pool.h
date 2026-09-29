@@ -33,6 +33,41 @@ struct PoolOptions {
 
     /// How long `acquire()` waits for one to come free before giving up.
     std::chrono::milliseconds checkout_timeout{5000};
+
+    /// Skip the liveness check for a connection returned less than this long
+    /// ago.
+    ///
+    /// The check is `is_alive()`, which on MySQL and MariaDB is a ping: one
+    /// round trip on every checkout. Zero, the default, pings every one. A
+    /// connection skipped this way that the server has closed after all --
+    /// killed, or the server restarted -- fails on its first statement, as a
+    /// held lease would; what the check exists for, the `wait_timeout` of a
+    /// quiet night, is hours long.
+    std::chrono::milliseconds validate_after{0};
+
+    /// After the factory fails, how long `acquire()` refuses to try it again.
+    ///
+    /// While the server is down every attempt waits out the connect timeout,
+    /// so a caller retrying in a loop spends all its time connecting. Inside
+    /// this window an `acquire()` that would have to open a connection throws
+    /// at once, naming the earlier failure; an idle connection is still handed
+    /// out. Zero, the default, tries every time.
+    std::chrono::milliseconds connect_backoff{0};
+
+    /// Reset the session on every return. True by default.
+    ///
+    /// False keeps what the borrower left on the connection -- temporary
+    /// tables, user variables, session variables, and prepared statements,
+    /// the statement cache's among them -- and only rolls back a transaction
+    /// still open. It saves the reset's round trips (see
+    /// `Lease::release()`) and is what lets a statement cache outlive a
+    /// lease. It is for a pool whose every borrower is code that changes no
+    /// session state it does not also put back.
+    bool reset_session_on_return = true;
+
+    /// The statement cache each connection the pool opens gets. Off by
+    /// default. See `driver::Connection::prepare_cached()`.
+    driver::StatementCacheOptions statement_cache{};
 };
 
 /// A pool of database connections, safe to share between threads.
@@ -46,7 +81,16 @@ struct PoolOptions {
 /// correct rather than merely convenient: MySQL closes an idle connection
 /// after `wait_timeout` (eight hours by default) without telling anyone, so
 /// a pool that handed one back unchecked would fail on the first statement
-/// after a quiet night.
+/// after a quiet night. On checkout only: a lease held for hours is not
+/// checked again, and is subject to the same `wait_timeout` -- hold one for a
+/// unit of work, not for the life of a thread.
+///
+/// What it costs, on MySQL and MariaDB: a checkout of an idle connection is
+/// one round trip, the ping (`PoolOptions::validate_after` skips it for one
+/// returned recently); opening a new one is the handshake. A return is the
+/// reset described on `Lease::release()`. When the factory fails nothing is
+/// remembered unless `PoolOptions::connect_backoff` says so: the next
+/// `acquire()` tries again, and waits out the connect timeout again.
 ///
 /// The pool itself is thread-safe. A `Connection` is not, which is the whole
 /// point: a lease gives one thread exclusive use of one connection.
@@ -96,6 +140,15 @@ public:
         /// locks, `GET_LOCK()` locks and session variables -- `autocommit`
         /// among them -- all go, and the character set the options asked for
         /// is applied again afterwards.
+        ///
+        /// On MySQL and MariaDB that costs, per return: a `ROLLBACK` where a
+        /// transaction is open (and a `DO 0` first when the last statement
+        /// failed, to read the status flags afresh); the reset itself, one
+        /// round trip; the character set, one more; and one more for each of
+        /// `MySqlOptions::init_statements`. Every server-side prepared
+        /// statement goes with the reset, so a statement cache is emptied on
+        /// every return -- `PoolOptions::reset_session_on_return` = false keeps
+        /// the session, and the cache with it.
         ///
         /// SQLite has no session to reset, and there the promise stops at what
         /// the driver itself set: the busy timeout and `foreign_keys`. A

@@ -244,7 +244,7 @@ public:
             // its own. Both drivers buffer a result set, so overlapping
             // statements would work -- but not having to rely on that keeps
             // the two engines doing the same thing.
-            auto stmt = connection_->prepare(fragment.text);
+            auto stmt = connection_->prepare_cached(fragment.text);
             bind_params(*stmt, fragment.params);
 
             while (stmt->step()) {
@@ -306,7 +306,7 @@ public:
         const auto fragment = copy.plan_.select_sql();
         const auto types    = copy.plan_.projection_types();
 
-        auto stmt = connection_->prepare(fragment.text);
+        auto stmt = connection_->prepare_cached(fragment.text);
         bind_params(*stmt, fragment.params);
 
         std::vector<Row> rows;
@@ -344,7 +344,7 @@ public:
     /// How many rows match, ignoring take() and skip().
     [[nodiscard]] std::int64_t count() const {
         const auto fragment = plan_.count_sql();
-        auto       stmt     = connection_->prepare(fragment.text);
+        auto       stmt     = connection_->prepare_cached(fragment.text);
         bind_params(*stmt, fragment.params);
         if (!stmt->step()) {
             return 0;
@@ -441,7 +441,7 @@ public:
     /// both reading from it and deleting through it.
     std::int64_t remove() {
         const auto fragment = plan_.delete_sql();
-        auto       stmt     = connection_->prepare(fragment.text);
+        auto       stmt     = connection_->prepare_cached(fragment.text);
         bind_params(*stmt, fragment.params);
         (void)stmt->step();
         return connection_->affected_rows();
@@ -485,7 +485,7 @@ public:
     std::int64_t update(const std::vector<Assignment>& assignments) {
         require_storable_assignments(plan_.table(), assignments);
         const auto fragment = plan_.update_sql(assignments);
-        auto       stmt     = connection_->prepare(fragment.text);
+        auto       stmt     = connection_->prepare_cached(fragment.text);
         bind_params(*stmt, fragment.params);
         (void)stmt->step();
         return connection_->affected_rows();
@@ -625,7 +625,7 @@ template <typename T>
 
     detail::require_no_transaction_control(connection, sql);
 
-    auto stmt = connection.prepare(sql);
+    auto stmt = connection.prepare_cached(sql);
     bind_params(*stmt, params);
 
     std::vector<T> rows;
@@ -668,7 +668,7 @@ template <typename... Ts>
 
     detail::require_no_transaction_control(connection, sql);
 
-    auto stmt = connection.prepare(sql);
+    auto stmt = connection.prepare_cached(sql);
     bind_params(*stmt, params);
 
     // A CALL reports no columns until the procedure has run, so for one the

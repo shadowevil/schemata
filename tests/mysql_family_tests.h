@@ -20,6 +20,8 @@
 #include "sample_model.h"
 
 #include <schemata/context/context.h>
+#include <schemata/context/pool.h>
+#include <schemata/query/query.h>
 
 #include "schema/schema_lock.h"
 #include "schema/target_schema.h"
@@ -2936,6 +2938,113 @@ inline void rerunning_a_statement_sends_no_reset(std::string_view p, std::uint16
     all->reset();
 
     CHECK_EQ(resets(), before);
+}
+
+/// Prepare, Execute and Close counts for this session, read in one statement.
+/// The read is itself a Prepare and an Execute, counted in what it returns,
+/// and a Close counted by the next read.
+struct StmtCounts {
+    std::int64_t prepares = 0;
+    std::int64_t executes = 0;
+    std::int64_t closes   = 0;
+};
+inline StmtCounts stmt_counts(schemata::driver::Connection& db) {
+    auto stmt = db.prepare("SHOW SESSION STATUS WHERE Variable_name IN "
+                           "('Com_stmt_prepare', 'Com_stmt_execute', 'Com_stmt_close')");
+    StmtCounts out;
+    while (stmt->step()) {
+        const auto name  = stmt->get_string(0);
+        const auto value = std::stoll(stmt->get_string(1));
+        if (name == "Com_stmt_prepare") {
+            out.prepares = value;
+        } else if (name == "Com_stmt_execute") {
+            out.executes = value;
+        } else {
+            out.closes = value;
+        }
+    }
+    return out;
+}
+
+/// With the cache on, one Prepare per SQL text and then only Executes; the
+/// bound and the idle time close statements on the server; a session reset
+/// empties it, and the next run prepares again.
+inline void the_statement_cache_prepares_once(std::string_view p, std::uint16_t port,
+                                              const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE sc (id INT PRIMARY KEY, v INT)");
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 2;
+    db.set_statement_cache(cache);
+
+    const auto a = stmt_counts(db);
+    for (std::int64_t i = 1; i <= 3; ++i) {
+        (void)schemata::execute_sql(db, "INSERT INTO sc (id, v) VALUES (?, ?)",
+                                    {schemata::Value(i), schemata::Value(i)});
+    }
+    const auto b = stmt_counts(db);
+    CHECK_EQ(b.prepares - a.prepares, std::int64_t{1 + 1});
+    CHECK_EQ(b.executes - a.executes, std::int64_t{3 + 1});
+    CHECK_EQ(b.closes - a.closes, std::int64_t{0 + 1});
+
+    // A third text evicts the least recently used, closing it on the server.
+    (void)schemata::execute_sql(db, "UPDATE sc SET v = v + 1 WHERE id = ?",
+                                {schemata::Value(std::int64_t{1})});
+    (void)schemata::execute_sql(db, "DELETE FROM sc WHERE id = ?",
+                                {schemata::Value(std::int64_t{3})});
+    const auto d = stmt_counts(db);
+    CHECK_EQ(d.prepares - b.prepares, std::int64_t{2 + 1});
+    CHECK_EQ(d.closes - b.closes, std::int64_t{1 + 1});
+    CHECK_EQ(db.cached_statements(), std::size_t{2});
+
+    // Idle past max_idle: closed when the connection is next asked.
+    cache.max_idle = std::chrono::seconds(0);
+    db.set_statement_cache(cache);
+    (void)schemata::execute_sql(db, "UPDATE sc SET v = v + 1 WHERE id = ?",
+                                {schemata::Value(std::int64_t{2})});
+    const auto e = stmt_counts(db);
+    CHECK_EQ(e.closes - d.closes, std::int64_t{2 + 1});
+
+    // A session reset drops them on the server; the cache is emptied with it,
+    // and the next run prepares instead of failing.
+    cache.max_idle = std::chrono::seconds(300);
+    db.set_statement_cache(cache);
+    (void)schemata::execute_sql(db, "UPDATE sc SET v = v + 1 WHERE id = ?",
+                                {schemata::Value(std::int64_t{2})});
+    db.reset_session();
+    CHECK_EQ(db.cached_statements(), std::size_t{0});
+    (void)schemata::execute_sql(db, "UPDATE sc SET v = v + 1 WHERE id = ?",
+                                {schemata::Value(std::int64_t{2})});
+    CHECK_EQ(session_int(db, "SELECT v FROM sc WHERE id = 2"), std::int64_t{5});
+}
+
+/// A pool told to keep the session keeps the cache across a return.
+inline void a_pool_keeping_sessions_keeps_prepared_statements(std::string_view p,
+                                                              std::uint16_t port,
+                                                              const ConnectFn& c) {
+    auto       s       = scratch(p, port, c);
+    const auto options = scratch_options(p, port, s);
+    s.db().execute("CREATE TABLE sc (id INT PRIMARY KEY, v INT)");
+    s.db().execute("INSERT INTO sc VALUES (1, 1)");
+
+    schemata::PoolOptions pool_options;
+    pool_options.max_size                       = 1;
+    pool_options.reset_session_on_return        = false;
+    pool_options.statement_cache.max_statements = 8;
+    schemata::ConnectionPool pool([&] { return c(options); }, pool_options);
+
+    const std::string_view sql = "UPDATE sc SET v = v + 1 WHERE id = ?";
+    {
+        auto lease = pool.acquire();
+        (void)schemata::execute_sql(*lease, sql, {schemata::Value(std::int64_t{1})});
+    }
+    auto       lease  = pool.acquire();
+    const auto before = stmt_counts(*lease);
+    (void)schemata::execute_sql(*lease, sql, {schemata::Value(std::int64_t{1})});
+    const auto after = stmt_counts(*lease);
+    CHECK_EQ(after.prepares - before.prepares, std::int64_t{0 + 1});
+    CHECK_EQ(after.executes - before.executes, std::int64_t{1 + 1});
 }
 
 } // namespace sch_test::mysql_family

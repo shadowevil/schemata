@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -150,6 +151,63 @@ protected:
                                                                  TransactionEnding ending) noexcept;
 };
 
+/// How a connection keeps statements prepared between uses.
+///
+/// Off unless `max_statements` is set. See `Connection::prepare_cached()`.
+struct StatementCacheOptions {
+    /// Most statements kept prepared at once; the least recently used goes
+    /// first. Zero turns the cache off and closes what it holds.
+    ///
+    /// Each one is a server-side object on the MySQL family, counted against
+    /// `max_prepared_stmt_count` -- a limit across every connection to the
+    /// server, 16382 by default -- so this times the connections a process
+    /// holds is what it can take of that.
+    std::size_t max_statements = 0;
+
+    /// How long a statement may go unused before it is closed. Checked
+    /// whenever the connection is next asked for a cached statement, when the
+    /// pool hands it out, and on `evict_idle_statements()`; a connection that
+    /// is never used again holds its statements until it closes.
+    std::chrono::seconds max_idle{300};
+};
+
+class Connection;
+
+/// A statement lent by a connection's cache, given back when this goes.
+///
+/// Used as the `unique_ptr` from `prepare()` is: `stmt->bind(...)`,
+/// `stmt->step()`, `*stmt`. On destruction the statement is reset -- its
+/// parameters cleared, anything unread discarded -- and kept for the next
+/// caller of the same SQL, or closed where the cache is off, full or gone.
+/// It must not outlive the connection that lent it, as no statement may.
+class CachedStatement {
+public:
+    CachedStatement() = default;
+    ~CachedStatement();
+
+    CachedStatement(CachedStatement&& other) noexcept;
+    CachedStatement& operator=(CachedStatement&& other) noexcept;
+
+    CachedStatement(const CachedStatement&)            = delete;
+    CachedStatement& operator=(const CachedStatement&) = delete;
+
+    [[nodiscard]] Statement& operator*() const { return *statement_; }
+    [[nodiscard]] Statement* operator->() const { return statement_.get(); }
+    [[nodiscard]] Statement* get() const noexcept { return statement_.get(); }
+    explicit operator bool() const noexcept { return statement_ != nullptr; }
+
+private:
+    friend class Connection;
+    CachedStatement(Connection* owner, std::unique_ptr<Statement> statement, std::string sql)
+        : owner_(owner), statement_(std::move(statement)), sql_(std::move(sql)) {}
+
+    void give_back() noexcept;
+
+    Connection*                owner_ = nullptr;
+    std::unique_ptr<Statement> statement_;
+    std::string                sql_;
+};
+
 /// A live connection to one database.
 ///
 /// The only thing sch_core knows about a backend. Each engine project
@@ -185,6 +243,39 @@ public:
     // -- statements -------------------------------------------------------
 
     [[nodiscard]] virtual std::unique_ptr<Statement> prepare(std::string_view sql) = 0;
+
+    /// A prepared statement for `sql`, from this connection's cache.
+    ///
+    /// With the cache on, the first call for a piece of SQL prepares it and
+    /// every later one reuses it: one Execute per run on the MySQL family,
+    /// rather than a Prepare, an Execute and a Close. Keyed by the exact
+    /// text. A statement still lent out when the same SQL is asked for again
+    /// -- a query run inside the loop over another's rows -- is not shared;
+    /// the second caller gets one of its own. With the cache off this is
+    /// `prepare()`.
+    ///
+    /// Every statement Schemata runs for a query, a save or `execute_sql()`
+    /// comes through here, so turning the cache on is all it takes.
+    [[nodiscard]] CachedStatement prepare_cached(std::string_view sql);
+
+    /// Turn the statement cache on, resize it, or turn it off.
+    ///
+    /// Emptied on `reset_session()` -- on the MySQL family the server drops
+    /// every prepared statement then anyway -- and gone with the connection,
+    /// so one opened to replace a dead one starts empty and prepares afresh.
+    /// Shrinking closes the least recently used; `max_statements` = 0 closes
+    /// them all.
+    void set_statement_cache(const StatementCacheOptions& options);
+
+    /// Statements kept prepared and not lent out right now.
+    [[nodiscard]] std::size_t cached_statements() const noexcept;
+
+    /// Close the cached statements unused for longer than the cache's
+    /// `max_idle`. The pool calls this on every checkout.
+    void evict_idle_statements() noexcept;
+
+    /// Close every cached statement, keeping the cache's settings.
+    void clear_statement_cache() noexcept;
 
     /// Run a statement that returns no rows.
     ///
@@ -400,6 +491,10 @@ protected:
         return std::nullopt;
     }
 
+    // A driver empties the statement cache first thing in its destructor,
+    // with `clear_statement_cache()`, while the handle its statements need in
+    // order to close is still open.
+
     /// Forget any transaction this connection believed it had.
     ///
     /// For a driver that has just reconnected, or otherwise knows the
@@ -447,6 +542,15 @@ protected:
 
 private:
     friend class Statement;
+    friend class CachedStatement;
+
+    struct StatementCache;
+    // Out of line, so a driver's constructor -- which may have to destroy
+    // this member -- never needs the definition.
+    struct StatementCacheDeleter {
+        void operator()(StatementCache* cache) const noexcept;
+    };
+    void keep_statement(std::string sql, std::unique_ptr<Statement> statement) noexcept;
 
     // Puts the session's default schema back after a call aimed at another.
     // `USE` is session state rather than transactional, so it is let past a
@@ -458,6 +562,9 @@ private:
     bool            in_transaction_         = false;
     std::uint64_t   transaction_generation_ = 0;
     TransactionLoss loss_                   = TransactionLoss::none;
+
+    /// Null until `set_statement_cache()` turns it on.
+    std::unique_ptr<StatementCache, StatementCacheDeleter> statement_cache_;
 };
 
 inline void Statement::before_statement(Connection& connection) {

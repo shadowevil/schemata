@@ -79,6 +79,8 @@ MARIADB_TEST(a_lost_transaction_still_gets_its_schema_back)
 MARIADB_TEST(the_schema_lock_is_released_by_the_name_it_was_taken_under)
 MARIADB_TEST(schema_and_table_exists_look_in_a_named_schema)
 MARIADB_TEST(rerunning_a_statement_sends_no_reset)
+MARIADB_TEST(the_statement_cache_prepares_once)
+MARIADB_TEST(a_pool_keeping_sessions_keeps_prepared_statements)
 
 namespace sch_test::mysql_family {
 

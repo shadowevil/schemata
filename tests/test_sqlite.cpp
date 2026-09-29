@@ -6,6 +6,7 @@
 #include <schemata/scaffold/emit.h>
 #include <schemata/schema/snapshot.h>
 #include <schemata/sqlite.h>
+#include <schemata/query/query.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -4377,4 +4378,57 @@ TEST(sqlite, a_target_schema_is_refused) {
     CHECK_THROWS_AS(
         (void)schemata::migrate(*db, {schemata::Migration{"0001_x", "", {"SELECT 1"}}}, into),
         schemata::schema_error);
+}
+
+TEST(sqlite, the_statement_cache_lends_one_statement_per_caller) {
+    auto db = schemata::sqlite(":memory:");
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 4;
+    db->set_statement_cache(cache);
+    db->execute("CREATE TABLE sc (id INTEGER PRIMARY KEY, v INTEGER)");
+    for (std::int64_t i = 1; i <= 3; ++i) {
+        (void)schemata::execute_sql(*db, "INSERT INTO sc (id, v) VALUES (?, ?)",
+                                    {schemata::Value(i), schemata::Value(i * 10)});
+    }
+    CHECK_EQ(db->cached_statements(), std::size_t{1});
+
+    // The same SQL inside the loop over its own rows: a second statement,
+    // not the one being read.
+    const std::string_view sql = "SELECT v FROM sc WHERE id >= ? ORDER BY id";
+    int rows = 0;
+    {
+        auto outer = db->prepare_cached(sql);
+        outer->bind(0, std::int64_t{1});
+        while (outer->step()) {
+            auto inner = db->prepare_cached(sql);
+            inner->bind(0, std::int64_t{3});
+            CHECK(inner->step());
+            CHECK_EQ(inner->get_int64(0), std::int64_t{30});
+            ++rows;
+        }
+    }
+    CHECK_EQ(rows, 3);
+    CHECK_EQ(db->cached_statements(), std::size_t{2});
+
+    // The table goes and comes back another shape: kept statements neither
+    // block the DROP nor run against the old table.
+    db->execute("DROP TABLE sc");
+    db->execute("CREATE TABLE sc (id INTEGER PRIMARY KEY, extra TEXT, v INTEGER)");
+    (void)schemata::execute_sql(*db, "INSERT INTO sc (id, v) VALUES (?, ?)",
+                                {schemata::Value(std::int64_t{7}),
+                                 schemata::Value(std::int64_t{70})});
+    {
+        auto again = db->prepare_cached(sql);
+        again->bind(0, std::int64_t{1});
+        CHECK(again->step());
+        CHECK_EQ(again->get_int64(0), std::int64_t{70});
+    }
+
+    // Shrinking closes the least recently used; zero closes the rest.
+    cache.max_statements = 1;
+    db->set_statement_cache(cache);
+    CHECK_EQ(db->cached_statements(), std::size_t{1});
+    cache.max_statements = 0;
+    db->set_statement_cache(cache);
+    CHECK_EQ(db->cached_statements(), std::size_t{0});
 }

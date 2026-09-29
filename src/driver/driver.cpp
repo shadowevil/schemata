@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <format>
+#include <list>
+#include <unordered_map>
 #include <utility>
 
 #include <schemata/core/error.h>
@@ -47,8 +49,158 @@ constexpr std::string_view lost_commit_note =
 
 // Out-of-line so each vtable is emitted once here rather than in every
 // translation unit that sees the class definition.
-Connection::~Connection() = default;
-Statement::~Statement()   = default;
+/// Kept statements, most recently used first.
+struct Connection::StatementCache {
+    struct Entry {
+        std::string                           sql;
+        std::unique_ptr<Statement>            statement;
+        std::chrono::steady_clock::time_point used;
+    };
+
+    StatementCacheOptions                                          options;
+    std::list<Entry>                                               entries;
+    std::unordered_map<std::string_view, std::list<Entry>::iterator> by_sql;
+
+    void trim() noexcept {
+        while (entries.size() > options.max_statements) {
+            by_sql.erase(entries.back().sql);
+            entries.pop_back();
+        }
+    }
+
+    void evict_idle() noexcept {
+        const auto now = std::chrono::steady_clock::now();
+        while (!entries.empty() && now - entries.back().used >= options.max_idle) {
+            by_sql.erase(entries.back().sql);
+            entries.pop_back();
+        }
+    }
+
+    void clear() noexcept {
+        by_sql.clear();
+        entries.clear();
+    }
+};
+
+void Connection::StatementCacheDeleter::operator()(StatementCache* cache) const noexcept {
+    delete cache;
+}
+
+Connection::~Connection() {
+    // A driver empties it before closing its handle; this is for one that
+    // holds nothing a statement needs to close.
+    if (statement_cache_) {
+        statement_cache_->clear();
+    }
+}
+Statement::~Statement() = default;
+
+// ---------------------------------------------------------------------------
+// Statement cache
+// ---------------------------------------------------------------------------
+
+CachedStatement::~CachedStatement() {
+    give_back();
+}
+
+CachedStatement::CachedStatement(CachedStatement&& other) noexcept
+    : owner_(std::exchange(other.owner_, nullptr)),
+      statement_(std::move(other.statement_)),
+      sql_(std::move(other.sql_)) {}
+
+CachedStatement& CachedStatement::operator=(CachedStatement&& other) noexcept {
+    if (this != &other) {
+        give_back();
+        owner_     = std::exchange(other.owner_, nullptr);
+        statement_ = std::move(other.statement_);
+        sql_       = std::move(other.sql_);
+    }
+    return *this;
+}
+
+void CachedStatement::give_back() noexcept {
+    if (statement_ == nullptr) {
+        return;
+    }
+    Connection* owner = std::exchange(owner_, nullptr);
+    if (owner == nullptr) {
+        statement_.reset();
+        return;
+    }
+    // Reset here rather than by the next borrower: what it clears -- an
+    // unread result, bound parameters -- is this borrower's. A statement that
+    // cannot be reset is in no state to lend, and is closed instead.
+    try {
+        statement_->reset();
+    } catch (...) {
+        statement_.reset();
+        return;
+    }
+    owner->keep_statement(std::move(sql_), std::move(statement_));
+}
+
+CachedStatement Connection::prepare_cached(std::string_view sql) {
+    if (!statement_cache_ || statement_cache_->options.max_statements == 0) {
+        return CachedStatement(nullptr, prepare(sql), {});
+    }
+    auto& cache = *statement_cache_;
+    cache.evict_idle();
+    if (const auto found = cache.by_sql.find(sql); found != cache.by_sql.end()) {
+        auto entry = found->second;
+        cache.by_sql.erase(found);
+        auto statement = std::move(entry->statement);
+        auto text      = std::move(entry->sql);
+        cache.entries.erase(entry);
+        return CachedStatement(this, std::move(statement), std::move(text));
+    }
+    return CachedStatement(this, prepare(sql), std::string(sql));
+}
+
+void Connection::keep_statement(std::string sql, std::unique_ptr<Statement> statement) noexcept {
+    if (!statement_cache_ || statement_cache_->options.max_statements == 0) {
+        return;  // turned off while lent out: closed as it goes
+    }
+    auto& cache = *statement_cache_;
+    try {
+        if (cache.by_sql.contains(sql)) {
+            return;  // a second copy lent out alongside it came back first
+        }
+        cache.entries.push_front(
+            {std::move(sql), std::move(statement), std::chrono::steady_clock::now()});
+        cache.by_sql.emplace(cache.entries.front().sql, cache.entries.begin());
+        cache.trim();
+    } catch (...) {
+        // Out of memory keeping it: the statement is closed, which is all a
+        // cache miss costs.
+    }
+}
+
+void Connection::set_statement_cache(const StatementCacheOptions& options) {
+    if (!statement_cache_) {
+        if (options.max_statements == 0) {
+            return;
+        }
+        statement_cache_.reset(new StatementCache());
+    }
+    statement_cache_->options = options;
+    statement_cache_->trim();
+}
+
+std::size_t Connection::cached_statements() const noexcept {
+    return statement_cache_ ? statement_cache_->entries.size() : 0;
+}
+
+void Connection::evict_idle_statements() noexcept {
+    if (statement_cache_) {
+        statement_cache_->evict_idle();
+    }
+}
+
+void Connection::clear_statement_cache() noexcept {
+    if (statement_cache_) {
+        statement_cache_->clear();
+    }
+}
 
 void Connection::begin() {
     if (in_transaction_) {
@@ -202,6 +354,9 @@ void Connection::reset_session() {
     // are still in force: a session left in autocommit = 0 has an open
     // transaction whether or not anybody said BEGIN.
     reset_transaction();
+    // Before the reset: on the MySQL family it drops every prepared statement
+    // on the server, and one kept here would fail on its next run.
+    clear_statement_cache();
     do_reset_session();
 }
 

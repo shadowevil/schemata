@@ -3,6 +3,32 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## Unreleased
+
+### Connections
+
+- **Re-running a prepared statement is one round trip on MySQL and MariaDB**
+  (the pilot's R26). `Statement::reset()` no longer sends COM_STMT_RESET,
+  which waited for a reply: results are stored client-side at execute and the
+  driver sends no long data, so there is nothing on the server to reset.
+- **A statement cache** (the pilot's R27), off by default:
+  `Connection::set_statement_cache({.max_statements = N, .max_idle = ...})`.
+  `prepare_cached(sql)` lends a statement kept by SQL text -- one Prepare,
+  then only Executes -- and every statement Schemata runs for a query, a save
+  or `execute_sql()` goes through it. Bounded by count (least recently used
+  closed first) and by idle time, emptied on `reset_session()`, gone with the
+  connection. A statement still lent out is not shared: the same SQL asked
+  for inside the loop over its rows gets a second one.
+- **Pool options for what a checkout and a return cost** (N6-N10):
+  `PoolOptions::validate_after` skips the ping for a connection returned
+  recently; `connect_backoff` stops `acquire()` retrying a failed factory
+  inside a window, throwing the earlier failure at once;
+  `reset_session_on_return = false` keeps the session, and with it prepared
+  statements, across a return, rolling back only an open transaction; and
+  `statement_cache` is given to every connection the pool opens. The
+  defaults are unchanged. `pool.h` now says what each costs in round trips,
+  and that a held lease is not checked again.
+
 ## v0.1.0-rc.10 -- 2026-09-29
 
 The rest of the pilot's second list: R15, R18, R20, R21, R22, R24 and the R14

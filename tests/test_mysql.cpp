@@ -81,6 +81,8 @@ MYSQL_TEST(a_lost_transaction_still_gets_its_schema_back)
 MYSQL_TEST(the_schema_lock_is_released_by_the_name_it_was_taken_under)
 MYSQL_TEST(schema_and_table_exists_look_in_a_named_schema)
 MYSQL_TEST(rerunning_a_statement_sends_no_reset)
+MYSQL_TEST(the_statement_cache_prepares_once)
+MYSQL_TEST(a_pool_keeping_sessions_keeps_prepared_statements)
 
 // Foreign keys into another schema. MySQL only, so registered here alone.
 #include "cross_schema_tests.h"
