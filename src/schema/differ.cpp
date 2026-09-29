@@ -765,7 +765,20 @@ void add_create_table(SchemaDiff& diff, const Table& table, Dialect dialect,
                       const Collations& aliases, bool include_foreign_keys) {
     // No live table to carry anything over from: a new table's collations are
     // whatever the model asked for, and nothing where it asked for nothing.
-    const auto collations = table_collations(table, nullptr, aliases, dialect);
+    auto collations = table_collations(table, nullptr, aliases, dialect);
+
+    // And its default, where the model gives one. Only here: a table already
+    // there keeps the default it was made with.
+    if (const auto& alias = aliases.table_default(); !alias.empty() && is_mysql_family(dialect)) {
+        const std::string* name = aliases.find(alias, dialect);
+        if (name == nullptr) {
+            throw schema_error(std::format(
+                "schemata: the model's default collation '{}' is not mapped for {}; declare "
+                "it with model.collation(\"{}\", Dialect::{}, ...)",
+                alias, to_string(dialect), alias, to_string(dialect)));
+        }
+        collations.set_table_default(*name);
+    }
 
     SchemaOperation op;
     op.kind        = OperationKind::create_table;

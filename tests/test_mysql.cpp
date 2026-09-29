@@ -71,6 +71,8 @@ MYSQL_TEST(a_failing_session_statement_fails_the_connection)
 MYSQL_TEST(a_transaction_statement_is_refused_as_a_session_statement)
 MYSQL_TEST(a_read_timeout_ends_a_statement_that_runs_long)
 MYSQL_TEST(ssl_required_encrypts)
+MYSQL_TEST(ensure_database_creates_and_sets_its_default)
+MYSQL_TEST(a_model_default_collation_reaches_the_tables_it_creates)
 
 // Foreign keys into another schema. MySQL only, so registered here alone.
 #include "cross_schema_tests.h"

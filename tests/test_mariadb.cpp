@@ -69,6 +69,8 @@ MARIADB_TEST(a_failing_session_statement_fails_the_connection)
 MARIADB_TEST(a_transaction_statement_is_refused_as_a_session_statement)
 MARIADB_TEST(a_read_timeout_ends_a_statement_that_runs_long)
 MARIADB_TEST(ssl_required_encrypts)
+MARIADB_TEST(ensure_database_creates_and_sets_its_default)
+MARIADB_TEST(a_model_default_collation_reaches_the_tables_it_creates)
 
 namespace sch_test::mysql_family {
 

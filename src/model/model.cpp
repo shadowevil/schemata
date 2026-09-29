@@ -388,6 +388,12 @@ std::string Model::fingerprint() const {
         h.add(entry->name);
     }
 
+    // Only when set, so every model that sets none hashes as it always did.
+    if (!collations_.table_default().empty()) {
+        h.add("D");
+        h.add(collations_.table_default());
+    }
+
     return h.hex();
 }
 
@@ -424,6 +430,11 @@ const std::string* Collations::find(std::string_view alias, Dialect dialect) con
 
 Model& Model::collation(std::string_view alias, Dialect dialect, std::string_view name) {
     collations_.add(alias, dialect, name);
+    return *this;
+}
+
+Model& Model::default_collation(std::string_view alias) {
+    collations_.set_table_default(alias);
     return *this;
 }
 
@@ -1241,6 +1252,26 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                     }
                 }
             }
+        }
+    }
+
+    // The table default, on the servers only: SQLite has no such thing. It
+    // follows DEFAULT CHARSET=utf8mb4 in the statement, where a collation of
+    // another character set is refused (1253).
+    if (const auto& alias = collations_.table_default();
+        !alias.empty() && is_mysql_family(dialect)) {
+        const std::string* name = collations_.find(alias, dialect);
+        if (name == nullptr) {
+            problems.push_back(std::format(
+                "the model's default collation '{}' is not mapped for {}. Declare it with "
+                "model.collation(\"{}\", Dialect::{}, \"<the engine's own name>\")",
+                alias, to_string(dialect), alias, to_string(dialect)));
+        } else if (!folded(*name).starts_with("utf8mb4_")) {
+            problems.push_back(std::format(
+                "the model's default collation '{}' is '{}' on {}, which is not a utf8mb4 "
+                "collation; every table is created DEFAULT CHARSET=utf8mb4, and the server "
+                "refuses a collation of another character set beside it",
+                alias, *name, to_string(dialect)));
         }
     }
 

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <string>
+#include <string_view>
 
 #include <schemata/driver/driver.h>
 #include <schemata/model/model.h>
@@ -85,6 +86,41 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
 /// and is refused, naming the alias, without them.
 [[nodiscard]] SchemaDiff verify_schema(driver::Connection& connection, const Model& model,
                                        const SchemaBindings& bindings = {});
+
+/// What `ensure_database()` did.
+struct EnsureDatabaseResult {
+    /// The database was not there and has been created.
+    bool created = false;
+
+    /// It was there with another default collation, and has this one now.
+    bool default_changed = false;
+};
+
+/// Make sure a database -- a schema, in MySQL's own words -- exists on the
+/// server, with the default collation given.
+///
+/// For a deployment that creates its schemas rather than being handed them,
+/// which is what `ensure_schema()` with keys into another schema needs first.
+/// Run it on a connection opened without a database, or with any other one.
+///
+/// `collation` is the server's own name, `utf8mb4_0900_bin` say, and the
+/// character set is the one it belongs to. Empty creates the database
+/// `CHARACTER SET utf8mb4` under that set's default collation, and leaves an
+/// existing one's default alone. A database already there under another
+/// default is altered to this one, which changes only the default -- no table
+/// in it and no column is touched.
+///
+/// **The database default does not reach the tables `ensure_schema()`
+/// creates.** Each is created `DEFAULT CHARSET=utf8mb4`, and MySQL gives a
+/// table that names its character set that set's default collation, not the
+/// database's. `Model::default_collation()` is what sets theirs.
+///
+/// \throws schema_error on SQLite, where a database is a file and opening it
+///         creates it; when the name cannot be an identifier; when the server
+///         has no such collation; and inside a transaction the caller opened,
+///         which the implicit commit of CREATE DATABASE would end.
+EnsureDatabaseResult ensure_database(driver::Connection& connection, std::string_view name,
+                                     std::string_view collation = {});
 
 /// The table holding Schemata's own bookkeeping.
 ///

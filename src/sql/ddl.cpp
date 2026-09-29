@@ -694,6 +694,13 @@ std::string create_table_sql(const Table& table, Dialect dialect,
         // "utf8" cannot represent anything outside the basic multilingual
         // plane.
         sql += " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+        if (const auto collation = collations.table_default(); !collation.empty()) {
+            if (const auto bad = collation_problem(collation)) {
+                throw schema_error(
+                    std::format("schemata: table '{}' default collation: {}", table.name, *bad));
+            }
+            sql += std::format(" COLLATE={}", collation);
+        }
     } else if (table.strict) {
         sql += " STRICT";
     }

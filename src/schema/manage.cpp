@@ -1637,4 +1637,65 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
     return ensure_sqlite(connection, model, options, wanted);
 }
 
+EnsureDatabaseResult ensure_database(driver::Connection& connection, std::string_view name,
+                                     std::string_view collation) {
+    const auto dialect = connection.dialect();
+    if (!is_mysql_family(dialect)) {
+        throw schema_error(
+            "schemata: ensure_database() is for MySQL and MariaDB. A SQLite database is its "
+            "file, and opening the file creates it.");
+    }
+    refuse_inside_a_transaction(connection, "ensure_database()");
+
+    if (const auto bad = identifier_problem(name, dialect)) {
+        throw schema_error(std::format("schemata: database '{}': {}", name, *bad));
+    }
+
+    std::string charset = "utf8mb4";
+    if (!collation.empty()) {
+        if (const auto bad = collation_problem(collation)) {
+            throw schema_error(std::format("schemata: database '{}': {}", name, *bad));
+        }
+        auto stmt = connection.prepare("SELECT CHARACTER_SET_NAME FROM "
+                                       "information_schema.COLLATIONS WHERE COLLATION_NAME = ?");
+        stmt->bind(0, collation);
+        if (!stmt->step()) {
+            throw schema_error(std::format(
+                "schemata: database '{}': this server has no collation '{}'", name, collation));
+        }
+        charset = stmt->get_string(0);
+    }
+
+    std::string current;
+    bool        exists = false;
+    {
+        auto stmt = connection.prepare("SELECT DEFAULT_COLLATION_NAME FROM "
+                                       "information_schema.SCHEMATA WHERE SCHEMA_NAME = ?");
+        stmt->bind(0, name);
+        if (stmt->step()) {
+            exists  = true;
+            current = stmt->get_string(0);
+        }
+    }
+
+    const auto quoted  = quote_identifier(name, dialect);
+    const auto clauses = collation.empty()
+                             ? std::format("CHARACTER SET {}", charset)
+                             : std::format("CHARACTER SET {} COLLATE {}", charset, collation);
+
+    EnsureDatabaseResult result;
+    if (!exists) {
+        // IF NOT EXISTS for a second process creating it between the read and
+        // here; either way it is there afterwards.
+        connection.execute(std::format("CREATE DATABASE IF NOT EXISTS {} {}", quoted, clauses));
+        result.created = true;
+        return result;
+    }
+    if (!collation.empty() && !same_column_name(current, collation)) {
+        connection.execute(std::format("ALTER DATABASE {} {}", quoted, clauses));
+        result.default_changed = true;
+    }
+    return result;
+}
+
 } // namespace schemata

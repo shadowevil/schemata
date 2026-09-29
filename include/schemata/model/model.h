@@ -359,8 +359,14 @@ public:
     [[nodiscard]] const std::vector<Entry>& entries() const noexcept { return entries_; }
     [[nodiscard]] bool                      empty() const noexcept { return entries_.empty(); }
 
+    /// The alias a table takes as its default collation on the MySQL family,
+    /// or empty for the character set's own. See `Model::default_collation`.
+    void set_table_default(std::string_view alias) { table_default_ = std::string{alias}; }
+    [[nodiscard]] const std::string& table_default() const noexcept { return table_default_; }
+
 private:
     std::vector<Entry> entries_;
+    std::string        table_default_;
 };
 
 /// Every mapped entity, and the source of truth for schema management.
@@ -401,6 +407,30 @@ public:
     Model& collation(std::string_view alias, Dialect dialect, std::string_view name);
 
     [[nodiscard]] const Collations& collations() const noexcept { return collations_; }
+
+    /// The collation every table this model creates on the MySQL family takes
+    /// as its default, by an alias declared with `collation()`.
+    ///
+    /// Without one a table is created `DEFAULT CHARSET=utf8mb4`, and MySQL
+    /// gives such a table the character set's default collation --
+    /// `utf8mb4_0900_ai_ci` on MySQL 8, `utf8mb4_uca1400_ai_ci` on MariaDB 11
+    /// -- whatever the database's own default is. A database created
+    /// `COLLATE utf8mb4_0900_bin` does not reach the tables in it. With one,
+    /// the table is created `COLLATE=` that, and so is every column in it that
+    /// does not name a collation of its own, including one added later.
+    ///
+    /// Only what Schemata creates. A table already there keeps its default
+    /// and its columns keep theirs: a column that declares no collation is
+    /// never compared, and re-collating one is a rebuild of every index on
+    /// it, which is a change to ask for per column with `collation()`.
+    ///
+    /// Must be a `utf8mb4_` collation, mapped for each server the model runs
+    /// on; `validate()` says so. SQLite has no table default and ignores it.
+    ///
+    ///     m.collation("bin", Dialect::mysql,   "utf8mb4_0900_bin")
+    ///      .collation("bin", Dialect::mariadb, "utf8mb4_bin")
+    ///      .default_collation("bin");
+    Model& default_collation(std::string_view alias);
 
     [[nodiscard]] const std::vector<Table>& tables() const noexcept { return tables_; }
     [[nodiscard]] bool                      empty() const noexcept { return tables_.empty(); }

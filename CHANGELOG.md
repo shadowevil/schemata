@@ -41,6 +41,25 @@ versioning, with the caveat that everything before 1.0 may change.
   quoted or bare, qualified or not, and never in a literal or a function's
   name.
 
+### Collations
+
+- **`Model::default_collation(alias)` sets the collation of every table a model
+  creates** on MySQL and MariaDB (the pilot's R14). Worth knowing whether or
+  not you use it: every table has always been created `DEFAULT
+  CHARSET=utf8mb4`, and a table that names its character set takes that set's
+  default collation -- `utf8mb4_0900_ai_ci` on MySQL 8.4, `utf8mb4_uca1400_ai_ci`
+  on MariaDB 12 -- rather than the database's. A database created `COLLATE
+  utf8mb4_0900_bin` did not reach the tables `ensure_schema()` made in it.
+  With a default the table is created `COLLATE=` it, and so are the columns
+  that name no collation of their own. Tables already there keep theirs. It
+  must be a `utf8mb4_` collation mapped for each server the model runs on;
+  `validate()` says so. It enters the fingerprint only when set, so a model
+  without one hashes as before.
+- **`ensure_database(connection, name, collation)`** creates a database if it
+  is not there, under the character set of the collation given, and moves an
+  existing one's default to it. Only the default: no table or column in it is
+  touched.
+
 ### Connections
 
 - **`MySqlOptions` gained what a server deployment sets** (the pilot's R11).

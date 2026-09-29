@@ -366,6 +366,23 @@ Schemata carries the database's own value into any statement that rewrites a
 column it has nothing to say about -- the same treatment it already gives
 triggers on a rebuild.
 
+What a column that says nothing starts with is the table's default, and on
+MySQL and MariaDB that is **not** the database's default: every table is
+created `DEFAULT CHARSET=utf8mb4`, and a table that names its character set
+takes that set's own default collation. So the model says it, once:
+
+```cpp
+model.collation("bin", schemata::Dialect::mysql,   "utf8mb4_0900_bin")
+     .collation("bin", schemata::Dialect::mariadb, "utf8mb4_bin")
+     .default_collation("bin");   // CREATE TABLE ... COLLATE=utf8mb4_0900_bin
+
+// and, where the deployment creates its databases itself:
+schemata::ensure_database(*admin, "hb_world", "utf8mb4_0900_bin");
+```
+
+The default applies to the tables Schemata creates; one already there keeps
+its own.
+
 ### Migrations
 
 `ensure_schema` handles everything a differ can work out from two schemas.

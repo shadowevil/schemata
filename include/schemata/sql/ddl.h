@@ -48,8 +48,15 @@ public:
 
     [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
 
+    /// The engine's name for the table's own default collation, emitted by
+    /// `create_table_sql` on the MySQL family as `COLLATE=` after the
+    /// character set. Empty leaves the character set's default.
+    void set_table_default(std::string_view collation) { table_default_ = std::string{collation}; }
+    [[nodiscard]] std::string_view table_default() const noexcept { return table_default_; }
+
 private:
     std::vector<std::pair<std::string, std::string>> entries_;
+    std::string                                      table_default_;
 };
 
 /// The type to declare for a column, where the database's own spelling is to
