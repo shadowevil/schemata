@@ -3,7 +3,20 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## Unreleased
+## v0.1.0-rc.9 -- 2026-09-29
+
+What the pilot's P4 move is blocked on: R16, R17 and R19.
+
+### Upgrading from rc.8
+
+- **Nothing reads differently.** No rules number moved and the history table
+  is the one rc.8 made, so a database rc.8 recorded a fingerprint for is not
+  read again. rc.8 joins the upgrade baselines.
+- **A refused migration list is a `migration_history_error`**, derived from
+  the `schema_error` rc.8 threw, so an existing `catch` still catches it. The
+  message now quotes the migration's `origin` where one is set.
+- **Every new field is appended, with a default.** A list that sets no phase
+  and a call that names no schema behave as in rc.8.
 
 ### Schemas
 
