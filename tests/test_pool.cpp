@@ -926,3 +926,94 @@ TEST(core, clear_statement_caches_empties_every_connection_at_its_next_checkout)
     auto y = pool.acquire();
     CHECK_EQ(first->cached_statements() + second->cached_statements(), std::size_t{0});
 }
+
+TEST(core, ddl_through_two_leases_at_once_empties_each_connection_once) {
+    // Either lease may come back first; neither order empties a cache twice.
+    for (const bool first_back_first : {true, false}) {
+        Ledger         ledger;
+        ConnectionPool pool = keeping_pool(ledger);
+
+        FakeConnection* first  = nullptr;
+        FakeConnection* second = nullptr;
+        {
+            auto a = pool.acquire();
+            auto b = pool.acquire();
+            first  = static_cast<FakeConnection*>(&*a);
+            second = static_cast<FakeConnection*>(&*b);
+            first->ran("ALTER TABLE t ADD COLUMN x INT");
+            second->ran("ALTER TABLE u ADD COLUMN y INT");
+            (void)a->prepare_cached("SELECT 1");
+            (void)b->prepare_cached("SELECT 1");
+            if (first_back_first) {
+                a.release();
+                b.release();
+            } else {
+                b.release();
+                a.release();
+            }
+        }
+        {
+            // Each cached after its own DDL and before the other's.
+            auto x = pool.acquire();
+            auto y = pool.acquire();
+            CHECK_EQ(ledger.opened.load(), 2);
+            CHECK_EQ(first->cached_statements(), std::size_t{0});
+            CHECK_EQ(second->cached_statements(), std::size_t{0});
+        }
+        {
+            (void)both_cached(pool);
+            auto x = pool.acquire();
+            auto y = pool.acquire();
+            CHECK_EQ(first->cached_statements(), std::size_t{1});
+            CHECK_EQ(second->cached_statements(), std::size_t{1});
+        }
+    }
+}
+
+TEST(core, ddl_the_factory_runs_on_opening_empties_the_others_caches) {
+    Ledger      ledger;
+    PoolOptions options;
+    options.max_size                       = 2;
+    options.reset_session_on_return        = false;
+    options.statement_cache.max_statements = 4;
+    int            made = 0;
+    ConnectionPool pool(
+        [&] {
+            auto fake        = std::make_unique<FakeConnection>(ledger);
+            fake->preparable = true;
+            // The second connection makes sure of its table as it opens.
+            if (++made == 2) {
+                fake->ran("CREATE TABLE IF NOT EXISTS t (id INT)");
+            }
+            return fake;
+        },
+        options);
+
+    FakeConnection* first  = nullptr;
+    FakeConnection* second = nullptr;
+    {
+        auto a = pool.acquire();
+        (void)a->prepare_cached("SELECT 1");
+        first  = static_cast<FakeConnection*>(&*a);
+        auto b = pool.acquire();
+        second = static_cast<FakeConnection*>(&*b);
+        CHECK_EQ(second->schema_changes_seen(), std::uint64_t{1});
+        (void)b->prepare_cached("SELECT 1");
+    }
+    {
+        // The first cached before the factory's DDL and is emptied; the new
+        // one, caught up as it opened, keeps what it cached since.
+        auto x = pool.acquire();
+        auto y = pool.acquire();
+        CHECK_EQ(ledger.opened.load(), 2);
+        CHECK_EQ(first->cached_statements(), std::size_t{0});
+        CHECK_EQ(second->cached_statements(), std::size_t{1});
+    }
+    {
+        (void)both_cached(pool);
+        auto x = pool.acquire();
+        auto y = pool.acquire();
+        CHECK_EQ(first->cached_statements(), std::size_t{1});
+        CHECK_EQ(second->cached_statements(), std::size_t{1});
+    }
+}

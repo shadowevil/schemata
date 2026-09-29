@@ -79,17 +79,24 @@ struct PoolOptions {
     /// read the schema before it.
     ///
     /// DDL empties it too. DDL sent through one lease empties that
-    /// connection's cache at once, and every other connection's at its next
-    /// checkout: a lease that returns with its connection's
-    /// `schema_changes_seen()` moved moves the pool on. CREATE and DROP
-    /// TEMPORARY TABLE count, so borrowers that make a temporary table per
-    /// request empty every connection's cache each time. DDL the pool cannot
-    /// see -- from another process, a migration tool or a connection opened
-    /// without the pool, or inside a `CALL`, a compound statement, an
-    /// `EXECUTE` or a later statement of a multi-statement string -- has to
-    /// be followed by `ConnectionPool::clear_statement_caches()`, or a column
-    /// renamed there keeps its old name in statements cached here. With this
-    /// true none of that arises: the reset empties the cache on every return.
+    /// connection's cache at once, and every other connection's at its first
+    /// checkout after that lease is returned: a lease that returns with its
+    /// connection's `schema_changes_seen()` moved moves the pool on. Until
+    /// then the others go on as they were, so code that keeps a lease -- or a
+    /// `Context` over one -- after DDL and wants them current sooner returns
+    /// it, or calls `ConnectionPool::clear_statement_caches()`. DDL the
+    /// factory runs as it opens a connection -- a CREATE TABLE IF NOT EXISTS,
+    /// an `ensure_schema()` or a migration -- moves the pool on as that
+    /// connection is handed out, and the new connection, which cached nothing
+    /// before it, is not emptied for it. CREATE and DROP TEMPORARY TABLE
+    /// count, so borrowers that make a temporary table per request empty
+    /// every connection's cache each time. DDL the pool cannot see -- from
+    /// another process, a migration tool or a connection opened without the
+    /// pool, or inside a `CALL`, a compound statement, an `EXECUTE` or a
+    /// later statement of a multi-statement string -- has to be followed by
+    /// `ConnectionPool::clear_statement_caches()`, or a column renamed there
+    /// keeps its old name in statements cached here. With this true none of
+    /// that arises: the reset empties the cache on every return.
     bool reset_session_on_return = true;
 
     /// The statement cache each connection the pool opens gets. Off by

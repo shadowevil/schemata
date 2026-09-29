@@ -358,8 +358,11 @@ public:
     /// connection of a pool. A pool left at its default
     /// `reset_session_on_return = true` empties the cache on every return, so
     /// there it lasts one lease at most; set to false, DDL sent through one
-    /// lease empties the other connections' caches at their next checkout,
-    /// see `schema_changes_seen()`.
+    /// lease empties the other connections' caches, each at its first
+    /// checkout after that lease is returned -- code that keeps the lease, or
+    /// a `Context` over it, and wants them current sooner returns it or calls
+    /// `ConnectionPool::clear_statement_caches()`; see
+    /// `schema_changes_seen()`.
     [[nodiscard]] CachedStatement prepare_cached(std::string_view sql);
 
     /// Turn the statement cache on, resize it, or turn it off.
@@ -390,7 +393,7 @@ public:
     /// Other connections to the same server keep what they cached before the
     /// DDL. A pool that keeps sessions across a return compares this at the
     /// lease's start and end, and where it moved has every other connection
-    /// empty its cache at its next checkout.
+    /// empty its cache at its first checkout after that lease is returned.
     [[nodiscard]] std::uint64_t schema_changes_seen() const noexcept {
         return schema_changes_seen_;
     }

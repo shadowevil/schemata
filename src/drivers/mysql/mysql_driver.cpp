@@ -713,8 +713,7 @@ private:
                             sql_,
                             driver::is_select(sql_)
                                 ? "prepare it afresh"
-                                : "it has already run, so check what it did before preparing "
-                                  "it afresh"),
+                                : "check what it did before preparing it afresh"),
                 dialect_, 0);
         }
         before_statement(*owner_);

@@ -112,19 +112,21 @@ versioning, with the caveat that everything before 1.0 may change.
 - **Pool options for what a checkout and a return cost** (N6-N10):
   `PoolOptions::validate_after` skips the ping for a connection returned
   recently; `connect_backoff` stops `acquire()` retrying a failed factory
-  inside a window, rethrowing the factory's exception at once, type and
-  error code as they were -- the same failure, rethrown to every caller
-  inside the window;
-  `reset_session_on_return = false` keeps the session, and with it prepared
-  statements, across a return, rolling back only an open transaction; and
-  `statement_cache` is given to every connection the pool opens. With the
+  inside a window, rethrowing the factory's exception at once, type and error
+  code as they were -- the same failure, rethrown to every caller inside the
+  window; `reset_session_on_return = false` keeps the session, and with it
+  prepared statements, across a return, rolling back only an open transaction;
+  and `statement_cache` is given to every connection the pool opens. With the
   session kept, DDL one lease sent (counted by new
-  `Connection::schema_changes_seen()`) empties every other connection's
-  cache at its next checkout, and new `ConnectionPool::clear_statement_caches()`
-  does the same for DDL the pool cannot see -- from another process, a
-  migration tool or a connection opened without the pool, or hidden as
-  above. The defaults are unchanged. `pool.h` now says what each costs in round trips,
-  and that a held lease is not checked again.
+  `Connection::schema_changes_seen()`) empties every other connection's cache
+  at its first checkout after that lease is returned, as does DDL the factory
+  runs as it opens a connection; new
+  `ConnectionPool::clear_statement_caches()` does the same for code that keeps
+  a lease or a `Context` after DDL and wants the others current sooner, and
+  for DDL the pool cannot see -- from another process, a migration tool or a
+  connection opened without the pool, or hidden as above. The defaults are
+  unchanged. `pool.h` now says what each costs in round trips, and that a held
+  lease is not checked again.
 
 ## v0.1.0-rc.10 -- 2026-09-29
 

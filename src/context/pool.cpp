@@ -292,7 +292,7 @@ ConnectionPool::Lease ConnectionPool::acquire() {
             // cannot both decide there is room for the last connection. A new
             // connection has cached nothing, so it is caught up as it opens.
             ++state->total;
-            const auto generation = state->generation;
+            auto generation = state->generation;
             lock.unlock();
 
             // The slot goes back on every way out short of a lease -- the
@@ -327,6 +327,13 @@ ConnectionPool::Lease ConnectionPool::acquire() {
             {
                 const std::lock_guard<std::mutex> relock(state->mutex);
                 state->failure = nullptr;
+                // DDL the factory ran as it opened -- a CREATE TABLE IF NOT
+                // EXISTS, an ensure_schema() or a migration -- came before the
+                // lease counts from, so it moves the pool on here. This
+                // connection, which cached nothing before it, is caught up.
+                if (opened->schema_changes_seen() != 0) {
+                    generation = ++state->generation;
+                }
             }
             try {
                 opened->set_statement_cache(state->options.statement_cache);
