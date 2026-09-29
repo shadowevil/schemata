@@ -74,7 +74,8 @@ versioning, with the caveat that everything before 1.0 may change.
 - **Pool options for what a checkout and a return cost** (N6-N10):
   `PoolOptions::validate_after` skips the ping for a connection returned
   recently; `connect_backoff` stops `acquire()` retrying a failed factory
-  inside a window, throwing the earlier failure at once;
+  inside a window, rethrowing the factory's exception at once, type and
+  error code as they were;
   `reset_session_on_return = false` keeps the session, and with it prepared
   statements, across a return, rolling back only an open transaction; and
   `statement_cache` is given to every connection the pool opens. The

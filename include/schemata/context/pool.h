@@ -49,9 +49,10 @@ struct PoolOptions {
     ///
     /// While the server is down every attempt waits out the connect timeout,
     /// so a caller retrying in a loop spends all its time connecting. Inside
-    /// this window an `acquire()` that would have to open a connection throws
-    /// at once, naming the earlier failure; an idle connection is still handed
-    /// out. Zero, the default, tries every time.
+    /// this window an `acquire()` that would have to open a connection
+    /// rethrows, at once, the exception the factory threw -- its type,
+    /// dialect, native code and SQLSTATE as they were; an idle connection is
+    /// still handed out. Zero, the default, tries every time.
     std::chrono::milliseconds connect_backoff{0};
 
     /// Reset the session on every return. True by default.

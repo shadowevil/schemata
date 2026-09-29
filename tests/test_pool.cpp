@@ -694,15 +694,30 @@ TEST(core, a_failed_factory_is_not_tried_again_inside_the_backoff) {
         options);
 
     CHECK_THROWS_AS((void)pool.acquire(), connection_error);
-    std::string second;
+    // The factory's own exception again, not one standing in for it: a
+    // caller deciding whether to retry reads the code.
+    bool rethrown = false;
     try {
         (void)pool.acquire();
     } catch (const connection_error& e) {
-        second = e.what();
+        rethrown = true;
+        CHECK_EQ(std::string(e.what()), std::string("fake: server is down"));
+        CHECK(e.dialect() == Dialect::mysql);
+        CHECK_EQ(e.native_code(), 2003);
     }
+    CHECK(rethrown);
     CHECK_EQ(attempts, 1);
-    CHECK(second.find("server is down") != std::string::npos);
-    CHECK(second.find("connect_backoff") != std::string::npos);
+
+    // Whatever it threw, database error or not.
+    ConnectionPool other(
+        [&]() -> std::unique_ptr<driver::Connection> {
+            ++attempts;
+            throw std::runtime_error("fake: no route");
+        },
+        options);
+    CHECK_THROWS_AS((void)other.acquire(), std::runtime_error);
+    CHECK_THROWS_AS((void)other.acquire(), std::runtime_error);
+    CHECK_EQ(attempts, 2);
 }
 
 TEST(core, a_pool_may_keep_the_session_across_a_return) {

@@ -37,9 +37,10 @@ struct ConnectionPool::Lease::State {
     /// idle connection is still a connection the server is holding open.
     std::size_t total = 0;
 
-    /// When the factory last failed, and what it said, for `connect_backoff`.
+    /// When the factory last failed, and what it threw, for `connect_backoff`.
+    /// Null once a connection opens.
     std::chrono::steady_clock::time_point failed_at{};
-    std::string                           failure;
+    std::exception_ptr                    failure;
 
     /// Set once the pool object itself is gone.
     ///
@@ -237,17 +238,12 @@ ConnectionPool::Lease ConnectionPool::acquire() {
         }
 
         if (state->total < state->options.max_size) {
-            if (state->options.connect_backoff.count() > 0 && !state->failure.empty()) {
-                const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - state->failed_at);
-                if (since < state->options.connect_backoff) {
-                    throw connection_error(
-                        std::format("schemata: not connecting: the last attempt failed {} ms ago "
-                                    "and PoolOptions::connect_backoff is {} ms. It said: {}",
-                                    since.count(), state->options.connect_backoff.count(),
-                                    state->failure),
-                        Dialect::sqlite, 0);
-                }
+            // The factory's own exception, rethrown: its type, dialect, code
+            // and SQLSTATE are what a caller deciding whether to retry reads.
+            if (state->options.connect_backoff.count() > 0 && state->failure != nullptr &&
+                std::chrono::steady_clock::now() - state->failed_at <
+                    state->options.connect_backoff) {
+                std::rethrow_exception(state->failure);
             }
 
             // Reserve the slot before releasing the lock, so two threads
@@ -255,40 +251,46 @@ ConnectionPool::Lease ConnectionPool::acquire() {
             ++state->total;
             lock.unlock();
 
+            // The slot goes back on every way out short of a lease -- the
+            // factory failing, returning nothing, or the connection refusing
+            // its statement cache -- or the pool would count a connection
+            // nobody holds.
+            const auto give_back_slot = [&] {
+                lock.lock();
+                --state->total;
+                lock.unlock();
+                state->available.notify_one();
+            };
+
             std::unique_ptr<driver::Connection> opened;
             try {
                 opened = state->factory();
-            } catch (const std::exception& e) {
-                lock.lock();
-                --state->total;
-                state->failed_at = std::chrono::steady_clock::now();
-                state->failure   = e.what();
-                lock.unlock();
-                state->available.notify_one();
-                throw;
             } catch (...) {
                 lock.lock();
                 --state->total;
                 state->failed_at = std::chrono::steady_clock::now();
-                state->failure   = "an exception that is not a std::exception";
+                state->failure   = std::current_exception();
                 lock.unlock();
                 state->available.notify_one();
                 throw;
             }
 
             if (opened == nullptr) {
-                lock.lock();
-                --state->total;
-                lock.unlock();
-                state->available.notify_one();
+                give_back_slot();
                 throw connection_error("schemata: the connection factory returned nothing",
                                        Dialect::sqlite, 0);
             }
             {
                 const std::lock_guard<std::mutex> relock(state->mutex);
-                state->failure.clear();
+                state->failure = nullptr;
             }
-            opened->set_statement_cache(state->options.statement_cache);
+            try {
+                opened->set_statement_cache(state->options.statement_cache);
+            } catch (...) {
+                opened.reset();
+                give_back_slot();
+                throw;
+            }
             return Lease(state, std::move(opened));
         }
 
