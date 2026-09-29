@@ -163,6 +163,77 @@ inline void an_edited_migration_is_refused(const OpenFn& open) {
     CHECK_THROWS_AS(schemata::migrate(*db, edited), schemata::schema_error);
 }
 
+/// The refusal a caller acts on, caught by type and read by field.
+inline schemata::migration_history_error refusal_of(schemata::driver::Connection& db,
+                                                    const std::vector<Migration>& list,
+                                                    const schemata::MigrateOptions& options = {}) {
+    try {
+        (void)schemata::migrate(db, list, options);
+    } catch (const schemata::migration_history_error& e) {
+        return e;
+    }
+    ::sch_test::fail(__FILE__, __LINE__, "expected a migration_history_error");
+    return schemata::migration_history_error("", schemata::MigrationRefusal::malformed, {});
+}
+
+inline void a_migration_refusal_carries_its_kind_and_migration(const OpenFn& open) {
+    using schemata::MigrationRefusal;
+    auto db = open();
+    schemata::migrate(*db, chained());
+
+    // Edited after it ran: both checksums, and the file it came from.
+    auto edited = chained();
+    edited[2].statements.front() = "ALTER TABLE people ADD COLUMN full_name VARCHAR(200)";
+    edited[2].origin             = "db/migrations/0002_full_name.sql";
+    const auto changed = refusal_of(*db, edited);
+    CHECK(changed.kind() == MigrationRefusal::changed);
+    CHECK_EQ(changed.id(), std::string{"0002_full_name"});
+    CHECK_EQ(changed.recorded_checksum(), schemata::migration_checksum(chained()[2]));
+    CHECK_EQ(changed.current_checksum(), schemata::migration_checksum(edited[2]));
+    CHECK(std::string_view{changed.what()}.find("db/migrations/0002_full_name.sql") !=
+          std::string_view::npos);
+
+    // Never run, and sorting before one that has.
+    auto late = chained();
+    late.push_back(Migration{"0000_early", "", {"SELECT 1"}});
+    const auto out_of_order = refusal_of(*db, late);
+    CHECK(out_of_order.kind() == MigrationRefusal::out_of_order);
+    CHECK_EQ(out_of_order.id(), std::string{"0000_early"});
+    CHECK(out_of_order.recorded_checksum().empty());
+
+    // The one that ran, renamed by case.
+    auto renamed = chained();
+    renamed[1].id = "0001_PEOPLE";
+    CHECK(refusal_of(*db, renamed).kind() == MigrationRefusal::case_twin);
+
+    // Two in one list.
+    auto doubled = chained();
+    doubled.push_back(doubled[0]);
+    CHECK(refusal_of(*db, doubled).kind() == MigrationRefusal::duplicate);
+
+    // Still a schema_error, for code that catches that.
+    CHECK_THROWS_AS(schemata::migrate(*db, edited), schemata::schema_error);
+}
+
+inline void a_partial_edit_is_refused_as_partial(const OpenFn& open) {
+    auto db = open();
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        return;  // a failed run leaves no progress to be partial
+    }
+    const std::vector<Migration> first{
+        Migration{"0001_work", "",
+                  {"CREATE TABLE step_one (id INTEGER NOT NULL PRIMARY KEY)",
+                   "INSERT INTO absent_table (id) VALUES (1)"}}};
+    CHECK_THROWS_AS(schemata::migrate(*db, first), schemata::database_error);
+
+    auto edited = first;
+    edited[0].statements[1] = "CREATE TABLE step_two (id INTEGER NOT NULL PRIMARY KEY)";
+    const auto partial = refusal_of(*db, edited);
+    CHECK(partial.kind() == schemata::MigrationRefusal::partial);
+    CHECK_EQ(partial.recorded_checksum(), schemata::migration_checksum(first[0]));
+    CHECK_EQ(partial.current_checksum(), schemata::migration_checksum(edited[0]));
+}
+
 inline void a_description_is_not_part_of_the_checksum(const OpenFn& open) {
     // Only the statements decide whether a migration has changed, so a
     // comment can be improved after the fact without an argument about it.

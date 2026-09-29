@@ -34,6 +34,12 @@ struct Migration {
 
     /// Statements to run, in order.
     std::vector<std::string> statements;
+
+    /// Where the migration came from, in a form fit for a message: a file
+    /// path, usually. Not recorded and not hashed; quoted beside the id in
+    /// every refusal about this migration, so the message names the file to
+    /// open. Empty says nothing.
+    std::string origin{};
 };
 
 /// A migration as the database has it.
@@ -220,13 +226,17 @@ inline constexpr std::string_view migrations_table = "__schemata_migrations";
 ///
 /// \throws migration_error when called inside a transaction the caller
 ///         opened, before anything is read or written.
-/// \throws schema_error when two migrations share an id, when a migration
-///         has already run with different statements, when a new migration
-///         sorts before one already applied, when an id is too long to
-///         record or differs from another only in case, when a pending id
-///         matches a recorded one except in case, when a statement string
-///         holds more than one statement, when another process holds the lock,
-///         or when a history row vanishes while its migration runs.
+/// \throws migration_history_error (a `schema_error`) when two migrations
+///         share an id or differ only in case, when a migration has already
+///         run with different statements or stopped partway and was edited
+///         since, when a new migration sorts before one already applied, when
+///         a pending id matches a recorded one except in case, when an id is
+///         empty or too long to record, or when a statement string holds more
+///         than one statement -- carrying `kind()`, `id()` and, for an edit,
+///         both checksums. Each names the migration's `origin` if it has one.
+/// \throws schema_error when another process holds the lock, when the target
+///         schema is refused (see `MigrateOptions::schema`), or when a history
+///         row vanishes while its migration runs.
 /// \throws query_error (a `database_error`) when a statement fails, carrying
 ///         the engine's own code and message. Progress up to that statement
 ///         is kept on the MySQL family and rolled back on SQLite.

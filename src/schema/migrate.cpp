@@ -128,6 +128,14 @@ void upgrade_history_key(driver::Connection& c) {
     return out;
 }
 
+/// A migration as a message names it: its id, and where it came from when
+/// the caller said.
+[[nodiscard]] std::string label(const Migration& migration) {
+    return migration.origin.empty()
+               ? std::format("'{}'", migration.id)
+               : std::format("'{}' (from {})", migration.id, migration.origin);
+}
+
 /// True when `sql` holds more than one statement.
 ///
 /// Scans rather than parses: the only thing that matters is whether a
@@ -316,8 +324,9 @@ void insert_record(driver::Connection& c, const Migration& migration) {
     (void)stmt->step();
 }
 
-void record_progress(driver::Connection& c, const std::string& id, std::size_t steps,
+void record_progress(driver::Connection& c, const Migration& migration, std::size_t steps,
                      bool complete) {
+    const std::string& id = migration.id;
     const auto d = c.dialect();
     auto stmt = c.prepare(std::format("UPDATE {} SET {} = ?, {} = ? WHERE {} = ?",
                                       quote_identifier(migrations_table, d),
@@ -334,9 +343,9 @@ void record_progress(driver::Connection& c, const std::string& id, std::size_t s
     // migration. Carrying on would apply statements nothing is recording.
     if (c.affected_rows() == 0) {
         throw schema_error(std::format(
-            "schemata: the history row for migration '{}' vanished while it was "
+            "schemata: the history row for migration {} vanished while it was "
             "running; something else is writing to {}",
-            id, migrations_table));
+            label(migration), migrations_table));
     }
 }
 
@@ -446,46 +455,56 @@ void guard_list(const std::vector<Migration>& migrations,
     // the list expects, and a history table an earlier release made still
     // compares them under a collation until migrate() next converts it. So
     // the pair is refused as a portability rule rather than left to chance.
-    std::map<std::string, std::string> seen;
+    std::map<std::string, const Migration*> seen;
     for (const auto& migration : migrations) {
         if (migration.id.empty()) {
-            throw schema_error("schemata: a migration has no id; the id is how the "
-                               "database records that it has run");
+            throw migration_history_error(
+                std::format("schemata: a migration{} has no id; the id is how the database "
+                            "records that it has run",
+                            migration.origin.empty()
+                                ? std::string{}
+                                : std::format(" (from {})", migration.origin)),
+                MigrationRefusal::malformed, {});
         }
         if (migration.id.size() > max_migration_id_length) {
-            throw schema_error(std::format(
-                "schemata: migration id '{}' is {} characters; the history table "
-                "records at most {}. SQLite would take it and the MySQL family would "
-                "refuse it partway through the run.",
-                migration.id, migration.id.size(), max_migration_id_length));
+            throw migration_history_error(
+                std::format("schemata: migration {} has an id of {} characters; the history "
+                            "table records at most {}. SQLite would take it and the MySQL "
+                            "family would refuse it partway through the run.",
+                            label(migration), migration.id.size(), max_migration_id_length),
+                MigrationRefusal::malformed, migration.id);
         }
 
         const auto folded  = lower(migration.id);
-        const auto claimed = seen.emplace(folded, migration.id);
+        const auto claimed = seen.emplace(folded, &migration);
         if (!claimed.second) {
-            if (claimed.first->second == migration.id) {
-                throw schema_error(std::format(
-                    "schemata: two migrations share the id '{}'; ids are what the "
-                    "history table is keyed on, so they have to be unique",
-                    migration.id));
+            const Migration& other = *claimed.first->second;
+            if (other.id == migration.id) {
+                throw migration_history_error(
+                    std::format("schemata: migrations {} and {} share an id; ids are what "
+                                "the history table is keyed on, so they have to be unique",
+                                label(other), label(migration)),
+                    MigrationRefusal::duplicate, migration.id);
             }
-            throw schema_error(std::format(
-                "schemata: migrations '{}' and '{}' differ only in case. Ids that close "
-                "are one migration mistyped far more often than two, and a history "
-                "table made by an earlier release compares them as one row; give them "
-                "ids that differ in more than case.",
-                claimed.first->second, migration.id));
+            throw migration_history_error(
+                std::format("schemata: migrations {} and {} differ only in case. Ids that "
+                            "close are one migration mistyped far more often than two, and a "
+                            "history table made by an earlier release compares them as one "
+                            "row; give them ids that differ in more than case.",
+                            label(other), label(migration)),
+                MigrationRefusal::duplicate, migration.id);
         }
 
         for (const auto& statement : migration.statements) {
             if (holds_multiple_statements(statement)) {
-                throw schema_error(std::format(
-                    "schemata: a statement of migration '{}' holds more than one "
-                    "statement. SQLite would run them all and the MySQL family would "
-                    "reject the string outright; split them into separate entries so "
-                    "both engines do the same thing and the recorded step count means "
-                    "what it says.",
-                    migration.id));
+                throw migration_history_error(
+                    std::format("schemata: a statement of migration {} holds more than one "
+                                "statement. SQLite would run them all and the MySQL family "
+                                "would reject the string outright; split them into separate "
+                                "entries so both engines do the same thing and the recorded "
+                                "step count means what it says.",
+                                label(migration)),
+                    MigrationRefusal::malformed, migration.id);
             }
         }
     }
@@ -511,12 +530,13 @@ void guard_list(const std::vector<Migration>& migrations,
             if (twin == recorded.end()) {
                 continue;
             }
-            throw schema_error(std::format(
-                "schemata: migration '{}' has never run, but '{}' has, and the two ids "
-                "differ only in case. That is almost always the migration that ran, "
-                "renamed since -- running it would apply it a second time. Put the id "
-                "back to '{}'.",
-                migration.id, twin->second, twin->second));
+            throw migration_history_error(
+                std::format("schemata: migration {} has never run, but '{}' has, and the two "
+                            "ids differ only in case. That is almost always the migration "
+                            "that ran, renamed since -- running it would apply it a second "
+                            "time. Put the id back to '{}'.",
+                            label(migration), twin->second, twin->second),
+                MigrationRefusal::case_twin, migration.id);
         }
     }
 
@@ -537,14 +557,15 @@ void guard_list(const std::vector<Migration>& migrations,
             if (records.find(migration.id) != records.end()) {
                 continue;  // already known to the database, wherever it sorts
             }
-            throw schema_error(std::format(
-                "schemata: migration '{}' has never run but sorts before '{}', which "
-                "has. Applying it now would build a state a fresh database would "
-                "never reach -- the usual cause is two branches adding migrations at "
-                "once. Renumber it to sort last, or set "
-                "MigrateOptions::allow_out_of_order if the order genuinely does not "
-                "matter.",
-                migration.id, highest));
+            throw migration_history_error(
+                std::format("schemata: migration {} has never run but sorts before '{}', "
+                            "which has. Applying it now would build a state a fresh database "
+                            "would never reach -- the usual cause is two branches adding "
+                            "migrations at once. Renumber it to sort last, or set "
+                            "MigrateOptions::allow_out_of_order if the order genuinely does "
+                            "not matter.",
+                            label(migration), highest),
+                MigrationRefusal::out_of_order, migration.id);
         }
     }
 
@@ -563,13 +584,14 @@ void guard_list(const std::vector<Migration>& migrations,
         }
 
         if (record->second.complete) {
-            throw schema_error(std::format(
-                "schemata: migration '{}' has already run, but its statements have "
-                "changed since ({} recorded, {} now). The database holds what it used "
-                "to say and nothing will ever apply the difference: write a new "
-                "migration, or set MigrateOptions::allow_changed if the edit genuinely "
-                "changes nothing.",
-                migration.id, record->second.checksum, checksum));
+            throw migration_history_error(
+                std::format("schemata: migration {} has already run, but its statements have "
+                            "changed since ({} recorded, {} now). The database holds what it "
+                            "used to say and nothing will ever apply the difference: write a "
+                            "new migration, or set MigrateOptions::allow_changed if the edit "
+                            "genuinely changes nothing.",
+                            label(migration), record->second.checksum, checksum),
+                MigrationRefusal::changed, migration.id, record->second.checksum, checksum);
         }
 
         // Stopped before any statement was recorded: a data-only migration
@@ -585,14 +607,15 @@ void guard_list(const std::vector<Migration>& migrations,
         // statement index counted against a version that no longer exists,
         // so the index means nothing and skipping that many statements would
         // be a guess.
-        throw schema_error(std::format(
-            "schemata: migration '{}' stopped after {} statement(s) and has been edited "
-            "since. Statement {} of the version the database got through is not "
-            "necessarily statement {} of this one. Put the statements back and let it "
-            "finish, or set MigrateOptions::allow_changed to run it again from the "
-            "start.",
-            migration.id, record->second.steps, record->second.steps,
-            record->second.steps));
+        throw migration_history_error(
+            std::format("schemata: migration {} stopped after {} statement(s) and has been "
+                        "edited since. Statement {} of the version the database got through "
+                        "is not necessarily statement {} of this one. Put the statements back "
+                        "and let it finish, or set MigrateOptions::allow_changed to run it "
+                        "again from the start.",
+                        label(migration), record->second.steps, record->second.steps,
+                        record->second.steps),
+            MigrationRefusal::partial, migration.id, record->second.checksum, checksum);
     }
 }
 
@@ -634,7 +657,7 @@ std::size_t apply_atomically(driver::Connection& c, const Migration& migration,
         for (std::size_t i = from; i < migration.statements.size(); ++i) {
             c.execute(migration.statements[i]);
         }
-        record_progress(c, migration.id, migration.statements.size(), true);
+        record_progress(c, migration, migration.statements.size(), true);
         c.commit();
     } catch (...) {
         try {
@@ -657,7 +680,7 @@ std::size_t apply_one(driver::Connection& c, const Migration& migration, std::si
         // or an edit made it shorter than the progress already recorded
         // against it. Recording completion here is what stops the second case
         // from staying pending forever while every run reports it as applied.
-        record_progress(c, migration.id, migration.statements.size(), true);
+        record_progress(c, migration, migration.statements.size(), true);
         return 0;
     }
 
@@ -671,7 +694,7 @@ std::size_t apply_one(driver::Connection& c, const Migration& migration, std::si
             c.execute(migration.statements[i]);
             ++ran;
         }
-        record_progress(c, migration.id, migration.statements.size(), true);
+        record_progress(c, migration, migration.statements.size(), true);
         return ran;
     }
 
@@ -686,7 +709,7 @@ std::size_t apply_one(driver::Connection& c, const Migration& migration, std::si
     for (std::size_t i = from; i < migration.statements.size(); ++i) {
         c.execute(migration.statements[i]);
         ++ran;
-        record_progress(c, migration.id, i + 1, i + 1 == migration.statements.size());
+        record_progress(c, migration, i + 1, i + 1 == migration.statements.size());
     }
     return ran;
 }

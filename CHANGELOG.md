@@ -21,6 +21,16 @@ versioning, with the caveat that everything before 1.0 may change.
   schema of its own to return to, since MySQL cannot put a session back to
   having none.
 
+### Migrations
+
+- **A refused migration list raises `migration_history_error`** (the pilot's
+  R17), a `schema_error` as before, carrying `kind()` -- `changed`, `partial`,
+  `out_of_order`, `case_twin`, `duplicate` or `malformed` -- `id()`, and for an
+  edited migration `recorded_checksum()` and `current_checksum()`. A caller can
+  name the file, wait or retry without reading the message.
+- **`Migration::origin`**, say the file a migration was read from, is quoted
+  beside its id in every refusal about it. Not recorded and not hashed.
+
 ## v0.1.0-rc.8 -- 2026-09-29
 
 The rest of the pilot's requirements for its move onto MySQL, R10 to R14.

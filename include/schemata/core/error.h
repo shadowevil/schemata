@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include <schemata/sql/dialect.h>
 
@@ -163,6 +164,62 @@ public:
 class schema_error : public error {
 public:
     using error::error;
+};
+
+/// Which rule a migration list broke. See `migration_history_error`.
+enum class MigrationRefusal {
+    /// A migration that has run completely has different statements now.
+    changed,
+    /// A migration that stopped partway has different statements now.
+    partial,
+    /// A migration that has never run sorts before one that has.
+    out_of_order,
+    /// A migration that has never run has the id of one that has, in another
+    /// case: almost always the one that ran, renamed.
+    case_twin,
+    /// Two migrations in the list share an id, or differ only in case.
+    duplicate,
+    /// A migration cannot be recorded or run as given: no id, an id too long
+    /// for the history table, or a statement string holding two statements.
+    malformed,
+};
+
+/// `migrate()` refused a migration list, before running any of it.
+///
+/// A `schema_error`, as every such refusal was before it had a type of its
+/// own, so code that catches that still does. What a caller needs to act on
+/// it -- name the file, wait, retry, or tell someone -- is here rather than
+/// only in the text.
+class migration_history_error : public schema_error {
+public:
+    migration_history_error(const std::string& what, MigrationRefusal kind, std::string id,
+                            std::string recorded_checksum = {},
+                            std::string current_checksum  = {})
+        : schema_error(what),
+          kind_(kind),
+          id_(std::move(id)),
+          recorded_checksum_(std::move(recorded_checksum)),
+          current_checksum_(std::move(current_checksum)) {}
+
+    [[nodiscard]] MigrationRefusal kind() const noexcept { return kind_; }
+
+    /// The migration refused. Empty only for one with no id.
+    [[nodiscard]] const std::string& id() const noexcept { return id_; }
+
+    /// For `changed` and `partial`: the checksum the database recorded, and
+    /// what the migration hashes to now. Empty otherwise.
+    [[nodiscard]] const std::string& recorded_checksum() const noexcept {
+        return recorded_checksum_;
+    }
+    [[nodiscard]] const std::string& current_checksum() const noexcept {
+        return current_checksum_;
+    }
+
+private:
+    MigrationRefusal kind_;
+    std::string      id_;
+    std::string      recorded_checksum_;
+    std::string      current_checksum_;
 };
 
 /// `migrate()` was asked to run where it cannot run safely: inside a
