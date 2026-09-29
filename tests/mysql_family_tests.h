@@ -536,6 +536,39 @@ inline void reports_affected_rows_and_last_insert_id(std::string_view p,
     CHECK_EQ(db.affected_rows(), std::int64_t{3});
 }
 
+/// What last_insert_id() answers besides a generated key, pinned because
+/// it is the C API's mysql_insert_id() and not the SQL LAST_INSERT_ID(): an
+/// explicit value given to an AUTO_INCREMENT column is returned too, a table
+/// without one answers 0, and so does any statement after that inserts
+/// nothing.
+inline void last_insert_id_after_an_explicit_key_or_no_auto_increment(std::string_view p,
+                                                                      std::uint16_t    port,
+                                                                      const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE lid_auto (id BIGINT AUTO_INCREMENT PRIMARY KEY, v INT)");
+    db.execute("CREATE TABLE lid_plain (id BIGINT PRIMARY KEY, v INT)");
+
+    db.execute("INSERT INTO lid_auto (id, v) VALUES (50, 1)");
+    CHECK_EQ(db.last_insert_id(), std::int64_t{50});
+    {
+        auto stmt = db.prepare("INSERT INTO lid_auto (id, v) VALUES (?, ?)");
+        stmt->bind(0, std::int64_t{60});
+        stmt->bind(1, std::int64_t{1});
+        (void)stmt->step();
+    }
+    CHECK_EQ(db.last_insert_id(), std::int64_t{60});
+    db.execute("INSERT INTO lid_auto (v) VALUES (2)");
+    CHECK_EQ(db.last_insert_id(), std::int64_t{61});
+
+    db.execute("INSERT INTO lid_plain (id, v) VALUES (7, 1)");
+    CHECK_EQ(db.last_insert_id(), std::int64_t{0});
+
+    db.execute("INSERT INTO lid_auto (v) VALUES (3)");
+    db.execute("UPDATE lid_plain SET v = 2");
+    CHECK_EQ(db.last_insert_id(), std::int64_t{0});
+}
+
 inline void prepared_insert_reports_affected_rows(std::string_view p,
                                                   std::uint16_t    port,
                                                   const ConnectFn& c) {

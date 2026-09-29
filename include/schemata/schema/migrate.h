@@ -59,6 +59,8 @@ struct Migration {
     std::string description;
 
     /// Statements to run, in order.
+    ///
+    /// May be empty: the migration then runs nothing and is recorded as run.
     std::vector<std::string> statements;
 
     /// Where the migration came from, in a form fit for a message: a file
@@ -87,6 +89,11 @@ struct Migration {
     /// these, is moved over quietly the first time: its statements are hashed
     /// once more, and where they match what was recorded the record takes the
     /// new hash instead of reading as edited.
+    ///
+    /// Hashed, never stored as given: the history records a hash of the id
+    /// and this, so it may be of any length and hold any bytes -- a hex
+    /// digest, a file's size and time, a version string. All that is ever
+    /// asked of it is whether it is what it was when the migration ran.
     std::string content_hash{};
 
     /// Produces the statements, for a migration too large to hold in every
@@ -95,6 +102,21 @@ struct Migration {
     /// statements to hash without calling it, and leaves `statements` empty.
     /// What it returns is held to the same rules as `statements`, before any
     /// migration of the run starts.
+    ///
+    /// It may return no statements, and the migration is then recorded as run
+    /// having run nothing, as one with an empty `statements` is.
+    ///
+    /// If it throws, the exception leaves `migrate()` as it was thrown, and no
+    /// migration of that call has run: every loader the run needs is called
+    /// before the first migration starts -- by a dry run too -- so a failed
+    /// load applies nothing and records no migration. (On the MySQL family the
+    /// history table may have been created or brought up to date first.) The
+    /// one loader called later is a `before_schema` migration's on a database
+    /// that had no tables when the call began, which is loaded only once an
+    /// earlier migration of the same call has built some; if that one throws,
+    /// the earlier migrations stay applied on the MySQL family and are rolled
+    /// back with the rest of the run on SQLite. Never called by
+    /// `pending_migrations()` or `migration_checksum()`.
     std::function<std::vector<std::string>()> load_statements{};
 };
 
@@ -173,7 +195,10 @@ struct MigrateOptions {
     /// The history table, the lock and every statement are that schema's, and
     /// the session's default schema is what it was afterwards. A schema the
     /// server does not have is refused by name. MySQL and MariaDB only, and the
-    /// connection needs a default schema of its own to go back to.
+    /// connection needs a default schema of its own to go back to -- MySQL
+    /// cannot put a session back to having none. Any schema will do: a
+    /// process that creates every schema it uses may connect with
+    /// `information_schema` as its default.
     std::string schema{};
 
     /// The pass to run: only pending migrations of this phase, and those of
@@ -261,19 +286,28 @@ inline constexpr std::string_view migrations_table = "__schemata_migrations";
 /// simply the state before the first migration has ever run.
 ///
 /// `schema` reads another schema's history than the session's own, leaving the
-/// session where it was -- see `MigrateOptions::schema`.
+/// session where it was -- see `MigrateOptions::schema`. Naming one needs the
+/// connection to have a default schema of its own to go back to.
 [[nodiscard]] std::vector<AppliedMigration> applied_migrations(driver::Connection& connection,
                                                                std::string_view    schema = {});
 
 /// The ids that have not completely run, in the order they would run in.
 ///
 /// A migration that died partway is pending: it still has statements left.
+/// So is one whose history row records no step, which a failed data-only
+/// migration leaves on the MySQL family -- see `migrate()`.
+///
+/// Decided by the history rows alone. It never calls `load_statements`, and
+/// it checks nothing `migrate()` would refuse: a migration that has run and
+/// been edited since is not pending, and is refused only when `migrate()`
+/// runs.
 ///
 /// Ids rather than pointers into `migrations`, so that the commonest way to
 /// call this -- passing a list built on the spot -- cannot hand back
 /// references to a vector that has already gone.
 ///
-/// `schema` as for `applied_migrations()`.
+/// `schema` as for `applied_migrations()`, and needing the same default
+/// schema to go back to.
 [[nodiscard]] std::vector<std::string> pending_migrations(
     driver::Connection& connection, const std::vector<Migration>& migrations,
     std::string_view schema = {});
@@ -297,6 +331,17 @@ inline constexpr std::string_view migrations_table = "__schemata_migrations";
 /// perfectly clean afterwards. A second caller waits
 /// `MigrateOptions::lock_timeout_seconds` and then throws.
 ///
+/// There is no call that asks whether another process holds the lock. On the
+/// MySQL family it is a named lock the server keeps, one per schema and the
+/// same one `ensure_schema()` takes: `schemata_migrate_` and then the MD5 of
+/// the schema's name in hex -- on a server without MD5(), which MySQL 9
+/// removed, the first 32 hex digits of its SHA2-256 instead. So an operator
+/// can ask
+///
+///     SELECT IS_USED_LOCK(CONCAT('schemata_migrate_', MD5('hb_world')));
+///
+/// which answers the holding connection's id, or NULL when nobody holds it.
+///
 /// **Atomicity.** On SQLite the *entire run* is one transaction, so a failure
 /// anywhere leaves the database exactly as it started, history row included.
 ///
@@ -315,16 +360,28 @@ inline constexpr std::string_view migrations_table = "__schemata_migrations";
 /// **A data-only migration is the exception.** When every statement of one
 /// migration reads or writes rows -- INSERT, UPDATE, DELETE, REPLACE, SELECT,
 /// WITH, VALUES, TABLE, DO -- nothing in it commits implicitly, so on the MySQL
-/// family it runs in
-/// one transaction with its completion recorded inside it. A seed that fails
-/// at statement 150 of 260 leaves none of its rows and no record claiming
-/// them, and a process killed partway leaves the same. Detected per migration
-/// from each statement's leading keyword; one DDL statement, CALL, SET or
-/// executable comment (`/*! */`) puts the whole migration back on the
-/// per-statement path. Such a migration that failed has recorded no progress,
-/// so it may be corrected and run again without `allow_changed`, as on SQLite. Keep seeds and backfills
-/// in migrations of their own to get this, and keep their tables on InnoDB --
-/// a rollback cannot undo rows written to a MyISAM table.
+/// family it runs in one transaction with its completion recorded inside it.
+/// A seed that fails at statement 150 of 260 leaves none of its rows and no
+/// progress claiming them, and a process killed partway leaves the same.
+/// Detected per migration from each statement's leading keyword, read past
+/// leading whitespace and comments (`-- ...`, `# ...`, `/* ... */`), so a
+/// statement that opens with a comment is judged by the word after it. One
+/// DDL statement, CALL, SET or executable comment (`/*! */`, `/*M! */`) puts
+/// the whole migration back on the per-statement path. Keep seeds and
+/// backfills in migrations of their own to get this, and keep their tables on
+/// InnoDB -- a rollback cannot undo rows written to a MyISAM table.
+///
+/// **What a failed migration leaves in the history.** On the MySQL family a
+/// migration's history row is written, and committed, before its first
+/// statement runs. So a data-only migration that failed leaves that row
+/// behind, `steps` 0 and `complete` false -- `applied_migrations()` lists it
+/// and `pending_migrations()` names it -- where SQLite, whose run rolled back
+/// whole, leaves no row at all. A re-run treats the two alike: a migration
+/// that has recorded no step has no progress for an edit to contradict, so it
+/// may be corrected and run again without `allow_changed`, and runs from its
+/// first statement as the new version. The same goes for a migration of DDL
+/// whose first statement failed. One that recorded a step before it failed
+/// resumes after it, and an edit to it is refused -- see `allow_changed`.
 ///
 /// Either way a migration is only marked complete once all of its statements
 /// have run.

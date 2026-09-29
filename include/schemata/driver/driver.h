@@ -288,6 +288,22 @@ public:
     [[nodiscard]] virtual std::int64_t affected_rows() const = 0;
 
     /// Value generated for the most recent identity insert.
+    ///
+    /// What it answers otherwise is each engine's own:
+    ///
+    /// - MySQL and MariaDB: the C API's `mysql_insert_id()`, not SQL's
+    ///   `LAST_INSERT_ID()`. An insert that gives an AUTO_INCREMENT column a
+    ///   value of its own answers that value; a multi-row insert answers the
+    ///   first value generated; an insert into a table with no AUTO_INCREMENT
+    ///   column answers 0, and so does an UPDATE after any insert.
+    /// - SQLite: `sqlite3_last_insert_rowid()`, the rowid of the last row
+    ///   inserted into a rowid table. An explicit INTEGER PRIMARY KEY value is
+    ///   that rowid, and is answered; a table keyed on anything else still has
+    ///   a rowid, and answers it; a multi-row insert answers the last row's. A
+    ///   WITHOUT ROWID table, and a statement that inserts nothing, leave it
+    ///   where it was.
+    ///
+    /// So read it straight after the insert, on the connection that ran it.
     [[nodiscard]] virtual std::int64_t last_insert_id() const = 0;
 
     // -- transactions -----------------------------------------------------

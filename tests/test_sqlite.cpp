@@ -241,6 +241,30 @@ TEST(sqlite, reports_affected_rows_and_last_insert_id) {
     CHECK_EQ(db->affected_rows(), std::int64_t{3});
 }
 
+// sqlite3_last_insert_rowid(): the rowid of the last row inserted into a rowid
+// table, which an explicit INTEGER PRIMARY KEY is, and which a table keyed on
+// anything else still has. A WITHOUT ROWID table and a statement that
+// inserts nothing leave it where it was.
+TEST(sqlite, last_insert_id_after_an_explicit_key_or_no_integer_key) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE lid_auto (id INTEGER PRIMARY KEY AUTOINCREMENT, v INTEGER)");
+    db->execute("CREATE TABLE lid_text (code TEXT PRIMARY KEY, v INTEGER)");
+    db->execute("CREATE TABLE lid_bare (code TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID");
+
+    db->execute("INSERT INTO lid_auto (id, v) VALUES (50, 1)");
+    CHECK_EQ(db->last_insert_id(), std::int64_t{50});
+    db->execute("INSERT INTO lid_auto (v) VALUES (2)");
+    CHECK_EQ(db->last_insert_id(), std::int64_t{51});
+
+    db->execute("INSERT INTO lid_text (code, v) VALUES ('a', 1)");
+    CHECK_EQ(db->last_insert_id(), std::int64_t{1});
+
+    db->execute("INSERT INTO lid_bare (code, v) VALUES ('a', 1)");
+    CHECK_EQ(db->last_insert_id(), std::int64_t{1});
+    db->execute("UPDATE lid_auto SET v = 3");
+    CHECK_EQ(db->last_insert_id(), std::int64_t{1});
+}
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------

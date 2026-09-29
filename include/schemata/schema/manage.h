@@ -87,7 +87,8 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
 ///
 /// `schema` attests another schema than the session's own, as
 /// `DiffOptions::schema` ensures one: a physical name or an alias in
-/// `bindings`, and the session is where it was afterwards.
+/// `bindings`, and the session is where it was afterwards. Naming one needs
+/// the connection to have a default schema of its own to go back to.
 [[nodiscard]] SchemaDiff verify_schema(driver::Connection& connection, const Model& model,
                                        const SchemaBindings& bindings = {},
                                        std::string_view      schema   = {});
@@ -163,8 +164,15 @@ inline constexpr std::string_view meta_table = "__schemata_meta";
 
 /// Read the recorded model fingerprint, or an empty string when absent.
 ///
+/// Once `ensure_schema()` has brought a schema in line, this is the model's
+/// `Model::fingerprint()` -- a model with keys into other schemas included.
+/// Where those schemas were bound is recorded as a row of its own in
+/// `__schemata_meta`, never folded into this, so one model bound in two
+/// environments records one fingerprint in both.
+///
 /// `schema` reads another schema's than the session's own, leaving the session
-/// where it was.
+/// where it was. Naming one needs the connection to have a default schema of
+/// its own to go back to.
 [[nodiscard]] std::string recorded_fingerprint(driver::Connection& connection,
                                                std::string_view    schema = {});
 

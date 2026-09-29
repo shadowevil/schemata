@@ -393,6 +393,11 @@ public:
     /// entity to read a row into. Its foreign keys name `referenced_table`
     /// and `referenced_columns` themselves, since there is no entity type to
     /// resolve them from.
+    ///
+    /// A key may name `ForeignKey::referenced_schema` too: a key into another
+    /// schema, by alias, bound through `DiffOptions::schema_bindings` and held
+    /// to the same rules as one `EntityBuilder::references` declares --
+    /// MySQL only.
     Model& add_table(Table table);
 
     [[nodiscard]] const Table* find(std::type_index entity) const;
@@ -454,6 +459,10 @@ public:
     /// names, types, nullability, keys, indexes and foreign keys; excludes
     /// anything that does not reach the database, such as which C++ member a
     /// column maps to.
+    ///
+    /// A key into another schema is hashed by its alias, never by the schema
+    /// the alias is bound to, so this is what `recorded_fingerprint()` reads
+    /// back after `ensure_schema()` in every environment.
     [[nodiscard]] std::string fingerprint() const;
 
     /// Check the model for problems that would otherwise surface as a failed

@@ -204,6 +204,9 @@ struct DiffOptions {
     /// servers take it in opposite directions -- MySQL waits for ever, MariaDB
     /// fails at once -- so a computed timeout that slipped below zero would
     /// behave differently on each.
+    ///
+    /// The lock is the one `migrate()` takes, and its name is given there, for
+    /// an operator asking the server who holds it.
     int lock_timeout_seconds = 30;
 
     /// Where each schema alias the model's foreign keys name lives, for this
@@ -238,7 +241,10 @@ struct DiffOptions {
     /// session's default schema is what it was afterwards -- `SELECT
     /// DATABASE()` answers the same before and after. A schema the server
     /// does not have is refused by name. MySQL and MariaDB only, and the
-    /// connection needs a default schema of its own to go back to.
+    /// connection needs a default schema of its own to go back to -- MySQL
+    /// cannot put a session back to having none. Any schema will do: a
+    /// process that creates every schema it uses may connect with
+    /// `information_schema` as its default.
     std::string schema{};
 };
 

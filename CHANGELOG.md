@@ -30,6 +30,24 @@ versioning, with the caveat that everything before 1.0 may change.
   pilot's N1). The refusal named its statements, which were never looked at;
   it now says the content changed and quotes the `content_hash` it has now.
 
+### Documentation
+
+- **What the pilot had to find out by trying** (N2, N4, F1-F10), now said
+  where it is looked for. `migrate()`: a failed data-only migration leaves a
+  history row with no step on MySQL and MariaDB and none on SQLite, and
+  either may be corrected and run again without `allow_changed`; the
+  data-only test reads past leading comments; the name of the schema lock,
+  for `IS_USED_LOCK`. `Migration`: what a throwing loader leaves, that no
+  statements is recorded as run, that a `content_hash` is hashed and never
+  stored. `pending_migrations()` never loads. `recorded_fingerprint()` is
+  `Model::fingerprint()` with keys into other schemas too, and
+  `Model::add_table()` takes such keys. Every call aimed at another schema
+  needs a default schema to go back to, and `information_schema` does.
+  `Connection::last_insert_id()` after an explicit key or on a table without
+  one, per engine, pinned by new tests. README: drop the schemas that hold
+  keys before the ones they reference, and the model's default collation
+  reaches tables already there.
+
 ### Connections
 
 - **Re-running a prepared statement is one round trip on MySQL and MariaDB**

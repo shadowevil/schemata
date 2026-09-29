@@ -167,7 +167,11 @@ schema's history its own. The session's default schema is the same
 afterwards. An alias is resolved where the call has bindings --
 `ensure_schema()` and `verify_schema()`; `migrate()`, `applied_migrations()`,
 `pending_migrations()`, `recorded_fingerprint()` and `read_schema()` take the
-physical name, `options.schema_bindings.at("world").name` here.
+physical name, `options.schema_bindings.at("world").name` here. Every call
+pointed at a schema this way needs the connection to have a default schema of
+its own to go back to, since MySQL cannot put a session back to having none;
+any will do, and a process that creates every schema it uses can connect with
+`information_schema`.
 
 The fingerprint hashes the alias and never the schema it is bound to, so one
 model fingerprints the same in every environment. An alias with no binding is
@@ -181,7 +185,9 @@ runs, when the referenced columns are not a primary key or a unique index over
 exactly those columns in that order, as MySQL 8.4 requires, or are integers of
 another width or signedness; bind the other schema's model as well --
 `{"world", {"hb_dev_world", &world_model}}` -- and those are caught from the
-model before the server is asked.
+model before the server is asked. Dropping a referenced schema first fails
+(MySQL's 3730, a table another schema's key still references): drop the
+referencing schemas first.
 
 A key another schema holds is not this schema's to drop, so a change it
 stands on -- dropping the table it references, or a column or the index under
@@ -389,8 +395,11 @@ model.collation("bin", schemata::Dialect::mysql,   "utf8mb4_0900_bin")
 schemata::ensure_database(*admin, "hb_world", "utf8mb4_0900_bin");
 ```
 
-The default applies to the tables Schemata creates; one already there keeps
-its own.
+The default reaches every table of the model: one created gets it, and one
+already there under another default is reported by `verify_schema()` and
+given it by `ensure_schema()` with `ALTER TABLE ... COLLATE=`, which changes
+no column and no row. Schemata's own `__schemata_*` tables stay under utf8mb4's
+own default; nothing they hold is compared under a collation.
 
 A CHECK the database holds and the model does not declare is left alone,
 since it may be a rule the database keeps for its own reasons. To take one

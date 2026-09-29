@@ -467,7 +467,8 @@ struct SchemaSnapshot {
 /// tables, is not.
 ///
 /// `schema` reads another schema than the session's own, leaving the session
-/// where it was -- see `DiffOptions::schema`.
+/// where it was -- see `DiffOptions::schema`. Naming one needs the connection
+/// to have a default schema of its own to go back to.
 [[nodiscard]] SchemaSnapshot read_schema(driver::Connection& connection,
                                          std::string_view    schema = {});
 
