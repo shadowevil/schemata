@@ -19,6 +19,18 @@ versioning, with the caveat that everything before 1.0 may change.
   statement, CALL or SET in it records progress per statement as before. Asked
   for by the pilot (its R10).
 
+### Validation
+
+- **`validate()` refuses the CHECKs the MySQL family refuses at CREATE TABLE**
+  (the pilot's R12): one naming an AUTO_INCREMENT column (MySQL 3818), and one
+  naming a column a foreign key's referential action writes to (MySQL 3823).
+  MariaDB refuses both too, as 1901, so the rule holds for either server. The
+  actions that count were tried on both servers: ON UPDATE CASCADE, and SET
+  NULL or SET DEFAULT on either event. ON DELETE CASCADE deletes the row
+  instead of writing to it and is accepted. A column is found by its tokens,
+  quoted or bare, qualified or not, and never in a literal or a function's
+  name.
+
 ### Connections
 
 - **`MySqlOptions` gained what a server deployment sets** (the pilot's R11).

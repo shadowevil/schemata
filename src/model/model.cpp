@@ -439,6 +439,67 @@ Model& Model::collation(std::string_view alias, Dialect dialect, std::string_vie
 /// ASCII only, deliberately. Case folding beyond it is locale- and
 /// collation-dependent and the engines do not agree about it; the accidental
 /// duplicate this is here to catch is `Foo`/`foo`, not an eszett.
+[[nodiscard]] std::string folded(std::string_view name);
+
+/// Whether a key's referential action writes to its own columns.
+///
+/// Those are the actions the MySQL family will not have a CHECK watch:
+/// `ON UPDATE CASCADE` rewrites the key when the parent's changes, and SET
+/// NULL and SET DEFAULT overwrite it on either event. `ON DELETE CASCADE`
+/// deletes the row instead of changing it, and the servers accept a CHECK on
+/// its columns -- tried on MySQL 8.4 and MariaDB 12.3, which agree.
+[[nodiscard]] std::string_view action_writing_columns(const ForeignKey& fk) {
+    const auto writes = [](ReferentialAction a) {
+        return a == ReferentialAction::set_null || a == ReferentialAction::set_default;
+    };
+    if (fk.on_update == ReferentialAction::cascade) {
+        return "ON UPDATE CASCADE";
+    }
+    if (writes(fk.on_update)) {
+        return fk.on_update == ReferentialAction::set_null ? "ON UPDATE SET NULL"
+                                                           : "ON UPDATE SET DEFAULT";
+    }
+    if (writes(fk.on_delete)) {
+        return fk.on_delete == ReferentialAction::set_null ? "ON DELETE SET NULL"
+                                                           : "ON DELETE SET DEFAULT";
+    }
+    return {};
+}
+
+/// The columns of `table` a CHECK expression names, as declared, each once.
+///
+/// Read from its tokens: a bare word or a quoted identifier that is one of the
+/// table's columns, unless a parenthesis follows it and makes it a function.
+/// A literal saying a column's name is a literal. Qualified names reduce to
+/// their last part, which is the column.
+[[nodiscard]] std::vector<std::string> columns_named(std::string_view expression,
+                                                     const Table&     table) {
+    std::map<std::string, std::string> columns;
+    for (const auto& c : table.columns) {
+        columns.emplace(folded(c.name), c.name);
+    }
+
+    const auto            tokens = detail::tokenize(expression);
+    std::vector<std::string> named;
+    std::set<std::string>    seen;
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        const auto& token = tokens[i];
+        if (token.kind != detail::SqlToken::Kind::word &&
+            token.kind != detail::SqlToken::Kind::identifier) {
+            continue;
+        }
+        if (token.kind == detail::SqlToken::Kind::word && i + 1 < tokens.size() &&
+            detail::is_symbol(tokens[i + 1], "(")) {
+            continue;
+        }
+        const auto column = columns.find(folded(token.text));
+        if (column != columns.end() && seen.insert(column->first).second) {
+            named.push_back(column->second);
+        }
+    }
+    return named;
+}
+
 [[nodiscard]] std::string folded(std::string_view name) {
     std::string out(name);
     for (char& c : out) {
@@ -938,6 +999,59 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
             if (const auto bad = check_expression_problem(check.expression)) {
                 problems.push_back(
                     std::format("CHECK '{}' on '{}': {}", check.name, table.name, *bad));
+            }
+        }
+
+        // Columns the MySQL family will not let a CHECK name, which it
+        // otherwise says only when CREATE TABLE fails: an AUTO_INCREMENT
+        // column (MySQL 3818), and a column a foreign key's action writes to
+        // (MySQL 3823). MariaDB refuses both as well, as 1901.
+        if (is_mysql_family(dialect)) {
+            std::map<std::string, std::string> barred;
+            for (const auto& c : table.columns) {
+                if (c.identity) {
+                    barred.emplace(folded(c.name),
+                                   "is AUTO_INCREMENT, which the MySQL family will not have "
+                                   "a CHECK read (MySQL 3818, MariaDB 1901)");
+                }
+            }
+            for (const auto& fk : table.foreign_keys) {
+                const auto action = action_writing_columns(fk);
+                if (action.empty()) {
+                    continue;
+                }
+                for (const auto& column : fk.columns) {
+                    barred.emplace(
+                        folded(column),
+                        std::format("is written by foreign key '{}' {}, and the MySQL family "
+                                    "will not have a CHECK watch a column a referential "
+                                    "action writes to (MySQL 3823, MariaDB 1901). Make the "
+                                    "action RESTRICT or NO ACTION -- ON DELETE CASCADE is "
+                                    "allowed -- or drop the rule",
+                                    fk.name, action));
+                }
+            }
+
+            const auto refuse_barred = [&](std::string_view expression, const std::string& what) {
+                for (const auto& column : columns_named(expression, table)) {
+                    const auto reason = barred.find(folded(column));
+                    if (reason != barred.end()) {
+                        problems.push_back(std::format("{} names '{}', which {}", what,
+                                                       column, reason->second));
+                    }
+                }
+            };
+            if (!barred.empty()) {
+                for (const auto& c : table.columns) {
+                    if (c.check) {
+                        refuse_barred(*c.check,
+                                      std::format("the CHECK on {}.{}", table.name, c.name));
+                    }
+                }
+                for (const auto& check : table.checks) {
+                    refuse_barred(check.expression,
+                                  std::format("CHECK '{}' on '{}'", check.name, table.name));
+                }
             }
         }
 
