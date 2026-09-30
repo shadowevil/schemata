@@ -3,14 +3,15 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## v0.1.0-rc.14 -- unreleased
+## v0.1.0-rc.14 -- 2026-09-30
 
-What the pilot asked for after rc.13, beginning with R44: the model
+What the pilot asked for after rc.13, R44, and what its review found: the model
 properties that only some engines emit -- a STRICT table, a collation mapping
 and the tables' default collation, and on SQLite a column's integer width,
 `real32`, a date's type, a timestamp's digits and a blob's length and padding
 -- are hashed into the fingerprint only on the engines that are given them, so
-changing one no longer costs the others a read of their live schema.
+changing one no longer costs the others a read of their live schema. rc.13
+joins the upgrade baselines.
 
 ### Upgrading from rc.13
 
