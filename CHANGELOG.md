@@ -36,10 +36,14 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   were destructive; each is now additive when no row breaks it and
   destructive, naming how many rows and the first, when one does.
   `verify_schema()` and `ensure_schema()` ask the table with one `SELECT` per
-  new rule, a full scan of it (and, for a key, of the referenced table's key
-  index), before the run sends anything; `diff_schema()` alone, which reads
-  no rows, still reports them destructive. A run that was allowed
-  `allow_destructive` for these alone no longer needs it.
+  new rule, a full scan of it (and, for a key, one of the referenced table,
+  whose key is materialized once), before the run sends anything;
+  `diff_schema()` alone, which reads no rows, still reports them destructive.
+  A run that was allowed `allow_destructive` for these alone no longer needs
+  it. A question the server will not answer -- a table the user may not
+  SELECT from, `max_execution_time` -- leaves the operation destructive, its
+  description ending `(the table could not be asked: <why>)`, and
+  `verify_schema()` reports it rather than throwing.
 - **`CREATE TABLE` names a column's CHECK on MySQL and MariaDB** (M4), as
   `CK_<table>_<column>`, the name the differ already gave one it added to a
   table already there; the server named one written beside its column
@@ -115,23 +119,40 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   now additive, and before a run sends anything the table is asked: for each
   primary key and unique index over the column, how many rows share a value
   under the new collation; for each key lifted around the move, how many
-  rows find no parent under it. None, and a default `ensure_schema()` moves
-  it; any, and it is destructive, reported as `... -- 2 row(s) hold a value
-  another row holds under utf8mb4_0900_ai_ci, in unique index
-  'UX_cm_codes_code'` and refused as any destructive change is. A unique
-  index over part of a column is not asked about and keeps the move
-  destructive. A move to another character set stays destructive. Pinned on
-  both servers: `'a'`/`'A'` under a unique index is refused moving from
-  `utf8mb4_bin` to a case-insensitive collation, table untouched, and moves
-  once the duplicate is gone; the other way it is additive and made; the
-  rc.11 heal of R30 runs with a default `ensure_schema()`.
+  rows find no parent under it; for each CHECK over the column, how many rows
+  break it read under the new collation -- `code IN ('a', 'b')` holds for
+  `'A'` case-insensitively and not under `utf8mb4_bin`, where MySQL refuses
+  the `MODIFY` (3819) and MariaDB makes it, leaving the row breaking the rule.
+  None, and a default `ensure_schema()` moves it; any, and it is destructive,
+  reported as `... -- 2 row(s) hold a value another row holds under
+  utf8mb4_0900_ai_ci, in unique index 'UX_cm_codes_code'` or `... -- 1 row(s)
+  break CHECK 'CK_cm_codes_known' (...) under utf8mb4_bin` and refused as any
+  destructive change is. A unique index over part of a column is not asked
+  about and keeps the move destructive, as does a CHECK naming the column
+  other than as a quoted identifier. A move to another character set stays
+  destructive. Pinned on both servers: `'a'`/`'A'` under a unique index is
+  refused moving from `utf8mb4_bin` to a case-insensitive collation, table
+  untouched, and moves once the duplicate is gone; the other way it is
+  additive and made; `'A'` under `code IN ('a', 'b')` is refused moving to
+  `utf8mb4_bin` and moves once it is `'a'`; the rc.11 heal of R30 runs with a
+  default `ensure_schema()`.
 - **A new CHECK or foreign key the rows already meet is additive** (the
   pilot's R35). Both were destructive, as rows already there might break
   them, which refused them on a TEST or PROD world for ever. Each is now
   asked of the table: `SELECT COUNT(*) FROM t WHERE NOT (<expr>)` for a CHECK
   -- a row where it is unknown passes, as the server has it -- and, for a
-  key, an anti-join counting the child rows whose columns are all non-NULL
-  and match no parent row (MATCH SIMPLE). None, and the rule is additive; any,
+  key, the child rows whose columns are all non-NULL and match no parent row
+  (MATCH SIMPLE): on MariaDB `(<child columns>) NOT IN (SELECT <parent
+  columns> ...)`, which the server materializes once, and elsewhere a `NOT
+  EXISTS`, which MySQL runs as an anti-join over the parent materialized once.
+  MariaDB's subquery cache answered a correlated `NOT EXISTS` for `'q1'` from
+  what it had cached for `'Q1'` when the question compared the two under a
+  collation the column was moving to, so an orphan went uncounted and the
+  key's re-add failed with the key dropped. A pair of text columns the run
+  moves either end of is compared under the collation it moves to, for a key
+  the run adds as for one it lifts: a key added in the run that heals the
+  model's default collation was asked as the columns stood, and its `ADD`
+  failed (1452) once they had moved. None, and the rule is additive; any,
   and it is destructive, reported with the count and the first offending row:
   `add CHECK (level >= 1) to 'pc_child' -- 1 row(s) break CHECK (level >=
   1), the first keyed (id) = ('3')`, `... 2 row(s) reference no row of
@@ -141,10 +162,17 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   same questions, so it reports what `ensure_schema()` would do, and settles
   a change that needs an empty table the same way. The question and the
   `ALTER` are not one step: a row written between them that breaks the rule
-  fails the `ALTER` instead (MySQL 3819 for a CHECK, MariaDB 4025, 1452 for a
-  key on both), and both servers leave the table as it was. Each question is
-  a full scan of the table, and a key's an index lookup per row, once per
-  run that has something to add. On SQLite the same questions settle the
+  fails the `ALTER` instead (MySQL 3819 for a CHECK, MariaDB 4025 while
+  `check_constraint_checks` is on, its default, 1452 for a key on both), and
+  both servers leave the table as it was. Each question is a full scan of the
+  table, and a key's one scan of each table, the parent's key materialized
+  once and each child row looked up in it, once per run that has something
+  to add. A CHECK naming a column the same run adds cannot be put to the
+  rows before the column is there, so the question is whether the table has
+  any: on an empty one the CHECK is additive, and with rows destructive,
+  saying how many -- where it was destructive always, and on SQLite, asked
+  anyway, a double-quoted name of the new column read as a string and the
+  rebuild failed copying the rows. On SQLite the same questions settle the
   rebuild that adds a CHECK or a key, asked inside the run's
   `BEGIN IMMEDIATE`; a changed key stays destructive everywhere.
 - **A foreign key differing from the model's only by name is renamed in
@@ -181,8 +209,8 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   column holds as its own, since redefining the column without it drops it.
   A table built under the server's names verifies clean and is not renamed.
   An added column's CHECK cannot be asked of the rows before the column
-  exists, and stays destructive, saying so. SQLite is unchanged. Pinned on
-  both servers.
+  exists, so the table is asked whether it has any (see the entry on R35).
+  SQLite is unchanged. Pinned on both servers.
 - **How a live foreign key is matched is documented** (M3), on
   `ForeignKey::name`: by name, failing that by exact shape as a rename.
 - **The two ends of a text key are held to one collation.**
@@ -201,9 +229,14 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   either schema's run is refused before anything is sent, naming the key,
   both columns, both collations and the order that works -- `ALTER TABLE ...
   DROP FOREIGN KEY` by hand, ensure the referenced schema, then the
-  referencing one, which moves its column and adds the key back. A new key
-  into another schema whose text columns collate differently is refused the
-  same way, where the server's 3780 came mid-run.
+  referencing one, which moves its column and adds the key back. The index
+  InnoDB made for the key, which the `DROP FOREIGN KEY` leaves under the key's
+  name, is not reported as undeclared meanwhile -- unless an index the model
+  declares leads with the key's columns: a fresh build rests the key on that
+  one and has no such index, so one standing there is redundant and reported,
+  whatever it is called. A new key into another schema whose text columns
+  collate differently is refused the same way, where the server's 3780 came
+  mid-run.
 - **A CHECK holding a string literal reads back as itself on MySQL** (the
   pilot's R37). MySQL 8.4 catalogs `CHECK (display_id IS NULL OR display_id
   <> '')` as `` ((`display_id` is null) or (`display_id` <> _utf8mb4\'\')) ``:

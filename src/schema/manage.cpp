@@ -205,35 +205,48 @@ void settle_alignment(driver::Connection& c, const Alignment& wanted) {
 ///
 /// Rows that break a probe leave the operation destructive, and its
 /// description says how many and names the first, for the guard's refusal and
-/// for a drift report alike. A probe the server cannot answer -- one over a
-/// column this run has yet to add -- leaves the operation as it was.
+/// for a drift report alike. A question the server will not answer -- one
+/// that runs past `max_execution_time`, or a table this user may not SELECT
+/// from -- leaves the operation as it was, destructive, its description
+/// saying why: `(the table could not be asked: <the server's message>)`.
 void settle_rows(driver::Connection& connection, SchemaDiff& diff, const DiffOptions& options,
                  bool refuse) {
     const auto  dialect = connection.dialect();
     std::string refused;
     std::map<std::string, std::int64_t> asked;
+    std::map<std::string, std::string>  unanswered;
 
     const auto count = [&](const std::string& sql) -> std::optional<std::int64_t> {
         if (const auto it = asked.find(sql); it != asked.end()) {
             return it->second;
+        }
+        if (unanswered.contains(sql)) {
+            return std::nullopt;
         }
         try {
             auto               stmt = connection.prepare(sql);
             const std::int64_t n    = stmt->step() ? stmt->get_int64(0) : 0;
             asked.emplace(sql, n);
             return n;
-        } catch (const query_error&) {
+        } catch (const query_error& e) {
+            unanswered.emplace(sql, e.what());
             return std::nullopt;
         }
+    };
+    const auto not_asked = [](SchemaOperation& op, const std::string& why) {
+        op.description += std::format(" (the table could not be asked: {})", why);
     };
 
     for (auto& op : diff.operations) {
         if (op.needs_empty_table) {
             bool rows = false;
-            {
+            try {
                 auto stmt = connection.prepare(std::format(
                     "SELECT 1 FROM {} LIMIT 1", quote_identifier(op.table, dialect)));
                 rows = stmt->step();
+            } catch (const query_error& e) {
+                not_asked(op, e.what());
+                continue;
             }
             if (!rows) {
                 op.severity = op.severity_when_empty;
@@ -256,6 +269,7 @@ void settle_rows(driver::Connection& connection, SchemaDiff& diff, const DiffOpt
             const auto n = count(probe.count_sql);
             if (!n) {
                 answered = false;
+                not_asked(op, unanswered[probe.count_sql]);
                 break;
             }
             if (*n == 0) {

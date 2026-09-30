@@ -140,7 +140,7 @@ struct SchemaOperation {
 
     /// Questions to put to the table when the operation is destructive only
     /// because rows already there might break it: a new CHECK, a new foreign
-    /// key, a collation move under a unique index.
+    /// key, a collation move under a unique index or a CHECK.
     ///
     /// The same mechanism as `needs_empty_table`, asking about the rows that
     /// matter rather than about any row. `ensure_schema()` and
@@ -148,8 +148,9 @@ struct SchemaOperation {
     /// count is zero the operation is applied, and reported, at
     /// `severity_when_clean`; otherwise it keeps `severity`, and its
     /// description says how many rows break it and names the first. A probe
-    /// the server cannot answer -- over a column this run has yet to add, say
-    /// -- leaves the operation as it was.
+    /// the server will not answer -- one past `max_execution_time`, or on a
+    /// table the user may not SELECT from -- leaves the operation as it was,
+    /// its description ending `(the table could not be asked: <why>)`.
     ///
     /// `diff_schema()` alone asks nothing, so an operation carrying probes is
     /// reported at `severity` there: what it can cost before the rows are
@@ -161,7 +162,8 @@ struct SchemaOperation {
     /// severity, and skipped where the table is known empty. Between the probe
     /// and the `ALTER` a row can arrive that breaks it: MySQL and MariaDB both
     /// check the rows again as the `ALTER` runs -- `ADD CONSTRAINT ... CHECK`
-    /// and `ADD FOREIGN KEY` under `foreign_key_checks` alike -- and refuse it
+    /// (on MariaDB while `check_constraint_checks` is on, its default) and
+    /// `ADD FOREIGN KEY` under `foreign_key_checks` alike -- and refuse it
     /// with the table unchanged. SQLite probes and applies inside one
     /// transaction.
     std::vector<RowProbe> probes{};

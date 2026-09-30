@@ -178,28 +178,54 @@ its description, so `verify_schema()` reports what a run would do. The
 questions are:
 
 - a CHECK: `SELECT COUNT(*) FROM t WHERE NOT (<expr>)`. A row where the rule
-  is unknown passes, as it does at the server.
+  is unknown passes, as it does at the server. A CHECK naming a column the
+  same run adds cannot be put to the rows before the column is there -- the
+  servers refuse the name, and SQLite reads a double-quoted name it has no
+  column for as a string and answers for another rule -- so the question is
+  whether the table has rows at all: none, and it breaks nothing.
 - a foreign key: the child rows whose key columns are all non-NULL and that
-  match no parent row, `LEFT JOIN` on every pair (MATCH SIMPLE). A key on a
-  column the same run adds nullable, without a default, is not asked about: it
-  holds NULL in every row. A key into a table the same run creates finds no
-  parent, so every row with a value in the key breaks it.
+  match no parent row (MATCH SIMPLE). On MariaDB, `(<child columns>) NOT IN
+  (SELECT <parent columns> FROM p WHERE <each> IS NOT NULL)`, which the server
+  materializes once and looks each child row up in. A correlated `NOT EXISTS`
+  there scanned the parent per child row, and its subquery cache keyed each
+  answer on the child's value under the collation the column has now, not the
+  one the question compares under: `'q1'` took the answer cached for `'Q1'`,
+  an orphan went uncounted, and the key's re-add failed with the key dropped.
+  On MySQL, and SQLite, the `NOT EXISTS`, which MySQL runs as an anti-join
+  over the parent's rows materialized once, where it plans a `NOT IN` over
+  more than one column as a scan of the parent per child row. A pair the run
+  moves either end of to another collation is compared under the collation
+  it moves to, for a key the run adds as for one it lifts. A key on a column
+  the same run adds nullable, without a default, is not asked about: it holds
+  NULL in every row. A key into a table the same run creates finds no parent,
+  so every row with a value in the key breaks it.
 - a collation move: for each primary key and unique index over the column, the
   rows in groups of more than one under `GROUP BY <columns> COLLATE <new>`,
   NULLs left out; for each key lifted around it, the orphan question with both
-  sides under the new collation. A unique index over part of a column, which
-  no model can declare, is not asked about and keeps the move destructive.
+  sides under the new collation; for each CHECK over it, the CHECK question
+  with every reference to a moving column read `(<column> COLLATE <new>)`.
+  MySQL refuses a MODIFY a row's CHECK then fails (3819); MariaDB makes it and
+  leaves the row breaking the rule. A unique index over part of a column,
+  which no model can declare, is not asked about and keeps the move
+  destructive, and so does a CHECK naming the column other than as a quoted
+  identifier, the way both servers print one.
 
 The question and the statement it clears are not one step. A row written
 between them that breaks the rule fails the statement instead; both servers
 check a new CHECK or key against every row and leave the table as it was
-(MySQL 3819, MariaDB 4025 for a CHECK, 1452 for a key), so the window costs a
-failed run, not a table left half-changed. The cost is a full scan per
-question, and an index lookup per row for a key, paid only by a run that has
-such a change to make; the answers are shared between operations that ask the
-same thing. On SQLite the questions settle the rebuild that adds a CHECK or a
-key, and are asked inside the run's `BEGIN IMMEDIATE`, so no row can slip in
-between.
+(MySQL 3819, MariaDB 4025 for a CHECK -- on MariaDB while
+`check_constraint_checks` is on, its default -- 1452 for a key), so the window
+costs a failed run, not a table left half-changed. The cost is a full scan per
+question, paid only by a run that has such a change to make, and for a key
+one scan of each table: the parent's key is materialized once and each child
+row looked up in it, so the question grows with the two tables' rows added,
+not multiplied. The answers are shared between operations that ask the same
+thing. A question the server will not answer -- past `max_execution_time`, or
+on a table the user may not SELECT from -- leaves the operation at its worst,
+its description ending `(the table could not be asked: <why>)`, so
+`verify_schema()` still reports it. On SQLite the questions settle the rebuild
+that adds a CHECK or a key, and are asked inside the run's `BEGIN IMMEDIATE`,
+so no row can slip in between.
 
 **Keys.** Which columns make the primary key is part of the diff. Moving it
 is destructive: one `ALTER TABLE` that drops the old key and adds the new one
@@ -1118,7 +1144,12 @@ before anything is sent, naming the key, both columns, both collations and the
 order that works: take the key off by hand (`ALTER TABLE ... DROP FOREIGN
 KEY`), ensure the referenced schema, then the referencing one, which moves its
 column and adds the key back. One schema per run is the limitation; moving both
-ends of a key together would mean one run changing two schemas.
+ends of a key together would mean one run changing two schemas. The index
+InnoDB made for the key outlives the `DROP FOREIGN KEY`, under the key's name;
+it is not reported as an index nobody declared, since the key rests on it
+again once it is back -- unless an index the model declares leads with the
+key's columns, where a fresh build has no such index and one standing there is
+redundant, however it came to be named.
 
 The scaffolder follows the same line. A column that merely inherits its
 table's default is not making a claim and is scaffolded silently; a column

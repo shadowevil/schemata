@@ -4071,8 +4071,8 @@ inline void a_new_rule_every_row_meets_is_additive(std::string_view p, std::uint
 }
 
 /// `cm_codes (id, code VARCHAR(16) UNIQUE COLLATE <alias>)`, the alias `ci` or
-/// `bin`.
-inline schemata::Model code_model(std::string_view alias) {
+/// `bin`; `checked`, and the table holds `code IN ('a', 'b')` as well.
+inline schemata::Model code_model(std::string_view alias, bool checked = false) {
     schemata::Column id;
     id.name        = "id";
     id.type        = schemata::ColumnType::int64;
@@ -4086,6 +4086,12 @@ inline schemata::Model code_model(std::string_view alias) {
     schemata::Table table;
     table.name    = "cm_codes";
     table.columns = {id, code};
+    if (checked) {
+        schemata::TableCheck known;
+        known.name       = "CK_cm_codes_known";
+        known.expression = "code IN ('a', 'b')";
+        table.checks.push_back(known);
+    }
     schemata::Model model;
     model.add_table(std::move(table));
     model.collation("ci", schemata::Dialect::mysql, "utf8mb4_0900_ai_ci")
@@ -4159,11 +4165,190 @@ inline void a_collation_move_under_a_unique_index_is_refused_where_rows_collide(
     }
 }
 
+/// A CHECK over a moving column compares its text under the column's
+/// collation too: `'A'` is `IN ('a', 'b')` case-insensitively and not under
+/// utf8mb4_bin. MySQL refuses the MODIFY (3819); MariaDB makes it, and leaves
+/// a row breaking the table's own rule. The table is asked the CHECK as it
+/// will read once the column has moved; the refusal names the CHECK and the
+/// row and sends nothing. With no such row, the move is additive and a default
+/// run makes it.
+inline void a_collation_move_under_a_check_is_refused_where_a_row_breaks_it(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    (void)schemata::ensure_schema(db, code_model("ci", true));
+    db.execute("INSERT INTO cm_codes (id, code) VALUES (1, 'A'), (2, 'b')");
+    const std::string ci = column_collation(db, "cm_codes", "code");
+
+    const auto drift = schemata::verify_schema(db, code_model("bin", true));
+    CHECK(drift.has_destructive());
+    const auto report = drift.report();
+    CHECK(report.find("1 row(s) break CHECK 'CK_cm_codes_known' (") != std::string::npos);
+    CHECK(report.find(") under utf8mb4_bin, the first keyed (id) = ('1')") !=
+          std::string::npos);
+
+    const auto  altered = session_status(db, "Com_alter_table");
+    std::string said;
+    try {
+        (void)schemata::ensure_schema(db, code_model("bin", true), again);
+    } catch (const schemata::schema_error& e) {
+        said = e.what();
+    }
+    CHECK(said.find("1 row(s) break CHECK 'CK_cm_codes_known'") != std::string::npos);
+    CHECK_EQ(session_status(db, "Com_alter_table"), altered);
+    CHECK_EQ(column_collation(db, "cm_codes", "code"), ci);
+
+    // Told to, MySQL refuses it all the same, the column where it was.
+    if (db.dialect() == schemata::Dialect::mysql) {
+        schemata::DiffOptions anyway = again;
+        anyway.allow_destructive     = true;
+        CHECK_THROWS_AS((void)schemata::ensure_schema(db, code_model("bin", true), anyway),
+                        schemata::database_error);
+        CHECK_EQ(column_collation(db, "cm_codes", "code"), ci);
+    }
+
+    db.execute("UPDATE cm_codes SET code = 'a' WHERE id = 1");
+    CHECK(!schemata::verify_schema(db, code_model("bin", true)).has_destructive());
+    CHECK_NOTHROW(schemata::ensure_schema(db, code_model("bin", true), again));
+    CHECK_EQ(column_collation(db, "cm_codes", "code"), std::string("utf8mb4_bin"));
+    CHECK(schemata::verify_schema(db, code_model("bin", true)).empty());
+}
+
+/// A CHECK on a column the run adds cannot be asked of the rows before the
+/// column is there. What is asked is whether there are rows at all: on an
+/// empty table the rule breaks nothing and is additive, as a NOT NULL column
+/// with no default costs nothing there; with rows it is destructive, saying
+/// how many. A question the server cannot answer -- here a new key on a
+/// column the same run adds with a default -- leaves the operation
+/// destructive, saying why.
+inline void a_check_on_a_column_the_run_adds_is_asked_whether_the_table_has_rows(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    const auto grown = [](bool keyed) {
+        const auto      base = rule_model(true);
+        schemata::Model model;
+        for (auto table : base.tables()) {
+            if (table.name == "pc_child") {
+                schemata::Column extra;
+                extra.name     = "extra";
+                extra.type     = schemata::ColumnType::int64;
+                extra.nullable = true;
+                extra.check    = "extra > 0";
+                table.columns.push_back(extra);
+            }
+            if (table.name == "pc_child" && keyed) {
+                schemata::Column owner;
+                owner.name        = "owner_id";
+                owner.type        = schemata::ColumnType::int64;
+                owner.default_sql = "1";
+                table.columns.push_back(owner);
+                schemata::ForeignKey fk;
+                fk.name               = "FK_pc_child_owner";
+                fk.columns            = {"owner_id"};
+                fk.referenced_table   = "pc_parent";
+                fk.referenced_columns = {"id"};
+                table.foreign_keys.push_back(fk);
+            }
+            model.add_table(std::move(table));
+        }
+        return model;
+    };
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    (void)schemata::ensure_schema(db, rule_model(true));
+
+    // Empty: nothing to break.
+    const auto empty = schemata::verify_schema(db, grown(false));
+    if (empty.has_destructive()) {
+        ::sch_test::fail(__FILE__, __LINE__, empty.report());
+    }
+
+    db.execute("INSERT INTO pc_parent (id) VALUES (1)");
+    db.execute("INSERT INTO pc_child (id, parent_id, level) VALUES (1, 1, 5), (2, 1, 7)");
+    const auto rows = schemata::verify_schema(db, grown(false)).report();
+    CHECK(rows.find("on column 'extra' this run adds") != std::string::npos);
+    CHECK(rows.find("2 row(s) are already there to take one") != std::string::npos);
+    CHECK_THROWS_AS((void)schemata::ensure_schema(db, grown(false), again),
+                    schemata::schema_error);
+    CHECK(!has_constraint(db, "CK_pc_child_extra"));
+
+    const auto keyed = schemata::verify_schema(db, grown(true));
+    CHECK(keyed.has_destructive());
+    CHECK(keyed.report().find("add foreign key 'FK_pc_child_owner' on 'pc_child' (the table "
+                              "could not be asked: ") != std::string::npos);
+
+    db.execute("DELETE FROM pc_child");
+    CHECK(!schemata::verify_schema(db, grown(false)).has_destructive());
+    CHECK_NOTHROW(schemata::ensure_schema(db, grown(false), again));
+    CHECK(has_constraint(db, "CK_pc_child_extra"));
+    CHECK(schemata::verify_schema(db, grown(false)).empty());
+}
+
+/// A table that cannot be asked whether it is empty -- here held by another
+/// session's `LOCK TABLES ... WRITE` past this one's `lock_wait_timeout`, as
+/// a user without SELECT on it would be refused -- is drift like any other:
+/// `verify_schema()` reports the column it needs to be empty for, at its
+/// worst and saying why, where it threw the server's error.
+inline void a_table_that_cannot_be_asked_is_reported_at_its_worst(std::string_view p,
+                                                                  std::uint16_t    port,
+                                                                  const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    (void)schemata::ensure_schema(db, rule_model(false));
+    db.execute("INSERT INTO pc_child (id, parent_id, level) VALUES (1, NULL, 5)");
+
+    const auto base = rule_model(false);
+    schemata::Model model;
+    for (auto table : base.tables()) {
+        if (table.name == "pc_child") {
+            schemata::Column needed;
+            needed.name = "needed";
+            needed.type = schemata::ColumnType::int64;
+            table.columns.push_back(needed);
+        }
+        model.add_table(std::move(table));
+    }
+
+    auto other = s.connect();
+    other->execute("LOCK TABLES pc_child WRITE");
+    db.execute("SET SESSION lock_wait_timeout = 1");
+    schemata::SchemaDiff drift;
+    CHECK_NOTHROW(drift = schemata::verify_schema(db, model));
+    other->execute("UNLOCK TABLES");
+
+    CHECK(drift.has_destructive());
+    CHECK(drift.report().find(
+              "add column 'pc_child.needed' (the table could not be asked: ") !=
+          std::string::npos);
+}
+
+/// The foreign keys `ccx_child` holds, by name.
+inline std::vector<std::string> child_keys(schemata::driver::Connection& db) {
+    std::vector<std::string> out;
+    auto stmt = db.prepare("SELECT CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS "
+                           "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ccx_child' "
+                           "AND CONSTRAINT_TYPE = 'FOREIGN KEY'");
+    while (stmt->step()) {
+        out.push_back(stmt->get_string(0));
+    }
+    return out;
+}
+
 /// A key lifted around a collation move is put back only if every row still
 /// finds its parent under the new collation. `'q1'` finds `'Q1'` under the
 /// case-insensitive collation rc.11 left the columns on and none under the
 /// model's, so the key could not go back; the run is refused before anything
-/// is sent, naming the row, where it would have failed with the key dropped.
+/// is sent, naming the rows, where it would have failed with the key dropped.
+///
+/// A row that finds its parent comes first, then two that do not. MariaDB's
+/// subquery cache answered the correlated question the orphans were first
+/// counted by for `'q1'` from what it had cached for `'Q1'`, the value the
+/// column's collation as it stands calls equal: no orphan, the move additive,
+/// and the key's re-add refused (1452) once it had been dropped.
 inline void a_key_lifted_around_a_collation_move_is_asked_for_orphans(std::string_view p,
                                                                       std::uint16_t    port,
                                                                       const ConnectFn& c) {
@@ -4173,11 +4358,58 @@ inline void a_key_lifted_around_a_collation_move_is_asked_for_orphans(std::strin
     (void)schemata::ensure_schema(db, column_collation_model(false));
     db.execute("INSERT INTO ccx_parent (code, title, kind, label, body, n) "
                "VALUES ('Q1', 'Title', 'a', 'Label', 'body', 1)");
-    db.execute("INSERT INTO ccx_child (id, parent_code, note) VALUES (1, 'q1', 'note')");
+    db.execute("INSERT INTO ccx_child (id, parent_code, note) VALUES (1, 'Q1', 'note'), "
+               "(2, 'q1', 'note'), (3, 'q1', 'note')");
     for (const char* table : {"ccx_parent", "ccx_child"}) {
         db.execute(std::format("ALTER TABLE {} DEFAULT CHARSET=utf8mb4 COLLATE={}", table,
                                default_collation_for(db)));
     }
+    const auto old  = column_collation(db, "ccx_child", "parent_code");
+    const auto keys = child_keys(db);
+    CHECK_EQ(keys.size(), std::size_t{1});
+
+    const auto drift = schemata::verify_schema(db, model);
+    CHECK(drift.has_destructive());
+    CHECK(drift.report().find("2 row(s) reference no row of 'ccx_parent'") !=
+          std::string::npos);
+
+    const auto  altered = session_status(db, "Com_alter_table");
+    std::string said;
+    try {
+        schemata::DiffOptions again;
+        again.ignore_fingerprint = true;
+        (void)schemata::ensure_schema(db, model, again);
+    } catch (const schemata::schema_error& e) {
+        said = e.what();
+    }
+    CHECK(said.find("2 row(s) reference no row of 'ccx_parent'") != std::string::npos);
+    CHECK(said.find("the first (parent_code) = ('q1')") != std::string::npos);
+    CHECK_EQ(session_status(db, "Com_alter_table"), altered);
+    CHECK_EQ(column_collation(db, "ccx_child", "parent_code"), old);
+    CHECK(child_keys(db) == keys);
+}
+
+/// A key the model adds in the run that moves its columns' collation is
+/// asked about under the collation it will be added over. Asked as the
+/// columns stood, `'q1'` found `'Q1'` case-insensitively, the key was
+/// additive, the columns moved, and its `ADD` failed (1452) -- a run made
+/// half. It is refused before anything is sent instead.
+inline void a_key_added_as_its_columns_move_is_asked_under_the_new_collation(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    const auto model = column_collation_model(true);
+    (void)schemata::ensure_schema(db, column_collation_model(false));
+    const auto keys = child_keys(db);
+    CHECK_EQ(keys.size(), std::size_t{1});
+    for (const auto& key : keys) {
+        db.execute(std::format("ALTER TABLE ccx_child DROP FOREIGN KEY {}",
+                               schemata::quote_identifier(key, db.dialect())));
+    }
+    db.execute("INSERT INTO ccx_parent (code, title, kind, label, body, n) "
+               "VALUES ('Q1', 'Title', 'a', 'Label', 'body', 1)");
+    db.execute("INSERT INTO ccx_child (id, parent_code, note) VALUES (1, 'Q1', 'note'), "
+               "(2, 'q1', 'note')");
     const auto old = column_collation(db, "ccx_child", "parent_code");
 
     const auto drift = schemata::verify_schema(db, model);
@@ -4194,9 +4426,18 @@ inline void a_key_lifted_around_a_collation_move_is_asked_for_orphans(std::strin
     } catch (const schemata::schema_error& e) {
         said = e.what();
     }
-    CHECK(said.find("the first (parent_code) = ('q1')") != std::string::npos);
+    CHECK(said.find("1 row(s) reference no row of 'ccx_parent'") != std::string::npos);
     CHECK_EQ(session_status(db, "Com_alter_table"), altered);
     CHECK_EQ(column_collation(db, "ccx_child", "parent_code"), old);
+    CHECK(child_keys(db).empty());
+
+    // The orphan gone, the key goes in with the move, by a default run.
+    db.execute("DELETE FROM ccx_child WHERE id = 2");
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK_NOTHROW(schemata::ensure_schema(db, model, again));
+    CHECK_EQ(child_keys(db).size(), std::size_t{1});
+    CHECK(schemata::verify_schema(db, model).empty());
 }
 
 // ---------------------------------------------------------------------------

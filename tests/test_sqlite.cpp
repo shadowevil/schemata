@@ -3667,6 +3667,56 @@ TEST(sqlite, a_new_foreign_key_every_row_meets_is_an_additive_rebuild) {
                     schemata::constraint_violation);
 }
 
+TEST(sqlite, a_check_naming_a_column_the_run_adds_is_asked_whether_the_table_has_rows) {
+    // A CHECK over the row naming a column this run adds cannot be put to the
+    // rows: the column is not there to read. Asked anyway, SQLite read the
+    // double-quoted name it had no column for as a string, `'extra' < 3`, and
+    // answered for that -- no row broke it, the rebuild was additive, and it
+    // failed copying a row whose `extra` took the default 5. Every row takes
+    // a value the rule cannot be asked about, so the table is asked whether
+    // it has any: with one, the rebuild is destructive, saying so; empty, it
+    // costs nothing and is made.
+    auto db = memory_db();
+    db->execute("CREATE TABLE ck_items (id INTEGER PRIMARY KEY, qty INTEGER)");
+    db->execute("INSERT INTO ck_items (id, qty) VALUES (1, 5)");
+
+    Column id;
+    id.name        = "id";
+    id.type        = ColumnType::int64;
+    id.primary_key = true;
+    Column qty;
+    qty.name     = "qty";
+    qty.type     = ColumnType::int64;
+    qty.nullable = true;
+    Column extra;
+    extra.name        = "extra";
+    extra.type        = ColumnType::int64;
+    extra.default_sql = "5";
+    TableCheck small;
+    small.name       = "CK_ck_items_small";
+    small.expression = "\"extra\" < 3";
+    Table table;
+    table.name    = "ck_items";
+    table.columns = {id, qty, extra};
+    table.checks  = {small};
+    Model model;
+    model.add_table(table);
+
+    const auto drift = schemata::verify_schema(*db, model);
+    CHECK(drift.has_destructive());
+    CHECK(drift.report().find("on column 'extra' this run adds") != std::string::npos);
+    CHECK(drift.report().find("1 row(s) are already there to take one") != std::string::npos);
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, model), schemata::schema_error);
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM ck_items"), std::int64_t{1});
+
+    db->execute("DELETE FROM ck_items");
+    CHECK(!schemata::verify_schema(*db, model).has_destructive());
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model));
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_THROWS_AS(db->execute("INSERT INTO ck_items (id, qty, extra) VALUES (2, 1, 7)"),
+                    schemata::check_violation);
+}
+
 TEST(sqlite, a_check_the_model_does_not_declare_is_left_alone) {
     // The other direction, and the stance this library takes everywhere else:
     // a database may enforce more than the model says. Proposing to drop what

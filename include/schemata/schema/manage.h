@@ -53,6 +53,14 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
 /// fingerprint shortcut, because the point of attestation is to check the
 /// database rather than to trust a hash that says it was checked before.
 ///
+/// Reads rows too, while there is drift of a kind the rows decide: a new
+/// CHECK or foreign key, a collation move, a NOT NULL column with no default.
+/// Each is put to the table as `ensure_schema()` puts it (see
+/// `SchemaOperation::probes`), so the report says what a run would do -- and
+/// each is a scan of the table, or of both tables for a key, paid for as long
+/// as that drift is pending. A question the server will not answer is not a
+/// failure: the operation is reported at its worst, saying why.
+///
 /// Validates the model first, and throws if it does not hold up -- the same
 /// gate `ensure_schema()` applies. An invalid model is not drift and cannot
 /// honestly be reported as none: a gate that passes what the deploy will

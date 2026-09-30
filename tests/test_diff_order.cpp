@@ -1822,3 +1822,69 @@ TEST(diff_order, an_identity_key_added_on_sqlite_does_not_need_an_empty_table) {
         CHECK(!op.needs_empty_table);
     }
 }
+
+TEST(diff_order, a_left_key_index_is_the_keys_own_only_where_nothing_declared_covers_it) {
+    // `DROP FOREIGN KEY` by hand leaves the index InnoDB made for the key,
+    // under the key's name. Where the model declares nothing leading with the
+    // key's columns it is the index a fresh build has, and the key goes back
+    // onto it. Where the model declares such an index, InnoDB rests the key on
+    // that one, a fresh build has no other, and the one left is redundant.
+    for (const bool declared : {false, true}) {
+        SchemaSnapshot live;
+        live.dialect = Dialect::mysql;
+        SnapshotTable parent;
+        parent.name = "ko_parent";
+        parent.columns.push_back(snap_key());
+        live.tables.push_back(parent);
+        SnapshotTable child;
+        child.name = "ko_child";
+        child.columns.push_back(snap_key());
+        child.columns.push_back(snap_column("parent_id", ColumnType::int64, false));
+        SnapshotIndex left;
+        left.name    = "FK_ko_child_parent";
+        left.columns = {"parent_id"};
+        child.indexes.push_back(left);
+        if (declared) {
+            SnapshotIndex index;
+            index.name    = "IX_ko_child_parent";
+            index.columns = {"parent_id", "id"};
+            child.indexes.push_back(index);
+        }
+        live.tables.push_back(child);
+
+        Column id;
+        id.name        = "id";
+        id.type        = ColumnType::int64;
+        id.primary_key = true;
+        id.identity    = true;
+        Column parent_id;
+        parent_id.name = "parent_id";
+        parent_id.type = ColumnType::int64;
+        Table model_parent;
+        model_parent.name    = "ko_parent";
+        model_parent.columns = {id};
+        Table model_child;
+        model_child.name    = "ko_child";
+        model_child.columns = {id, parent_id};
+        ForeignKey fk;
+        fk.name               = "FK_ko_child_parent";
+        fk.columns            = {"parent_id"};
+        fk.referenced_table   = "ko_parent";
+        fk.referenced_columns = {"id"};
+        model_child.foreign_keys.push_back(fk);
+        if (declared) {
+            Index index;
+            index.name    = "IX_ko_child_parent";
+            index.columns = {"parent_id", "id"};
+            model_child.indexes.push_back(index);
+        }
+        Model m;
+        m.add_table(model_parent);
+        m.add_table(model_child);
+
+        const auto diff = diff_schema(m, live, Dialect::mysql, DiffOptions{});
+        CHECK_EQ(count_of(diff, OperationKind::add_foreign_key), std::size_t{1});
+        const int dropped = position_of(diff, OperationKind::drop_index, "FK_ko_child_parent");
+        CHECK_EQ(dropped >= 0, declared);
+    }
+}
