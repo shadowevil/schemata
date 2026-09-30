@@ -897,8 +897,52 @@ inline constexpr std::string_view meta_table       = "__schemata_meta";
 inline constexpr std::string_view migrations_table = "__schemata_migrations";</div>
   <div class="api-body">
     <p>Excluded from every snapshot. Anything under the prefix is Schemata's and the differ
-    leaves it alone.</p>
+    leaves it alone. A model cannot declare such a table, and a later release may add
+    one.</p>
   </div>
+</div>
+
+<h3>What a reader outside the library may rely on</h3>
+
+<p>Five columns of <code>__schemata_migrations</code>, which holds a row for each migration
+<code>migrate()</code> has started, read by name with plain SQL:</p>
+
+<table>
+<tr><th>Column</th><th>Holds</th></tr>
+<tr><td><code>id</code></td><td><code>Migration::id</code>, byte for byte &mdash; binary on
+MySQL and MariaDB, so compared as bytes</td></tr>
+<tr><td><code>applied_at</code></td><td>when it was first started, as text:
+<code>YYYY-MM-DD HH:MM:SS.ffffff</code>, UTC</td></tr>
+<tr><td><code>complete</code></td><td>1 once it has run to its end, or was recorded as run
+without running; 0 while it is started and unfinished</td></tr>
+<tr><td><code>note</code></td><td><code>Migration::note</code>, or NULL where none was
+given</td></tr>
+<tr><td><code>applied_by</code></td><td><code>MigrateOptions::applied_by</code>, or NULL where
+none was given</td></tr>
+</table>
+
+<p>Their names and what they mean stay; their types may widen, as <code>id</code>'s did once.
+A history table made before rc.10 has no <code>note</code> or <code>applied_by</code> until a
+<code>migrate()</code> run by a user who may ALTER adds them.</p>
+
+<p>Everything else is internal. <code>checksum</code> is a hash whose input and form are the
+library's own, and which differs while a migration is running from what it is once done;
+<code>steps</code> is resume progress, counted against a statement list the table does not
+hold. <code>applied_migrations()</code> reads every column and is the way to read those two.
+<code>__schemata_meta</code> is internal whole &mdash; its keys, its values and whether it
+exists at all; <code>recorded_fingerprint()</code> reads what it records of the model. So is
+the name of the lock <code>migrate()</code> and <code>ensure_schema()</code> take on MySQL and
+MariaDB.</p>
+
+<div class="warn">
+  <span class="note-title">Read them; never write them</span>
+  <p>Deleting a history row has <code>migrate()</code> run that migration again, and dropping
+  the table runs every one. Clearing <code>__schemata_meta</code> is not a supported way to
+  make <code>ensure_schema()</code> read the live schema: it does that today, because an empty
+  record matches no model, but the table may come to hold more than a fingerprint, and a
+  delete races with a run in another process. Set <code>DiffOptions::ignore_fingerprint</code>,
+  which reads the live schema for that one run and records what it settles as any run
+  does.</p>
 </div>
 `
 });

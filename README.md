@@ -645,6 +645,49 @@ schemata::Migration seed{"0004_seed_items", "item catalogue",
                          schemata::split_script(read_file("seed_items.sql"), db->dialect())};
 ```
 
+### Schemata's own tables
+
+Schemata keeps its bookkeeping beside the model's tables, in tables named
+`__schemata_*`. A model cannot declare one, the differ never touches one, and
+a later release may add another.
+
+One of them is for reading from outside the library, and only five of its
+columns. `__schemata_migrations` holds a row for each migration `migrate()`
+has started, and a script, a dashboard or a person reading it with plain SQL
+may rely on these:
+
+| Column       | Holds |
+|--------------|-------|
+| `id`         | `Migration::id`, byte for byte -- binary on MySQL and MariaDB, so compared as bytes |
+| `applied_at` | when it was first started, as text: `YYYY-MM-DD HH:MM:SS.ffffff`, UTC |
+| `complete`   | 1 once it has run to its end, or was recorded as run without running; 0 while it is started and unfinished |
+| `note`       | `Migration::note`, or NULL where none was given |
+| `applied_by` | `MigrateOptions::applied_by`, or NULL where none was given |
+
+Their names and what they mean stay; their types may widen, as `id`'s did
+once. A history table made before rc.10 has no `note` or `applied_by` until a
+`migrate()` run by a user who may ALTER adds them. The table's other columns
+are internal: `checksum` is a hash whose input and form are the library's
+own, and which differs while a migration is running from what it is once
+done, and `steps` is resume progress, counted against a statement list the
+table does not hold. `applied_migrations()` reads every column, and is the way
+to read those two. A reader outside the library sees a migration as pending
+only by `complete = 0`; one that has never started has no row.
+
+`__schemata_meta` is internal whole -- its keys, its values, and whether it
+exists at all. `recorded_fingerprint()` reads what it records of the model.
+So is the name of the lock `migrate()` and `ensure_schema()` take on MySQL
+and MariaDB.
+
+Nothing outside the library writes to either table. Deleting a history row
+has `migrate()` run that migration again, and dropping the table runs every
+one. Clearing `__schemata_meta` is not a supported way to have
+`ensure_schema()` read the live schema: it does that today, because an empty
+record matches no model, but the table may come to hold more than a
+fingerprint, and a delete races with a run in another process. Set
+`DiffOptions::ignore_fingerprint`, which reads the live schema for that one
+run and records what it settles as any run does.
+
 ### Connecting to a server
 
 ```cpp

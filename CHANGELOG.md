@@ -11,7 +11,8 @@ table and column name, into a named schema, with every name quoted, every
 value bound and every statement through the statement cache. The new calls are
 in `<schemata/query/rows.h>`, included by `<schemata/schemata.h>`. And R38, a
 copy of the schema before a destructive change, made inside `ensure_schema()`'s
-lock; R40, a deadlock's own type; and R41, two validation rules to opt into.
+lock; R40, a deadlock's own type; R41, two validation rules to opt into; and
+M2, from review, what of Schemata's own tables a reader outside it may rely on.
 
 ### Upgrading from rc.12
 
@@ -277,6 +278,22 @@ lock; R40, a deadlock's own type; and R41, two validation rules to opt into.
   **`verify_schema(connection, model, bindings, schema, validation)`** gives a
   gate the same rules. Pinned on every engine: each rule on refuses its case,
   and the same model passes with it off.
+
+### Schemata's own tables, read from outside (M2)
+
+- **Five columns of `__schemata_migrations` are stable for a reader outside
+  the library**: `id`, `applied_at` (text, `YYYY-MM-DD HH:MM:SS.ffffff`, UTC),
+  `complete` (1 or 0), `note` and `applied_by` (NULL where none was given) --
+  their names and meanings stay, their types may widen. `checksum` and `steps`
+  are internal, as is `__schemata_meta` whole, and the name of the MySQL-family
+  lock. `applied_migrations()` and `recorded_fingerprint()` read the rest.
+  Documented in the README, the documentation site and the headers, and pinned
+  on every engine by a plain SQL read of the five.
+- **Clearing `__schemata_meta` is not a supported way to force a live read.**
+  It does force one today, but the table may come to hold more than the
+  fingerprint, and a delete races with another process's run.
+  `DiffOptions::ignore_fingerprint` is the way. Nothing outside the library
+  should write to either table.
 
 ## v0.1.0-rc.12 -- 2026-09-30
 

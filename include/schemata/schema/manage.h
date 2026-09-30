@@ -239,6 +239,12 @@ CopySchemaResult copy_schema(driver::Connection& connection, std::string_view fr
 /// The table holding Schemata's own bookkeeping.
 ///
 /// Excluded from every snapshot, so the differ never proposes dropping it.
+///
+/// Internal whole: its keys, its values and whether it exists at all are the
+/// library's, and nothing outside it should read or write the table.
+/// `recorded_fingerprint()` reads what it records of the model. Clearing it is
+/// not a supported way to have `ensure_schema()` read the live schema -- set
+/// `DiffOptions::ignore_fingerprint`.
 inline constexpr std::string_view meta_table = "__schemata_meta";
 
 /// Read the recorded model fingerprint, or an empty string when absent.

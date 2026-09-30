@@ -12,6 +12,7 @@
 
 #include "harness.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -795,6 +796,47 @@ inline void a_baseline_alone_builds_a_new_database(const OpenFn& open) {
     CHECK(schemata::migrate(*db, {baseline}).applied ==
           std::vector<std::string>{"0003_baseline"});
     CHECK(has_table(*db, "lo_base"));
+}
+
+// The columns a reader outside the library may rely on -- id, applied_at,
+// complete, note, applied_by -- read by name with plain SQL, as a dashboard or
+// a deploy script would, on every engine.
+inline void the_history_reads_by_its_stable_columns_without_the_library(const OpenFn& open) {
+    auto db = open();
+    Migration first{"0001_sc", "", {"CREATE TABLE sc_a (id INTEGER NOT NULL PRIMARY KEY)"}};
+    first.note = "ticket 7";
+    const Migration second{"0002_sc", "", {"CREATE TABLE sc_b (id INTEGER NOT NULL PRIMARY KEY)"}};
+    schemata::MigrateOptions by;
+    by.applied_by = "ci";
+    (void)schemata::migrate(*db, {first}, by);
+    (void)schemata::migrate(*db, {first, second});
+
+    auto stmt = db->prepare("SELECT id, applied_at, complete, note, applied_by "
+                            "FROM __schemata_migrations WHERE complete = 1");
+    std::vector<std::string> ids;
+    while (stmt->step()) {
+        const auto id = stmt->get_string(0);
+        ids.push_back(id);
+
+        // UTC, as text: YYYY-MM-DD HH:MM:SS.ffffff.
+        const auto at = stmt->get_string(1);
+        CHECK_EQ(at.size(), std::size_t{26});
+        CHECK_EQ(at.substr(4, 1), std::string{"-"});
+        CHECK_EQ(at.substr(10, 1), std::string{" "});
+        CHECK_EQ(at.substr(19, 1), std::string{"."});
+
+        CHECK_EQ(stmt->get_int64(2), std::int64_t{1});
+        if (id == "0001_sc") {
+            CHECK_EQ(stmt->get_string(3), std::string{"ticket 7"});
+            CHECK_EQ(stmt->get_string(4), std::string{"ci"});
+        } else {
+            // Nothing said is NULL, not an empty string.
+            CHECK(stmt->is_null(3));
+            CHECK(stmt->is_null(4));
+        }
+    }
+    std::sort(ids.begin(), ids.end());
+    CHECK((ids == std::vector<std::string>{"0001_sc", "0002_sc"}));
 }
 
 inline void a_note_and_who_ran_it_are_recorded(const OpenFn& open) {

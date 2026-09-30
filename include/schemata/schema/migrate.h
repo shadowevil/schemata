@@ -271,6 +271,13 @@ inline constexpr std::size_t max_migration_note_length = 255;
 /// The table recording which migrations have run.
 ///
 /// Excluded from every snapshot, so the differ never proposes dropping it.
+///
+/// A reader outside the library may rely on five of its columns, by name:
+/// `id`, `applied_at` (text, `YYYY-MM-DD HH:MM:SS.ffffff`, UTC), `complete`
+/// (1 or 0), `note` and `applied_by` (NULL where none was given). Their types
+/// may widen. `checksum` and `steps` are internal; `applied_migrations()`
+/// reads them. Nothing outside the library should write to it: a row deleted
+/// is a migration `migrate()` runs again.
 inline constexpr std::string_view migrations_table = "__schemata_migrations";
 
 /// The hash recorded for a migration: of its `content_hash` where it has one,
