@@ -1,7 +1,7 @@
 {
   "id": "SCH-0001",
   "summary": "Ticket system adopted: smoke test",
-  "status": "open",
+  "status": "done",
   "severity": "low",
   "owner_area": "tooling",
   "target_patch": "next",
@@ -10,11 +10,13 @@
   ],
   "author": "pm",
   "created": "2026-09-30T14:53:57Z",
-  "updated": "2026-09-30T14:53:57Z",
+  "updated": "2026-09-30T15:26:32Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "87c62d3"
+    ],
     "files": [],
     "tickets": []
   },
-  "body": "The ticket system was adopted from the Helbreath project: the CLI and viewer under `tools/tickets/`, the store under `.claude/tickets/`, the rules in `.claude/docs/tickets.md`.\n\n**Done when:** `tickets.py validate` passes and the viewer on 127.0.0.1:18510 serves this ticket and its vendored scripts.\n\nSource: adoption smoke test, 2026-09-30.\n"
+  "body": "The ticket system was adopted from the Helbreath project: the CLI and viewer under `tools/tickets/`, the store under `.claude/tickets/`, the rules in `.claude/docs/tickets.md`.\n\n**Done when:** `tickets.py validate` passes and the viewer on 127.0.0.1:18510 serves this ticket and its vendored scripts.\n\nSource: adoption smoke test, 2026-09-30.\n\n**Verified, 2026-09-30:** `validate` passed on the empty store and after filing this ticket. The viewer on 18510 served the page, the vendored scripts and the ticket API (HTTP 200) and refused unknown and `../` paths (404). The skill was installed after two read-only reviews (9811b21). The board is in use: SCH-0002 was filed from Helbreath's R44.\n"
 }

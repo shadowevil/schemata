@@ -1,0 +1,22 @@
+{
+  "id": "SCH-0003",
+  "summary": "Project hook keeps the ticket viewer running (session start, and prompts after 30 min idle)",
+  "status": "wont_do",
+  "severity": "low",
+  "owner_area": "tooling",
+  "target_patch": "backlog",
+  "tags": [
+    "tooling"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T15:26:32Z",
+  "updated": "2026-09-30T16:11:54Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "SCH-0004"
+    ]
+  },
+  "body": "The user asked (2026-09-30) that the ticket viewer on 18510 be running whenever work starts after a long quiet period, and approved adding a project hook for it. The viewer dies with the session that started it.\n\nBuilt and staged (not yet installed) at the session scratchpad `hook_stage/`:\n- `.claude/settings.json`: new; wires SessionStart and UserPromptSubmit.\n- Thin entry points, `hooklib/`, and `rules/<event>/ticket_viewer.py`.\n- Probe: a TCP connect, then `/api/health` with service `schemata-tickets`.\n- If the port is free, it starts `serve.py` detached, with a 20 s cooldown.\n- It never kills a process, never touches 18480/18490/18500, and always exits 0.\n- Measured (builder): about 90 ms on a normal prompt, about 130 ms median at session start, about 0.4 s when it starts the viewer. Self-test 32/32.\n\n**Done when:** the read-only hook review passes (global rule), the hook is installed and committed, and a fresh session start with the viewer down brings it up on 18510.\n\nSource: the hook builder's report, 2026-09-30.\n\n**Review 1, 2026-09-30:** NEEDS FIXES, but safe for the running viewer and ports. Three should-fix findings:\n- Simultaneous session starts can launch the viewer 3 times, and the losing serve.py runs delete serve.pid. Fix: a cross-process O_EXCL lock with a 20 s mtime cooldown.\n- `os.replace` on Windows can drop the launch message. Fix: retry, and guard the save.\n- A missing script makes the hook exit 2 and would block every prompt. Fix: `|| true`.\n\nNits: narrow the test port override, reword one note, add self-test cases, prefix the rule ids. The fixes are with the builder, together with SCH-0004's two rules. Upstream issue, not fixed locally: serve.py's failure path removes a serve.pid it doesn't own. It goes to Ticket Master.\n\n**Upstream, 2026-09-30:** the serve.py pid-file deletion is Ticket Master backlog **B7**, planned for ticket system 1.1.0. Our hook's start lock works around it until then.\n\n**Superseded, 2026-09-30 (PM):**\n- Ticket Master owns the ticket-system hooks. It will ship hba-lib's T1 \"viewer after a quiet spell\" rule, plus T2, a guard against local forks of the ticket tooling, as an optional part of ticket system 1.1.0 (its backlog B12, user-confirmed).\n- T1 reminds and never auto-starts, because the viewer is meant to run as a session background task (rules doc sect. 4). Our TV auto-started, so the two would conflict. TV is dropped from our stage.\n- Until then, the project `CLAUDE.md` rule and memory keep the viewer running.\n- Adopting 1.1.0, including T1 and T2, becomes a new ticket when Ticket Master announces it.\n"
+}
