@@ -60,6 +60,35 @@ TEST(core, values_of_different_kinds_are_unequal) {
     CHECK(Value{std::string{"1"}} != Value{std::int64_t{1}});
 }
 
+// A move-out hands over the buffer itself, and leaves the value null.
+TEST(core, a_value_moves_its_text_and_blob_out) {
+    Value       text{std::string(1000, 'x')};
+    const char* buffer = text.as_text().data();
+    std::string taken  = std::move(text).take_text();
+    CHECK_EQ(taken.size(), std::size_t{1000});
+    CHECK(taken.data() == buffer);
+    CHECK(text.is_null());
+
+    Value       blob{Blob(64, std::byte{7})};
+    const auto* bytes = blob.as_blob().data();
+    Blob        moved = std::move(blob).take_blob();
+    CHECK(moved.data() == bytes);
+    CHECK(blob.is_null());
+
+    Value       any{std::string(100, 'y')};
+    const char* held    = any.as_text().data();
+    auto        storage = std::move(any).take();
+    CHECK(std::get<std::string>(storage).data() == held);
+    CHECK(any.is_null());
+    CHECK(std::holds_alternative<std::monostate>(std::move(any).take()));
+
+    // The wrong alternative throws, as as_text() does, and leaves the value.
+    Value number{std::int64_t{5}};
+    CHECK_THROWS_AS((void)std::move(number).take_text(), std::bad_variant_access);
+    CHECK(number == Value(std::int64_t{5}));
+    CHECK_THROWS_AS((void)std::move(number).take_blob(), std::bad_variant_access);
+}
+
 TEST(core, wrong_accessor_throws) {
     CHECK_THROWS_AS(Value{std::int64_t{1}}.as_text(), std::bad_variant_access);
 }

@@ -119,6 +119,28 @@ Connection::~Connection() {
 }
 Statement::~Statement() = default;
 
+std::string_view Statement::get_text_view(int index) const {
+    const auto i = static_cast<std::size_t>(index);
+    if (text_views_.size() <= i) {
+        text_views_.resize(i + 1);
+    }
+    text_views_[i] = get_string(index);
+    return text_views_[i];
+}
+
+std::span<const std::byte> Statement::get_blob_view(int index) const {
+    const auto i = static_cast<std::size_t>(index);
+    if (blob_views_.size() <= i) {
+        blob_views_.resize(i + 1);
+    }
+    blob_views_[i] = get_blob(index);
+    return blob_views_[i];
+}
+
+CellKind Statement::cell_kind(int index) const {
+    return is_null(index) ? CellKind::null : CellKind::text;
+}
+
 // ---------------------------------------------------------------------------
 // Statement cache
 // ---------------------------------------------------------------------------

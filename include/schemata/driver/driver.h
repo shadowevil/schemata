@@ -90,6 +90,41 @@ enum class StatementKind : unsigned char {
 /// calls a function that writes, or takes `GET_LOCK()` does that twice.
 [[nodiscard]] bool is_select(std::string_view sql) noexcept;
 
+/// Whether `sql` is an UPDATE: true when its first keyword, past whitespace
+/// and comments, is `UPDATE`. A `WITH ... UPDATE` is not one.
+///
+/// What a MySQL-family driver reads the server's info line for, to answer
+/// `Connection::matched_rows()`.
+[[nodiscard]] bool is_update(std::string_view sql) noexcept;
+
+/// What the current row holds in one column, as the engine hands it back.
+///
+/// For a reader with no model to say what a column is: `select_rows()` and
+/// `for_each_row()` in `<schemata/query/rows.h>` build a `Value` of this kind
+/// for a table the model does not hold. SQLite answers by the value, which
+/// its column's affinity leaves free to differ from row to row; the MySQL
+/// family by the column's type, the same for every row but a NULL.
+enum class CellKind : unsigned char {
+    null,
+
+    /// A signed integer, read with `get_int64()`.
+    integer,
+
+    /// An integer of an UNSIGNED column, or a BIT column's value: its bit
+    /// pattern is what `get_int64()` returns.
+    unsigned_integer,
+
+    /// A FLOAT, DOUBLE or REAL, read with `get_double()`.
+    real,
+
+    /// Anything read as text: a string, and on the MySQL family a DECIMAL
+    /// (its digits), a date or time, a JSON document, an ENUM or a SET.
+    text,
+
+    /// A binary string or a BLOB: bytes, read with `get_blob()`.
+    blob,
+};
+
 /// How a statement the engine refused left the transaction it ran in.
 ///
 /// Asked only once the server has said the transaction is gone, so this says
@@ -183,6 +218,36 @@ public:
     [[nodiscard]] virtual std::string  get_string(int index) const = 0;
     [[nodiscard]] virtual std::vector<std::byte> get_blob(int index) const = 0;
 
+    /// The column's text, as `get_string()` reads it, without a copy.
+    ///
+    /// **The view lives as long as the row does**: until the next `step()`,
+    /// `reset()`, or the statement's destruction -- for one lent by the
+    /// statement cache, until the `CachedStatement` is given back, which
+    /// resets it. Copy what has to outlive the row. Views of several columns
+    /// of one row may be held side by side, and reading the column again, as
+    /// text or as anything else, leaves a view of it as it was.
+    ///
+    /// Empty for NULL, as `get_string()` is; ask `is_null()` to tell the two
+    /// apart. SQLite's view is the engine's own text for the row, converted in
+    /// place from a number where the column holds one. The MySQL family's is
+    /// the buffer the row was fetched into, and for a number column a buffer
+    /// of the statement's own that it is formatted into.
+    ///
+    /// The default, for a driver that does not say, reads `get_string()` into
+    /// a buffer the statement keeps per column, and lives until the same
+    /// column is next read through it.
+    [[nodiscard]] virtual std::string_view get_text_view(int index) const;
+
+    /// The column's bytes, as `get_blob()` reads them, without a copy. Lives
+    /// as `get_text_view()` does, and is empty for NULL and for an empty
+    /// blob alike.
+    [[nodiscard]] virtual std::span<const std::byte> get_blob_view(int index) const;
+
+    /// What the current row holds in the column; see `CellKind`.
+    ///
+    /// The default, for a driver that does not say, answers `null` or `text`.
+    [[nodiscard]] virtual CellKind cell_kind(int index) const;
+
 protected:
     // A statement runs inside its connection's transaction, so it reports to
     // the same watch the connection's own `execute()` does. These forward to
@@ -202,6 +267,11 @@ protected:
 
 private:
     bool failed_ = false;
+
+    /// Where the default `get_text_view()` and `get_blob_view()` keep what
+    /// they read, one per column; empty for a driver that says itself.
+    mutable std::vector<std::string>            text_views_;
+    mutable std::vector<std::vector<std::byte>> blob_views_;
 };
 
 /// How a connection keeps statements prepared between uses.
@@ -470,6 +540,27 @@ public:
 
     /// Rows affected by the most recent statement on this connection.
     [[nodiscard]] virtual std::int64_t affected_rows() const = 0;
+
+    /// Rows the most recent statement's WHERE matched, where it was an UPDATE
+    /// (`is_update()`); `affected_rows()` for any other statement.
+    ///
+    /// The two counts differ for an UPDATE on the MySQL family, whose
+    /// affected rows are the rows it *changed*: a row that already held the
+    /// values assigned is matched and not counted -- unless the connection
+    /// was opened with `MySqlOptions::found_rows`, which makes the affected
+    /// count the matched one. This answers the matched count either way. How
+    /// each engine knows it:
+    ///
+    /// - SQLite: `sqlite3_changes()`, which is `affected_rows()`: SQLite
+    ///   counts every row an UPDATE's WHERE finds, changed or not.
+    /// - MySQL and MariaDB: the server's info line for the statement, read
+    ///   with `mysql_info()` once it has run -- `Rows matched: 1  Changed: 0
+    ///   Warnings: 0` -- whose first number is taken as the rows matched. A
+    ///   statement with no info line, or none holding a number, answers
+    ///   `affected_rows()`.
+    ///
+    /// The default, for a driver that does not say, is `affected_rows()`.
+    [[nodiscard]] virtual std::int64_t matched_rows() const { return affected_rows(); }
 
     /// Value generated for the most recent identity insert.
     ///

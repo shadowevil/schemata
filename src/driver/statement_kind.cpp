@@ -211,4 +211,9 @@ bool is_select(std::string_view sql) noexcept {
     return is_any(next_word(sql, at), {"SELECT", "TABLE", "VALUES"});
 }
 
+bool is_update(std::string_view sql) noexcept {
+    std::size_t at = 0;
+    return is(next_word(sql, at), "UPDATE");
+}
+
 } // namespace schemata::driver

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 
 #include <schemata/core/types.h>
@@ -75,6 +76,32 @@ public:
     [[nodiscard]] double             as_real() const { return std::get<double>(storage_); }
     [[nodiscard]] const std::string& as_text() const { return std::get<std::string>(storage_); }
     [[nodiscard]] const Blob&        as_blob() const { return std::get<Blob>(storage_); }
+
+    // Move-outs, for a caller done with the value: `std::move(v).take_text()`.
+    // Each moves what is held rather than copying it -- a string's or a
+    // blob's buffer goes to the caller as it is -- and leaves this value
+    // null. `take_text()` and `take_blob()` throw std::bad_variant_access on
+    // a mismatch, as `as_text()` and `as_blob()` do, and then leave the value
+    // as it was.
+
+    /// Whatever is held, as its alternative.
+    [[nodiscard]] Storage take() && noexcept {
+        Storage out = std::move(storage_);
+        storage_.emplace<std::monostate>();
+        return out;
+    }
+
+    [[nodiscard]] std::string take_text() && {
+        std::string out = std::move(std::get<std::string>(storage_));
+        storage_.emplace<std::monostate>();
+        return out;
+    }
+
+    [[nodiscard]] Blob take_blob() && {
+        Blob out = std::move(std::get<Blob>(storage_));
+        storage_.emplace<std::monostate>();
+        return out;
+    }
 
     /// Equality is by alternative and content, so a null never equals a
     /// zero, an empty string or an empty blob. This is what the change

@@ -312,6 +312,41 @@ public:
         return std::vector<std::byte>(bytes, bytes + size);
     }
 
+    /// The engine's own text, valid until the next step, reset or finalize.
+    /// SQLite also moves a column's text on a conversion to or from UTF-16,
+    /// which nothing here asks for.
+    [[nodiscard]] std::string_view get_text_view(int index) const override {
+        const auto* text = sqlite3_column_text(stmt_, index);
+        if (text == nullptr) {
+            return {};
+        }
+        // Text first, then its length: the order SQLite documents as leaving
+        // the pointer valid.
+        const int size = sqlite3_column_bytes(stmt_, index);
+        return {reinterpret_cast<const char*>(text), static_cast<std::size_t>(size)};
+    }
+
+    [[nodiscard]] std::span<const std::byte> get_blob_view(int index) const override {
+        const void* data = sqlite3_column_blob(stmt_, index);
+        const int   size = sqlite3_column_bytes(stmt_, index);
+        if (data == nullptr || size <= 0) {
+            return {};
+        }
+        return {static_cast<const std::byte*>(data), static_cast<std::size_t>(size)};
+    }
+
+    /// By the value itself: a column's affinity leaves each row free to hold
+    /// its own storage class.
+    [[nodiscard]] driver::CellKind cell_kind(int index) const override {
+        switch (sqlite3_column_type(stmt_, index)) {
+            case SQLITE_INTEGER: return driver::CellKind::integer;
+            case SQLITE_FLOAT:   return driver::CellKind::real;
+            case SQLITE_TEXT:    return driver::CellKind::text;
+            case SQLITE_BLOB:    return driver::CellKind::blob;
+            default:             return driver::CellKind::null;
+        }
+    }
+
 private:
     void check(int rc, std::string_view context) const {
         if (rc == SQLITE_OK) {

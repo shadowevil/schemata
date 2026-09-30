@@ -252,6 +252,44 @@ struct StatusFreshness {
     void note_error() noexcept { stale = true; }
 };
 
+/// What the last statement on a connection counted. Owned by the connection
+/// and shared with its statements, which are the ones that see the counts.
+struct RowCounts {
+    /// `mysql_affected_rows()`: for an UPDATE, the rows it changed.
+    std::int64_t affected = 0;
+
+    /// For an UPDATE, the rows its WHERE matched; `affected` otherwise.
+    std::int64_t matched = 0;
+};
+
+/// The rows an UPDATE matched, from the info line the server sent with it:
+/// `Rows matched: 1  Changed: 0  Warnings: 0`, whose first number is the rows
+/// matched. `affected` where there is no such line or no number in it.
+[[nodiscard]] std::int64_t matched_rows_of(const char* info, std::int64_t affected) noexcept {
+    if (info == nullptr) {
+        return affected;
+    }
+    const std::string_view text(info);
+    const auto             digit = text.find_first_of("0123456789");
+    if (digit == std::string_view::npos) {
+        return affected;
+    }
+    const char*  last   = text.data() + text.size();
+    std::int64_t value  = 0;
+    const auto   result = std::from_chars(text.data() + digit, last, value);
+    return result.ec == std::errc{} ? value : affected;
+}
+
+/// Record what a statement that just ran counted, before anything else runs.
+void note_counts(RowCounts& counts, MYSQL* handle, my_ulonglong rows, std::string_view sql) {
+    // The API reports failure as (unsigned)-1.
+    counts.affected =
+        rows == static_cast<my_ulonglong>(-1) ? 0 : static_cast<std::int64_t>(rows);
+    counts.matched = driver::is_update(sql)
+                         ? matched_rows_of(mysql_info(handle), counts.affected)
+                         : counts.affected;
+}
+
 // ---------------------------------------------------------------------------
 // Bind storage
 // ---------------------------------------------------------------------------
@@ -367,6 +405,29 @@ enum class Storage { integer, real, text, bits };
     }
 }
 
+/// The character set number both servers give binary data: `binary`, 63.
+constexpr unsigned kBinaryCharset = 63;
+
+/// Whether a column holds bytes rather than text: a BINARY, VARBINARY, BLOB
+/// or GEOMETRY column. Numbers, dates and JSON report the binary character
+/// set too, and are not bytes.
+[[nodiscard]] bool holds_bytes(const MYSQL_FIELD& field) noexcept {
+    switch (field.type) {
+        case MYSQL_TYPE_STRING:
+        case MYSQL_TYPE_VAR_STRING:
+        case MYSQL_TYPE_VARCHAR:
+        case MYSQL_TYPE_TINY_BLOB:
+        case MYSQL_TYPE_MEDIUM_BLOB:
+        case MYSQL_TYPE_LONG_BLOB:
+        case MYSQL_TYPE_BLOB:
+            return field.charsetnr == kBinaryCharset;
+        case MYSQL_TYPE_GEOMETRY:
+            return true;
+        default:
+            return false;
+    }
+}
+
 [[nodiscard]] enum_field_types buffer_type_for(Storage s) noexcept {
     switch (s) {
         case Storage::integer: return MYSQL_TYPE_LONGLONG;
@@ -387,14 +448,14 @@ public:
     MySqlStatement(MYSQL*              handle,
                    MYSQL_STMT*         stmt,
                    Dialect             dialect,
-                   std::int64_t*       affected,
+                   RowCounts*          counts,
                    driver::Connection& owner,
                    StatusFreshness*    status,
                    std::string         sql)
         : handle_(handle),
           stmt_(stmt),
           dialect_(dialect),
-          affected_(affected),
+          counts_(counts),
           owner_(&owner),
           status_(status),
           sql_(std::move(sql)) {
@@ -634,6 +695,45 @@ public:
         return std::vector<std::byte>(data, data + slot.buffer.size());
     }
 
+    /// The buffer the row was fetched into, which the next fetch overwrites
+    /// and the next execute may give back (`kKeptBufferCap`). A number column
+    /// has no text of its own there, so it is formatted, as `get_string()`
+    /// formats it, into a buffer the statement keeps for the column.
+    [[nodiscard]] std::string_view get_text_view(int index) const override {
+        const auto  i    = static_cast<std::size_t>(index);
+        const auto& slot = result_slots_.at(i);
+        if (storage_.at(i) == Storage::text) {
+            return {slot.buffer.data(), slot.buffer.size()};
+        }
+        if (formatted_.size() <= i) {
+            formatted_.resize(result_slots_.size());
+        }
+        formatted_[i] = slot.is_null != 0 ? std::string{} : get_string(index);
+        return formatted_[i];
+    }
+
+    [[nodiscard]] std::span<const std::byte> get_blob_view(int index) const override {
+        const auto& slot = result_slots_.at(static_cast<std::size_t>(index));
+        return {reinterpret_cast<const std::byte*>(slot.buffer.data()), slot.buffer.size()};
+    }
+
+    /// By the column's type, the same for every row but a NULL.
+    [[nodiscard]] driver::CellKind cell_kind(int index) const override {
+        const auto i = static_cast<std::size_t>(index);
+        if (result_slots_.at(i).is_null != 0) {
+            return driver::CellKind::null;
+        }
+        switch (storage_.at(i)) {
+            case Storage::integer:
+                return unsigned_.at(i) ? driver::CellKind::unsigned_integer
+                                       : driver::CellKind::integer;
+            case Storage::bits: return driver::CellKind::unsigned_integer;
+            case Storage::real: return driver::CellKind::real;
+            case Storage::text: break;
+        }
+        return shape_.at(i).bytes ? driver::CellKind::blob : driver::CellKind::text;
+    }
+
 private:
     /// The value of a BIT column, from the bytes the row brought back.
     [[nodiscard]] std::uint64_t bits_of(std::size_t index) const {
@@ -796,12 +896,8 @@ private:
         }
         executed_ = true;
 
-        if (affected_ != nullptr) {
-            const auto rows = mysql_stmt_affected_rows(stmt_);
-            // The API reports failure as (unsigned)-1.
-            *affected_ = rows == static_cast<my_ulonglong>(-1)
-                             ? 0
-                             : static_cast<std::int64_t>(rows);
+        if (counts_ != nullptr) {
+            note_counts(*counts_, handle_, mysql_stmt_affected_rows(stmt_), sql_);
         }
 
         // Read again on every run, not only the first. A CALL is described
@@ -1096,7 +1192,7 @@ private:
     MYSQL*        handle_;
     MYSQL_STMT*   stmt_;
     Dialect       dialect_;
-    std::int64_t* affected_;
+    RowCounts*    counts_;
 
     /// The connection this was prepared on, and how far its status flags can
     /// be trusted. Both outlive every statement prepared on the connection.
@@ -1118,8 +1214,12 @@ private:
         enum_field_types type        = MYSQL_TYPE_NULL;
         bool             is_unsigned = false;
 
+        /// Bytes rather than text (`holds_bytes()`), which is all
+        /// `cell_kind()` asks of the character set.
+        bool bytes = false;
+
         [[nodiscard]] static FieldShape of(const MYSQL_FIELD& field) noexcept {
-            return {field.type, (field.flags & UNSIGNED_FLAG) != 0};
+            return {field.type, (field.flags & UNSIGNED_FLAG) != 0, holds_bytes(field)};
         }
         [[nodiscard]] bool operator==(const FieldShape&) const noexcept = default;
     };
@@ -1136,6 +1236,10 @@ private:
     std::vector<MYSQL_BIND>  result_binds_;
     std::vector<Storage>     storage_;
     std::vector<std::string> column_names_;
+
+    /// A number column's text, for `get_text_view()`: one per column, sized
+    /// the first time one is asked for.
+    mutable std::vector<std::string> formatted_;
 };
 
 // ---------------------------------------------------------------------------
@@ -1194,7 +1298,7 @@ public:
             mysql_stmt_close(stmt);
             raise(dialect_, code, state, message, std::format("preparing '{}'", sql));
         }
-        return std::make_unique<MySqlStatement>(handle_, stmt, dialect_, &affected_, *this,
+        return std::make_unique<MySqlStatement>(handle_, stmt, dialect_, &counts_, *this,
                                                 &status_, std::string(sql));
     }
 
@@ -1224,7 +1328,7 @@ public:
         //
         // A null result is ambiguous: it means either "this statement
         // returns no rows" or "the transfer failed". mysql_errno tells them
-        // apart, and treating a failure as success would leave affected_
+        // apart, and treating a failure as success would leave counts_
         // read from a connection in an undefined state.
         if (MYSQL_RES* result = mysql_store_result(handle_)) {
             mysql_free_result(result);
@@ -1236,10 +1340,7 @@ public:
         // Read the count before draining any further: mysql_next_result
         // moves on to the next statement's result and the count moves with
         // it, so asking afterwards reports the wrong statement's rows.
-        const auto rows = mysql_affected_rows(handle_);
-        affected_       = rows == static_cast<my_ulonglong>(-1)
-                              ? 0
-                              : static_cast<std::int64_t>(rows);
+        note_counts(counts_, handle_, mysql_affected_rows(handle_), sql);
 
         while (mysql_more_results(handle_) != 0) {
             if (mysql_next_result(handle_) > 0) {
@@ -1259,7 +1360,9 @@ public:
         after_statement(sql);
     }
 
-    [[nodiscard]] std::int64_t affected_rows() const override { return affected_; }
+    [[nodiscard]] std::int64_t affected_rows() const override { return counts_.affected; }
+
+    [[nodiscard]] std::int64_t matched_rows() const override { return counts_.matched; }
 
     [[nodiscard]] std::int64_t last_insert_id() const override {
         return static_cast<std::int64_t>(mysql_insert_id(handle_));
@@ -1393,8 +1496,8 @@ private:
     /// asking about the transaction after an error is what refreshes them.
     mutable StatusFreshness status_;
 
-    Dialect      dialect_;
-    std::int64_t affected_ = 0;
+    Dialect   dialect_;
+    RowCounts counts_;
 
     /// The character set the options asked for. Negotiated in the handshake
     /// rather than set by a statement, so a session reset loses it and it has
