@@ -81,7 +81,20 @@ TargetSchema::TargetSchema(driver::Connection& connection, std::string_view sche
             name));
     }
 
-    connection.execute(std::format("USE {}", quote_identifier(name, dialect)));
+    try {
+        connection.execute(std::format("USE {}", quote_identifier(name, dialect)));
+    } catch (const database_error& e) {
+        // information_schema may compare names under its own collation,
+        // which on MariaDB ignores accents as well as case, so `cafe` can
+        // pass the check above with only `café` there, and the server's own
+        // lookup then refuses it -- as it does a schema dropped since the
+        // check. Refused as the check refuses one, so this and list_tables()
+        // agree.
+        if (e.native_code() != 1049) {  // ER_BAD_DB_ERROR
+            throw;
+        }
+        refuse_missing_schema(named);
+    }
     restore_ = std::move(*current);
     // A cached statement keeps the schema it was prepared under. The driver's
     // watch empties the cache on a USE as well; this does not count on it.

@@ -380,24 +380,23 @@ schema. The real lever is a model fingerprint stored in `__schemata_meta`:
 a matching hash means the live read is skipped entirely.
 
 The live read itself costs a fixed number of statements on the MySQL family,
-whatever the number of tables: each `information_schema` catalog is read
-once for the whole schema and its rows grouped by table in the client. Read a
-table at a time, a 28-table schema with 114 CHECKs took 117 statements and
-90 ms on MySQL 8.4 and 1.3 s on MariaDB 12.3; read once each, nine statements
-and 10 ms, and eight and 45 ms, most of that MariaDB's scan of every schema
-for the keys other schemas hold onto this one. No two catalogs are joined on
-the server. MySQL keeps which table a CHECK is on in `TABLE_CONSTRAINTS` and
-its clause in `CHECK_CONSTRAINTS`, and joining the two at a schema's scope
-took 90 to 120 ms in every form of the join the pilot tried, where reading
-each alone costs 1 or 2 ms. So the two are
-read apart and matched by the constraint's name, which MySQL keeps unique in
-a schema, and only `TABLE_CONSTRAINTS` rows of type CHECK are matched: the old
+whatever the number of tables: each `information_schema` catalog is read once
+for the whole schema and its rows grouped by table in the client. Read a table
+at a time, a 28-table schema with 114 CHECKs took 117 statements and 90 ms on
+MySQL 8.4 and 1.3 s on MariaDB 12.3; read once each, nine statements and 10 ms,
+and eight and 45 ms, most of that MariaDB's scan of every schema for the keys
+other schemas hold onto this one. No two catalogs are joined on the server.
+MySQL keeps which table a CHECK is on in `TABLE_CONSTRAINTS` and its clause in
+`CHECK_CONSTRAINTS`, and joining the two at a schema's scope took 90 to 120 ms
+in every form of the join the pilot's report measured, and a Release build of
+our own timed the same, where reading each alone costs 1 or 2 ms. So the two are
+read apart and matched by the constraint's name, which MySQL keeps unique in a
+schema, and only `TABLE_CONSTRAINTS` rows of type CHECK are matched: the old
 join by name alone gave a table whose unique index shared a CHECK's name that
-CHECK as well. MariaDB's `CHECK_CONSTRAINTS` names the table itself. A
-foreign key's rules and its columns are read apart the same way, because
-MariaDB took 40 to 80 ms to join `KEY_COLUMN_USAGE` and
-`REFERENTIAL_CONSTRAINTS` where each costs one or two. `list_tables()` is the
-table list alone, one statement.
+CHECK as well. MariaDB's `CHECK_CONSTRAINTS` names the table itself. A foreign
+key's rules and its columns are read apart the same way, because MariaDB took 40
+to 80 ms to join `KEY_COLUMN_USAGE` and `REFERENTIAL_CONSTRAINTS` where each
+costs one or two. `list_tables()` is the table list alone, one statement.
 
 The hash covers the rules as well as the model. A recorded fingerprint says the
 database was found in line with the model by the release that recorded it, and

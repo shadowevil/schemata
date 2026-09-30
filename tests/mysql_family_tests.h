@@ -3288,6 +3288,92 @@ inline void list_tables_names_what_read_schema_reads_in_one_statement(std::strin
     CHECK(schemata::list_tables(*bare).empty());
 }
 
+/// A named schema is found as the server finds a database, by list_tables()
+/// and read_schema() alike. `café` does not make `cafe` a schema, though
+/// information_schema's collation ignores accents on MariaDB, and both refuse
+/// it with the one schema_error. And a server folding names folds them by its
+/// own character set, so `x_Ö` is `x_ö` -- which list_tables(), folding A-Z
+/// alone, refused as no schema at all.
+inline void a_named_schema_is_found_as_the_server_finds_a_database(std::string_view p,
+                                                                   std::uint16_t    port,
+                                                                   const ConnectFn& c) {
+    auto        s       = scratch(p, port, c);
+    auto&       db      = s.db();
+    auto        options = scratch_options(p, port, s);
+    const auto  base    = make_scratch_name();
+    const ExtraDatabase accented(options, c, base + "_caf\xC3\xA9");
+    (void)schemata::ensure_database(db, accented.name());
+    db.execute(std::format("CREATE TABLE {}.fs_a (id INT PRIMARY KEY)",
+                           schemata::quote_identifier(accented.name(), db.dialect())));
+
+    const auto plain   = base + "_cafe";
+    const auto refused = [&](const std::function<void()>& call) {
+        std::string said;
+        try {
+            call();
+        } catch (const schemata::schema_error& e) {
+            said = e.what();
+        }
+        return said.find(std::format("there is no schema '{}'", plain)) != std::string::npos;
+    };
+    CHECK(refused([&] { (void)schemata::read_schema(db, plain); }));
+    CHECK(refused([&] { (void)schemata::list_tables(db, plain); }));
+    CHECK_EQ(current_schema(db), s.name());
+
+    std::int64_t folds = 0;
+    {
+        auto stmt = db.prepare("SELECT @@lower_case_table_names");
+        CHECK(stmt->step());
+        folds = stmt->get_int64(0);
+    }
+    if (folds == 0) {
+        SKIP("this server keeps database names as written, so nothing is folded");
+    }
+
+    const ExtraDatabase lower(options, c, base + "_\xC3\xB6");
+    (void)schemata::ensure_database(db, lower.name());
+    db.execute(std::format("CREATE TABLE {}.fs_b (id INT PRIMARY KEY)",
+                           schemata::quote_identifier(lower.name(), db.dialect())));
+
+    const auto upper  = base + "_\xC3\x96";
+    const auto listed = schemata::list_tables(db, upper);
+    CHECK(listed == std::vector<std::string>{"fs_b"});
+    std::vector<std::string> read;
+    for (const auto& table : schemata::read_schema(db, upper).tables) {
+        read.push_back(table.name);
+    }
+    CHECK(listed == read);
+    CHECK_EQ(current_schema(db), s.name());
+}
+
+/// A unique index is named within its table, and on MySQL a CHECK within the
+/// schema, so one table's unique index may share another table's CHECK name,
+/// and TABLE_CONSTRAINTS lists both under it. The CHECK is read as the second
+/// table's alone: matched by name only, MySQL's first table held it too (R43).
+inline void a_unique_index_sharing_a_checks_name_holds_no_check(std::string_view p,
+                                                               std::uint16_t    port,
+                                                               const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE sn_t1 (id INT PRIMARY KEY, code VARCHAR(8) NOT NULL, "
+               "UNIQUE KEY X_shared (code))");
+    db.execute("CREATE TABLE sn_t2 (id INT PRIMARY KEY, n INT NOT NULL, "
+               "CONSTRAINT X_shared CHECK (n > 0))");
+
+    const auto snapshot = schemata::read_schema(db);
+    CHECK_EQ(snapshot.tables.size(), std::size_t{2});
+    for (const auto& table : snapshot.tables) {
+        if (table.name == "sn_t1") {
+            CHECK(table.checks.empty());
+            CHECK(table.find_index("X_shared") != nullptr);
+        } else {
+            CHECK_EQ(table.name, std::string("sn_t2"));
+            CHECK_EQ(table.checks.size(), std::size_t{1});
+            CHECK(table.find_index("X_shared") == nullptr);
+        }
+    }
+}
+
 /// A reused statement is one Execute per run: reset() asks nothing of the
 /// server, so re-running one costs a round trip rather than two.
 inline void rerunning_a_statement_sends_no_reset(std::string_view p, std::uint16_t port,

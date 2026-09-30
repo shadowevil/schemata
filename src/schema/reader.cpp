@@ -2429,24 +2429,33 @@ std::vector<std::string> list_tables(driver::Connection& connection, std::string
     // Bound, never spliced, and the session is left where it is. The first
     // row, with no table, says the schema is there at all, so a schema with
     // no tables and one the server has no schema by are told apart in the
-    // one statement. information_schema compares names without regard to
-    // case on MariaDB whatever `lower_case_table_names` says, so each row's
-    // schema is held to the name as the server compares database names.
+    // one statement. information_schema may compare names under a collation
+    // that ignores case whatever `lower_case_table_names` says, and on
+    // MariaDB accents too, so each row's schema is held to the name as the
+    // server finds a database: byte for byte where it keeps names as written,
+    // and where it folds them, both lower-cased as the server folds a file
+    // name -- by its own character set, not A-Z alone, so `x_Ö` finds `x_ö`
+    // and `cafe` never finds `café`.
     auto stmt = connection.prepare(
-        "SELECT NULL, SCHEMA_NAME, @@lower_case_table_names "
+        "SELECT NULL, SCHEMA_NAME, @@lower_case_table_names, "
+        "LOWER(CONVERT(SCHEMA_NAME USING utf8mb3) COLLATE utf8mb3_general_ci), "
+        "LOWER(CONVERT(? USING utf8mb3) COLLATE utf8mb3_general_ci) "
         "FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ? "
         "UNION ALL "
-        "SELECT TABLE_NAME, TABLE_SCHEMA, @@lower_case_table_names "
+        "SELECT TABLE_NAME, TABLE_SCHEMA, @@lower_case_table_names, "
+        "LOWER(CONVERT(TABLE_SCHEMA USING utf8mb3) COLLATE utf8mb3_general_ci), "
+        "LOWER(CONVERT(? USING utf8mb3) COLLATE utf8mb3_general_ci) "
         "FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? "
         "AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') "
         "ORDER BY 1");
-    stmt->bind(0, schema);
-    stmt->bind(1, schema);
+    for (int i = 0; i < 4; ++i) {
+        stmt->bind(i, schema);
+    }
     bool found = false;
     while (stmt->step()) {
-        const auto held  = stmt->get_string(1);
         const bool folds = stmt->is_null(2) || stmt->get_int64(2) != 0;
-        if (folds ? !same_identifier(held, schema) : held != schema) {
+        if (folds ? stmt->get_string(3) != stmt->get_string(4)
+                  : stmt->get_string(1) != schema) {
             continue;
         }
         if (stmt->is_null(0)) {

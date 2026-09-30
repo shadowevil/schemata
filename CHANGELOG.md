@@ -135,7 +135,14 @@ from its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   rather than spliced into the statement, and refused as `read_schema()`
   refuses it when it cannot be an identifier or the server has no schema by
   it; the session stays where it is, so a connection with no default schema
-  may name one.
+  may name one. The name is found as the server finds a database: byte for
+  byte where it keeps names as written, and where it folds them, folded by its
+  own character set, so `x_Ö` finds `x_ö` as `read_schema()` does. And a
+  schema `read_schema()` or a `DiffOptions::schema` run found in
+  `information_schema` but the server's `USE` then refused (1049) -- dropped
+  between the two, or matched by the catalog's accent-insensitive collation
+  on MariaDB -- is the same `schema_error`, where the server's error came as
+  it was.
 - **A column that names no collation follows the model's default** (the
   pilot's R30). After rc.11 healed rc.10-built MySQL 8.4 schemas with
   `alter_table_collation`, 13 text columns stayed `utf8mb4_0900_ai_ci` under
