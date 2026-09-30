@@ -1360,7 +1360,6 @@ inline void ids_a_server_collation_would_equate_are_separate_migrations(const Op
     CHECK(schemata::migrate(*db, list).applied.empty());
 }
 
-
 /// A directory of its own under the temp directory, removed with its files.
 class MigrationDirectory {
 public:
@@ -1477,6 +1476,30 @@ inline void migrations_from_a_directory_run_as_their_files_say(const OpenFn& ope
         CHECK_EQ(scalar(*fresh, "SELECT COUNT(*) FROM dm_items"), std::int64_t{2});
         CHECK_EQ(schemata::applied_migrations(*fresh).size(), std::size_t{2});
     }
+}
+
+/// A file in a directory named outside ASCII runs, and is recorded, by the
+/// UTF-8 of its name: the id a deployment on any platform records, and one a
+/// utf8mb4 history column takes.
+inline void a_migration_file_named_outside_ascii_is_recorded_in_utf8(const OpenFn& open) {
+    auto                     db = open();
+    const MigrationDirectory dir;
+    const auto sub  = dir.path() / std::filesystem::path(u8"\u0141\u00F3d\u017A");
+    const auto file = sub / std::filesystem::path(u8"0001_caf\u00E9.sql");
+    std::filesystem::create_directories(sub);
+    {
+        std::ofstream out(file, std::ios::binary);
+        out << "CREATE TABLE dm_cafe (id INTEGER NOT NULL PRIMARY KEY);\n";
+    }
+
+    const auto        listed = schemata::migrations_from_directory(sub, db->dialect());
+    const std::string id     = "0001_caf\xC3\xA9";
+    CHECK(schemata::migrate(*db, listed).applied == (std::vector<std::string>{id}));
+    const auto history = schemata::applied_migrations(*db);
+    CHECK_EQ(history.size(), std::size_t{1});
+    CHECK_EQ(history.front().id, id);
+    CHECK(schemata::migrate(*db, listed).applied.empty());
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM dm_cafe"), std::int64_t{0});
 }
 
 } // namespace sch_test::migration_roundtrip

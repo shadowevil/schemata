@@ -1911,7 +1911,6 @@ inline void a_retired_compound_check_keeps_the_declared_rule(const OpenFn& open)
     }
 }
 
-
 struct RtLabel {
     std::int32_t id = 0;
     std::string  name;
@@ -1997,6 +1996,13 @@ inline void a_retired_table_is_dropped_where_it_is_there(const OpenFn& open) {
         outside = e.what();
     }
     CHECK(outside.find("on 'rt_outside', onto 'rt_labels'") != std::string::npos);
+    // SQLite reads no key's name back: the key is named by its columns, not
+    // by the name its snapshot makes up.
+    CHECK(outside.find(db->dialect() == schemata::Dialect::sqlite
+                           ? "the foreign key (label_id) on 'rt_outside'"
+                           : "foreign key 'fk_rt_outside' on 'rt_outside'") !=
+          std::string::npos);
+    CHECK(outside.find("FK_rt_outside") == std::string::npos);
     CHECK(schemata::read_schema(*db).find("rt_labels") != nullptr);
     db->execute("DROP TABLE rt_outside");
 

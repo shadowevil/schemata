@@ -602,6 +602,8 @@ off first -- on SQLite by rebuilding the table holding it -- and the table
 goes after. A key from a table the model does not declare would make the drop
 fail, so the run is refused before it starts, naming the key. The retirement
 is part of the fingerprint: adding it has the next run read the database once.
+On SQLite, retire a virtual table by its own name: its shadow tables go with
+it, and retiring one of those by name has no effect.
 
 To ask before moving anything, `schemata::schema_exists(conn, "hb_world")` and
 `schemata::table_exists(conn, "spawns", "hb_world")` answer in one catalog
@@ -706,12 +708,17 @@ A file marked `-- baseline` states in full what the files before it built,
 and only the newest baseline onward is returned: the older files are left out,
 which `migrate()` accepts of a database that ran them. The baseline is new to
 that database too, and runs there, so write it to be harmless where its rows
-are already there (`INSERT OR REPLACE`, `ON DUPLICATE KEY UPDATE`). Two files
-of one number, a `.sql` file named otherwise, and an unknown phase are each
-refused, naming the file. The hash is Schemata's own; `options.hash =
-FileHash::fnv1a64` takes the standard FNV-1a 64 of the bytes instead, for a
-history another loader recorded that way, and `options.hash_function` any
-other.
+are already there (`INSERT OR REPLACE`, `ON DUPLICATE KEY UPDATE`). A baseline
+is a **new** file, numbered after every file any database has run: one numbered
+lower is refused as out of order, since the ids a database recorded anchor the
+order, and an existing file turned into a baseline is refused as changed. Two
+files of one number, a `.sql` file named otherwise, an unknown phase and a
+header line with no space after its `--` (`--phase: any`, which MySQL and
+MariaDB would not read as a comment) are each refused, naming the file. Ids,
+descriptions and origins are the file names' UTF-8 on every platform. The
+hash is Schemata's own; `options.hash = FileHash::fnv1a64` takes the standard
+FNV-1a 64 of the bytes instead, for a history another loader recorded that
+way, and `options.hash_function` any other.
 
 ### Schemata's own tables
 

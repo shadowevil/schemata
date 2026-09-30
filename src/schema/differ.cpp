@@ -3806,8 +3806,20 @@ void refuse_keys_into_retired(const Model& desired, const SchemaSnapshot& actual
                 actual.find(fk.referenced_table) == nullptr) {
                 continue;
             }
-            held += std::format("  - foreign key '{}' on '{}', onto '{}'\n", fk.name,
-                                live.name, fk.referenced_table);
+            // SQLite reports no key's name, and the one its snapshot holds is
+            // made up: such a key is named by its columns.
+            std::string key;
+            if (is_mysql_family(actual.dialect) && !fk.name.empty()) {
+                key = std::format("foreign key '{}'", fk.name);
+            } else {
+                key = fk.name.empty() ? "an unnamed foreign key (" : "the foreign key (";
+                for (std::size_t i = 0; i < fk.columns.size(); ++i) {
+                    key += (i == 0 ? "" : ", ") + fk.columns[i];
+                }
+                key += ")";
+            }
+            held += std::format("  - {} on '{}', onto '{}'\n", key, live.name,
+                                fk.referenced_table);
         }
     }
     if (!held.empty()) {

@@ -20,6 +20,10 @@ namespace {
 
 constexpr std::string_view byte_order_mark = "\xEF\xBB\xBF";
 
+/// UTF-16's byte order marks, little- and big-endian.
+constexpr std::string_view utf16_little = "\xFF\xFE";
+constexpr std::string_view utf16_big    = "\xFE\xFF";
+
 [[nodiscard]] char lower(char c) noexcept {
     return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
 }
@@ -58,9 +62,23 @@ struct MigrationFile {
     bool                          baseline = false;
 };
 
-/// The path as a message names it.
+/// The path's name as UTF-8, on every platform: `path::string()` is the
+/// ANSI code page's on Windows, which throws for a character outside it and
+/// gives the bytes of that page for one inside -- not the id a Linux listing
+/// of the same directory records.
+[[nodiscard]] std::string utf8(const std::filesystem::path& path) {
+    const auto text = path.u8string();
+    return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+}
+
+/// The path as a message names it: UTF-8, or where even that cannot be had
+/// -- a Windows name holding half a surrogate pair -- as near as can be said.
 [[nodiscard]] std::string shown(const std::filesystem::path& path) {
-    return path.string();
+    try {
+        return utf8(path);
+    } catch (...) {
+        return "(a path that is not valid Unicode)";
+    }
 }
 
 [[nodiscard]] migration_history_error refusal(const std::string& what, MigrationRefusal kind,
@@ -97,7 +115,14 @@ struct MigrationFile {
 
 /// Read the header block of `file` -- its leading lines that are blank or
 /// start with `--` -- into it, and nothing past it.
-void read_header(MigrationFile& file, std::string_view note_key) {
+///
+/// A directive's `--` is followed by a space, a tab or the end of the line,
+/// on every dialect: MySQL and MariaDB read `--` as a comment only so, and
+/// `--phase: any` would reach the server as the start of the first
+/// statement. Such a line spelling a directive is refused; any other is a
+/// comment on SQLite, and refused on the MySQL family, whose server would
+/// refuse the statement it begins.
+void read_header(MigrationFile& file, std::string_view note_key, Dialect dialect) {
     std::ifstream in(file.path, std::ios::binary);
     if (!in) {
         throw unreadable("open", file.path);
@@ -106,6 +131,13 @@ void read_header(MigrationFile& file, std::string_view note_key) {
     std::string text;
     while (std::getline(in, text)) {
         std::string_view line = text;
+        if (first && (line.starts_with(utf16_little) || line.starts_with(utf16_big))) {
+            throw refusal(std::format("migration file {} begins with a UTF-16 byte order "
+                                      "mark. A migration file is read as UTF-8: save it as "
+                                      "UTF-8.",
+                                      shown(file.path)),
+                          MigrationRefusal::malformed, file.id);
+        }
         if (first && line.starts_with(byte_order_mark)) {
             line.remove_prefix(byte_order_mark.size());
         }
@@ -122,6 +154,31 @@ void read_header(MigrationFile& file, std::string_view note_key) {
         const bool has_value = colon != std::string_view::npos;
         const auto key       = lowered(trimmed(line.substr(0, colon)));
         const auto value = has_value ? trimmed(line.substr(colon + 1)) : std::string_view{};
+
+        const bool spaced = line.empty() || static_cast<unsigned char>(line.front()) <= ' ';
+        const bool spells_directive =
+            key == "phase" || key == "baseline" || (!note_key.empty() && key == note_key);
+        if (!spaced && spells_directive) {
+            throw refusal(
+                std::format("migration file {} gives '--{}' with no space after '--'. Put a "
+                            "space after '--': MySQL and MariaDB do not read '--{}' as a "
+                            "comment, and the line would begin the first statement.",
+                            shown(file.path), key, key),
+                MigrationRefusal::malformed, file.id);
+        }
+        if (!spaced && is_mysql_family(dialect)) {
+            throw refusal(
+                std::format("migration file {} has the line '--{}' in its header, with no "
+                            "space after '--'. MySQL and MariaDB read '--' as a comment only "
+                            "before a space, a tab or the end of the line, so the server "
+                            "would take this one as the start of the first statement and "
+                            "refuse it. Put a space after '--'.",
+                            shown(file.path), line),
+                MigrationRefusal::malformed, file.id);
+        }
+        if (!spaced) {
+            continue;  // SQLite's comment: `--` alone begins one
+        }
 
         const auto twice = [&](std::string_view directive) {
             return refusal(std::format("migration file {} gives '-- {}' twice; give it once.",
@@ -171,15 +228,21 @@ void read_header(MigrationFile& file, std::string_view note_key) {
     }
 }
 
+/// Whether `path` names a `.sql` file, the extension in any case.
+[[nodiscard]] bool is_sql(const std::filesystem::path& path) {
+    return lowered(utf8(path.extension())) == ".sql";
+}
+
 /// The file named by `name`, if it is one: `^[0-9]+_[^.]+\.sql$`, the
-/// extension in any case. Refuses a `.sql` file named otherwise.
+/// extension in any case. Refuses a `.sql` file named otherwise. The id and
+/// description are the name's UTF-8, on every platform.
 [[nodiscard]] std::optional<MigrationFile> listed(const std::filesystem::path& path) {
-    const auto extension = path.extension().string();
-    if (lowered(extension) != ".sql") {
+    if (!is_sql(path)) {
         return std::nullopt;
     }
-    const auto name = path.filename().string();
-    const auto stem = std::string_view(name).substr(0, name.size() - extension.size());
+    const auto extension = utf8(path.extension());
+    const auto name      = utf8(path.filename());
+    const auto stem      = std::string_view(name).substr(0, name.size() - extension.size());
 
     std::size_t digits = 0;
     while (digits < stem.size() && is_digit(stem[digits])) {
@@ -226,11 +289,19 @@ void read_header(MigrationFile& file, std::string_view note_key) {
     return detail::Fnv1a().add(bytes).hex();
 }
 
-} // namespace
+/// `migrations_from_directory()`, but for turning a filesystem failure into a
+/// `migration_error` naming the path.
+std::vector<Migration> list_directory(const std::filesystem::path& directory,
+                                      Dialect dialect, const DirectoryOptions& options) {
+    const auto note_key = lowered(trimmed(options.note_directive));
+    if (note_key == "phase" || note_key == "baseline") {
+        throw migration_error(std::format(
+            "schemata: migrations_from_directory(): DirectoryOptions::note_directive is "
+            "'{}', which is the directive '-- {}' itself. Name the note's directive "
+            "something else -- 'release', say.",
+            options.note_directive, note_key));
+    }
 
-std::vector<Migration> migrations_from_directory(const std::filesystem::path& directory,
-                                                 Dialect                      dialect,
-                                                 const DirectoryOptions&      options) {
     std::error_code ec;
     if (!std::filesystem::is_directory(directory, ec)) {
         throw migration_error(std::format(
@@ -243,6 +314,16 @@ std::vector<Migration> migrations_from_directory(const std::filesystem::path& di
          it.increment(ec)) {
         std::error_code kind;
         if (!it->is_regular_file(kind)) {
+            // A link to nothing is no file to skip: whatever it pointed at is
+            // missing, and running the rest without it would say otherwise.
+            std::error_code link;
+            if (is_sql(it->path()) && it->is_symlink(link) &&
+                !std::filesystem::exists(it->path(), link)) {
+                throw migration_error(std::format(
+                    "schemata: migrations_from_directory(): migration file {} is a symbolic "
+                    "link to nothing: its target is not there.",
+                    shown(it->path())));
+            }
             continue;
         }
         if (auto file = listed(it->path())) {
@@ -280,10 +361,9 @@ std::vector<Migration> migrations_from_directory(const std::filesystem::path& di
         }
     }
 
-    const auto  note_key = lowered(trimmed(options.note_directive));
-    std::size_t from     = 0;
+    std::size_t from = 0;
     for (std::size_t i = 0; i < files.size(); ++i) {
-        read_header(files[i], note_key);
+        read_header(files[i], note_key, dialect);
         if (files[i].baseline) {
             from = i;
         }
@@ -321,6 +401,26 @@ std::vector<Migration> migrations_from_directory(const std::filesystem::path& di
         out.push_back(std::move(migration));
     }
     return out;
+}
+
+} // namespace
+
+std::vector<Migration> migrations_from_directory(const std::filesystem::path& directory,
+                                                 Dialect                      dialect,
+                                                 const DirectoryOptions&      options) {
+    try {
+        return list_directory(directory, dialect, options);
+    } catch (const std::filesystem::filesystem_error& e) {
+        throw migration_error(std::format(
+            "schemata: migrations_from_directory(): cannot read {}: {}",
+            shown(e.path1().empty() ? directory : e.path1()), e.code().message()));
+    } catch (const std::system_error& e) {
+        // A name the platform cannot convert: a Windows one holding half a
+        // surrogate pair, which has no UTF-8.
+        throw migration_error(
+            std::format("schemata: migrations_from_directory(): cannot read a name in {}: {}",
+                        shown(directory), e.code().message()));
+    }
 }
 
 } // namespace schemata

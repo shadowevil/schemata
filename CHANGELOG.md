@@ -395,6 +395,30 @@ is, and what of Schemata's own tables a reader outside it may rely on.
   when it has to run, refuses it with `migration_error` if its bytes no longer
   hash to what they did when listed ("changed on disk since it was listed"),
   and splits it with `split_script()`, a byte order mark left out.
+- **Names in UTF-8.** The id, the description, `origin` and every path a
+  message names are the file names' UTF-8 on every platform. On Windows they
+  were the ANSI code page's: a directory holding a character outside it (`Ł`)
+  threw `std::system_error`, and `0001_café.sql` had an id in cp1252 bytes,
+  unlike a Linux listing of the same directory, and one a `utf8mb4` history
+  refused. A name with no UTF-8, and any other filesystem failure, is a
+  `migration_error` naming the path. Pinned on every engine: a directory named
+  `Łódź` and a file `0001_café.sql` run, recorded as `0001_café`.
+- **A header's `--` is followed by a space**, a tab or the end of the line, on
+  every dialect: MySQL and MariaDB read no other `--` as a comment, and
+  `--phase: any` stayed in the first statement for the server to refuse with
+  1064. A header line spelling a directive with no space (`--phase`,
+  `--baseline`, `--release`) is refused on every dialect, naming the file;
+  any other (`-------`, `--note`) is a comment on SQLite and refused on the
+  MySQL family.
+- **A baseline is a new file**, numbered after every file any database has
+  run -- now said in the header, the README, DESIGN and the documentation
+  site: one numbered lower is refused as out of order, the recorded ids
+  anchoring the order rule, and an existing file turned into a baseline is
+  refused as changed.
+- Refused, naming the file: a `.sql` file that begins with a UTF-16 byte order
+  mark, and a `.sql` entry that is a symbolic link to nothing, which was
+  skipped. `DirectoryOptions::note_directive` naming `phase` or `baseline`, in
+  any case, is a `migration_error` as the directory is listed.
 
 ### Retiring a table (R42)
 
@@ -409,9 +433,15 @@ is, and what of Schemata's own tables a reader outside it may rely on.
   model, and the kept table's own diff drops it first -- on SQLite by a
   rebuild, which the drop is ranked after. A key from a table the model does
   not declare, which the run would leave standing, refuses the run before
-  anything changes, naming the key; one from another schema is refused as for
-  any table dropped. Retired tables among themselves and with extra tables
-  drop children first, as extra tables do.
+  anything changes, naming the key -- on SQLite, which reports no key's name,
+  by its columns (`the foreign key (label_id)`) rather than the name its
+  snapshot makes up, and "an unnamed foreign key" where a key has none; one
+  from another schema is refused as for any table dropped. Retired tables
+  among themselves and with extra tables drop children first, as extra tables
+  do -- but on SQLite a retired table a kept table references is dropped after
+  the rebuild that removes the key, and so after the other drops. On SQLite a
+  virtual table is retired by its own name, its shadow tables going with it;
+  retiring a shadow table by name has no effect.
 - **Fingerprinted** when there are any, sorted: a model retiring nothing
   hashes as before, and adding a retirement has the next run read the
   database once. `validate()` refuses retiring a table the model declares,

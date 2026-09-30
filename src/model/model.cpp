@@ -1613,7 +1613,8 @@ std::vector<std::string> Model::validate(Dialect                dialect,
             const auto also = claimed->second == name
                                   ? std::string{}
                                   : std::format(" (as '{}' too)", claimed->second);
-            problems.push_back(std::format("table '{}' is retired more than once{}", name, also));
+            problems.push_back(
+                std::format("table '{}' is retired more than once{}", name, also));
             continue;
         }
         if (const auto declared = seen_tables.find(folded(name));

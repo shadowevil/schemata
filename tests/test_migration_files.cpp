@@ -20,6 +20,7 @@
 #include <schemata/core/error.h>
 #include <schemata/core/hash.h>
 #include <schemata/schema/migration_files.h>
+#include <schemata/sql/script.h>
 
 using namespace schemata;
 
@@ -63,6 +64,12 @@ std::string refused(F&& body) {
         return e.what();
     }
     return "(not refused)";
+}
+
+/// The path's name as UTF-8.
+std::string utf8(const std::filesystem::path& path) {
+    const auto text = path.u8string();
+    return std::string(reinterpret_cast<const char*>(text.data()), text.size());
 }
 
 std::vector<std::string> ids_of(const std::vector<Migration>& migrations) {
@@ -250,6 +257,126 @@ TEST(core, a_directory_refuses_what_it_cannot_read_as_migrations) {
     // No directory at all.
     CHECK_THROWS_AS((void)migrations_from_directory(dir.path() / "none", Dialect::sqlite),
                     migration_error);
+}
+
+// A directory and a file named outside ASCII -- outside the Windows ANSI code
+// page too -- are listed by the names' UTF-8 on every platform: the id, the
+// description, the origin and a message's paths.
+TEST(core, a_directory_names_its_migrations_in_utf8) {
+    const TempDirectory dir;
+    const auto          sub  = dir.path() / std::filesystem::path(u8"\u0141\u00F3d\u017A");
+    const auto          file = sub / std::filesystem::path(u8"0001_caf\u00E9.sql");
+    std::filesystem::create_directories(sub);
+    {
+        std::ofstream out(file, std::ios::binary);
+        out << "SELECT 1;\n";
+    }
+
+    const auto listed = migrations_from_directory(sub, Dialect::sqlite);
+    CHECK_EQ(listed.size(), std::size_t{1});
+    CHECK_EQ(listed[0].id, std::string("0001_caf\xC3\xA9"));
+    CHECK_EQ(listed[0].description, std::string("caf\xC3\xA9"));
+    CHECK_EQ(listed[0].origin, utf8(file));
+    CHECK(listed[0].origin.find("\xC5\x81\xC3\xB3" "d\xC5\xBA") != std::string::npos);
+    CHECK(listed[0].origin.ends_with("0001_caf\xC3\xA9.sql"));
+    CHECK_EQ(listed[0].load_statements().size(), std::size_t{1});
+
+    // A refusal names both files in UTF-8.
+    {
+        std::ofstream out(sub / "1_b.sql", std::ios::binary);
+        out << "SELECT 2;\n";
+    }
+    const auto shared = refused<migration_history_error>(
+        [&] { (void)migrations_from_directory(sub, Dialect::sqlite); });
+    CHECK(shared.find("0001_caf\xC3\xA9.sql") != std::string::npos);
+    CHECK(shared.find("\xC5\x81") != std::string::npos);
+}
+
+// A header line's '--' is followed by a space, a tab or the end of the line:
+// MySQL and MariaDB read no other '--' as a comment. One spelling a directive
+// is refused on every dialect; any other is a comment on SQLite and refused
+// on the MySQL family.
+TEST(core, a_header_line_needs_a_space_after_its_dashes) {
+    const TempDirectory dir;
+    DirectoryOptions    options;
+    options.note_directive = "release";
+    const auto list        = [&](Dialect dialect) {
+        return migrations_from_directory(dir.path(), dialect, options);
+    };
+    // What the servers make of it: the line stays in the statement.
+    CHECK(split_script("--phase: any\nSELECT 1;\n", Dialect::mysql).front().starts_with("--"));
+
+    for (const auto* header : {"--phase: any\n", "--baseline\n", "--Release: 1.0\n",
+                               "-- a comment\n--phase: after_schema\n"}) {
+        dir.write("0001_a.sql", std::string(header) + "SELECT 1;\n");
+        for (const auto dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+            const auto message =
+                refused<migration_history_error>([&] { (void)list(dialect); });
+            CHECK(message.find("0001_a.sql") != std::string::npos);
+            CHECK(message.find("Put a space after '--'") != std::string::npos);
+        }
+    }
+
+    for (const auto* header :
+         {"--------\n", "--note to self\n", "--x\n-- phase: before_schema\n"}) {
+        dir.write("0001_a.sql", std::string(header) + "SELECT 1;\n");
+        const auto sqlite = list(Dialect::sqlite);
+        CHECK_EQ(sqlite.size(), std::size_t{1});
+        for (const auto dialect : {Dialect::mysql, Dialect::mariadb}) {
+            const auto message =
+                refused<migration_history_error>([&] { (void)list(dialect); });
+            CHECK(message.find("0001_a.sql") != std::string::npos);
+            CHECK(message.find("Put a space after '--'") != std::string::npos);
+        }
+    }
+    // A comment on SQLite, so the header goes on past it.
+    CHECK(list(Dialect::sqlite).front().phase == MigrationPhase::before_schema);
+
+    // A space, a tab or nothing after '--': read on every dialect.
+    dir.write("0001_a.sql", "--\n--\tphase: after_schema\n-- release: 2.0\nSELECT 1;\n");
+    for (const auto dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        const auto listed = list(dialect);
+        CHECK(listed.front().phase == MigrationPhase::after_schema);
+        CHECK_EQ(listed.front().note, std::string("2.0"));
+    }
+}
+
+// What cannot be read as a migration file is refused, naming it: a note
+// directive that is one of the other two, a file in UTF-16, a link to
+// nothing.
+TEST(core, a_directory_refuses_what_is_no_migration_file) {
+    const TempDirectory dir;
+    dir.write("0001_a.sql", "SELECT 1;\n");
+
+    for (const auto* name : {"phase", "BASELINE", " Phase "}) {
+        DirectoryOptions options;
+        options.note_directive = name;
+        CHECK(refused<migration_error>([&] {
+                  (void)migrations_from_directory(dir.path(), Dialect::sqlite, options);
+              }).find("note_directive") != std::string::npos);
+    }
+
+    for (const auto* mark : {"\xFF\xFE", "\xFE\xFF"}) {
+        dir.write("0002_wide.sql", std::string(mark) + std::string("-\0-\0", 4));
+        const auto wide = refused<migration_history_error>(
+            [&] { (void)migrations_from_directory(dir.path(), Dialect::sqlite); });
+        CHECK(wide.find("0002_wide.sql") != std::string::npos);
+        CHECK(wide.find("UTF-16") != std::string::npos);
+    }
+    dir.remove("0002_wide.sql");
+    CHECK_EQ(migrations_from_directory(dir.path(), Dialect::sqlite).size(), std::size_t{1});
+
+    // A link to nothing, where this platform lets a test make one: Windows
+    // does only with developer mode on, or as an administrator.
+    std::error_code linked;
+    std::filesystem::create_symlink(dir.path() / "0009_gone.sql", dir.path() / "0002_link.sql",
+                                    linked);
+    if (!linked) {
+        const auto dangling = refused<migration_error>(
+            [&] { (void)migrations_from_directory(dir.path(), Dialect::sqlite); });
+        CHECK(dangling.find("0002_link.sql") != std::string::npos);
+        CHECK(dangling.find("link to nothing") != std::string::npos);
+    }
 }
 
 // A file changed after the directory was listed is refused when it comes to

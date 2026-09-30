@@ -703,7 +703,10 @@ runs, naming each such key. One from another schema is refused as for any
 table dropped (`guard_inbound_keys`).
 
 Only the model's own schema: tables live in one schema, and aliases name the
-schemas keys reach into, which are other models' to retire.
+schemas keys reach into, which are other models' to retire. And not a SQLite
+shadow table on its own: an FTS table's `_data`, `_idx` and the rest go with
+the virtual table owning them, and dropped alone would leave it broken, so a
+retirement naming one has no effect. The virtual table is what is retired.
 
 ### D8 -- Identifiers are the injection surface
 
@@ -1692,13 +1695,31 @@ baseline stands for, and a database that ran some of them, or ran them in an
 older form, is one where the baseline's content is exactly what is missing. So
 a baseline is written to be harmless where what it states is there, as the
 pilot's are (`INSERT OR REPLACE` of every row), and the header documents it.
+A baseline is also a new file, numbered after every file any database has run:
+the ids a database recorded anchor `migrate()`'s order rule whether the list
+holds them or not, so one numbered lower is refused as out of order, and an
+existing file given the `-- baseline` line has changed, and is refused as
+changed.
 
 The header is the leading block of `--` lines, read as `key: value`, keys
 ignoring case. Only `phase`, `baseline` and the caller's note directive are
 directives; every other line is a comment, since a header is written for
 people first and free text in it must not be refused. A directive given twice
 is refused rather than resolved, and `-- baseline: no` is refused rather than
-read as a baseline.
+read as a baseline. The `--` of a header line is followed by a space, a tab or
+the end of the line on every dialect, because MySQL and MariaDB read `--` as a
+comment only so and `split_script()` agrees: `--phase: any` would stay in the
+first statement, and the server would answer 1064. Such a line spelling a
+directive is refused on every dialect, since a header that works on SQLite and
+fails on the servers is the one to catch early; any other such line is a
+comment on SQLite and refused on the servers, where it is not one.
+
+The names are UTF-8 on every platform. `path::string()` on Windows is the ANSI
+code page's: it throws for a character outside the page, and for one inside it
+gives the page's bytes -- an id that differs from the one a Linux deployment of
+the same directory records, and that a `utf8mb4` history column refuses. So the
+id, the description, `origin` and every path a message names are taken from
+`u8string()`.
 
 ### A schema copy reads one snapshot through the client, and exists only on the servers
 

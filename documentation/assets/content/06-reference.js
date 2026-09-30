@@ -948,9 +948,9 @@ window.SCHEMATA_DOCS.push({
 <tr><td><code>quote_identifier</code></td><td>function</td><td><a href="#/dialects">Identifiers</a></td></tr>
 <tr><td><code>read_column</code></td><td>function</td><td><a href="#/dml">DML generation</a></td></tr>
 <tr><td><code>read_schema</code></td><td>function</td><td><a href="#/snapshot">Reading a live schema</a></td></tr>
-<tr><td><code>retire_table</code></td><td>function</td><td><a href="#/ensure">Ensuring</a></td></tr>
 <tr><td><code>recorded_fingerprint</code></td><td>function</td><td><a href="#/ensure">Ensuring</a></td></tr>
 <tr><td><code>ReferentialAction</code></td><td>enum</td><td><a href="#/types">Column types</a></td></tr>
+<tr><td><code>retire_table</code></td><td>function</td><td><a href="#/ensure">Ensuring</a></td></tr>
 <tr><td><code>scaffold::emit</code></td><td>function</td><td><a href="#/scaffolding">Scaffolding</a></td></tr>
 <tr><td><code>SchemaDiff</code></td><td>struct</td><td><a href="#/diff">The differ</a></td></tr>
 <tr><td><code>schema_error</code></td><td>exception</td><td><a href="#/errors">Errors</a></td></tr>

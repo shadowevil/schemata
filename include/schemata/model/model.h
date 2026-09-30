@@ -531,6 +531,12 @@ public:
     /// the key. So is one from another schema on MySQL and MariaDB, as for
     /// any table dropped.
     ///
+    /// On SQLite a virtual table is retired by its own name, and its shadow
+    /// tables -- an FTS5 table's `notes_fts_data`, `notes_fts_idx` and the rest
+    /// -- go with it. Retiring a shadow table by name has no effect: it is
+    /// never dropped on its own, which would leave the virtual table broken.
+    /// Retire the virtual table.
+    ///
     /// `validate()` refuses retiring a table the model declares, the same
     /// table twice, and a name that cannot be a table's.
     Model& retire_table(std::string_view name);

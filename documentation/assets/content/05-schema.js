@@ -649,10 +649,15 @@ struct schemata::DirectoryOptions {
     files otherwise than their ids sort as text are refused, naming the files.</p>
     <p>A leading block of <code>--</code> lines is the header: <code>-- phase: any |
     before_schema | after_schema</code>, <code>-- baseline</code>, and the note directive the
-    options name. Other lines are comments. Only the newest <strong>baseline</strong> and the
-    files after it are returned; <code>migrate()</code> accepts a list that leaves out what a
-    database ran, and runs the baseline there as new, so write it to be harmless where its
-    content is already there.</p>
+    options name. Other lines are comments. Each <code>--</code> is followed by a space: MySQL
+    and MariaDB do not read <code>--phase</code> as a comment, and such a line is refused,
+    naming the file. Only the newest <strong>baseline</strong> and the files after it are
+    returned; <code>migrate()</code> accepts a list that leaves out what a database ran, and
+    runs the baseline there as new, so write it to be harmless where its content is already
+    there. A baseline is a <strong>new</strong> file, numbered after every file any database
+    has run: one numbered lower is refused as out of order, the recorded ids anchoring the
+    order, and an existing file turned into a baseline is refused as changed. Ids and
+    origins are the file names' UTF-8 on every platform.</p>
     <p>The content hash is of the file's bytes: Schemata's own FNV-1a by default,
     <code>FileHash::fnv1a64</code> for the standard FNV-1a 64 (sixteen lowercase hex digits) a
     history recorded by another loader may hold. A file is read again only to run, and refused

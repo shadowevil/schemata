@@ -327,11 +327,13 @@ inline constexpr std::string_view migrations_table = "__schemata_migrations";
 /// baseline and hand over only the baseline onward -- which
 /// `migrations_from_directory()` does for a directory of `.sql` files. The
 /// baseline itself is new to a database that ran what it replaced, and runs
-/// there: write it to be harmless where its content is already there. What a recorded migration
-/// still does is anchor the order rule: a migration given that has never run
-/// and sorts below the highest completed id on record -- in the list or not --
-/// is refused unless `MigrateOptions::allow_out_of_order`. A migration given
-/// that has run is compared with what it was, and an edit is refused as ever.
+/// there: write it to be harmless where its content is already there. What a
+/// recorded migration still does is anchor the order rule: a migration given
+/// that has never run and sorts below the highest completed id on record -- in
+/// the list or not -- is refused unless `MigrateOptions::allow_out_of_order`,
+/// so a baseline is a new id, after every one any database has run. A
+/// migration given that has run is compared with what it was, and an edit is
+/// refused as ever.
 ///
 /// **Only one process at a time.** The run takes a lock for its whole
 /// duration -- `GET_LOCK()` on the MySQL family, the write lock an immediate

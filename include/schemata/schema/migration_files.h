@@ -33,7 +33,9 @@ enum class FileHash {
 struct DirectoryOptions {
     /// The header directive whose value becomes `Migration::note`: `"release"`
     /// reads `-- release: 1.4.0` as the note `1.4.0`. Matched as the other
-    /// directives are, ignoring case. Empty reads no note.
+    /// directives are, ignoring case. Empty reads no note; `phase` and
+    /// `baseline`, in any case, are the other two directives, and refused with
+    /// `migration_error` as the directory is listed.
     std::string note_directive{};
 
     /// The phase of a file that declares none with `-- phase:`.
@@ -54,12 +56,16 @@ struct DirectoryOptions {
 ///
 /// **Which files.** Every regular file in `directory` itself -- not its
 /// subdirectories -- whose extension is `.sql`, in any case; any other file
-/// is ignored, a README beside the scripts say. A `.sql` file's name must be
-/// digits, an underscore and a name holding no dot -- `^[0-9]+_[^.]+\.sql$`,
-/// `0004_seed_world_content.sql` -- or it is refused, named. The id is the
-/// name without `.sql` (`0004_seed_world_content`), the description what
-/// follows the first underscore. Two files whose leading numbers are one
-/// number -- `0004_a.sql` and `4_b.sql` too -- are refused, both named.
+/// is ignored, a README beside the scripts say. A `.sql` entry that is a
+/// symbolic link to nothing is refused, named, rather than skipped. A `.sql`
+/// file's name must be digits, an underscore and a name holding no dot --
+/// `^[0-9]+_[^.]+\.sql$`, `0004_seed_world_content.sql` -- or it is refused,
+/// named. The id is the name without `.sql` (`0004_seed_world_content`), the
+/// description what follows the first underscore. Both are the name's UTF-8
+/// on every platform -- on Windows too, where a path's `string()` is the ANSI
+/// code page's -- and so is `origin`, and every path a message names. Two
+/// files whose leading numbers are one number -- `0004_a.sql` and `4_b.sql`
+/// too -- are refused, both named.
 ///
 /// **In what order.** By the leading number, as a number. `migrate()` orders
 /// ids as text, so a directory whose numbers and ids order differently --
@@ -68,10 +74,10 @@ struct DirectoryOptions {
 ///
 /// **The header.** A file may open with a block of lines that each start with
 /// `--`, blank lines among them allowed; it ends at the first line that is
-/// neither. A UTF-8 byte order mark before it is skipped. Each line of the
-/// block is read as `-- key: value`, or `-- key` for one that takes no value,
-/// the key and value trimmed and the key compared ignoring case; three keys
-/// are directives:
+/// neither. A UTF-8 byte order mark before it is skipped; a file that begins
+/// with a UTF-16 one is refused, named. Each line of the block is read as
+/// `-- key: value`, or `-- key` for one that takes no value, the key and value
+/// trimmed and the key compared ignoring case; three keys are directives:
 ///
 /// - `-- phase: <value>`: `any`, `before_schema` or `after_schema`, ignoring
 ///   case, as `Migration::phase`. Any other value is refused, naming the file
@@ -84,14 +90,30 @@ struct DirectoryOptions {
 /// for people first. A directive given twice in one file is refused. Nothing
 /// past the block is read as a directive.
 ///
+/// The `--` is followed by a space, a tab or the end of the line, on every
+/// dialect: MySQL and MariaDB read `--` as a comment only so, and a line such
+/// as `--phase: any` would reach the server as the start of the first
+/// statement, to be refused there. A header line that spells a directive with
+/// no space after `--` is refused, naming the file. Any other such line --
+/// `--note`, `-------` -- is a comment on SQLite, which reads `--` alone as
+/// one, and is refused on the MySQL family, naming the file, for the reason
+/// above.
+///
 /// **Baselines.** A project may squash its history into a baseline: a file
 /// that states in full what the files before it built up, marked `--
-/// baseline`. Only the newest baseline and the files after it are returned;
-/// the older ones are listed, their headers checked and their names held to
-/// the rules above, but not read further or returned. `migrate()` takes such a
-/// list as it promises to: a recorded migration the list leaves out is not
-/// run, not compared and not refused -- it still anchors the order rule, and
-/// the baseline sorts after every file it replaced. So on a database that
+/// baseline`. A baseline is a **new** file, numbered after every file any
+/// database has run. One numbered lower sorts before a migration that
+/// database recorded, and is refused as out of order: the ids a database
+/// recorded anchor the order rule whether or not the list still holds them.
+/// An existing file turned into a baseline -- the header line added to a file
+/// that has run -- has changed, and is refused as changed.
+///
+/// Only the newest baseline and the files after it are returned; the older
+/// ones are listed, their headers checked and their names held to the rules
+/// above, but not read further or returned. `migrate()` takes such a list as
+/// it promises to: a recorded migration the list leaves out is not run, not
+/// compared and not refused -- it still anchors the order rule, and the
+/// baseline sorts after every file it replaced. So on a database that
 /// ran the replaced files, the baseline has never run, and **runs**: it is
 /// new to that database as to a new one. Write it to be harmless where what
 /// it states is already there -- `CREATE TABLE IF NOT EXISTS`, `INSERT ...
@@ -112,14 +134,18 @@ struct DirectoryOptions {
 ///
 /// Nothing is sent to a database.
 ///
-/// \throws migration_error when `directory` is not a directory or a file in it
-///         cannot be read.
+/// \throws migration_error when `directory` is not a directory, a file in it
+///         cannot be read, a `.sql` entry is a symbolic link to nothing, a
+///         name has no UTF-8 (half a surrogate pair, on Windows), or
+///         `note_directive` is `phase` or `baseline`.
 /// \throws migration_history_error (a `schema_error`) for a `.sql` file named
 ///         outside the pattern, an unknown phase, a directive given twice or a
-///         `baseline` given a value (`MigrationRefusal::malformed`), two files
-///         sharing a number (`MigrationRefusal::duplicate`), and numbers that
-///         order the files otherwise than their ids (`malformed`), each naming
-///         the file.
+///         `baseline` given a value, a header line with no space after its
+///         `--` (on SQLite only where it spells a directive), and a file that
+///         begins with a UTF-16 byte order mark (`MigrationRefusal::malformed`);
+///         two files sharing a number (`MigrationRefusal::duplicate`); and
+///         numbers that order the files otherwise than their ids (`malformed`);
+///         each naming the file.
 [[nodiscard]] std::vector<Migration> migrations_from_directory(
     const std::filesystem::path& directory, Dialect dialect,
     const DirectoryOptions& options = {});
