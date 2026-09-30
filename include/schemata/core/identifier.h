@@ -22,9 +22,15 @@ namespace schemata {
 ///
 /// - `insert_rows()` and `upsert_rows()` in `<schemata/query/bulk.h>`, and
 ///   their `Context` forwarders: a table and its column names.
-/// - `BulkOptions::schema` of every multi-row write there, or the name an
-///   alias is bound to in `BulkOptions::schema_bindings`: a schema name,
-///   qualifying the table.
+/// - `select_rows()`, `for_each_row()`, `count_rows()`, `max_of()`,
+///   `insert_row()`, `update_rows()` and `delete_rows()` in
+///   `<schemata/query/rows.h>`, and their `Context` forwarders: a table, the
+///   columns read, written or assigned (`ColumnValues`), the column of
+///   `max_of()`, and every column a `RowFilter` from `where::` names or an
+///   `OrderBy` sorts by.
+/// - `TableTarget::schema` -- of `BulkOptions`, `ReadOptions` and the writes
+///   above -- or the name an alias is bound to in
+///   `TableTarget::schema_bindings`: a schema name, qualifying the table.
 /// - `driver::Connection::savepoint()`, `release_savepoint()` and
 ///   `rollback_to()`, and `Context::savepoint()`, `release_savepoint()` and
 ///   `rollback_to()`, which reach them: a savepoint name.
@@ -43,12 +49,13 @@ namespace schemata {
 ///   rest: whatever they are handed.
 ///
 /// The calls that send a statement refuse an empty name, or one holding a
-/// NUL, as the caller's mistake before the name is sent: the bulk writes'
-/// tables and columns and the savepoints with `query_build_error`, the schema
-/// and database names -- a bulk write's target schema among them -- with
-/// `schema_error`, as `identifier_problem()` finds them (an empty target
-/// schema is not a name: it means the session's own). The DDL builders only
-/// produce text, and leave that to `quote_identifier()`.
+/// NUL, as the caller's mistake before the name is sent: the tables and
+/// columns of the bulk writes and of the reads and writes by name, and the
+/// savepoints, with `query_build_error`, the schema and database names -- a
+/// `TableTarget`'s schema among them -- with `schema_error`, as
+/// `identifier_problem()` finds them (an empty target schema is not a name:
+/// it means the session's own). The DDL builders only produce text, and leave
+/// that to `quote_identifier()`.
 
 /// Quote an identifier for the given dialect.
 ///

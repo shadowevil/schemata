@@ -19,6 +19,7 @@
 #include <schemata/model/model.h>
 #include <schemata/query/bulk.h>
 #include <schemata/query/query.h>
+#include <schemata/query/rows.h>
 #include <schemata/query/tracker.h>
 #include <schemata/schema/differ.h>
 #include <schemata/schema/manage.h>
@@ -278,6 +279,66 @@ public:
                              const std::vector<std::vector<Value>>& rows,
                              const BulkOptions&                     options = {}) {
         return schemata::upsert_rows(*connection_, *model_, table, columns, rows, options);
+    }
+
+    // -- by table and column name ------------------------------------------
+    //
+    // The calls of <schemata/query/rows.h>, on this context's connection and
+    // with its model, which checks a table it holds and types what is read
+    // from it. None of them touches the change tracker.
+
+    /// Read rows of a table by column name. See `schemata::select_rows()`;
+    /// empty `columns` reads every column the model maps on a table it holds.
+    [[nodiscard]] RowSet select_rows(std::string_view                table,
+                                     const std::vector<std::string>& columns = {},
+                                     const RowFilter&                filter  = {},
+                                     const ReadOptions&              options = {}) const {
+        return schemata::select_rows(*connection_, *model_, table, columns, filter, options);
+    }
+
+    /// Read rows one at a time into `fn`. See `schemata::for_each_row()`.
+    template <typename F>
+        requires std::invocable<F&, const RowView&>
+    std::int64_t for_each_row(std::string_view table, const std::vector<std::string>& columns,
+                              const RowFilter& filter, const ReadOptions& options,
+                              F&& fn) const {
+        return schemata::for_each_row(*connection_, *model_, table, columns, filter, options,
+                                      std::forward<F>(fn));
+    }
+
+    /// Count the rows a filter matches. See `schemata::count_rows()`.
+    [[nodiscard]] std::int64_t count_rows(std::string_view table, const RowFilter& filter = {},
+                                          const TableTarget& target = {}) const {
+        return schemata::count_rows(*connection_, *model_, table, filter, target);
+    }
+
+    /// The largest value of a column. See `schemata::max_of()`.
+    [[nodiscard]] Value max_of(std::string_view table, std::string_view column,
+                               const RowFilter& filter = {},
+                               const TableTarget& target = {}) const {
+        return schemata::max_of(*connection_, *model_, table, column, filter, target);
+    }
+
+    /// Insert one row by column name, and read its generated key back. See
+    /// `schemata::insert_row()`.
+    std::optional<std::int64_t> insert_row(std::string_view                table,
+                                           const std::vector<std::string>& columns,
+                                           const std::vector<Value>&       values,
+                                           const TableTarget&              target = {}) {
+        return schemata::insert_row(*connection_, *model_, table, columns, values, target);
+    }
+
+    /// Assign columns of the rows a filter matches; the rows matched. See
+    /// `schemata::update_rows()`.
+    std::int64_t update_rows(std::string_view table, const ColumnValues& set,
+                             const RowFilter& filter, const TableTarget& target = {}) {
+        return schemata::update_rows(*connection_, *model_, table, set, filter, target);
+    }
+
+    /// Delete the rows a filter matches. See `schemata::delete_rows()`.
+    std::int64_t delete_rows(std::string_view table, const RowFilter& filter,
+                             const TableTarget& target = {}) {
+        return schemata::delete_rows(*connection_, *model_, table, filter, target);
     }
 
     /// Apply every pending change.

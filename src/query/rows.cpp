@@ -1,0 +1,1056 @@
+#include <schemata/query/rows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <format>
+#include <limits>
+#include <stdexcept>
+#include <utility>
+#include <variant>
+
+#include <schemata/core/identifier.h>
+#include <schemata/query/materialise.h>
+#include <schemata/query/query.h>
+
+#include "driver/session_facts.h"
+#include "query/named_table.h"
+#include "schema/target_schema.h"
+
+namespace schemata {
+namespace {
+
+using detail::RowFilterNode;
+using detail::RowFilterOp;
+using detail::RowFilterPtr;
+
+[[nodiscard]] RowFilter make_filter(RowFilterNode node) {
+    return RowFilter(std::make_shared<const RowFilterNode>(std::move(node)));
+}
+
+[[nodiscard]] bool is(const RowFilter& filter, RowFilterOp op) noexcept {
+    return !filter.empty() && filter.node()->op == op;
+}
+
+/// Refuse a value a comparison could never be true of.
+void require_filter_value(const Value& value, std::string_view column) {
+    if (value.is_null()) {
+        throw query_build_error(std::format(
+            "schemata: a filter compares '{}' with NULL, which is never true whatever the "
+            "operator: SQL compares nothing with NULL. Use where::is_null() or "
+            "where::is_not_null() to ask for one.",
+            detail::before_nul(column)));
+    }
+    if (std::holds_alternative<double>(value.storage()) && std::isnan(value.as_real())) {
+        throw query_build_error(std::format(
+            "schemata: a filter compares '{}' with NaN, which is unequal to everything, "
+            "itself included -- and SQLite binds it as NULL. Compare against the condition "
+            "the NaN stands for instead.",
+            detail::before_nul(column)));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Emission
+// ---------------------------------------------------------------------------
+
+enum : int {
+    prec_or   = 1,
+    prec_and  = 2,
+    prec_leaf = 3,
+};
+
+[[nodiscard]] int precedence(const RowFilterNode& node) noexcept {
+    switch (node.op) {
+        case RowFilterOp::or_:  return prec_or;
+        case RowFilterOp::and_: return prec_and;
+        default:                return prec_leaf;
+    }
+}
+
+[[nodiscard]] std::string_view comparison(RowFilterOp op) noexcept {
+    switch (op) {
+        case RowFilterOp::eq: return " = ?";
+        case RowFilterOp::ne: return " <> ?";
+        case RowFilterOp::lt: return " < ?";
+        case RowFilterOp::le: return " <= ?";
+        case RowFilterOp::gt: return " > ?";
+        case RowFilterOp::ge: return " >= ?";
+        default:              return {};
+    }
+}
+
+struct FilterEmitter {
+    Dialect          dialect;
+    std::string_view subject;
+    SqlFragment      out;
+
+    [[nodiscard]] std::string column(const std::string& name) const {
+        detail::require_quotable(name, std::format("a column name in {}", subject));
+        return quote_identifier(name, dialect);
+    }
+
+    void child(const RowFilterPtr& node, int context) {
+        if (!node) {
+            throw query_build_error("schemata: a filter node is missing an operand");
+        }
+        const bool wrap = precedence(*node) < context;
+        if (wrap) {
+            out.text += '(';
+        }
+        write(*node);
+        if (wrap) {
+            out.text += ')';
+        }
+    }
+
+    void write(const RowFilterNode& node) {
+        switch (node.op) {
+            case RowFilterOp::all:  out.text += "1 = 1"; return;
+            case RowFilterOp::none: out.text += "1 = 0"; return;
+
+            case RowFilterOp::eq:
+            case RowFilterOp::ne:
+            case RowFilterOp::lt:
+            case RowFilterOp::le:
+            case RowFilterOp::gt:
+            case RowFilterOp::ge:
+                out.text += column(node.column);
+                out.text += comparison(node.op);
+                out.params.push_back(node.values.at(0));
+                return;
+
+            case RowFilterOp::in:
+                if (node.values.empty()) {
+                    // `IN ()` is a syntax error on every engine; an empty set
+                    // is the constant it means. The column is checked all the
+                    // same: a wrong name is wrong whatever the list holds.
+                    (void)column(node.column);
+                    out.text += "1 = 0";
+                    return;
+                }
+                out.text += column(node.column);
+                out.text += " IN (";
+                for (std::size_t i = 0; i < node.values.size(); ++i) {
+                    out.text += i == 0 ? "?" : ", ?";
+                    out.params.push_back(node.values[i]);
+                }
+                out.text += ')';
+                return;
+
+            case RowFilterOp::is_null:
+                out.text += column(node.column) + " IS NULL";
+                return;
+            case RowFilterOp::is_not_null:
+                out.text += column(node.column) + " IS NOT NULL";
+                return;
+
+            case RowFilterOp::starts_with:
+                out.text += column(node.column);
+                out.text += std::format(" LIKE ? ESCAPE '{}'", detail::like_escape);
+                out.params.emplace_back(detail::like_prefix(node.values.at(0).as_text()));
+                return;
+
+            case RowFilterOp::and_:
+                child(node.lhs, prec_and);
+                out.text += " AND ";
+                child(node.rhs, prec_and);
+                return;
+            case RowFilterOp::or_:
+                child(node.lhs, prec_or);
+                out.text += " OR ";
+                child(node.rhs, prec_or);
+                return;
+
+            case RowFilterOp::not_:
+                // Always parenthesised: under MySQL's HIGH_NOT_PRECEDENCE,
+                // `NOT a = ?` reads as `(NOT a) = ?`.
+                out.text += "NOT (";
+                child(node.lhs, 0);
+                out.text += ')';
+                return;
+        }
+        throw query_build_error("schemata: a filter node has an unknown operator");
+    }
+};
+
+/// Every column a filter names, in order, repeats included.
+void filter_columns(const RowFilterPtr& node, std::vector<const std::string*>& out) {
+    if (!node) {
+        return;
+    }
+    switch (node->op) {
+        case RowFilterOp::and_:
+        case RowFilterOp::or_:
+            filter_columns(node->lhs, out);
+            filter_columns(node->rhs, out);
+            return;
+        case RowFilterOp::not_:
+            filter_columns(node->lhs, out);
+            return;
+        case RowFilterOp::all:
+        case RowFilterOp::none:
+            return;
+        default:
+            out.push_back(&node->column);
+            return;
+    }
+}
+
+/// ` WHERE ...`, or nothing for an empty filter or `where::all()`.
+void append_where(SqlFragment& sql, const RowFilter& filter, Dialect dialect,
+                  std::string_view subject) {
+    auto clause = detail::filter_sql(filter, dialect, subject);
+    if (clause.text.empty()) {
+        return;
+    }
+    sql.text += " WHERE ";
+    sql.text += clause.text;
+    sql.params.insert(sql.params.end(), std::make_move_iterator(clause.params.begin()),
+                      std::make_move_iterator(clause.params.end()));
+}
+
+// ---------------------------------------------------------------------------
+// One call's table
+// ---------------------------------------------------------------------------
+
+/// The table a call names, settled: its target schema resolved, and the
+/// model's table where the model holds it.
+struct Access : detail::NamedTable {
+    const Table* modelled = nullptr;
+
+    /// The call, as messages name it: "update_rows() on 'hb.items'".
+    std::string call;
+};
+
+[[nodiscard]] Access settle(driver::Connection& connection, const Model* model,
+                            std::string_view table, const TableTarget& target,
+                            std::string_view call) {
+    // A name the caller hands the library to quote, so a name quoting cannot
+    // take is the caller's mistake, not the model's defect.
+    detail::require_quotable(table, std::format("{}'s table name", call));
+
+    Access access;
+    access.table = std::string(table);
+    // Sends nothing. Settled first, so every refusal below names the table as
+    // schema.table.
+    detail::settle_target(access, connection.dialect(), target);
+    access.call     = std::format("{} on '{}'", call, access.shown);
+    access.modelled = model != nullptr ? model->find_table(table) : nullptr;
+    return access;
+}
+
+/// Check one column name the call was handed: quotable, and mapped where the
+/// model holds the table. The model's column, or null.
+const Column* check_column(const Access& access, std::string_view name,
+                           std::string_view what) {
+    detail::require_quotable(name, std::format("{} in {}", what, access.call));
+    if (access.modelled == nullptr) {
+        return nullptr;
+    }
+    const Column* column = detail::mapped_column(*access.modelled, name);
+    if (column == nullptr) {
+        throw query_build_error(std::format("schemata: the model maps no column '{}' on '{}'",
+                                            detail::before_nul(name), access.shown));
+    }
+    return column;
+}
+
+void check_filter(const Access& access, const RowFilter& filter) {
+    std::vector<const std::string*> names;
+    filter_columns(filter.node(), names);
+    for (const std::string* name : names) {
+        (void)check_column(access, *name, "a filter's column name");
+    }
+}
+
+void require_condition(const Access& access, const RowFilter& filter) {
+    if (filter.empty()) {
+        throw query_build_error(std::format(
+            "schemata: {} was given an empty filter. A write refuses one, so a filter that "
+            "was built up to nothing does not reach every row by accident: pass where::all() "
+            "to mean every row.",
+            access.call));
+    }
+}
+
+/// Refuse a value no engine stores alike, as a save refuses it.
+void require_storable_value(const Access& access, const Value& value, const Column* column,
+                            std::string_view name) {
+    if (column != nullptr) {
+        detail::require_storable(value, *access.modelled, *column);
+        return;
+    }
+    // Tested first, so the message is only formatted for a value refused.
+    if (std::holds_alternative<double>(value.storage()) && !std::isfinite(value.as_real())) {
+        detail::require_storable(value, std::format("'{}.{}'", access.shown, name));
+    }
+}
+
+/// Run `body` against the table's target schema: found on the server first,
+/// and refused by name where a statement finds it gone since.
+template <typename Body>
+auto on_target(driver::Connection& connection, const Access& access, Body&& body) {
+    detail::require_target(connection, access);
+    try {
+        return body();
+    } catch (const database_error& e) {
+        detail::refuse_lost_target(connection, access, e.native_code());
+        throw;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading a value
+// ---------------------------------------------------------------------------
+
+/// A value as the engine hands it back, for a column no model types.
+[[nodiscard]] Value natural_value(const driver::Statement& row, int index) {
+    switch (row.cell_kind(index)) {
+        case driver::CellKind::null:    return Value{};
+        case driver::CellKind::integer: return Value{row.get_int64(index)};
+        case driver::CellKind::unsigned_integer: {
+            // Signed where it fits, so an UNSIGNED column's 5 is the 5 an
+            // INT's is -- and SQLite's, which has no unsigned integer.
+            const auto bits = static_cast<std::uint64_t>(row.get_int64(index));
+            if (bits <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                return Value{static_cast<std::int64_t>(bits)};
+            }
+            return Value{bits};
+        }
+        case driver::CellKind::real: return Value{row.get_double(index)};
+        case driver::CellKind::text: return Value{row.get_string(index)};
+        case driver::CellKind::blob: return Value{row.get_blob(index)};
+    }
+    return Value{row.get_string(index)};
+}
+
+[[nodiscard]] Value cell_value(const driver::Statement& row, int index, const Column* column,
+                               std::string_view table) {
+    if (column == nullptr) {
+        return natural_value(row, index);
+    }
+    try {
+        return read_column(row, index, column->type);
+    } catch (const conversion_error& e) {
+        std::string_view said = e.what();
+        if (said.starts_with("schemata: ")) {
+            said.remove_prefix(10);
+        }
+        throw conversion_error(
+            std::format("schemata: reading '{}.{}': {}", table, column->name, said));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------
+
+/// A read, settled: the columns, the model's column for each where it holds
+/// the table, and the statement.
+struct Read {
+    Access                     access;
+    std::vector<std::string>   columns;
+    std::vector<const Column*> mapped;
+    SqlFragment                sql;
+};
+
+[[nodiscard]] Read plan_read(driver::Connection& connection, const Model* model,
+                             std::string_view table, const std::vector<std::string>& columns,
+                             const RowFilter& filter, const ReadOptions& options,
+                             std::string_view call) {
+    Read read;
+    read.access = settle(connection, model, table, options, call);
+    const Access& access = read.access;
+
+    if (columns.empty()) {
+        if (access.modelled == nullptr) {
+            throw query_build_error(std::format(
+                "schemata: {} names no columns. Without a model holding the table there is "
+                "no list to read, and SELECT * would read whatever the table has today, in "
+                "its order, into positions written against the columns it had before. Name "
+                "the columns.",
+                access.call));
+        }
+        for (const Column& column : access.modelled->columns) {
+            read.columns.push_back(column.name);
+            read.mapped.push_back(&column);
+        }
+    } else {
+        read.columns = columns;
+        for (const auto& name : columns) {
+            read.mapped.push_back(check_column(access, name, "a column name"));
+        }
+        detail::require_distinct(columns, "the column list", access.shown);
+    }
+
+    check_filter(access, filter);
+
+    std::vector<OrderBy> order = options.order_by;
+    for (const OrderBy& by : order) {
+        (void)check_column(access, by.column, "an order_by column name");
+    }
+    if (order.empty() && access.modelled != nullptr) {
+        for (const Column* key : access.modelled->key_columns()) {
+            order.push_back(OrderBy::asc(key->name));
+        }
+    }
+
+    read.sql = detail::select_rows_sql(connection.dialect(), access.target.name, access.table,
+                                       read.columns, filter, order, options.limit,
+                                       options.offset);
+    return read;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Filters
+// ---------------------------------------------------------------------------
+
+namespace detail {
+
+RowFilter compare_filter(RowFilterOp op, std::string_view column, Value value) {
+    require_filter_value(value, column);
+    RowFilterNode node;
+    node.op     = op;
+    node.column = std::string(column);
+    node.values.push_back(std::move(value));
+    return make_filter(std::move(node));
+}
+
+RowFilter in_filter(std::string_view column, std::vector<Value> values) {
+    for (const Value& value : values) {
+        require_filter_value(value, column);
+    }
+    RowFilterNode node;
+    node.op     = RowFilterOp::in;
+    node.column = std::string(column);
+    node.values = std::move(values);
+    return make_filter(std::move(node));
+}
+
+std::string like_prefix(std::string_view prefix) {
+    std::string out;
+    out.reserve(prefix.size() + 2);
+    for (const char c : prefix) {
+        if (c == like_escape || c == '%' || c == '_') {
+            out += like_escape;
+        }
+        out += c;
+    }
+    out += '%';
+    return out;
+}
+
+SqlFragment filter_sql(const RowFilter& filter, Dialect dialect,
+                       std::string_view subject) {
+    if (filter.empty() || filter.node()->op == RowFilterOp::all) {
+        return {};
+    }
+    FilterEmitter emitter{dialect, subject, {}};
+    emitter.write(*filter.node());
+    return std::move(emitter.out);
+}
+
+SqlFragment select_rows_sql(Dialect dialect, std::string_view schema, std::string_view table,
+                            const std::vector<std::string>& columns, const RowFilter& filter,
+                            const std::vector<OrderBy>& order_by,
+                            std::optional<std::size_t> limit, std::size_t offset) {
+    SqlFragment sql;
+    sql.text = "SELECT ";
+    for (std::size_t i = 0; i < columns.size(); ++i) {
+        sql.text += i == 0 ? "" : ", ";
+        sql.text += quote_identifier(columns[i], dialect);
+    }
+    sql.text += " FROM ";
+    sql.text += qualified_table(schema, table, dialect);
+    append_where(sql, filter, dialect, std::format("the filter on '{}'", table));
+
+    for (std::size_t i = 0; i < order_by.size(); ++i) {
+        sql.text += i == 0 ? " ORDER BY " : ", ";
+        sql.text += quote_identifier(order_by[i].column, dialect);
+        sql.text += order_by[i].descending ? " DESC" : " ASC";
+    }
+
+    constexpr auto most = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max());
+    if (limit.has_value()) {
+        sql.text += " LIMIT ?";
+        sql.params.emplace_back(static_cast<std::int64_t>(std::min(*limit, most)));
+    } else if (offset != 0) {
+        // Neither family has an OFFSET without a LIMIT; each has its own
+        // spelling of none.
+        sql.text += " LIMIT ?";
+        if (dialect == Dialect::sqlite) {
+            sql.params.emplace_back(std::int64_t{-1});
+        } else {
+            sql.params.emplace_back(std::numeric_limits<std::uint64_t>::max());
+        }
+    }
+    if (offset != 0) {
+        sql.text += " OFFSET ?";
+        sql.params.emplace_back(static_cast<std::int64_t>(std::min(offset, most)));
+    }
+    return sql;
+}
+
+SqlFragment count_rows_sql(Dialect dialect, std::string_view schema, std::string_view table,
+                           const RowFilter& filter) {
+    SqlFragment sql;
+    sql.text = "SELECT COUNT(*) FROM " + qualified_table(schema, table, dialect);
+    append_where(sql, filter, dialect, std::format("the filter on '{}'", table));
+    return sql;
+}
+
+SqlFragment max_of_sql(Dialect dialect, std::string_view schema, std::string_view table,
+                       std::string_view column, const RowFilter& filter) {
+    SqlFragment sql;
+    sql.text = std::format("SELECT MAX({}) FROM {}", quote_identifier(column, dialect),
+                           qualified_table(schema, table, dialect));
+    append_where(sql, filter, dialect, std::format("the filter on '{}'", table));
+    return sql;
+}
+
+SqlFragment update_rows_sql(Dialect dialect, std::string_view schema, std::string_view table,
+                            const ColumnValues& set, const RowFilter& filter) {
+    SqlFragment sql;
+    sql.text = "UPDATE " + qualified_table(schema, table, dialect) + " SET ";
+    for (std::size_t i = 0; i < set.size(); ++i) {
+        sql.text += i == 0 ? "" : ", ";
+        sql.text += quote_identifier(set[i].first, dialect);
+        sql.text += " = ?";
+        sql.params.push_back(set[i].second);
+    }
+    append_where(sql, filter, dialect, std::format("the filter on '{}'", table));
+    return sql;
+}
+
+SqlFragment delete_rows_sql(Dialect dialect, std::string_view schema, std::string_view table,
+                            const RowFilter& filter) {
+    SqlFragment sql;
+    sql.text = "DELETE FROM " + qualified_table(schema, table, dialect);
+    append_where(sql, filter, dialect, std::format("the filter on '{}'", table));
+    return sql;
+}
+
+std::string insert_row_sql(Dialect dialect, std::string_view schema, std::string_view table,
+                           const std::vector<std::string>& columns) {
+    std::string sql = "INSERT INTO " + qualified_table(schema, table, dialect);
+    if (columns.empty()) {
+        return sql + (dialect == Dialect::sqlite ? " DEFAULT VALUES" : " () VALUES ()");
+    }
+    std::string values;
+    for (std::size_t i = 0; i < columns.size(); ++i) {
+        sql += i == 0 ? " (" : ", ";
+        values += i == 0 ? "?" : ", ?";
+        sql += quote_identifier(columns[i], dialect);
+    }
+    return sql + ") VALUES (" + values + ")";
+}
+
+std::int64_t for_each_row(driver::Connection& connection, const Model* model,
+                          std::string_view table, const std::vector<std::string>& columns,
+                          const RowFilter& filter, const ReadOptions& options,
+                          RowVisitor visit) {
+    const Read read = plan_read(connection, model, table, columns, filter, options,
+                                "for_each_row()");
+    return on_target(connection, read.access, [&] {
+        auto stmt = connection.prepare_cached(read.sql.text);
+        bind_params(*stmt, read.sql.params);
+        const RowView row(*stmt, read.columns, read.mapped, read.access.shown);
+        std::int64_t  seen = 0;
+        while (stmt->step()) {
+            ++seen;
+            if (!visit.call(visit.callable, row)) {
+                break;
+            }
+        }
+        return seen;
+    });
+}
+
+} // namespace detail
+
+namespace where {
+
+RowFilter all() {
+    RowFilterNode node;
+    node.op = RowFilterOp::all;
+    return make_filter(std::move(node));
+}
+
+RowFilter in(std::string_view column, std::vector<Value> values) {
+    return detail::in_filter(column, std::move(values));
+}
+
+RowFilter is_null(std::string_view column) {
+    RowFilterNode node;
+    node.op     = RowFilterOp::is_null;
+    node.column = std::string(column);
+    return make_filter(std::move(node));
+}
+
+RowFilter is_not_null(std::string_view column) {
+    RowFilterNode node;
+    node.op     = RowFilterOp::is_not_null;
+    node.column = std::string(column);
+    return make_filter(std::move(node));
+}
+
+RowFilter starts_with(std::string_view column, std::string_view prefix) {
+    RowFilterNode node;
+    node.op     = RowFilterOp::starts_with;
+    node.column = std::string(column);
+    node.values.emplace_back(std::string(prefix));
+    return make_filter(std::move(node));
+}
+
+} // namespace where
+
+RowFilter operator&&(const RowFilter& lhs, const RowFilter& rhs) {
+    // Empty and all are both the identity; kept apart only so that a write
+    // can tell a filter that says "every row" from one that says nothing.
+    if (lhs.empty() || is(lhs, RowFilterOp::all)) {
+        return rhs.empty() ? lhs : rhs;
+    }
+    if (rhs.empty() || is(rhs, RowFilterOp::all)) {
+        return lhs;
+    }
+    RowFilterNode node;
+    node.op  = RowFilterOp::and_;
+    node.lhs = lhs.node();
+    node.rhs = rhs.node();
+    return make_filter(std::move(node));
+}
+
+RowFilter operator||(const RowFilter& lhs, const RowFilter& rhs) {
+    if (lhs.empty()) {
+        return rhs;
+    }
+    if (rhs.empty()) {
+        return lhs;
+    }
+    if (is(lhs, RowFilterOp::all)) {
+        return lhs;
+    }
+    if (is(rhs, RowFilterOp::all)) {
+        return rhs;
+    }
+    RowFilterNode node;
+    node.op  = RowFilterOp::or_;
+    node.lhs = lhs.node();
+    node.rhs = rhs.node();
+    return make_filter(std::move(node));
+}
+
+RowFilter operator!(const RowFilter& operand) {
+    if (operand.empty()) {
+        return operand;
+    }
+    RowFilterNode node;
+    switch (operand.node()->op) {
+        case RowFilterOp::all:  node.op = RowFilterOp::none; break;
+        case RowFilterOp::none: node.op = RowFilterOp::all; break;
+        default:
+            node.op  = RowFilterOp::not_;
+            node.lhs = operand.node();
+            break;
+    }
+    return make_filter(std::move(node));
+}
+
+// ---------------------------------------------------------------------------
+// Rows read
+// ---------------------------------------------------------------------------
+
+namespace {
+
+[[nodiscard]] std::optional<std::size_t> index_in(const std::vector<std::string>& columns,
+                                                  std::string_view name) noexcept {
+    for (std::size_t i = 0; i < columns.size(); ++i) {
+        if (detail::same_name(columns[i], name)) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+std::optional<std::size_t> RowSet::column_index(std::string_view name) const noexcept {
+    return index_in(columns, name);
+}
+
+std::size_t RowView::size() const noexcept {
+    return columns_->size();
+}
+
+std::optional<std::size_t> RowView::column_index(std::string_view name) const noexcept {
+    return index_in(*columns_, name);
+}
+
+int RowView::at(std::size_t index) const {
+    if (index >= columns_->size()) {
+        throw std::out_of_range(std::format(
+            "schemata: column {} of a row of {} column(s)", index, columns_->size()));
+    }
+    return static_cast<int>(index);
+}
+
+bool RowView::is_null(std::size_t index) const {
+    return statement_->is_null(at(index));
+}
+
+std::int64_t RowView::get_int64(std::size_t index) const {
+    return statement_->get_int64(at(index));
+}
+
+double RowView::get_double(std::size_t index) const {
+    return statement_->get_double(at(index));
+}
+
+std::string_view RowView::get_text(std::size_t index) const {
+    return statement_->get_text_view(at(index));
+}
+
+std::span<const std::byte> RowView::get_blob(std::size_t index) const {
+    return statement_->get_blob_view(at(index));
+}
+
+Value RowView::get_value(std::size_t index) const {
+    const int   i      = at(index);
+    const auto* column = index < mapped_->size() ? (*mapped_)[index] : nullptr;
+    return cell_value(*statement_, i, column, table_);
+}
+
+// ---------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------
+
+namespace {
+
+[[nodiscard]] RowSet read_rows(driver::Connection& connection, const Model* model,
+                            std::string_view table, const std::vector<std::string>& columns,
+                            const RowFilter& filter, const ReadOptions& options) {
+    Read read = plan_read(connection, model, table, columns, filter, options, "select_rows()");
+    RowSet out;
+    out.rows = on_target(connection, read.access, [&] {
+        auto stmt = connection.prepare_cached(read.sql.text);
+        bind_params(*stmt, read.sql.params);
+        std::vector<std::vector<Value>> rows;
+        const int width = static_cast<int>(read.columns.size());
+        while (stmt->step()) {
+            std::vector<Value> row;
+            row.reserve(read.columns.size());
+            for (int i = 0; i < width; ++i) {
+                row.push_back(cell_value(*stmt, i, read.mapped[static_cast<std::size_t>(i)],
+                                         read.access.shown));
+            }
+            rows.push_back(std::move(row));
+        }
+        return rows;
+    });
+    out.columns = std::move(read.columns);
+    return out;
+}
+
+[[nodiscard]] std::int64_t count_matching(driver::Connection& connection, const Model* model,
+                                 std::string_view table, const RowFilter& filter,
+                                 const TableTarget& target) {
+    const Access access = settle(connection, model, table, target, "count_rows()");
+    check_filter(access, filter);
+    const auto sql = detail::count_rows_sql(connection.dialect(), access.target.name,
+                                            access.table, filter);
+    return on_target(connection, access, [&] {
+        auto stmt = connection.prepare_cached(sql.text);
+        bind_params(*stmt, sql.params);
+        std::int64_t rows = 0;
+        while (stmt->step()) {
+            rows = stmt->get_int64(0);
+        }
+        return rows;
+    });
+}
+
+[[nodiscard]] Value largest(driver::Connection& connection, const Model* model,
+                            std::string_view table, std::string_view column,
+                            const RowFilter& filter, const TableTarget& target) {
+    const Access  access = settle(connection, model, table, target, "max_of()");
+    const Column* typed  = check_column(access, column, "the column name");
+    check_filter(access, filter);
+    const auto sql = detail::max_of_sql(connection.dialect(), access.target.name, access.table,
+                                        column, filter);
+    return on_target(connection, access, [&] {
+        auto stmt = connection.prepare_cached(sql.text);
+        bind_params(*stmt, sql.params);
+        Value out;
+        while (stmt->step()) {
+            out = cell_value(*stmt, 0, typed, access.shown);
+        }
+        return out;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Writes
+// ---------------------------------------------------------------------------
+
+/// Run one statement that returns no rows.
+void send(driver::Connection& connection, const SqlFragment& sql) {
+    auto stmt = connection.prepare_cached(sql.text);
+    bind_params(*stmt, sql.params);
+    while (stmt->step()) {
+    }
+}
+
+/// The column the engine fills with a generated key, as the engine describes
+/// the table: an AUTO_INCREMENT column on the MySQL family, a rowid alias on
+/// SQLite. Asked once per connection, table and target schema.
+[[nodiscard]] std::optional<std::string> generated_key(driver::Connection& connection,
+                                                       const Access&       access) {
+    if (access.modelled != nullptr) {
+        for (const Column& column : access.modelled->columns) {
+            if (column.identity) {
+                return column.name;
+            }
+        }
+        return std::nullopt;
+    }
+
+    auto&      facts = detail::session_facts(connection);
+    const auto known = std::pair{access.target.name, access.table};
+    if (const auto found = facts.generated_keys.find(known);
+        found != facts.generated_keys.end()) {
+        return found->second;
+    }
+
+    const Dialect              dialect = connection.dialect();
+    const auto                 table   = detail::qualified_table(access, dialect);
+    std::optional<std::string> key;
+    bool                       found_table = false;
+
+    // By name: the servers and SQLite versions differ in what else they report.
+    const auto column_of = [](const driver::Statement& stmt, std::string_view wanted) {
+        for (int i = 0; i < stmt.column_count(); ++i) {
+            if (detail::same_name(stmt.column_name(i), wanted)) {
+                return i;
+            }
+        }
+        return -1;
+    };
+
+    if (dialect == Dialect::sqlite) {
+        // A rowid alias is a table's one primary-key column declared exactly
+        // INTEGER -- not INT, not BIGINT -- in a rowid table, and not
+        // INTEGER PRIMARY KEY DESC. The last two give the key an index of its
+        // own, which index_list reports with the origin 'pk'.
+        auto info = connection.prepare("PRAGMA table_info(" + table + ")");
+        const int name_at = column_of(*info, "name");
+        const int type_at = column_of(*info, "type");
+        const int pk_at   = column_of(*info, "pk");
+        int       keys    = 0;
+        std::string candidate;
+        while (info->step()) {
+            found_table = true;
+            if (info->get_int64(pk_at) > 0) {
+                ++keys;
+                if (detail::same_name(info->get_string(type_at), "INTEGER")) {
+                    candidate = info->get_string(name_at);
+                }
+            }
+        }
+        if (keys == 1 && !candidate.empty()) {
+            auto      indexes   = connection.prepare("PRAGMA index_list(" + table + ")");
+            const int origin_at = column_of(*indexes, "origin");
+            bool      own_index = false;
+            while (indexes->step()) {
+                if (origin_at >= 0 && indexes->get_string(origin_at) == "pk") {
+                    own_index = true;
+                }
+            }
+            if (!own_index) {
+                key = candidate;
+            }
+        }
+    } else {
+        // SHOW COLUMNS rather than information_schema, as SHOW INDEX is used
+        // for the unique keys: it finds the table as a statement would, a
+        // TEMPORARY one first, by its exact name.
+        auto      stmt     = connection.prepare("SHOW COLUMNS FROM " + table);
+        const int field_at = column_of(*stmt, "Field");
+        const int extra_at = column_of(*stmt, "Extra");
+        found_table        = true;
+        while (stmt->step()) {
+            if (field_at < 0 || extra_at < 0 || stmt->is_null(extra_at)) {
+                continue;
+            }
+            auto extra = stmt->get_string(extra_at);
+            std::transform(extra.begin(), extra.end(), extra.begin(), [](char c) {
+                return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+            });
+            if (extra.find("auto_increment") != std::string::npos) {
+                key = stmt->get_string(field_at);
+            }
+        }
+    }
+
+    if (found_table) {
+        try {
+            facts.generated_keys.emplace(known, key);
+        } catch (...) {
+            // Not remembered: the next call asks again, which is all it costs.
+        }
+    }
+    return key;
+}
+
+[[nodiscard]] std::optional<std::int64_t> insert_one(driver::Connection& connection,
+                                                 const Model* model, std::string_view table,
+                                                 const std::vector<std::string>& columns,
+                                                 const std::vector<Value>&       values,
+                                                 const TableTarget&              target) {
+    const Access access = settle(connection, model, table, target, "insert_row()");
+    std::vector<const Column*> mapped;
+    for (const auto& name : columns) {
+        mapped.push_back(check_column(access, name, "a column name"));
+    }
+    detail::require_distinct(columns, "the column list", access.shown);
+    if (values.size() != columns.size()) {
+        throw query_build_error(std::format(
+            "schemata: {} was given {} value(s) for {} column(s)", access.call, values.size(),
+            columns.size()));
+    }
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        require_storable_value(access, values[i], mapped[i], columns[i]);
+    }
+
+    SqlFragment sql;
+    sql.text   = detail::insert_row_sql(connection.dialect(), access.target.name, access.table,
+                                        columns);
+    sql.params = values;
+
+    return on_target(connection, access, [&]() -> std::optional<std::int64_t> {
+        // Asked before the INSERT, whose generated key nothing may come
+        // between it and.
+        const auto key = generated_key(connection, access);
+        send(connection, sql);
+        if (!key.has_value()) {
+            return std::nullopt;
+        }
+        return connection.last_insert_id();
+    });
+}
+
+[[nodiscard]] std::int64_t update_matching(driver::Connection& connection, const Model* model,
+                                  std::string_view table, const ColumnValues& set,
+                                  const RowFilter& filter, const TableTarget& target) {
+    const Access access = settle(connection, model, table, target, "update_rows()");
+    if (set.empty()) {
+        throw query_build_error(
+            std::format("schemata: {} assigns no columns", access.call));
+    }
+    std::vector<std::string> names;
+    for (const auto& [name, value] : set) {
+        const Column* column = check_column(access, name, "an assigned column name");
+        require_storable_value(access, value, column, name);
+        names.push_back(name);
+    }
+    detail::require_distinct(names, "the assigned columns", access.shown);
+    check_filter(access, filter);
+    require_condition(access, filter);
+
+    const auto sql = detail::update_rows_sql(connection.dialect(), access.target.name,
+                                             access.table, set, filter);
+    return on_target(connection, access, [&] {
+        send(connection, sql);
+        return connection.matched_rows();
+    });
+}
+
+[[nodiscard]] std::int64_t delete_matching(driver::Connection& connection, const Model* model,
+                                  std::string_view table, const RowFilter& filter,
+                                  const TableTarget& target) {
+    const Access access = settle(connection, model, table, target, "delete_rows()");
+    check_filter(access, filter);
+    require_condition(access, filter);
+    const auto sql = detail::delete_rows_sql(connection.dialect(), access.target.name,
+                                             access.table, filter);
+    return on_target(connection, access, [&] {
+        send(connection, sql);
+        return connection.affected_rows();
+    });
+}
+
+} // namespace
+
+RowSet select_rows(driver::Connection& connection, std::string_view table,
+                   const std::vector<std::string>& columns, const RowFilter& filter,
+                   const ReadOptions& options) {
+    return read_rows(connection, nullptr, table, columns, filter, options);
+}
+
+RowSet select_rows(driver::Connection& connection, const Model& model, std::string_view table,
+                   const std::vector<std::string>& columns, const RowFilter& filter,
+                   const ReadOptions& options) {
+    return read_rows(connection, &model, table, columns, filter, options);
+}
+
+std::int64_t count_rows(driver::Connection& connection, std::string_view table,
+                        const RowFilter& filter, const TableTarget& target) {
+    return count_matching(connection, nullptr, table, filter, target);
+}
+
+std::int64_t count_rows(driver::Connection& connection, const Model& model,
+                        std::string_view table, const RowFilter& filter,
+                        const TableTarget& target) {
+    return count_matching(connection, &model, table, filter, target);
+}
+
+Value max_of(driver::Connection& connection, std::string_view table, std::string_view column,
+             const RowFilter& filter, const TableTarget& target) {
+    return largest(connection, nullptr, table, column, filter, target);
+}
+
+Value max_of(driver::Connection& connection, const Model& model, std::string_view table,
+             std::string_view column, const RowFilter& filter, const TableTarget& target) {
+    return largest(connection, &model, table, column, filter, target);
+}
+
+std::optional<std::int64_t> insert_row(driver::Connection& connection, std::string_view table,
+                                       const std::vector<std::string>& columns,
+                                       const std::vector<Value>&       values,
+                                       const TableTarget&              target) {
+    return insert_one(connection, nullptr, table, columns, values, target);
+}
+
+std::optional<std::int64_t> insert_row(driver::Connection& connection, const Model& model,
+                                       std::string_view table,
+                                       const std::vector<std::string>& columns,
+                                       const std::vector<Value>&       values,
+                                       const TableTarget&              target) {
+    return insert_one(connection, &model, table, columns, values, target);
+}
+
+std::int64_t update_rows(driver::Connection& connection, std::string_view table,
+                         const ColumnValues& set, const RowFilter& filter,
+                         const TableTarget& target) {
+    return update_matching(connection, nullptr, table, set, filter, target);
+}
+
+std::int64_t update_rows(driver::Connection& connection, const Model& model,
+                         std::string_view table, const ColumnValues& set,
+                         const RowFilter& filter, const TableTarget& target) {
+    return update_matching(connection, &model, table, set, filter, target);
+}
+
+std::int64_t delete_rows(driver::Connection& connection, std::string_view table,
+                         const RowFilter& filter, const TableTarget& target) {
+    return delete_matching(connection, nullptr, table, filter, target);
+}
+
+std::int64_t delete_rows(driver::Connection& connection, const Model& model,
+                         std::string_view table, const RowFilter& filter,
+                         const TableTarget& target) {
+    return delete_matching(connection, &model, table, filter, target);
+}
+
+} // namespace schemata

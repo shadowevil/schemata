@@ -31,6 +31,8 @@
 #include <schemata/query/materialise.h>
 #include <schemata/query/plan.h>
 #include <schemata/query/query.h>
+#include <schemata/query/rows.h>
+#include <schemata/query/table_target.h>
 #include <schemata/query/tracker.h>
 #include <schemata/scaffold/emit.h>
 #include <schemata/schema/differ.h>

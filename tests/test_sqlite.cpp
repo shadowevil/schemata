@@ -4902,3 +4902,86 @@ SQLITE_BULK_TEST(a_failure_in_a_later_statement_writes_nothing)
 SQLITE_BULK_TEST(a_call_inside_a_transaction_joins_it)
 SQLITE_BULK_TEST(a_bad_call_is_refused_with_nothing_sent)
 SQLITE_BULK_TEST(a_context_writes_many_rows)
+
+// ---------------------------------------------------------------------------
+// Reads and writes by table and column name, run identically against every
+// engine
+// ---------------------------------------------------------------------------
+
+#include "rows_roundtrip.h"
+
+#define SQLITE_ROWS_TEST(name) TEST(sqlite, name) { sch_test::rows_roundtrip::name([] { return schemata::sqlite(":memory:"); }); }
+
+SQLITE_ROWS_TEST(select_rows_reads_the_columns_named)
+SQLITE_ROWS_TEST(select_rows_with_a_model_reads_as_the_model_says)
+SQLITE_ROWS_TEST(a_filter_combines_its_conditions)
+SQLITE_ROWS_TEST(starts_with_takes_its_prefix_literally)
+SQLITE_ROWS_TEST(count_and_max_read_one_value)
+SQLITE_ROWS_TEST(insert_row_returns_the_generated_key)
+SQLITE_ROWS_TEST(update_rows_counts_the_rows_matched)
+SQLITE_ROWS_TEST(delete_rows_counts_its_own_table)
+SQLITE_ROWS_TEST(a_write_refuses_an_empty_filter)
+SQLITE_ROWS_TEST(a_name_no_identifier_can_be_is_refused)
+SQLITE_ROWS_TEST(for_each_row_reads_in_place_and_stops_when_told)
+SQLITE_ROWS_TEST(a_text_view_is_the_rows_own_text)
+SQLITE_ROWS_TEST(a_context_reads_and_writes_by_name)
+
+// SQLite's generated key is a rowid alias: a table's one primary-key column
+// declared exactly INTEGER, in a rowid table, and not DESC. Every other key
+// leaves insert_row() nothing to give back, though the row has a rowid.
+TEST(sqlite, insert_row_gives_back_a_rowid_alias_and_no_other_key) {
+    using schemata::Value;
+    auto db = schemata::sqlite(":memory:");
+    const auto key = [&](std::string_view ddl) {
+        db->execute("DROP TABLE IF EXISTS k");
+        db->execute(ddl);
+        return schemata::insert_row(*db, "k", {"v"}, {Value("x")});
+    };
+
+    CHECK(key("CREATE TABLE k (id INTEGER PRIMARY KEY, v TEXT)") ==
+          std::optional<std::int64_t>(1));
+    CHECK(key("CREATE TABLE k (id integer PRIMARY KEY AUTOINCREMENT, v TEXT)") ==
+          std::optional<std::int64_t>(1));
+    CHECK(key("CREATE TABLE k (v TEXT, id INTEGER, PRIMARY KEY (id))") ==
+          std::optional<std::int64_t>(1));
+    CHECK(!key("CREATE TABLE k (id BIGINT PRIMARY KEY, v TEXT)").has_value());
+    CHECK(!key("CREATE TABLE k (id INTEGER PRIMARY KEY DESC, v TEXT)").has_value());
+    CHECK(!key("CREATE TABLE k (a INTEGER, b INTEGER, v TEXT, PRIMARY KEY (a, b))")
+               .has_value());
+    CHECK(!key("CREATE TABLE k (v TEXT)").has_value());
+
+    // WITHOUT ROWID has no rowid for the key to be an alias of; the key has
+    // to be written.
+    db->execute("DROP TABLE k");
+    db->execute("CREATE TABLE k (id INTEGER PRIMARY KEY, v TEXT) WITHOUT ROWID");
+    CHECK(!schemata::insert_row(*db, "k", {"id", "v"}, {Value(std::int64_t{7}), Value("x")})
+               .has_value());
+
+    // Written explicitly: that key.
+    db->execute("DROP TABLE k");
+    db->execute("CREATE TABLE k (id INTEGER PRIMARY KEY, v TEXT)");
+    CHECK(schemata::insert_row(*db, "k", {"id", "v"}, {Value(std::int64_t{42}), Value("x")}) ==
+          std::optional<std::int64_t>(42));
+    CHECK(schemata::insert_row(*db, "k", {"v"}, {Value("y")}) ==
+          std::optional<std::int64_t>(43));
+}
+
+// What a DELETE's cascade takes is left out of the count on SQLite as on the
+// servers; a trigger's writes are too.
+TEST(sqlite, delete_rows_counts_neither_a_cascade_nor_a_trigger) {
+    using schemata::Value;
+    namespace where = schemata::where;
+    auto db = schemata::sqlite(":memory:");
+    db->execute("CREATE TABLE p (id INTEGER PRIMARY KEY)");
+    db->execute("CREATE TABLE c (id INTEGER PRIMARY KEY, p_id INTEGER REFERENCES p (id) "
+                "ON DELETE CASCADE)");
+    db->execute("CREATE TABLE log (id INTEGER PRIMARY KEY, note TEXT)");
+    db->execute("CREATE TRIGGER p_gone AFTER DELETE ON p BEGIN "
+                "INSERT INTO log (note) VALUES ('gone'); DELETE FROM log WHERE id < 0; END");
+    db->execute("INSERT INTO p (id) VALUES (1), (2)");
+    db->execute("INSERT INTO c (id, p_id) VALUES (1, 1), (2, 1), (3, 2)");
+
+    CHECK_EQ(schemata::delete_rows(*db, "p", where::eq("id", 1)), std::int64_t{1});
+    CHECK_EQ(schemata::count_rows(*db, "c"), std::int64_t{1});
+    CHECK_EQ(schemata::count_rows(*db, "log"), std::int64_t{1});
+}

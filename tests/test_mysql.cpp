@@ -520,3 +520,33 @@ MYSQL_TEST(a_bulk_upsert_reads_a_tables_keys_once_per_connection)
 MYSQL_TEST(a_statement_refused_a_privilege_is_not_a_connection_error)
 MYSQL_TEST(a_bulk_write_into_a_schema_dropped_since_is_a_schema_error)
 MYSQL_TEST(a_session_the_server_ended_is_a_connection_error)
+
+// ---------------------------------------------------------------------------
+// Reads and writes by table and column name, run identically against every
+// engine
+// ---------------------------------------------------------------------------
+
+#include "rows_roundtrip.h"
+
+#define MYSQL_ROWS_TEST(name) TEST(mysql, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MYSQL_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::rows_roundtrip::name([&scratch] { return scratch.connect(); }); }
+
+MYSQL_ROWS_TEST(select_rows_reads_the_columns_named)
+MYSQL_ROWS_TEST(select_rows_with_a_model_reads_as_the_model_says)
+MYSQL_ROWS_TEST(a_filter_combines_its_conditions)
+MYSQL_ROWS_TEST(starts_with_takes_its_prefix_literally)
+MYSQL_ROWS_TEST(count_and_max_read_one_value)
+MYSQL_ROWS_TEST(insert_row_returns_the_generated_key)
+MYSQL_ROWS_TEST(update_rows_counts_the_rows_matched)
+MYSQL_ROWS_TEST(delete_rows_counts_its_own_table)
+MYSQL_ROWS_TEST(a_write_refuses_an_empty_filter)
+MYSQL_ROWS_TEST(a_name_no_identifier_can_be_is_refused)
+MYSQL_ROWS_TEST(for_each_row_reads_in_place_and_stops_when_told)
+MYSQL_ROWS_TEST(a_text_view_is_the_rows_own_text)
+MYSQL_ROWS_TEST(a_context_reads_and_writes_by_name)
+
+// What the MySQL family alone does with them.
+MYSQL_TEST(rows_by_name_reach_a_named_schema_without_moving_the_session)
+MYSQL_TEST(an_update_counts_the_rows_it_matched_with_or_without_found_rows)
+MYSQL_TEST(starts_with_reads_a_range_of_the_columns_index)
+MYSQL_TEST(insert_row_reads_a_tables_generated_key_once_per_connection)
+MYSQL_TEST(a_read_by_name_types_values_as_the_server_sends_them)

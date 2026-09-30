@@ -19,6 +19,7 @@
 
 #include "sample_model.h"
 #include "bulk_roundtrip.h"
+#include "rows_roundtrip.h"
 
 #include <schemata/context/context.h>
 #include <schemata/context/pool.h>
@@ -6413,6 +6414,335 @@ inline void a_session_the_server_ended_is_a_connection_error(std::string_view p,
     s.db().execute(std::format("KILL CONNECTION {}", id));
     sleeper.join();
     CHECK(code.load() > 0);
+}
+
+// ---------------------------------------------------------------------------
+// Reads and writes by name: what the MySQL family alone does with them. What
+// every engine does is in rows_roundtrip.h.
+// ---------------------------------------------------------------------------
+
+/// The pilot's acceptance (R32, R34): from a session defaulted to
+/// information_schema, every read and write by name reaches the schema named,
+/// and leaves the session's default schema and the statement cache as they
+/// were. An UPDATE with a two-column equality counts a row already holding the
+/// values; a DELETE counts its own table's rows and not a cascade's; an insert
+/// into an AUTO_INCREMENT table gives the new id, and into a table without one
+/// nothing.
+inline void rows_by_name_reach_a_named_schema_without_moving_the_session(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    using schemata::Value;
+    namespace where = schemata::where;
+    auto s = scratch(p, port, c);
+    s.db().execute("CREATE TABLE t (id BIGINT AUTO_INCREMENT PRIMARY KEY, a INT, b INT, "
+                   "v INT, name VARCHAR(16))");
+    s.db().execute("CREATE TABLE kv (k VARCHAR(8) PRIMARY KEY, v INT)");
+    s.db().execute("CREATE TABLE child (id INT PRIMARY KEY, t_id BIGINT NOT NULL, "
+                   "FOREIGN KEY (t_id) REFERENCES t (id) ON DELETE CASCADE)");
+
+    auto options     = scratch_options(p, port, s);
+    options.database = "information_schema";
+    auto db          = c(options);
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 32;
+    db->set_statement_cache(cache);
+    {
+        auto stmt = db->prepare_cached("SELECT 1");
+        CHECK(stmt->step());
+    }
+
+    std::size_t kept = db->cached_statements();
+    const auto  held = [&] {
+        const bool same = db->cached_statements() >= kept &&
+                         current_schema(*db) == "information_schema";
+        kept = db->cached_statements();
+        return same;
+    };
+
+    schemata::TableTarget other;
+    other.schema = s.name();
+
+    // Inserts: the new id where there is one to generate, nothing where not.
+    CHECK(schemata::insert_row(*db, "t", {"a", "b", "v", "name"},
+                               {Value(std::int64_t{1}), Value(std::int64_t{10}),
+                                Value(std::int64_t{5}), Value("one")},
+                               other) == std::optional<std::int64_t>(1));
+    CHECK(schemata::insert_row(*db, "t", {"a", "b", "v", "name"},
+                               {Value(std::int64_t{2}), Value(std::int64_t{20}),
+                                Value(std::int64_t{5}), Value("two")},
+                               other) == std::optional<std::int64_t>(2));
+    CHECK(held());
+    CHECK(!schemata::insert_row(*db, "kv", {"k", "v"}, {Value("a"), Value(std::int64_t{1})},
+                                other)
+               .has_value());
+    CHECK(held());
+    for (std::int64_t id = 1; id <= 3; ++id) {
+        const std::int64_t parent = id < 3 ? 1 : 2;
+        (void)schemata::insert_row(*db, "child", {"id", "t_id"}, {Value(id), Value(parent)},
+                                   other);
+    }
+
+    // An UPDATE whose row already holds the values is one matched.
+    const auto pair = where::eq("a", 1) && where::eq("b", 10);
+    CHECK_EQ(schemata::update_rows(*db, "t", {{"v", Value(std::int64_t{5})}}, pair, other),
+             std::int64_t{1});
+    CHECK_EQ(db->affected_rows(), std::int64_t{0});
+    CHECK(held());
+    CHECK_EQ(schemata::update_rows(*db, "t", {{"v", Value(std::int64_t{6})}}, pair, other),
+             std::int64_t{1});
+    CHECK(held());
+
+    // Reads, into the same schema.
+    schemata::ReadOptions read;
+    read.schema   = s.name();
+    read.order_by = {schemata::OrderBy::asc("id")};
+    const auto rows = schemata::select_rows(*db, "t", {"id", "v", "name"}, {}, read);
+    CHECK_EQ(rows.rows.size(), std::size_t{2});
+    CHECK(rows.rows[0][1] == Value(std::int64_t{6}));
+    CHECK(rows.rows[1][2] == Value("two"));
+    CHECK_EQ(schemata::count_rows(*db, "child", where::eq("t_id", 1), other), std::int64_t{2});
+    CHECK(schemata::max_of(*db, "t", "id", {}, other) == Value(std::int64_t{2}));
+    std::int64_t names = 0;
+    (void)schemata::for_each_row(*db, "t", {"name"}, where::starts_with("name", "t"), read,
+                                 [&](const schemata::RowView& row) {
+                                     names += row.get_text(0) == "two" ? 1 : 0;
+                                 });
+    CHECK_EQ(names, std::int64_t{1});
+    CHECK(held());
+
+    // A DELETE counts the one row of its own table, not the two children the
+    // cascade takes with it.
+    CHECK_EQ(schemata::delete_rows(*db, "t", where::eq("id", 1), other), std::int64_t{1});
+    CHECK_EQ(session_int(s.db(), "SELECT COUNT(*) FROM child"), std::int64_t{1});
+    CHECK_EQ(session_int(s.db(), "SELECT COUNT(*) FROM t"), std::int64_t{1});
+    CHECK(held());
+
+    // By alias, resolved as ensure_schema() resolves one.
+    schemata::TableTarget by_alias;
+    by_alias.schema          = "world";
+    by_alias.schema_bindings = {{"world", s.name()}};
+    CHECK_EQ(schemata::count_rows(*db, "t", {}, by_alias), std::int64_t{1});
+
+    // A schema the server does not have is refused by name, nothing sent.
+    schemata::TableTarget missing;
+    missing.schema = "schemata_test_no_such_schema";
+    const auto unknown = sch_test::bulk_roundtrip::message_of<schemata::schema_error>(
+        [&] { (void)schemata::count_rows(*db, "t", {}, missing); });
+    CHECK(unknown.find("no schema 'schemata_test_no_such_schema'") != std::string::npos);
+    CHECK(held());
+
+    // The SELECT 1 from before is still there to be lent.
+    {
+        const auto before = db->cached_statements();
+        auto       stmt   = db->prepare_cached("SELECT 1");
+        CHECK_EQ(db->cached_statements(), before - 1);
+    }
+    CHECK_EQ(current_schema(*db), std::string("information_schema"));
+}
+
+/// An UPDATE's matched rows come from the server's info line, so they are the
+/// same with `found_rows` as without it, through a prepared statement and
+/// through execute(); the affected rows are what each connection counts.
+inline void an_update_counts_the_rows_it_matched_with_or_without_found_rows(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    using schemata::Value;
+    namespace where = schemata::where;
+    auto s = scratch(p, port, c);
+    s.db().execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+    s.db().execute("INSERT INTO t VALUES (1, 5), (2, 5), (3, 6)");
+
+    for (const bool found : {false, true}) {
+        auto options       = scratch_options(p, port, s);
+        options.found_rows = found;
+        auto db            = c(options);
+
+        CHECK_EQ(schemata::update_rows(*db, "t", {{"v", Value(std::int64_t{5})}},
+                                       where::lt("id", 3)),
+                 std::int64_t{2});
+        CHECK_EQ(db->affected_rows(), found ? std::int64_t{2} : std::int64_t{0});
+        CHECK_EQ(
+            schemata::update_rows(*db, "t", {{"v", Value(std::int64_t{5})}}, where::all()),
+            std::int64_t{3});
+        CHECK_EQ(db->affected_rows(), found ? std::int64_t{3} : std::int64_t{1});
+
+        db->execute("UPDATE t SET v = 5");
+        CHECK_EQ(db->matched_rows(), std::int64_t{3});
+        CHECK_EQ(db->affected_rows(), found ? std::int64_t{3} : std::int64_t{0});
+
+        // A multi-row INSERT has an info line too, and it is not an UPDATE's.
+        db->execute("INSERT INTO t VALUES (10, 1), (11, 1)");
+        CHECK_EQ(db->matched_rows(), std::int64_t{2});
+        db->execute("DELETE FROM t WHERE id >= 10");
+        CHECK_EQ(db->matched_rows(), std::int64_t{2});
+        s.db().execute("UPDATE t SET v = 6 WHERE id = 3");
+    }
+}
+
+/// A prefix is read as a range of the column's index, as a literal prefix
+/// is, and the escape holds under NO_BACKSLASH_ESCAPES.
+inline void starts_with_reads_a_range_of_the_columns_index(std::string_view p,
+                                                           std::uint16_t    port,
+                                                           const ConnectFn& c) {
+    using schemata::Value;
+    namespace where = schemata::where;
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE p (id INT PRIMARY KEY, name VARCHAR(32), pad VARCHAR(64), "
+               "INDEX ix_name (name))");
+    std::vector<std::vector<Value>> rows;
+    for (std::int64_t id = 0; id < 2000; ++id) {
+        rows.push_back(
+            {Value(id), Value(std::format("n{}", id)), Value(std::string(60, 'x'))});
+    }
+    (void)schemata::insert_rows(db, "p", {"id", "name", "pad"}, rows);
+    db.execute("ANALYZE TABLE p");
+
+    const auto plan = [&](std::string_view prefix) {
+        const auto sql = schemata::detail::select_rows_sql(
+            db.dialect(), "", "p", {"id", "pad"}, where::starts_with("name", prefix), {},
+            std::nullopt, 0);
+        auto stmt = db.prepare("EXPLAIN " + sql.text);
+        schemata::bind_params(*stmt, sql.params);
+        std::string type;
+        std::string key;
+        while (stmt->step()) {
+            for (int i = 0; i < stmt->column_count(); ++i) {
+                if (stmt->column_name(i) == "type") {
+                    type = stmt->get_string(i);
+                }
+                if (stmt->column_name(i) == "key" && !stmt->is_null(i)) {
+                    key = stmt->get_string(i);
+                }
+            }
+        }
+        return type + "/" + key;
+    };
+    CHECK_EQ(plan("n123"), std::string("range/ix_name"));
+    CHECK_EQ(plan("n1_"), std::string("range/ix_name"));
+
+    CHECK_EQ(schemata::count_rows(db, "p", where::starts_with("name", "n123")),
+             std::int64_t{11});
+    CHECK_EQ(schemata::count_rows(db, "p", where::starts_with("name", "n1_")),
+             std::int64_t{0});
+
+    // Under NO_BACKSLASH_ESCAPES the ESCAPE '!' literal reads the same, and a
+    // backslash is a character like any other either way.
+    (void)schemata::insert_row(db, "p", {"id", "name"}, {Value(std::int64_t{9001}),
+                                                         Value("back\\slash")});
+    for (const bool no_backslash : {false, true}) {
+        db.execute(no_backslash
+                       ? "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@sql_mode, ''), "
+                         "'NO_BACKSLASH_ESCAPES')"
+                       : "SET SESSION sql_mode = DEFAULT");
+        CHECK_EQ(schemata::count_rows(db, "p", where::starts_with("name", "back\\")),
+                 std::int64_t{1});
+        CHECK_EQ(schemata::count_rows(db, "p", where::starts_with("name", "back\\s%")),
+                 std::int64_t{0});
+    }
+}
+
+/// insert_row() asks the table for its AUTO_INCREMENT column once per
+/// connection (SHOW COLUMNS), again after DDL through it or a session reset,
+/// and never for a table the model holds.
+inline void insert_row_reads_a_tables_generated_key_once_per_connection(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    using schemata::Value;
+    namespace rows = sch_test::rows_roundtrip;
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE g (id INT AUTO_INCREMENT PRIMARY KEY, v INT)");
+    (void)schemata::ensure_schema(db, rows::model());
+
+    const auto probes = [&] { return std::stoll(session_status(db, "Com_show_fields")); };
+    const auto insert = [&] {
+        return schemata::insert_row(db, "g", {"v"}, {Value(std::int64_t{1})});
+    };
+    std::int64_t next     = 100;
+    const auto   with_key = [&] {
+        return schemata::insert_row(db, "g", {"id", "v"},
+                                    {Value(next++), Value(std::int64_t{1})});
+    };
+
+    const auto a = probes();
+    CHECK(insert() == std::optional<std::int64_t>(1));
+    CHECK(insert() == std::optional<std::int64_t>(2));
+    const auto b = probes();
+    CHECK_EQ(b - a, std::int64_t{1});
+
+    // DDL through the connection: asked again, once -- and the key it no
+    // longer has is not reported.
+    db.execute("ALTER TABLE g MODIFY id INT NOT NULL");
+    CHECK(!with_key().has_value());
+    CHECK(!with_key().has_value());
+    const auto d = probes();
+    CHECK_EQ(d - b, std::int64_t{1});
+
+    db.execute("ALTER TABLE g MODIFY id INT NOT NULL AUTO_INCREMENT");
+    CHECK(insert().has_value());
+    CHECK(insert().has_value());
+    CHECK_EQ(probes() - d, std::int64_t{1});
+
+    // A session reset: asked again, once. The reset zeroes the session's
+    // counters too, so they are read afresh after it.
+    db.reset_session();
+    const auto reset = probes();
+    CHECK(insert().has_value());
+    CHECK(insert().has_value());
+    const auto e = probes();
+    CHECK_EQ(e - reset, std::int64_t{1});
+
+    // A table the model holds: its identity key, and no question.
+    CHECK(schemata::insert_row(db, rows::model(), "rows_items", {"name", "qty", "price"},
+                               {Value("m"), Value(std::int64_t{1}), Value(1.0)}) ==
+          std::optional<std::int64_t>(1));
+    CHECK_EQ(probes() - e, std::int64_t{0});
+
+    // A table that is not there is the INSERT's error to raise, and nothing
+    // is remembered of it.
+    CHECK_THROWS_AS(schemata::insert_row(db, "no_such_table", {"v"}, {Value(std::int64_t{1})}),
+                    schemata::query_error);
+    CHECK(schemata::detail::session_facts(db).generated_keys.count({"", "no_such_table"}) ==
+          0);
+}
+
+/// Without a model, each value is what the server sends: an unsigned integer
+/// signed where it fits, bytes for a binary column, a DECIMAL, a date and a
+/// JSON document as their text.
+inline void a_read_by_name_types_values_as_the_server_sends_them(std::string_view p,
+                                                                 std::uint16_t    port,
+                                                                 const ConnectFn& c) {
+    using schemata::Value;
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE typed (id INT PRIMARY KEY, u BIGINT UNSIGNED, d DECIMAL(10,2), "
+               "vb VARBINARY(8), dt DATETIME, flag TINYINT(1), bits BIT(8), doc JSON, "
+               "f FLOAT, txt TEXT, bl BLOB)");
+    db.execute("INSERT INTO typed VALUES (1, 18446744073709551615, 12.34, X'00FF', "
+               "'2026-09-30 12:34:56', 1, b'00001111', '{\"a\": 1}', 0.5, 'text', X'0102'), "
+               "(2, 5, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)");
+
+    schemata::ReadOptions by_id;
+    by_id.order_by = {schemata::OrderBy::asc("id")};
+    const auto rows = schemata::select_rows(
+        db, "typed", {"u", "d", "vb", "dt", "flag", "bits", "doc", "f", "txt", "bl"}, {},
+        by_id);
+    CHECK_EQ(rows.rows.size(), std::size_t{2});
+    const auto& first = rows.rows[0];
+    CHECK(first[0] == Value(std::numeric_limits<std::uint64_t>::max()));
+    CHECK(first[1] == Value("12.34"));
+    CHECK(first[2] == Value(bytes_of({0x00, 0xFF})));
+    CHECK(first[3] == Value("2026-09-30 12:34:56"));
+    CHECK(first[4] == Value(std::int64_t{1}));
+    CHECK(first[5] == Value(std::int64_t{15}));
+    CHECK(std::holds_alternative<std::string>(first[6].storage()));
+    CHECK(first[7] == Value(0.5));
+    CHECK(first[8] == Value("text"));
+    CHECK(first[9] == Value(bytes_of({0x01, 0x02})));
+
+    const auto& second = rows.rows[1];
+    CHECK(second[0] == Value(std::int64_t{5}));
+    for (std::size_t i = 1; i < second.size(); ++i) {
+        CHECK(second[i].is_null());
+    }
 }
 
 } // namespace sch_test::mysql_family

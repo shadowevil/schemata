@@ -16,8 +16,10 @@ add_library(sch_core STATIC
     model/model.cpp
     query/bulk.cpp
     query/materialise.cpp
+    query/named_table.cpp
     query/plan.cpp
     query/query.cpp
+    query/rows.cpp
     query/tracker.cpp
     scaffold/emit.cpp
     schema/differ.cpp
@@ -81,6 +83,8 @@ target_sources(sch_core PUBLIC
         "${PROJECT_SOURCE_DIR}/include/schemata/query/materialise.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/query/plan.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/query/query.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/query/rows.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/query/table_target.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/query/tracker.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/scaffold/emit.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/schema/differ.h"

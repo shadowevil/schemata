@@ -7,6 +7,7 @@
 // `detail::session_facts()`, which `driver::Connection` befriends.
 
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -24,9 +25,9 @@ namespace schemata::detail {
 /// connection, a pool's catch-up after DDL another lease sent or
 /// `ConnectionPool::clear_statement_caches()`, and a call of either by the
 /// caller. `reset_session()` forgets only what the session held: the unique
-/// keys, since a temporary table goes with it. Always kept, whether the
-/// statement cache is on or not: it is a few names per table, and it goes
-/// stale by the same rules the cache does.
+/// keys and the generated-key columns, since a temporary table goes with it.
+/// Always kept, whether the statement cache is on or not: it is a few names
+/// per table, and it goes stale by the same rules the cache does.
 struct SessionFacts {
     /// The column sets a MySQL-family upsert may key on, for a table the model
     /// does not hold, as `SHOW INDEX` reported them: by the target schema as
@@ -38,16 +39,27 @@ struct SessionFacts {
     std::map<std::pair<std::string, std::string>, std::vector<std::vector<std::string>>>
         unique_keys;
 
-    /// Target schemas a multi-row write found on the server, by physical name.
+    /// The column the engine fills with a generated key, for a table the model
+    /// does not hold that `insert_row()` wrote to: an AUTO_INCREMENT column as
+    /// `SHOW COLUMNS` reported it on the MySQL family, a rowid alias on
+    /// SQLite; none where the table has none. Keyed as `unique_keys` is, and
+    /// only for a table the server found.
+    std::map<std::pair<std::string, std::string>, std::optional<std::string>> generated_keys;
+
+    /// Target schemas a call found on the server, by physical name.
     /// The server's, not the session's, so kept across a session reset: a
     /// pooled caller asks once per connection, not once per lease.
     std::set<std::string> schemas;
 
     /// Forget what the session held, keeping what is the server's.
-    void forget_session() noexcept { unique_keys.clear(); }
+    void forget_session() noexcept {
+        unique_keys.clear();
+        generated_keys.clear();
+    }
 
     void clear() noexcept {
         unique_keys.clear();
+        generated_keys.clear();
         schemas.clear();
     }
 };

@@ -16,6 +16,7 @@
 #include <schemata/core/value.h>
 #include <schemata/driver/driver.h>
 #include <schemata/model/model.h>
+#include <schemata/query/table_target.h>
 #include <schemata/schema/differ.h>
 #include <schemata/sql/dialect.h>
 
@@ -66,7 +67,11 @@ namespace schemata {
 /// `innodb_autoinc_lock_mode` = 2 interleaves them with other sessions' -- so
 /// there is no way to tell which row got which. Where an entity needs its key,
 /// save it through `ChangeTracker` or `Context::save_changes()`.
-struct BulkOptions {
+///
+/// The target schema -- `schema` and `schema_bindings` -- is `TableTarget`'s,
+/// which a bulk write shares with the reads and writes by name of
+/// `<schemata/query/rows.h>`. See `TableTarget` for how it is resolved and checked.
+struct BulkOptions : TableTarget {
     /// Rows per statement at most. Zero, the default, sends as many as the
     /// parameter limit and the packet allow.
     std::size_t max_rows_per_statement = 0;
@@ -98,40 +103,6 @@ struct BulkOptions {
     ///
     /// Refused by `insert_many()` and `insert_rows()`, which update nothing.
     std::optional<std::vector<std::string>> update_columns;
-
-    /// The schema the table is in, when it is not the session's own: a
-    /// physical name, or an alias in `schema_bindings`. Empty, the default,
-    /// is the connection's default schema.
-    ///
-    /// For one connection writing to several schemas -- a session defaulted
-    /// to `information_schema`, say, that names every table's schema. No
-    /// `USE` is sent: every statement qualifies the table with the schema --
-    /// the `INSERT`, and the `SHOW INDEX` an upsert checks its key with. So
-    /// the session's default schema is what it was afterwards, and the
-    /// statement cache keeps what it holds. A full
-    /// statement is cached under its text, which names the schema, so two
-    /// schemas never share one.
-    ///
-    /// Resolved as `DiffOptions::schema` is: a name `schema_bindings` binds,
-    /// looked up by its exact spelling, is the physical name it is bound to;
-    /// any other is taken as physical. Refused with `schema_error` before
-    /// anything is sent: on SQLite, where a connection is one database --
-    /// `main` included -- and a name that cannot be an identifier. A schema
-    /// the server does not have is refused by name with `schema_error`, before
-    /// a row is written: asked once per connection, and remembered until a
-    /// `USE` or DDL through it, a pool's catch-up, or
-    /// `Connection::clear_statement_cache()` -- not across `reset_session()`,
-    /// which keeps it, so a pooled connection asks once and not once per
-    /// lease. A remembered schema dropped since is refused the same way, and
-    /// forgotten, when a write finds it gone.
-    /// Unlike the schema calls' target, this needs no default schema on the
-    /// connection: nothing is switched, so nothing is switched back.
-    std::string schema{};
-
-    /// Where the aliases `schema` may name live. The same map as
-    /// `DiffOptions::schema_bindings`, and it can be the same object; only
-    /// `SchemaBinding::name` is read here.
-    SchemaBindings schema_bindings{};
 };
 
 namespace detail {

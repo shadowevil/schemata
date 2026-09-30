@@ -508,14 +508,16 @@ public:
     ///
     /// Also forgets what the connection has learned of its server by asking,
     /// which goes stale by the same rules: the unique keys `upsert_rows()`
-    /// read with `SHOW INDEX` for a table the model does not hold, and the
-    /// target schemas the multi-row writes found (`BulkOptions::schema`).
-    /// Those are kept whether the statement cache is on or not, and forgotten
-    /// wherever it is emptied -- a `USE` or DDL through this connection, a
-    /// pool's catch-up -- so the next call asks again. `reset_session()`
-    /// empties the cache and forgets the unique keys, a temporary table's
-    /// going with the session, but keeps the schemas found: they are the
-    /// server's, not the session's.
+    /// read with `SHOW INDEX` for a table the model does not hold, the
+    /// generated-key column `insert_row()` read for one (`SHOW COLUMNS`, or
+    /// SQLite's `PRAGMA table_info`), and the target schemas the calls naming
+    /// a table found (`TableTarget::schema`). Those are kept whether the
+    /// statement cache is on or not, and forgotten wherever it is emptied --
+    /// a `USE` or DDL through this connection, a pool's catch-up -- so the
+    /// next call asks again. `reset_session()` empties the cache and forgets
+    /// the unique keys and generated-key columns, a temporary table's going
+    /// with the session, but keeps the schemas found: they are the server's,
+    /// not the session's.
     void clear_statement_cache() noexcept;
 
     /// How many times this connection has emptied its statement cache for DDL
@@ -723,8 +725,8 @@ public:
     /// documented on `ConnectionPool::Lease::release()`.
     ///
     /// The statement cache is emptied first, and the unique keys `upsert_rows()`
-    /// read are forgotten; the target schemas the multi-row writes found are
-    /// kept (see `clear_statement_cache()`).
+    /// read and the generated-key columns `insert_row()` read are forgotten;
+    /// the target schemas found are kept (see `clear_statement_cache()`).
     ///
     /// \throws whatever the reset raises; a connection that cannot be cleaned
     ///         is not one to hand to anybody else.
@@ -860,8 +862,9 @@ private:
     // wrong schema.
     friend class detail::TargetSchema;
 
-    // What the multi-row upserts learned of a table's unique keys, and the
-    // schemas they found; emptied with the statement cache.
+    // What the calls naming a table learned of its unique keys and its
+    // generated key, and the schemas they found; emptied with the statement
+    // cache.
     friend detail::SessionFacts& detail::session_facts(Connection& connection);
     struct SessionFactsDeleter {
         void operator()(detail::SessionFacts* facts) const noexcept;

@@ -1,0 +1,640 @@
+#pragma once
+
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <memory>
+#include <optional>
+#include <ranges>
+#include <span>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include <schemata/core/converter.h>
+#include <schemata/core/error.h>
+#include <schemata/core/value.h>
+#include <schemata/driver/driver.h>
+#include <schemata/model/model.h>
+#include <schemata/query/table_target.h>
+#include <schemata/sql/dialect.h>
+#include <schemata/sql/expr.h>
+
+namespace schemata {
+
+/// Reads and writes by table and column name.
+///
+/// For a table no entity maps, or a caller that works in rows rather than
+/// entities: `select_rows()`, `for_each_row()`, `count_rows()` and `max_of()`
+/// read, and `insert_row()`, `update_rows()` and `delete_rows()` write, a
+/// table named as a string, its columns named as strings, its rows narrowed by
+/// a `RowFilter` built from `where::`. Every table and column name is quoted by
+/// `quote_identifier()` -- they are among the names a caller hands the library,
+/// listed in `<schemata/core/identifier.h>` -- and an empty one, or one holding
+/// a NUL, is refused with `query_build_error` before anything is sent. Every
+/// value is a bound parameter. Every statement goes through the connection's
+/// statement cache (`Connection::prepare_cached()`).
+///
+/// `table` is a bare name, of a table in the target schema (`TableTarget`): the
+/// connection's default schema, or the one `TableTarget::schema` names, which
+/// qualifies the table in the statement itself, so no `USE` is sent. A
+/// schema-qualified `db.t` is quoted as one name, dot and all.
+///
+/// Each call has an overload taking a `Model`. Where the model holds the table,
+/// a column it does not map is refused, values read back as the model types
+/// the column (as an entity's are), a value written is held to its column as a
+/// save holds it, and a read defaults its columns and its order from the
+/// model. Where it does not, the overload is the plain call.
+///
+/// None of them touches the change tracker: an entity a `Context` tracks keeps
+/// the values it had.
+
+class RowFilter;
+
+namespace detail {
+
+/// What one node of a `RowFilter` does.
+enum class RowFilterOp : unsigned char {
+    all,          ///< every row: `where::all()`
+    none,         ///< no row: `!where::all()`
+    eq,
+    ne,
+    lt,
+    le,
+    gt,
+    ge,
+    in,           ///< `column IN (values)`; no values is no row
+    is_null,
+    is_not_null,
+    starts_with,  ///< `column LIKE ? ESCAPE '!'`, the prefix escaped
+    and_,
+    or_,
+    not_,
+};
+
+struct RowFilterNode;
+using RowFilterPtr = std::shared_ptr<const RowFilterNode>;
+
+/// Immutable once built, and shared between the filters combined from it.
+struct RowFilterNode {
+    RowFilterOp op = RowFilterOp::all;
+
+    /// The column a comparison, an `in`, a null test or a prefix is about.
+    std::string column;
+
+    /// One for a comparison, the list for an `in`, the prefix -- as text,
+    /// unescaped -- for `starts_with`.
+    std::vector<Value> values;
+
+    /// The operands of `and_` and `or_`; `lhs` alone for `not_`.
+    RowFilterPtr lhs;
+    RowFilterPtr rhs;
+};
+
+[[nodiscard]] RowFilter compare_filter(RowFilterOp op, std::string_view column, Value value);
+[[nodiscard]] RowFilter in_filter(std::string_view column, std::vector<Value> values);
+
+/// A C++ value as the `Value` a filter binds: a `Value` as it is, text as
+/// text, a whole number as a signed 64-bit one (an unsigned 64-bit one as
+/// itself), a floating one as a double, and anything else a `ValueConverter`
+/// takes through it. A character is refused at compile time, as the entity
+/// builder refuses one: `where::eq("n", 'x')` would compare against 120.
+template <typename T>
+[[nodiscard]] Value filter_value(const T& value) {
+    if constexpr (std::same_as<T, Value>) {
+        return value;
+    } else if constexpr (std::convertible_to<const T&, std::string_view>) {
+        return Value{std::string(std::string_view(value))};
+    } else if constexpr (std::same_as<T, bool>) {
+        return Value{value};
+    } else if constexpr (std::integral<T>) {
+        static_assert(!detail::is_character_v<T>,
+                      "a character is not a number to compare a column against; pass a "
+                      "string or an integer");
+        if constexpr (std::is_unsigned_v<T> && sizeof(T) >= sizeof(std::uint64_t)) {
+            return Value{static_cast<std::uint64_t>(value)};
+        } else {
+            return Value{static_cast<std::int64_t>(value)};
+        }
+    } else if constexpr (std::floating_point<T>) {
+        return Value{static_cast<double>(value)};
+    } else {
+        static_assert(Storable<T>, "no ValueConverter takes this type to a Value");
+        return ValueConverter<T>::to_value(value);
+    }
+}
+
+} // namespace detail
+
+/// A condition on a table's rows, by column name.
+///
+/// Built with the functions of `where::` and combined with `&&`, `||` and `!`.
+/// Separate from the entity builder's `Predicate`, which names members rather
+/// than columns.
+///
+/// A default-constructed filter is empty: it names no condition. A read takes
+/// that as every row. **A write refuses it** -- `update_rows()` and
+/// `delete_rows()` raise `query_build_error` -- so a filter built up in a loop
+/// that ends up holding nothing does not reach every row by accident; pass
+/// `where::all()` to mean every row. Empty is the identity for `&&` and `||`,
+/// and `!` leaves it empty.
+class RowFilter {
+public:
+    RowFilter() = default;
+    explicit RowFilter(detail::RowFilterPtr node) : node_(std::move(node)) {}
+
+    [[nodiscard]] bool empty() const noexcept { return node_ == nullptr; }
+    [[nodiscard]] const detail::RowFilterPtr& node() const noexcept { return node_; }
+
+private:
+    detail::RowFilterPtr node_;
+};
+
+/// Both conditions. Empty is the identity, and `where::all()` too.
+[[nodiscard]] RowFilter operator&&(const RowFilter& lhs, const RowFilter& rhs);
+
+/// Either condition. Empty is the identity; with `where::all()` it is all.
+[[nodiscard]] RowFilter operator||(const RowFilter& lhs, const RowFilter& rhs);
+
+/// Not the condition, as `NOT (...)`. SQL's three values hold: `!where::eq("a",
+/// 1)` matches no row where `a` is NULL. Empty stays empty.
+[[nodiscard]] RowFilter operator!(const RowFilter& operand);
+
+/// The conditions a `RowFilter` is made of.
+///
+/// A comparison binds its value; a NULL or a NaN is refused with
+/// `query_build_error` when the filter is built, since a comparison with
+/// either matches no row whatever the operator says -- `is_null()` asks for a
+/// NULL. The column is checked when the filter is used, against the table.
+namespace where {
+
+/// Every row: the one way to let `update_rows()` or `delete_rows()` reach
+/// every row of the table.
+[[nodiscard]] RowFilter all();
+
+// `column = value`, `<>`, `<`, `<=`, `>`, `>=`.
+template <typename T>
+[[nodiscard]] RowFilter eq(std::string_view column, const T& value) {
+    return detail::compare_filter(detail::RowFilterOp::eq, column,
+                                  detail::filter_value(value));
+}
+template <typename T>
+[[nodiscard]] RowFilter ne(std::string_view column, const T& value) {
+    return detail::compare_filter(detail::RowFilterOp::ne, column,
+                                  detail::filter_value(value));
+}
+template <typename T>
+[[nodiscard]] RowFilter lt(std::string_view column, const T& value) {
+    return detail::compare_filter(detail::RowFilterOp::lt, column,
+                                  detail::filter_value(value));
+}
+template <typename T>
+[[nodiscard]] RowFilter le(std::string_view column, const T& value) {
+    return detail::compare_filter(detail::RowFilterOp::le, column,
+                                  detail::filter_value(value));
+}
+template <typename T>
+[[nodiscard]] RowFilter gt(std::string_view column, const T& value) {
+    return detail::compare_filter(detail::RowFilterOp::gt, column,
+                                  detail::filter_value(value));
+}
+template <typename T>
+[[nodiscard]] RowFilter ge(std::string_view column, const T& value) {
+    return detail::compare_filter(detail::RowFilterOp::ge, column,
+                                  detail::filter_value(value));
+}
+
+/// `column IN (values)`, each bound. No values matches no row -- `1 = 0`,
+/// since `IN ()` is a syntax error on every engine -- and a NULL among them is
+/// refused, as it is in a comparison: `NOT IN` a list holding one matches no
+/// row at all.
+[[nodiscard]] RowFilter in(std::string_view column, std::vector<Value> values);
+
+template <std::ranges::input_range R>
+    requires(!std::same_as<std::remove_cvref_t<R>, std::vector<Value>>)
+[[nodiscard]] RowFilter in(std::string_view column, const R& values) {
+    std::vector<Value> converted;
+    for (const auto& value : values) {
+        converted.push_back(detail::filter_value(value));
+    }
+    return detail::in_filter(column, std::move(converted));
+}
+
+template <typename T>
+[[nodiscard]] RowFilter in(std::string_view column, std::initializer_list<T> values) {
+    std::vector<Value> converted;
+    converted.reserve(values.size());
+    for (const auto& value : values) {
+        converted.push_back(detail::filter_value(value));
+    }
+    return detail::in_filter(column, std::move(converted));
+}
+
+[[nodiscard]] RowFilter is_null(std::string_view column);
+[[nodiscard]] RowFilter is_not_null(std::string_view column);
+
+/// Rows whose `column` begins with `prefix`: `column LIKE ? ESCAPE '!'`, bound
+/// to the prefix with `!`, `%` and `_` escaped by a `!` and a `%` after it. So
+/// the prefix is taken literally, wildcards and all, on every engine and
+/// whatever the MySQL family's `sql_mode` -- `NO_BACKSLASH_ESCAPES` included,
+/// since the escape is not a backslash and a backslash in the prefix is an
+/// ordinary character. An empty prefix matches every row whose column is not
+/// NULL.
+///
+/// On the MySQL family a prefix is what lets `LIKE` use an index on the
+/// column: the optimiser reads the bound pattern as a range over it, as it
+/// would a literal one.
+///
+/// Compared as each engine compares `LIKE`, which is not the same:
+///
+/// - MySQL and MariaDB: under the column's collation. A `_ci` collation
+///   matches without regard to case, an `_ai` one without regard to accents
+///   too, so `starts_with("name", "e")` finds "Eve" and, under
+///   `utf8mb4_0900_ai_ci`, "Eloise" with an accented E; a `_bin` or `_cs` one
+///   matches exactly. Unlike `=`, trailing spaces count.
+/// - SQLite: without regard to case for the 26 ASCII letters, and exactly for
+///   every other character, whatever the column's collation -- unless
+///   `PRAGMA case_sensitive_like` is on, which makes it exact.
+[[nodiscard]] RowFilter starts_with(std::string_view column, std::string_view prefix);
+
+} // namespace where
+
+/// One column to sort by, and which way.
+struct OrderBy {
+    std::string column;
+    bool        descending = false;
+
+    [[nodiscard]] static OrderBy asc(std::string column_name) {
+        OrderBy out;
+        out.column = std::move(column_name);
+        return out;
+    }
+    [[nodiscard]] static OrderBy desc(std::string column_name) {
+        OrderBy out;
+        out.column     = std::move(column_name);
+        out.descending = true;
+        return out;
+    }
+};
+
+/// How `select_rows()` and `for_each_row()` read: the target schema, the
+/// order, and how many rows.
+struct ReadOptions : TableTarget {
+    /// The order the rows come in, first column first.
+    ///
+    /// Empty, the default, is the primary key ascending where the call takes a
+    /// `Model` that holds the table -- so reading it in pages with `limit` and
+    /// `offset` sees each row once, while nothing writes -- and otherwise no
+    /// `ORDER BY` at all: the rows come in whatever order the engine reads
+    /// them, which can change from one run to the next. Name the columns for
+    /// an order that matters.
+    std::vector<OrderBy> order_by;
+
+    /// The most rows to read: `LIMIT ?`, bound. Unset reads every row.
+    std::optional<std::size_t> limit;
+
+    /// Rows to skip first: `OFFSET ?`, bound. Without a `limit` it is sent
+    /// with the engine's "no limit" (`LIMIT -1` on SQLite, the largest
+    /// unsigned 64-bit number on the MySQL family). Meaningful only with an
+    /// order.
+    std::size_t offset = 0;
+};
+
+/// What `select_rows()` read: the columns, in the order read, and a row of
+/// values for each row, parallel to them.
+struct RowSet {
+    std::vector<std::string>        columns;
+    std::vector<std::vector<Value>> rows;
+
+    /// Where `name` is in `columns`, compared without regard to ASCII case;
+    /// nothing where it is not there.
+    [[nodiscard]] std::optional<std::size_t> column_index(
+        std::string_view name) const noexcept;
+};
+
+/// One row, as `for_each_row()` hands it to its callback: the statement's
+/// current row, read in place.
+///
+/// Positions are those of the columns read, fixed for the statement -- find
+/// one by name with `column_index()` once, before the rows, rather than per
+/// row. Nothing is copied until asked for: `get_text()` and `get_blob()` are
+/// views of the row as the driver holds it (`Statement::get_text_view()`),
+/// **valid only until the callback returns**; `get_value()` builds a `Value`,
+/// typed as `select_rows()` types it. A position past the last column throws
+/// `std::out_of_range`.
+class RowView {
+public:
+    [[nodiscard]] std::size_t                     size() const noexcept;
+    [[nodiscard]] const std::vector<std::string>& columns() const noexcept {
+        return *columns_;
+    }
+
+    /// Where `name` is among the columns, compared without regard to ASCII
+    /// case; nothing where it is not there.
+    [[nodiscard]] std::optional<std::size_t> column_index(
+        std::string_view name) const noexcept;
+
+    [[nodiscard]] bool is_null(std::size_t index) const;
+
+    /// As the driver reads them: zero for NULL, as for a number column.
+    [[nodiscard]] std::int64_t get_int64(std::size_t index) const;
+    [[nodiscard]] double       get_double(std::size_t index) const;
+
+    /// Views, empty for NULL, valid until the callback returns.
+    [[nodiscard]] std::string_view           get_text(std::size_t index) const;
+    [[nodiscard]] std::span<const std::byte> get_blob(std::size_t index) const;
+
+    /// The value, as `select_rows()` would have put it in its `RowSet`.
+    [[nodiscard]] Value get_value(std::size_t index) const;
+
+    /// For the library, which lends one to each callback: the statement on
+    /// its row, the columns read, the model's column for each where a model
+    /// holds the table (null, or none at all, where not), and the table as a
+    /// message names it. Each must outlive the view.
+    RowView(const driver::Statement& statement, const std::vector<std::string>& columns,
+            const std::vector<const Column*>& mapped, std::string_view table = {}) noexcept
+        : statement_(&statement), columns_(&columns), mapped_(&mapped), table_(table) {}
+
+private:
+    [[nodiscard]] int at(std::size_t index) const;
+
+    const driver::Statement*          statement_;
+    const std::vector<std::string>*   columns_;
+    const std::vector<const Column*>* mapped_;
+    std::string_view                  table_;
+};
+
+/// Ordered column-value pairs: what `update_rows()` assigns.
+using ColumnValues = std::vector<std::pair<std::string, Value>>;
+
+namespace detail {
+
+/// The escape character `where::starts_with()` puts in `ESCAPE '!'`: not a
+/// backslash, which the MySQL family reads inside a string literal unless
+/// `NO_BACKSLASH_ESCAPES` is set, and which is no escape at all on SQLite.
+inline constexpr char like_escape = '!';
+
+/// `prefix` as a `LIKE` pattern matching what begins with it: each `!`, `%`
+/// and `_` escaped with `!`, and a `%` after.
+[[nodiscard]] std::string like_prefix(std::string_view prefix);
+
+/// A filter as SQL, without `WHERE`: empty text for an empty filter and for
+/// `where::all()`. Column names are refused as `require_quotable()` refuses
+/// them, `subject` naming the filter for the message.
+[[nodiscard]] SqlFragment filter_sql(const RowFilter& filter, Dialect dialect,
+                                     std::string_view subject = "a filter");
+
+// The statements, qualified with `schema` where it is not empty. Each takes
+// names already checked; `filter_sql()` is the one that checks its own.
+
+[[nodiscard]] SqlFragment select_rows_sql(Dialect dialect, std::string_view schema,
+                                          std::string_view                table,
+                                          const std::vector<std::string>& columns,
+                                          const RowFilter&                filter,
+                                          const std::vector<OrderBy>&     order_by,
+                                          std::optional<std::size_t>      limit,
+                                          std::size_t                     offset);
+
+[[nodiscard]] SqlFragment count_rows_sql(Dialect dialect, std::string_view schema,
+                                         std::string_view table, const RowFilter& filter);
+
+[[nodiscard]] SqlFragment max_of_sql(Dialect dialect, std::string_view schema,
+                                     std::string_view table, std::string_view column,
+                                     const RowFilter& filter);
+
+[[nodiscard]] SqlFragment update_rows_sql(Dialect dialect, std::string_view schema,
+                                          std::string_view table, const ColumnValues& set,
+                                          const RowFilter& filter);
+
+[[nodiscard]] SqlFragment delete_rows_sql(Dialect dialect, std::string_view schema,
+                                          std::string_view table, const RowFilter& filter);
+
+/// `INSERT INTO t (a, b) VALUES (?, ?)`; with no columns, a row of defaults:
+/// `DEFAULT VALUES` on SQLite, `() VALUES ()` on the MySQL family.
+[[nodiscard]] std::string insert_row_sql(Dialect dialect, std::string_view schema,
+                                         std::string_view                table,
+                                         const std::vector<std::string>& columns);
+
+/// A callback taking a row, without the cost of `std::function`: a pointer to
+/// the caller's callable and a function that calls it.
+struct RowVisitor {
+    void* callable = nullptr;
+    bool (*call)(void*, const RowView&) = nullptr;
+};
+
+[[nodiscard]] std::int64_t for_each_row(driver::Connection& connection, const Model* model,
+                                        std::string_view                table,
+                                        const std::vector<std::string>& columns,
+                                        const RowFilter& filter, const ReadOptions& options,
+                                        RowVisitor visit);
+
+/// `F` is the callable's type, not a reference; it may be const.
+template <typename F>
+[[nodiscard]] RowVisitor visitor(F& fn) {
+    RowVisitor out;
+    out.callable = const_cast<void*>(static_cast<const void*>(std::addressof(fn)));
+    out.call     = [](void* callable, const RowView& row) -> bool {
+        auto& f = *static_cast<F*>(callable);
+        if constexpr (std::is_void_v<std::invoke_result_t<F&, const RowView&>>) {
+            f(row);
+            return true;
+        } else {
+            return static_cast<bool>(f(row));
+        }
+    };
+    return out;
+}
+
+} // namespace detail
+
+// ---------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------
+
+/// Read `columns` of the rows of `table` that `filter` matches.
+///
+/// `SELECT a, b FROM t WHERE ... ORDER BY ... LIMIT ? OFFSET ?`, through the
+/// statement cache. An empty `filter` reads every row.
+///
+/// `columns` empty means every column the model maps on the table, in the
+/// model's order, in the overload taking a model that holds it. Without one it
+/// is refused with `query_build_error`: there is no list to read, and `SELECT
+/// *` would read whatever the table has today, in its order, into positions
+/// the caller wrote against yesterday's. Name them. A column named twice is
+/// refused, in any case.
+///
+/// Each value comes back as the column's type:
+///
+/// - where a model holds the table, as the model types it -- the `Value` an
+///   entity's field is read from (`read_column()`): a DECIMAL as a double, a
+///   boolean as an integer, a date or timestamp as its text;
+/// - otherwise as the engine hands it back (`Statement::cell_kind()`): an
+///   integer as a signed 64-bit one -- an unsigned one above that range as
+///   `uint64_t` -- a FLOAT or DOUBLE as a double, text as text, a binary
+///   string or BLOB as a blob, NULL as a null `Value`. On the MySQL family a
+///   DECIMAL, a date, a time, a JSON document, an ENUM or a SET is its text;
+///   on SQLite each value is its own storage class, whatever the column's
+///   affinity.
+///
+/// The order is `ReadOptions::order_by`, or where that is empty the primary
+/// key ascending for a table a model passed here holds, and otherwise none.
+///
+/// \throws query_build_error for a name refused, as the header says, or a
+///         column the model does not map; schema_error for a target schema
+///         refused (`TableTarget`); whatever the driver raises otherwise.
+[[nodiscard]] RowSet select_rows(driver::Connection& connection, std::string_view table,
+                                 const std::vector<std::string>& columns,
+                                 const RowFilter&                filter  = {},
+                                 const ReadOptions&              options = {});
+
+[[nodiscard]] RowSet select_rows(driver::Connection& connection, const Model& model,
+                                 std::string_view                table,
+                                 const std::vector<std::string>& columns,
+                                 const RowFilter&                filter  = {},
+                                 const ReadOptions&              options = {});
+
+/// Read as `select_rows()` does, one row at a time, into `fn`.
+///
+/// `fn` takes a `const RowView&` and returns `bool` -- false to stop, and no
+/// row after that one is read -- or nothing, to read every row. Nothing is
+/// copied from a row but what `fn` asks for, and no `Value` is built unless it
+/// calls `RowView::get_value()`: a caller reading a few thousand cells as
+/// numbers and views pays for none of the strings `select_rows()` would make.
+///
+/// The row is the statement's current row, so a view taken from it lasts until
+/// `fn` returns. `fn` may run other statements on the connection -- the MySQL
+/// family has already read the whole result into the client, SQLite steps its
+/// own -- but must not use this call's statement, which it cannot reach. An
+/// exception from `fn` goes on out, and the statement is closed rather than
+/// kept.
+///
+/// \returns the rows handed to `fn`, the one it stopped at included.
+template <typename F>
+    requires std::invocable<F&, const RowView&>
+std::int64_t for_each_row(driver::Connection& connection, std::string_view table,
+                          const std::vector<std::string>& columns, const RowFilter& filter,
+                          const ReadOptions& options, F&& fn) {
+    return detail::for_each_row(connection, nullptr, table, columns, filter, options,
+                                detail::visitor<std::remove_reference_t<F>>(fn));
+}
+
+template <typename F>
+    requires std::invocable<F&, const RowView&>
+std::int64_t for_each_row(driver::Connection& connection, const Model& model,
+                          std::string_view table, const std::vector<std::string>& columns,
+                          const RowFilter& filter, const ReadOptions& options, F&& fn) {
+    return detail::for_each_row(connection, &model, table, columns, filter, options,
+                                detail::visitor<std::remove_reference_t<F>>(fn));
+}
+
+/// How many rows of `table` `filter` matches: `SELECT COUNT(*)`. An empty
+/// filter counts every row.
+[[nodiscard]] std::int64_t count_rows(driver::Connection& connection, std::string_view table,
+                                      const RowFilter& filter = {},
+                                      const TableTarget& target = {});
+
+[[nodiscard]] std::int64_t count_rows(driver::Connection& connection, const Model& model,
+                                      std::string_view table, const RowFilter& filter = {},
+                                      const TableTarget& target = {});
+
+/// The largest value of `column` among the rows `filter` matches:
+/// `SELECT MAX(c)`, typed as `select_rows()` types a value.
+///
+/// \returns a null `Value` where no row matches, or every one matched holds
+///          NULL -- `MAX` does not tell the two apart, and neither does this.
+[[nodiscard]] Value max_of(driver::Connection& connection, std::string_view table,
+                           std::string_view column, const RowFilter& filter = {},
+                           const TableTarget& target = {});
+
+[[nodiscard]] Value max_of(driver::Connection& connection, const Model& model,
+                           std::string_view table, std::string_view column,
+                           const RowFilter& filter = {}, const TableTarget& target = {});
+
+// ---------------------------------------------------------------------------
+// Writes
+// ---------------------------------------------------------------------------
+
+/// Insert one row: `values[i]` into `columns[i]`.
+///
+/// `INSERT INTO t (a, b) VALUES (?, ?)`, through the statement cache; with no
+/// columns, a row of the table's defaults. A value no engine stores alike -- a
+/// NaN or an infinity, and where a model holds the table a date no engine
+/// reads back -- is refused before anything is sent, as a save refuses it.
+///
+/// \returns the generated key, where the table has a column the engine fills
+///          with one, and otherwise nothing:
+///
+/// - on MySQL and MariaDB, its AUTO_INCREMENT column: `mysql_insert_id()`,
+///   the value the engine gave the row -- or the one `values` gave the
+///   column, where the caller wrote it explicitly, since that is the value
+///   the row has. Written as NULL, or as 0 unless `sql_mode` has
+///   `NO_AUTO_VALUE_ON_ZERO`, the engine generates one.
+/// - on SQLite, an INTEGER PRIMARY KEY, which is the table's rowid:
+///   `sqlite3_last_insert_rowid()`, generated or written. A table keyed on
+///   anything else has a rowid too, and it is not a key: nothing.
+///
+/// Which column that is comes from the model where it holds the table (its
+/// identity key), and otherwise from the table as the engine describes it --
+/// `SHOW COLUMNS` on the MySQL family, `PRAGMA table_info` and `index_list`
+/// on SQLite -- asked once per connection, table and target schema, and kept
+/// with the unique keys `upsert_rows()` reads, forgotten when they are: a
+/// `USE` or DDL through the connection, `reset_session()`, a pool's catch-up,
+/// `Connection::clear_statement_cache()`.
+///
+/// \throws query_build_error for a name refused, a count of values that is
+///         not the count of columns, a column named twice, or a value refused;
+///         schema_error for a target schema refused; whatever the driver
+///         raises otherwise -- a constraint violation among them.
+std::optional<std::int64_t> insert_row(driver::Connection& connection, std::string_view table,
+                                       const std::vector<std::string>& columns,
+                                       const std::vector<Value>&       values,
+                                       const TableTarget&              target = {});
+
+std::optional<std::int64_t> insert_row(driver::Connection& connection, const Model& model,
+                                       std::string_view table,
+                                       const std::vector<std::string>& columns,
+                                       const std::vector<Value>&       values,
+                                       const TableTarget&              target = {});
+
+/// Assign `set` to every row of `table` that `filter` matches.
+///
+/// `UPDATE t SET a = ?, b = ? WHERE ...`, one statement, through the statement
+/// cache. An empty `filter` is refused with `query_build_error`; `where::all()`
+/// reaches every row.
+///
+/// \returns the rows the filter **matched**, whether or not the assignment
+///          changed them: a row already holding the values counts, on every
+///          engine and whether or not the connection was opened with
+///          `MySqlOptions::found_rows` (`Connection::matched_rows()`). SQLite
+///          counts matched rows itself; the MySQL family counts changed ones,
+///          so the server's info line for the statement is read instead.
+std::int64_t update_rows(driver::Connection& connection, std::string_view table,
+                         const ColumnValues& set, const RowFilter& filter,
+                         const TableTarget& target = {});
+
+std::int64_t update_rows(driver::Connection& connection, const Model& model,
+                         std::string_view table, const ColumnValues& set,
+                         const RowFilter& filter, const TableTarget& target = {});
+
+/// Delete every row of `table` that `filter` matches.
+///
+/// `DELETE FROM t WHERE ...`, one statement, through the statement cache. An
+/// empty `filter` is refused with `query_build_error`; `where::all()` reaches
+/// every row.
+///
+/// \returns the rows deleted from `table`. Rows a foreign key's `ON DELETE
+///          CASCADE` deletes from other tables are not counted, on any engine:
+///          the MySQL family counts the statement's own table, and SQLite's
+///          `sqlite3_changes()` leaves out what a foreign key action or a
+///          trigger does.
+std::int64_t delete_rows(driver::Connection& connection, std::string_view table,
+                         const RowFilter& filter, const TableTarget& target = {});
+
+std::int64_t delete_rows(driver::Connection& connection, const Model& model,
+                         std::string_view table, const RowFilter& filter,
+                         const TableTarget& target = {});
+
+} // namespace schemata

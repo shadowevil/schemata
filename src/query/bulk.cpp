@@ -14,6 +14,7 @@
 #include <schemata/sql/expr.h>
 
 #include "driver/session_facts.h"
+#include "query/named_table.h"
 #include "schema/target_schema.h"
 
 namespace schemata {
@@ -28,22 +29,7 @@ namespace {
     return std::format("schemata_bulk_{}", calls.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
-/// Two column names the engines would call the same, without regard to ASCII
-/// case: none of the three tells column names apart by case.
-[[nodiscard]] bool same_name(std::string_view a, std::string_view b) {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    const auto fold = [](char c) {
-        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
-    };
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        if (fold(a[i]) != fold(b[i])) {
-            return false;
-        }
-    }
-    return true;
-}
+using detail::same_name;
 
 [[nodiscard]] bool contains(const std::vector<std::string>& names, std::string_view name) {
     return std::any_of(names.begin(), names.end(),
@@ -70,28 +56,8 @@ namespace {
     return out;
 }
 
-[[nodiscard]] const Column* mapped_column(const Table& table, std::string_view name) {
-    for (const Column& column : table.columns) {
-        if (same_name(column.name, name)) {
-            return &column;
-        }
-    }
-    return nullptr;
-}
-
-void require_distinct(const std::vector<std::string>& names, std::string_view what,
-                      std::string_view table) {
-    for (std::size_t i = 0; i < names.size(); ++i) {
-        for (std::size_t j = i + 1; j < names.size(); ++j) {
-            if (same_name(names[i], names[j])) {
-                throw query_build_error(std::format(
-                    "schemata: {} for '{}' names '{}' twice -- as '{}' and '{}', which no "
-                    "engine tells apart",
-                    what, table, names[j], names[i], names[j]));
-            }
-        }
-    }
-}
+using detail::mapped_column;
+using detail::require_distinct;
 
 /// What a generated key holds before its entity is first saved: the zero a
 /// tracked insert leaves unsent and replaces with the key the engine gave.
@@ -106,17 +72,9 @@ void require_distinct(const std::vector<std::string>& names, std::string_view wh
     return false;
 }
 
-/// What one call writes, once its arguments have been checked.
-struct Write {
-    std::string table;
-
-    /// `BulkOptions::schema` as the server knows it; an empty name for the
-    /// session's default schema.
-    detail::NamedSchema target;
-
-    /// The table as messages name it: `schema.table`, or `table` alone.
-    std::string shown;
-
+/// What one call writes, once its arguments have been checked: the table and
+/// the schema it is in, as `BulkOptions` names them, and then the rest.
+struct Write : detail::NamedTable {
     const Table*             modelled = nullptr;
     std::vector<std::string> columns;
 
@@ -213,59 +171,10 @@ void plan_upsert(Write& write, const BulkOptions& options) {
     write.plan.updates = std::move(updates);
 }
 
-/// Settle `BulkOptions::schema`, without the server: the physical name an
-/// alias is bound to, refused on SQLite or where it cannot be an identifier.
-void settle_target(Write& write, Dialect dialect, const BulkOptions& options) {
-    if (!options.schema.empty()) {
-        write.target =
-            detail::resolve_schema(dialect, options.schema, &options.schema_bindings);
-    }
-    write.shown = write.target.name.empty()
-                      ? write.table
-                      : std::format("{}.{}", write.target.name, write.table);
-}
-
-/// Refuse a target schema the server does not have. Asked once per connection,
-/// and remembered until its statement cache is next emptied.
-void require_target(driver::Connection& connection, const Write& write) {
-    if (write.target.name.empty()) {
-        return;
-    }
-    auto& facts = detail::session_facts(connection);
-    if (facts.schemas.contains(write.target.name)) {
-        return;
-    }
-    detail::require_schema_exists(connection, write.target);
-    try {
-        facts.schemas.insert(write.target.name);
-    } catch (...) {
-        // Not remembered: the next call asks again, which is all it costs.
-    }
-}
-
-/// Refuse, as `require_target()` does, a target schema dropped since this
-/// connection found it, and forget it so the next call asks again. MySQL
-/// answers a statement naming a schema that is not there with 1049; MariaDB
-/// answers 1146, as for a table that is not there. Neither code says which
-/// schema it means, so on either the server is asked once more, on this
-/// failure path alone. Otherwise -- the schema is there -- nothing is done,
-/// and the failure goes on as it came.
-void refuse_lost_target(driver::Connection& connection, const Write& write, int code) {
-    if (write.target.name.empty() || (code != 1049 && code != 1146)) {
-        return;
-    }
-    detail::session_facts(connection).schemas.erase(write.target.name);
-    require_target(connection, write);
-}
-
-/// The table, quoted, and qualified with the target schema where there is one.
-[[nodiscard]] std::string qualified_table(const Write& write, Dialect dialect) {
-    auto out = quote_identifier(write.table, dialect);
-    if (!write.target.name.empty()) {
-        out = quote_identifier(write.target.name, dialect) + "." + out;
-    }
-    return out;
-}
+using detail::qualified_table;
+using detail::refuse_lost_target;
+using detail::require_target;
+using detail::settle_target;
 
 /// Refuse a value no engine stores alike, as a save refuses it.
 void require_storable_row(const Write& write, const std::vector<Value>& row) {
