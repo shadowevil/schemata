@@ -1,0 +1,20 @@
+{
+  "id": "SCH-0001",
+  "summary": "Ticket system adopted: smoke test",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "tooling",
+  "target_patch": "next",
+  "tags": [
+    "tooling"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T14:53:57Z",
+  "updated": "2026-09-30T14:53:57Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": []
+  },
+  "body": "The ticket system was adopted from the Helbreath project: the CLI and viewer under `tools/tickets/`, the store under `.claude/tickets/`, the rules in `.claude/docs/tickets.md`.\n\n**Done when:** `tickets.py validate` passes and the viewer on 127.0.0.1:18510 serves this ticket and its vendored scripts.\n\nSource: adoption smoke test, 2026-09-30.\n"
+}
