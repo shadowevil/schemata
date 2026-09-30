@@ -79,16 +79,6 @@ struct MigrationFile {
     return std::string(reinterpret_cast<const char*>(text.data()), text.size());
 }
 
-/// The path as a message names it: UTF-8, or where even that cannot be had
-/// -- a Windows name holding half a surrogate pair -- as near as can be said.
-[[nodiscard]] std::string shown(const std::filesystem::path& path) {
-    try {
-        return utf8(path);
-    } catch (...) {
-        return "(a path that is not valid Unicode)";
-    }
-}
-
 /// `text` with each byte outside printable ASCII as `\xHH`: a name that is
 /// no UTF-8, shown as the bytes it is.
 [[nodiscard]] std::string escaped(std::string_view text) {
@@ -102,6 +92,19 @@ struct MigrationFile {
         }
     }
     return out;
+}
+
+/// The path as a message names it: UTF-8, with each byte outside printable
+/// ASCII as `\xHH` where the name's bytes are no UTF-8, or where even bytes
+/// cannot be had -- a Windows name holding half a surrogate pair -- as near
+/// as can be said.
+[[nodiscard]] std::string shown(const std::filesystem::path& path) {
+    try {
+        auto name = utf8(path);
+        return detail::valid_utf8(name) ? name : escaped(name);
+    } catch (...) {
+        return "(a path that is not valid Unicode)";
+    }
 }
 
 /// Thrown past `migrations_from_directory()`'s own handlers, which turn a

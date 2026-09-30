@@ -111,7 +111,9 @@ using detail::RowFilterPtr;
 /// each searched before the other's could each add the edge that closes the
 /// other's cycle. Taken before any list's lock.
 [[nodiscard]] std::mutex& append_lock() {
-    static std::mutex lock;
+    // Never destroyed, so a filter combined from a static destructor at exit
+    // still finds it.
+    static auto& lock = *new std::mutex;
     return lock;
 }
 
@@ -787,31 +789,47 @@ namespace {
     RowFilterNode node;
     node.op = op;
     if (is(lhs, op)) {
-        const auto& left = *lhs.node();
-        // An operator node may reach the list `lhs` holds, and appended to it
-        // would make that list hold itself: `a || !a`, `a || (a && z)`. Asked
-        // before the list's lock is taken, and under `append_lock()` until the
-        // append is made. A leaf reaches no list, and leaves alone are
-        // appended under the list's lock only.
-        const bool leaves = std::ranges::none_of(
-            added, [](const RowFilterPtr& operand) { return operand->operands != nullptr; });
-        std::unique_lock<std::mutex> serial;
-        if (!leaves) {
-            serial = std::unique_lock(append_lock());
+        const auto& left      = *lhs.node();
+        const auto  copy_left = [&left](const std::vector<RowFilterPtr>& items) {
+            const auto end  = items.begin() + static_cast<std::ptrdiff_t>(left.operand_count);
+            auto       copy = std::make_shared<RowFilterOperands>();
+            copy->items.assign(items.begin(), end);
+            return copy;
+        };
+        {
+            // A list only grows: one already holding more than `lhs` counts
+            // never takes an append from it, so it is copied at once, with
+            // no search and no `append_lock()`.
+            const std::lock_guard guard(left.operands->lock);
+            if (left.operands->items.size() != left.operand_count) {
+                node.operands = copy_left(left.operands->items);
+            }
         }
-        const bool            appendable = leaves || !may_hold(added, left.operands.get());
-        const std::lock_guard guard(left.operands->lock);
-        auto&                 items = left.operands->items;
-        if (appendable && items.size() == left.operand_count) {
-            // Nothing has been appended past `lhs`: append here, and share.
-            items.insert(items.end(), added.begin(), added.end());
-            node.operands      = left.operands;
-            node.operand_count = items.size();
-            return make_filter(std::move(node));
+        if (node.operands == nullptr) {
+            // An operator node may reach the list `lhs` holds, and appended
+            // to it would make that list hold itself: `a || !a`, `a || (a &&
+            // z)`. Asked before the list's lock is taken, and under
+            // `append_lock()` until the append is made. A leaf reaches no
+            // list, and leaves alone are appended under the list's lock only.
+            const bool leaves = std::ranges::none_of(added, [](const RowFilterPtr& operand) {
+                return operand->operands != nullptr;
+            });
+            std::unique_lock<std::mutex> serial;
+            if (!leaves) {
+                serial = std::unique_lock(append_lock());
+            }
+            const bool            appendable = leaves || !may_hold(added, left.operands.get());
+            const std::lock_guard guard(left.operands->lock);
+            auto&                 items = left.operands->items;
+            if (appendable && items.size() == left.operand_count) {
+                // Nothing has been appended past `lhs`: append here, and share.
+                items.insert(items.end(), added.begin(), added.end());
+                node.operands      = left.operands;
+                node.operand_count = items.size();
+                return make_filter(std::move(node));
+            }
+            node.operands = copy_left(items);
         }
-        node.operands = std::make_shared<RowFilterOperands>();
-        node.operands->items.assign(
-            items.begin(), items.begin() + static_cast<std::ptrdiff_t>(left.operand_count));
     } else {
         node.operands = std::make_shared<RowFilterOperands>();
         node.operands->items.push_back(operand_of(lhs.node()));

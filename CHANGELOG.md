@@ -366,15 +366,18 @@ is, and what of Schemata's own tables a reader outside it may rely on.
   operator node made it quadratic. What is appended is searched, before the
   list's lock is taken, for a path to the list it would join, to a bound of 64
   lists and 512 items past which it copies; `a || !a` and its kind are still
-  copied, and freed. The search walks each list it reaches whole, tail
-  included -- a list owns what was appended past its node's count, and
-  `r = n1 || p` then `q = p && !n1` (or the reverse) leaked every node of both
-  when it followed only the counts -- and a search and the append it allows
-  hold one process-wide mutex, so two appends in two threads cannot each miss
-  the edge the other adds; appending leaves alone takes only the list's lock.
-  Pinned structurally: 50,000 turns of each loop build one node over the list
-  the first turn began, and free it; both orders of the two appends are freed,
-  and so are 2,000 rounds of them raced from two threads.
+  copied, and freed. The search walks each list it reaches whole, tail included
+  -- a list owns what was appended past its node's count, and `r = n1 || p`
+  then `q = p && !n1` (or the reverse) leaked every node of both when it
+  followed only the counts -- and a search and the append it allows hold one
+  process-wide mutex, so two appends in two threads cannot each miss the edge
+  the other adds; appending leaves alone takes only the list's lock. A filter
+  whose list already holds more than it counts is copied at once, with neither
+  the search nor the mutex: lists only grow, so it never takes an append. The
+  mutex is never destroyed, so a filter combined in a static destructor at exit
+  still finds it. Pinned structurally: 50,000 turns of each loop build one node
+  over the list the first turn began, and free it; both orders of the two
+  appends are freed, and so are 2,000 rounds of them raced from two threads.
 
 ### Migrations from a directory (R39)
 
@@ -418,9 +421,9 @@ is, and what of Schemata's own tables a reader outside it may rely on.
   refused. A name with no UTF-8 -- half a surrogate pair on Windows, bytes that
   are none on POSIX, shown escaped as `\xHH` -- and any other filesystem
   failure, a `.sql` entry whose kind cannot be read among them, is a
-  `migration_error` naming the path; a failure of the caller's
-  `hash_function` reaches the caller as it was thrown. A name is its bytes,
-  not normalized: NFD and NFC spellings are two ids. Pinned on every engine: a directory named
+  `migration_error` naming the path; a failure of the caller's `hash_function`
+  reaches the caller as it was thrown. A name is its bytes, not normalized: NFD
+  and NFC spellings are two ids. Pinned on every engine: a directory named
   `Łódź` and a file `0001_café.sql` run, recorded as `0001_café`.
 - **A header's `--` is followed by a space**, a tab or the end of the line, on
   every dialect: MySQL and MariaDB read no other `--` as a comment, and
@@ -457,12 +460,12 @@ is, and what of Schemata's own tables a reader outside it may rely on.
   not declare, which the run would leave standing, refuses the run before
   anything changes, naming the key -- on SQLite, which reports no key's name,
   by its columns (`the foreign key (label_id)`) rather than the name its
-  snapshot makes up; one from another schema is refused as for any table dropped. Retired tables
-  among themselves and with extra tables drop children first, as extra tables
-  do -- but on SQLite a retired table a kept table references is dropped after
-  the rebuild that removes the key, and so after the other drops. On SQLite a
-  virtual table is retired by its own name, its shadow tables going with it;
-  retiring a shadow table by name has no effect.
+  snapshot makes up; one from another schema is refused as for any table
+  dropped. Retired tables among themselves and with extra tables drop children
+  first, as extra tables do -- but on SQLite a retired table a kept table
+  references is dropped after the rebuild that removes the key, and so after
+  the other drops. On SQLite a virtual table is retired by its own name, its
+  shadow tables going with it; retiring a shadow table by name has no effect.
 - **Fingerprinted** when there are any, sorted: a model retiring nothing
   hashes as before, and adding a retirement has the next run read the
   database once. `validate()` refuses retiring a table the model declares,

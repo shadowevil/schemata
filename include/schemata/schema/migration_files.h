@@ -66,10 +66,9 @@ struct DirectoryOptions {
 /// code page's -- and so is `origin`, and every path a message names; a path
 /// that is no UTF-8 -- a POSIX name is whatever bytes it was given -- is
 /// refused, its bytes shown escaped. An id is the name's bytes, not
-/// Unicode-normalized: a name spelled in NFD records another id than the
-/// same name in NFC. Two
-/// files whose leading numbers are one number -- `0004_a.sql` and `4_b.sql`
-/// too -- are refused, both named.
+/// Unicode-normalized: a name spelled in NFD records another id than the same
+/// name in NFC. Two files whose leading numbers are one number -- `0004_a.sql`
+/// and `4_b.sql` too -- are refused, both named.
 ///
 /// **In what order.** By the leading number, as a number. `migrate()` orders
 /// ids as text, so a directory whose numbers and ids order differently --
@@ -102,8 +101,12 @@ struct DirectoryOptions {
 /// `--note`, `-------` -- is a comment on SQLite, which reads `--` alone as
 /// one, and is refused on the MySQL family, naming the file, for the reason
 /// above. Both refusals hold only for a file from the newest baseline onward
-/// -- the files returned, which could run; an older file sends nothing, and
-/// is not refused for a line no server will read.
+/// -- the files returned, which could run; an older file sends nothing, and is
+/// not refused for a line no server will read. A `--baseline` with no space in
+/// an older file is safe to pass over: a newer file is the baseline, so that
+/// one could not have been the newest. An older file is still refused for an
+/// unknown phase, a directive given twice or a UTF-16 byte order mark: those
+/// are faults in what the file says, not in how one server reads it.
 ///
 /// **Baselines.** A project may squash its history into a baseline: a file
 /// that states in full what the files before it built up, marked `--
@@ -150,11 +153,11 @@ struct DirectoryOptions {
 ///         outside the pattern, an unknown phase, a directive given twice or a
 ///         `baseline` given a value, a header line with no space after its
 ///         `--` (on SQLite only where it spells a directive; in a file from
-///         the newest baseline onward), and a file that
-///         begins with a UTF-16 byte order mark (`MigrationRefusal::malformed`);
-///         two files sharing a number (`MigrationRefusal::duplicate`); and
-///         numbers that order the files otherwise than their ids (`malformed`);
-///         each naming the file.
+///         the newest baseline onward), and a file that begins with a UTF-16
+///         byte order mark (`MigrationRefusal::malformed`); two files sharing
+///         a number (`MigrationRefusal::duplicate`); and numbers that order
+///         the files otherwise than their ids (`malformed`); each naming the
+///         file.
 [[nodiscard]] std::vector<Migration> migrations_from_directory(
     const std::filesystem::path& directory, Dialect dialect,
     const DirectoryOptions& options = {});

@@ -1711,19 +1711,23 @@ changed.
 
 The header is the leading block of `--` lines, read as `key: value`, keys
 ignoring case. Only `phase`, `baseline` and the caller's note directive are
-directives; every other line is a comment, since a header is written for
-people first and free text in it must not be refused. A directive given twice
-is refused rather than resolved, and `-- baseline: no` is refused rather than
-read as a baseline. The `--` of a header line is followed by a space, a tab or
-the end of the line on every dialect, because MySQL and MariaDB read `--` as a
+directives; every other line is a comment, since a header is written for people
+first and free text in it must not be refused. A directive given twice is
+refused rather than resolved, and `-- baseline: no` is refused rather than read
+as a baseline. The `--` of a header line is followed by a space, a tab or the
+end of the line on every dialect, because MySQL and MariaDB read `--` as a
 comment only so and `split_script()` agrees: `--phase: any` would stay in the
 first statement, and the server would answer 1064. Such a line spelling a
 directive is refused on every dialect, since a header that works on SQLite and
 fails on the servers is the one to catch early; any other such line is a
 comment on SQLite and refused on the servers, where it is not one. Both are
 refused only in a file from the newest baseline onward: those are the files
-handed over, and a file a baseline replaced sends nothing, so a line in it
-that no server will read is no reason to refuse the directory.
+handed over, and a file a baseline replaced sends nothing, so a line in it that
+no server will read is no reason to refuse the directory. A `--baseline` with
+no space in an older file is safe to pass over: a newer file is the baseline,
+so that one could not have been the newest. An older file is still refused for
+an unknown phase, a directive given twice or a UTF-16 byte order mark: those
+are faults in what the file says, not in how one server reads it.
 
 The names are UTF-8 on every platform. `path::string()` on Windows is the ANSI
 code page's: it throws for a character outside the page, and for one inside it

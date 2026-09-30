@@ -7398,6 +7398,72 @@ inline void an_error_value_row_is_held_to_its_own_warnings(std::string_view p,
     CHECK(!schemata::schema_exists(db, copy.name()));
 }
 
+/// A connection that sends everything through another, and keeps
+/// `warning_count()`'s default: a driver of the MySQL family that reports no
+/// count.
+class CountlessConnection final : public schemata::driver::Connection {
+public:
+    explicit CountlessConnection(schemata::driver::Connection& inner) : inner_(&inner) {}
+    ~CountlessConnection() override { clear_statement_cache(); }
+    CountlessConnection(const CountlessConnection&)            = delete;
+    CountlessConnection& operator=(const CountlessConnection&) = delete;
+
+    [[nodiscard]] schemata::Dialect dialect() const noexcept override {
+        return inner_->dialect();
+    }
+    [[nodiscard]] std::string server_version() const override {
+        return inner_->server_version();
+    }
+    [[nodiscard]] std::unique_ptr<schemata::driver::Statement> prepare(
+        std::string_view sql) override {
+        return inner_->prepare(sql);
+    }
+    [[nodiscard]] std::size_t max_parameters() const override {
+        return inner_->max_parameters();
+    }
+    void execute(std::string_view sql) override { inner_->execute(sql); }
+    [[nodiscard]] std::int64_t affected_rows() const override {
+        return inner_->affected_rows();
+    }
+    [[nodiscard]] std::int64_t last_insert_id() const override {
+        return inner_->last_insert_id();
+    }
+    void savepoint(std::string_view name) override { inner_->savepoint(name); }
+    void release_savepoint(std::string_view name) override { inner_->release_savepoint(name); }
+    void rollback_to(std::string_view name) override { inner_->rollback_to(name); }
+    [[nodiscard]] bool is_alive() override { return inner_->is_alive(); }
+
+protected:
+    void do_begin() override { inner_->begin(); }
+    void do_commit() override { inner_->commit(); }
+    void do_rollback() override { inner_->rollback(); }
+
+private:
+    schemata::driver::Connection* inner_;
+};
+
+/// A row holding an ENUM's error value cannot be copied through a driver that
+/// reports no warning count: nothing would say the lax insert changed nothing
+/// else. The copy fails, saying so, and leaves nothing.
+inline void an_error_value_row_needs_a_warning_count(std::string_view p, std::uint16_t port,
+                                                     const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("SET SESSION sql_mode = ''");
+    db.execute("CREATE TABLE bk_n (id INT NOT NULL PRIMARY KEY, e ENUM('x') NOT NULL)");
+    db.execute("INSERT INTO bk_n VALUES (1, 'x'), (2, 'bogus')");
+
+    const ExtraDatabase copy(scratch_options(p, port, s), c, s.name() + "_n");
+    const auto          refused = message_of<schemata::schema_error>([&] {
+        CountlessConnection countless(db);
+        (void)schemata::copy_schema(countless, s.name(), copy.name());
+    });
+    CHECK(refused.find(std::format("'{}.bk_n'", s.name())) != std::string::npos);
+    CHECK(refused.find("reports no warning count") != std::string::npos);
+    CHECK(!schemata::schema_exists(db, copy.name()));
+    CHECK(!db.in_transaction());
+}
+
 /// The stamped copy's name is held to 64 characters, not 64 bytes: a schema
 /// named in two-byte characters, 30 of them, takes a stamp that makes 50.
 inline void a_stamped_backup_name_counts_characters(std::string_view p, std::uint16_t port,

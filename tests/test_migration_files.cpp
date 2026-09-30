@@ -461,6 +461,14 @@ TEST(core, a_migration_file_not_named_in_utf8_is_refused) {
     CHECK(std::ranges::all_of(message, [](char c) {
         return static_cast<unsigned char>(c) >= 0x20 && static_cast<unsigned char>(c) < 0x7F;
     }));
+
+    // Every other message names such a path escaped too: here, a directory
+    // that is not there.
+    const auto missing = refused<migration_error>([&] {
+        (void)migrations_from_directory(dir.path() / "gone_\xE9", Dialect::sqlite);
+    });
+    CHECK(missing.find("gone_\\xE9") != std::string::npos);
+    CHECK(missing.find("is not a directory") != std::string::npos);
 }
 #endif
 
