@@ -58,19 +58,30 @@ namespace {
     return token.text;
 }
 
+/// Whether this word before a string literal is `_binary`, the one
+/// introducer that changes what the literal is.
+[[nodiscard]] bool binary_introducer(const SqlToken& token) {
+    return token.kind == SqlToken::Kind::word && upper(token.text) == "_BINARY";
+}
+
 /// Drop MySQL's charset introducers.
 ///
 /// `CHECK (status IN ('a'))` comes back out of MySQL as
 /// `` (`status` in (_utf8mb4'a')) ``. The introducer says which charset the
 /// literal is in, which is a property of the server rather than of the rule,
 /// and it is never in what the model wrote.
+///
+/// All but `_binary`, which makes the literal a byte string and the
+/// comparison a byte comparison: `x <> _binary'a'` is another rule than
+/// `x <> 'a'` on a case-insensitive column. Both servers keep it as written,
+/// so the model's and the server's arrive at one spelling with it kept.
 [[nodiscard]] std::vector<SqlToken> without_introducers(std::vector<SqlToken> tokens) {
     std::vector<SqlToken> out;
     out.reserve(tokens.size());
     for (std::size_t i = 0; i < tokens.size(); ++i) {
         const bool introducer = tokens[i].kind == SqlToken::Kind::word &&
                                 tokens[i].text.size() > 1 && tokens[i].text.front() == '_' &&
-                                i + 1 < tokens.size() &&
+                                !binary_introducer(tokens[i]) && i + 1 < tokens.size() &&
                                 tokens[i + 1].kind == SqlToken::Kind::string;
         if (!introducer) {
             out.push_back(std::move(tokens[i]));
@@ -425,6 +436,14 @@ private:
         }
 
         const SqlToken& token = tokens_[at_];
+
+        // `_binary'a'`, the one introducer kept: one operand.
+        if (binary_introducer(token) && at_ + 1 < tokens_.size() &&
+            tokens_[at_ + 1].kind == SqlToken::Kind::string) {
+            at_ += 2;
+            return upper(token.text) + spell(tokens_[at_ - 1]);
+        }
+
         switch (token.kind) {
         case SqlToken::Kind::number:
         case SqlToken::Kind::string:

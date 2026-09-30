@@ -24,9 +24,9 @@ namespace schemata::detail {
 /// recognise proposes to add one that is already there, and on SQLite adding
 /// a CHECK means rebuilding the table. Every run. So the expression is parsed
 /// and printed again in one canonical form -- identifiers unquoted and
-/// uppercased, keywords uppercased, introducers dropped, and every operator
-/// parenthesised whether it needed it or not -- and the two canonical forms
-/// are what get compared.
+/// uppercased, keywords uppercased, introducers dropped but `_binary`, which
+/// changes what the literal is, and every operator parenthesised whether it
+/// needed it or not -- and the two canonical forms are what get compared.
 ///
 /// **What it does not do is understand SQL.** An expression it cannot parse
 /// falls back to the flat token stream, parentheses and all. That direction

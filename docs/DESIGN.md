@@ -493,6 +493,26 @@ layer is there; MariaDB's clause has none. Read raw, a rule holding a literal
 never matched the model's on MySQL, and `ensure_schema()` added it again on
 every run, to be refused as a duplicate name.
 
+The model's side is SQL for the session the run sends it through, so it is
+read the way that session reads it: with the escapes, unless the session's
+`sql_mode` holds `NO_BACKSLASH_ESCAPES`, which each run reads once, with the
+schema. The server's side is read with them either way -- both servers print
+a stored literal escaped whatever the mode -- so the model's `'a\b'`, three
+characters under that mode, is the server's `'a\\b'`. MySQL 8.4 reads that
+print back under the mode of whichever session opens the table, so what it
+enforces for a backslash in a CHECK written under `NO_BACKSLASH_ESCAPES`
+depends on who opened the table first; MariaDB holds the value it was given.
+`validate()`, which knows no session, assumes the default mode.
+
+Introducers are dropped from both sides but one: `_binary`, which makes the
+literal a byte string and the comparison a byte comparison, so it is part of
+the rule, and both servers keep it as written. A literal a server keeps in
+another spelling cannot be compared at all: MySQL stores a hex or bit literal
+(`x'61'`, `0x61`, `b'1100001'`, `0b1100001`) as `0x61` and a national one
+(`N'a'`) as `_utf8mb3'a'`, and MariaDB all five as `'a'`. `validate()`
+refuses them on the MySQL family and asks for a plain string or number,
+rather than let the rule read as drift on every run.
+
 An expression the parser does not know -- `CASE`, a subquery, a cast -- falls
 back to its flat token stream. That direction costs a rebuild nothing needed
 and says so out loud; the other direction, two different rules reducing to one,

@@ -440,6 +440,15 @@ struct SchemaSnapshot {
     /// means what it meant.
     std::string schema{};
 
+    /// Whether the session that read this reads a backslash in a string
+    /// literal as an escape: MySQL and MariaDB do unless the session's
+    /// `sql_mode` holds `NO_BACKSLASH_ESCAPES`. Read once per run, and what
+    /// the model's CHECKs are read under, since the run sends them to the
+    /// same session; the servers print a stored CHECK with the escapes either
+    /// way. True in a snapshot built by hand, and on SQLite, where nothing
+    /// asks: SQLite reads no escapes at all.
+    bool backslash_escapes = true;
+
     /// Find a table, under whatever name-folding this server does.
     [[nodiscard]] const SnapshotTable* find(std::string_view wanted) const;
 

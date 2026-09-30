@@ -1387,3 +1387,55 @@ TEST(core, two_checks_of_one_name_are_refused_where_the_server_would) {
         CHECK(apart.validate(dialect).empty());
     }
 }
+
+TEST(core, a_literal_the_server_respells_in_a_check_is_refused_on_the_mysql_family) {
+    // MySQL stores `x'61'`, `0x61`, `b'1100001'` and `0b1100001` as `0x61` and
+    // `N'a'` as `_utf8mb3'a'`; MariaDB stores all five as `'a'`. The CHECK read
+    // back never says what the model's does, so it was drift on every run and
+    // the ADD proposed again, to be refused as a duplicate name.
+    const auto with_rule = [](std::string rule) {
+        Column id;
+        id.name        = "id";
+        id.type        = ColumnType::int64;
+        id.primary_key = true;
+        Column code;
+        code.name       = "code";
+        code.type       = ColumnType::text;
+        code.max_length = 8;
+        code.nullable   = true;
+        code.check      = std::move(rule);
+        Table table;
+        table.name    = "lits";
+        table.columns = {id, code};
+        Model m;
+        m.add_table(table);
+        return m;
+    };
+    const std::vector<std::pair<std::string, std::string>> respelled{
+        {"code <> x'61'", "x'61' is a hex literal"},
+        {"code <> X'61'", "X'61' is a hex literal"},
+        {"code <> 0x61", "0x61 is a hex literal"},
+        {"code <> b'1100001'", "b'1100001' is a bit literal"},
+        {"code <> 0b1100001", "0b1100001 is a bit literal"},
+        {"code <> N'a'", "N'a' is a national literal"},
+        {"code IN ('b', n'a')", "n'a' is a national literal"},
+    };
+    for (const auto& [rule, said] : respelled) {
+        for (const auto dialect : {Dialect::mysql, Dialect::mariadb}) {
+            const auto problems = with_rule(rule).validate(dialect);
+            CHECK(reports(problems, said));
+            CHECK(reports(problems, "write it as a plain string or number"));
+        }
+    }
+    // SQLite keeps the text it was given, and a blob literal is one there.
+    CHECK(with_rule("code <> x'61'").validate(Dialect::sqlite).empty());
+
+    // What reads back as itself is fine: a plain literal, `_binary`, a word
+    // that is only a column called `b`, and a literal holding the text.
+    for (const auto dialect : {Dialect::mysql, Dialect::mariadb}) {
+        CHECK(with_rule("code <> 'a'").validate(dialect).empty());
+        CHECK(with_rule("code <> _binary'a'").validate(dialect).empty());
+        CHECK(with_rule("code <> 'x''61'''").validate(dialect).empty());
+        CHECK(with_rule("code <> 'N' AND code <> '0x61'").validate(dialect).empty());
+    }
+}

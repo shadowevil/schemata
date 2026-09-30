@@ -2407,6 +2407,65 @@ inline void a_check_holding_a_string_literal_reads_back_as_itself(std::string_vi
     CHECK_NOTHROW(db.execute(R"(INSERT INTO lit (id, x) VALUES (2, 'a\\\\b'))"));
 }
 
+/// A session under `NO_BACKSLASH_ESCAPES` reads the model's `'a\b'` as the
+/// three characters it is written with, and the server stores that -- and
+/// prints it back escaped, `'a\\b'`, as it prints every literal. The model's
+/// side was read with the escapes all the same, as a backspace, so the rule
+/// never matched its own print: drift for ever, and the ADD proposed again.
+/// Read under the session's mode, it reads back as itself, created with its
+/// table or added to one, and a second run sends nothing.
+inline void a_check_reads_back_as_itself_under_no_backslash_escapes(std::string_view p,
+                                                                    std::uint16_t    port,
+                                                                    const ConnectFn& c) {
+    const std::string rule = R"(x <> 'a\b')";
+    const auto no_escapes  = [](schemata::driver::Connection& db) {
+        db.execute("SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), "
+                   "'NO_BACKSLASH_ESCAPES')");
+    };
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    for (const bool on_column : {false, true}) {
+        auto  s  = scratch(p, port, c);
+        auto& db = s.db();
+        no_escapes(db);
+        const auto model = literal_check_model(rule, on_column);
+        const auto what  = std::format("{} ({})", rule, on_column ? "column" : "table");
+
+        (void)schemata::ensure_schema(db, model);
+        auto drift = schemata::verify_schema(db, model);
+        if (!drift.empty()) {
+            ::sch_test::fail(__FILE__, __LINE__, what + ": " + drift.report());
+        }
+        const auto rerun = schemata::ensure_schema(db, model, again);
+        CHECK(rerun.diff.empty());
+        CHECK_EQ(rerun.applied, std::size_t{0});
+
+        // The backslash is the value's: 'a\b' is three characters here. Not
+        // asked of MySQL 8.4, which reads the stored print back under the
+        // mode of whichever session opens the table, and so holds this one to
+        // 'a\\b' -- four characters -- until the table is next opened under
+        // the default mode.
+        if (db.dialect() == schemata::Dialect::mariadb) {
+            CHECK_THROWS_AS(db.execute(R"(INSERT INTO lit (id, x) VALUES (1, 'a\b'))"),
+                            schemata::check_violation);
+        }
+        CHECK_NOTHROW(db.execute("INSERT INTO lit (id, x) VALUES (2, 'ab')"));
+
+        // Added to a table already there, which has a row to ask.
+        db.execute("DROP TABLE lit");
+        (void)schemata::ensure_schema(db, literal_check_model("", on_column), again);
+        db.execute("INSERT INTO lit (id, x) VALUES (1, 'ab')");
+        const auto added = schemata::verify_schema(db, model);
+        CHECK(!added.has_destructive());
+        (void)schemata::ensure_schema(db, model, again);
+        drift = schemata::verify_schema(db, model);
+        if (!drift.empty()) {
+            ::sch_test::fail(__FILE__, __LINE__, what + " added: " + drift.report());
+        }
+        CHECK_EQ(schemata::ensure_schema(db, model, again).applied, std::size_t{0});
+    }
+}
+
 /// A table that has some of the rules already, spelled its own way.
 ///
 /// Both halves of adoption at once: the constraint that is already there

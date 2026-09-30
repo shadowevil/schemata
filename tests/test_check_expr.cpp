@@ -123,6 +123,17 @@ TEST(core, check_ignores_a_charset_introducer) {
                   R"((`status` in (_utf8mb4\'live\',_utf8mb4\'held\')))");
 }
 
+TEST(core, check_keeps_the_binary_introducer) {
+    // `_binary` makes the literal a byte string and the comparison a byte
+    // comparison: another rule than the plain literal's on a case-insensitive
+    // column. Both servers keep it as written, so it is kept on both sides.
+    DIFFER("x <> _binary'a'", "x <> 'a'");
+    DIFFER_ON_SERVERS("x <> _binary'a'", "x <> 'a'");
+    SAME_ON_MYSQL("x <> _binary'a'", R"((`x` <> _binary\'a\'))");
+    SAME_ON_MARIADB("x <> _binary 'a'", "`x` <> _binary'a'");
+    SAME_ON_MARIADB("x IN (_binary'a', 'b')", "`x` in (_binary'a','b')");
+}
+
 // The pilot's R37. MySQL 8.4 keeps `display_id IS NULL OR display_id <> ''`
 // as the CHECK_CLAUSE below: the printed expression, escaped once more. Read
 // raw, `_utf8mb4\'\'` never matched the model's rule, so verify_schema()

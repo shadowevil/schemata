@@ -1995,6 +1995,26 @@ void read_mysql_inbound_keys(driver::Connection& c, SchemaSnapshot& snapshot) {
     }
 }
 
+/// Whether a `sql_mode` value -- a comma-separated list of modes, as the
+/// server prints it -- holds `mode`.
+[[nodiscard]] bool sql_mode_says(std::string_view modes, std::string_view mode) {
+    while (!modes.empty()) {
+        const auto comma = modes.find(',');
+        const auto one   = modes.substr(0, comma);
+        if (one.size() == mode.size() &&
+            std::equal(one.begin(), one.end(), mode.begin(), [](char a, char b) {
+                const auto up = [](char x) {
+                    return x >= 'a' && x <= 'z' ? static_cast<char>(x - 'a' + 'A') : x;
+                };
+                return up(a) == up(b);
+            })) {
+            return true;
+        }
+        modes.remove_prefix(comma == std::string_view::npos ? modes.size() : comma + 1);
+    }
+    return false;
+}
+
 [[nodiscard]] SchemaSnapshot read_mysql(driver::Connection& c) {
     SchemaSnapshot snapshot;
     snapshot.dialect = c.dialect();
@@ -2013,6 +2033,17 @@ void read_mysql_inbound_keys(driver::Connection& c, SchemaSnapshot& snapshot) {
         auto stmt = c.prepare("SELECT @@lower_case_table_names");
         if (stmt->step() && !stmt->is_null(0)) {
             snapshot.folds_table_names = stmt->get_int64(0) != 0;
+        }
+    }
+
+    // How this session reads a backslash in a string literal, which is how the
+    // model's CHECKs are read when the run sends them. The session's mode, as
+    // a pool or the caller may have set it, rather than the server's.
+    {
+        auto stmt = c.prepare("SELECT @@SESSION.sql_mode");
+        if (stmt->step() && !stmt->is_null(0)) {
+            snapshot.backslash_escapes =
+                !sql_mode_says(stmt->get_string(0), "NO_BACKSLASH_ESCAPES");
         }
     }
 

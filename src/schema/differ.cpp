@@ -1200,7 +1200,7 @@ void add_create_table(SchemaDiff& diff, const Table& table, Dialect dialect,
 }
 
 [[nodiscard]] std::vector<const SnapshotCheck*> retired_live_checks(
-    const Table& wanted, const SnapshotTable& actual, Dialect dialect);
+    const Table& wanted, const SnapshotTable& actual, Dialect dialect, bool session_escapes);
 
 /// A column this diff moves to another collation and changes in no other way.
 struct CollationMove {
@@ -1465,7 +1465,7 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
                   Dialect dialect, const Collations& aliases,
                   std::vector<RebuildReason>* rebuild, bool drops_in_place,
                   bool session_escapes) {
-    const auto                 retired = retired_live_checks(wanted, actual, dialect);
+    const auto retired = retired_live_checks(wanted, actual, dialect, session_escapes);
     std::vector<CollationMove> moves;
     for (const auto& column : wanted.columns) {
         const SnapshotColumn* live = actual.find_column(column.name);
@@ -1639,15 +1639,24 @@ struct DesiredCheck {
     std::vector<std::string> terms;
 };
 
-/// Whether a CHECK on this engine reads a backslash in a string literal as an
-/// escape, as the MySQL family does and SQLite does not. The model's CHECK is
-/// SQL for that engine, and the server's print of it is too.
+/// Whether the server's print of a CHECK on this engine reads a backslash in a
+/// string literal as an escape, as the MySQL family's does, whatever the
+/// session's `sql_mode`, and SQLite's does not.
 [[nodiscard]] bool check_escapes(Dialect dialect) noexcept {
     return is_mysql_family(dialect);
 }
 
-[[nodiscard]] std::vector<DesiredCheck> desired_checks(const Table& table, Dialect dialect) {
-    const bool escapes = check_escapes(dialect);
+/// Whether the model's CHECKs are read so: they are SQL for the session the
+/// run sends them through, which on the MySQL family reads a backslash's
+/// escapes unless its `sql_mode` holds `NO_BACKSLASH_ESCAPES`. See
+/// `SchemaSnapshot::backslash_escapes`.
+[[nodiscard]] bool model_escapes(Dialect dialect, bool session_escapes) noexcept {
+    return check_escapes(dialect) && session_escapes;
+}
+
+[[nodiscard]] std::vector<DesiredCheck> desired_checks(const Table& table, Dialect dialect,
+                                                       bool session_escapes) {
+    const bool escapes = model_escapes(dialect, session_escapes);
     std::vector<DesiredCheck> out;
     for (const auto& column : table.columns) {
         if (column.check) {
@@ -1710,9 +1719,10 @@ struct DesiredCheck {
 /// Every rule the model's table enforces, one per top-level AND: its CHECKs,
 /// and the `>= 0` an unsigned integer carries where the engine has no unsigned
 /// type. What a regenerated table would hold.
-[[nodiscard]] std::set<std::string> declared_terms(const Table& wanted, Dialect dialect) {
+[[nodiscard]] std::set<std::string> declared_terms(const Table& wanted, Dialect dialect,
+                                                   bool session_escapes) {
     std::set<std::string> declared;
-    for (auto& check : desired_checks(wanted, dialect)) {
+    for (auto& check : desired_checks(wanted, dialect, session_escapes)) {
         declared.insert(check.terms.begin(), check.terms.end());
     }
     for (const auto& column : wanted.columns) {
@@ -1729,15 +1739,15 @@ struct DesiredCheck {
 /// CHECK here is: term by term, after the engine's rewriting is undone. A
 /// live CHECK every term of which the model still declares is not retired,
 /// whatever the entry says -- the model's own rule wins.
-[[nodiscard]] std::vector<const SnapshotCheck*> retired_live_checks(const Table&         wanted,
-                                                                   const SnapshotTable& actual,
-                                                                   Dialect dialect) {
+[[nodiscard]] std::vector<const SnapshotCheck*> retired_live_checks(
+    const Table& wanted, const SnapshotTable& actual, Dialect dialect, bool session_escapes) {
     std::vector<const SnapshotCheck*> out;
     if (wanted.retired_checks.empty()) {
         return out;
     }
     const bool escapes  = check_escapes(dialect);
-    const auto declared = declared_terms(wanted, dialect);
+    const bool modelled = model_escapes(dialect, session_escapes);
+    const auto declared = declared_terms(wanted, dialect, session_escapes);
     for (const auto& live : actual.checks) {
         const auto terms     = detail::check_terms(live.expression, escapes);
         const auto live_rule = detail::normalise_check(live.expression, escapes);
@@ -1747,10 +1757,10 @@ struct DesiredCheck {
                             if (!live.name.empty() && same_name(live.name, entry)) {
                                 return true;
                             }
-                            if (detail::normalise_check(entry, escapes) == live_rule) {
+                            if (detail::normalise_check(entry, modelled) == live_rule) {
                                 return true;
                             }
-                            const auto entry_terms = detail::check_terms(entry, escapes);
+                            const auto entry_terms = detail::check_terms(entry, modelled);
                             return std::set<std::string>(entry_terms.begin(),
                                                          entry_terms.end()) ==
                                    std::set<std::string>(terms.begin(), terms.end());
@@ -1782,8 +1792,8 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
     // What goes no longer counts as enforced below, so a rule the model
     // declares that only the retired CHECK held -- one clause of a compound
     // one -- is added back.
-    const bool escapes = check_escapes(dialect);
-    const auto retired = retired_live_checks(wanted, actual, dialect);
+    const bool escapes = model_escapes(dialect, session_escapes);
+    const auto retired = retired_live_checks(wanted, actual, dialect, session_escapes);
     for (const SnapshotCheck* live : retired) {
         auto description = std::format("drop retired CHECK ({}) from '{}'", live->expression,
                                        wanted.name);
@@ -1821,7 +1831,7 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
     // What the table enforces now, retired CHECKs included: a rule it already
     // holds every row to cannot fail on one, however it is re-added.
     const auto held = enforced_terms(actual, dialect);
-    for (const auto& check : desired_checks(wanted, dialect)) {
+    for (const auto& check : desired_checks(wanted, dialect, session_escapes)) {
         if (already_checked(enforced, check)) {
             continue;
         }
@@ -2679,9 +2689,9 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
     // Term by term: a live CHECK is kept when the regenerated table enforces
     // every rule in it, however the model groups them -- including the `>= 0`
     // the table will carry for an unsigned member.
-    const auto declared = declared_terms(wanted, Dialect::sqlite);
+    const auto declared = declared_terms(wanted, Dialect::sqlite, false);
     // Nor is one the model retired: going is what was asked of it.
-    const auto retired = retired_live_checks(wanted, actual, Dialect::sqlite);
+    const auto retired = retired_live_checks(wanted, actual, Dialect::sqlite, false);
     for (const auto& check : actual.checks) {
         if (std::find(retired.begin(), retired.end(), &check) != retired.end()) {
             continue;
@@ -4134,9 +4144,10 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
         auto* rebuild = is_mysql_family(dialect) ? nullptr : &reasons;
 
         diff_columns(table_diff, table, *live, dialect, desired.collations(), rebuild,
-                     actual.drops_columns_in_place, true);
+                     actual.drops_columns_in_place, actual.backslash_escapes);
         diff_indexes(table_diff, table, *live, dialect);
-        diff_checks(table_diff, table, *live, dialect, desired.collations(), rebuild, true);
+        diff_checks(table_diff, table, *live, dialect, desired.collations(), rebuild,
+                    actual.backslash_escapes);
         diff_triggers(table_diff, table, *live, dialect);
         diff_foreign_keys(table_diff, table, *live, actual, desired, dialect, rebuild);
         diff_table_default(table_diff, table, *live, dialect, desired.collations());

@@ -58,6 +58,12 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   `a_b.c` and `a.b_c` collide on MySQL, and so does a table's `check()` given
   that name. The server refused the second partway through a run; rename a
   table, a column or the table's CHECK.
+- **`Model::validate()` refuses a hex, bit or national literal in a CHECK on
+  MySQL and MariaDB** -- `x'61'`, `0x61`, `b'1100001'`, `0b1100001`, `N'a'`.
+  MySQL stores them as `0x61` or `_utf8mb3'a'` and MariaDB as `'a'`, so the
+  CHECK read back never matched the model's and was proposed again on every
+  run, to be refused as a duplicate name. Write the value as a plain string or
+  number. SQLite, which keeps the text it is given, is unchanged.
 - **A statement refused a privilege is a `query_error`, not a
   `connection_error`** (R31). MySQL and MariaDB errors 1044, 1045 and 1049
   raised by a statement -- a prepare, an execute, a fetch, `execute()` -- now
@@ -273,7 +279,18 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   is the one printed back. SQLite is unchanged. Pinned on both servers for `x
   IS NULL OR x <> ''`, `x <> ''`, `x IN ('a', 'b')`, `x <> 'it''s'` and `x <>
   'a\\b'`, on a column and over the row, created with the table and added to
-  one: no drift, and a second run sends nothing.
+  one: no drift, and a second run sends nothing. The model's side is read as
+  the session the run sends it through reads it: each run reads
+  `@@SESSION.sql_mode` once, with the schema (new
+  `SchemaSnapshot::backslash_escapes`), and under `NO_BACKSLASH_ESCAPES` the
+  model's `'a\b'` is the three characters the server stores and prints back as
+  `'a\\b'`, where it was read as a backspace and drifted for ever; pinned on
+  both servers the same way. (MySQL 8.4 itself reads that print back under the
+  mode of whichever session opens the table, so what it enforces for such a
+  literal depends on who opened it first; MariaDB holds the value given.)
+  `validate()` knows no session and assumes the default mode. The `_binary`
+  introducer is no longer dropped: it makes the comparison a byte comparison,
+  another rule, and both servers keep it as written.
 
 ### Bulk writes
 

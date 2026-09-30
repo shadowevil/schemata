@@ -33,10 +33,52 @@ namespace {
 /// This is not a sanitiser and must not be read as one. The expression comes
 /// from the model, the same as a column default does, and a model that takes
 /// one from user input has already lost -- see `Column::check`.
-[[nodiscard]] std::optional<std::string> check_expression_problem(std::string_view expression) {
-    const auto tokens = detail::tokenize(expression);
+///
+/// Read as the engine reads it: on the MySQL family a backslash in a string
+/// literal escapes the character after it, as it does under the default
+/// `sql_mode` -- the model knows no session, so the default is assumed.
+///
+/// And one thing only the MySQL family gets wrong: a hex, bit or national
+/// literal (`x'61'`, `0x61`, `b'1'`, `0b1`, `N'a'`), which MySQL stores as
+/// `0x61` or `_utf8mb3'a'` and MariaDB as `'a'`. The CHECK read back never
+/// says what the model's does, so the differ proposes it again on every run
+/// and the server refuses the name (3822, 1826).
+[[nodiscard]] std::optional<std::string> check_expression_problem(std::string_view expression,
+                                                                  Dialect          dialect) {
+    const auto tokens = detail::tokenize(expression, is_mysql_family(dialect));
     if (tokens.empty()) {
         return "the expression is empty";
+    }
+
+    if (is_mysql_family(dialect)) {
+        for (std::size_t i = 0; i < tokens.size(); ++i) {
+            const auto& token = tokens[i];
+            std::string_view kind;
+            std::size_t      end = token.end;
+            if (token.kind == detail::SqlToken::Kind::blob) {
+                kind = "hex";
+            } else if (token.kind == detail::SqlToken::Kind::number && token.text.size() > 1 &&
+                       token.text[0] == '0' &&
+                       (token.text[1] == 'x' || token.text[1] == 'X' || token.text[1] == 'b' ||
+                        token.text[1] == 'B')) {
+                kind = token.text[1] == 'x' || token.text[1] == 'X' ? "hex" : "bit";
+            } else if (token.kind == detail::SqlToken::Kind::word && token.text.size() == 1 &&
+                       i + 1 < tokens.size() &&
+                       tokens[i + 1].kind == detail::SqlToken::Kind::string &&
+                       tokens[i + 1].begin == token.end) {
+                const char c = token.text[0];
+                kind = c == 'b' || c == 'B' ? "bit" : c == 'n' || c == 'N' ? "national" : "";
+                end  = tokens[i + 1].end;
+            }
+            if (!kind.empty()) {
+                return std::format(
+                    "{} is a {} literal, which {} stores in another spelling, so the CHECK "
+                    "read back never matches the model's and is proposed again on every "
+                    "run; write it as a plain string or number",
+                    expression.substr(token.begin, end - token.begin), kind,
+                    dialect == Dialect::mysql ? "MySQL" : "MariaDB");
+            }
+        }
     }
 
     int depth = 0;
@@ -494,16 +536,17 @@ Model& Model::default_collation(std::string_view alias) {
 ///
 /// Read from its tokens: a bare word or a quoted identifier that is one of the
 /// table's columns, unless a parenthesis follows it and makes it a function.
-/// A literal saying a column's name is a literal. Qualified names reduce to
+/// A literal saying a column's name is a literal -- read as the engine reads
+/// one, a backslash escaping on the MySQL family. Qualified names reduce to
 /// their last part, which is the column.
 [[nodiscard]] std::vector<std::string> columns_named(std::string_view expression,
-                                                     const Table&     table) {
+                                                     const Table& table, Dialect dialect) {
     std::map<std::string, std::string> columns;
     for (const auto& c : table.columns) {
         columns.emplace(folded(c.name), c.name);
     }
 
-    const auto            tokens = detail::tokenize(expression);
+    const auto tokens = detail::tokenize(expression, is_mysql_family(dialect));
     std::vector<std::string> named;
     std::set<std::string>    seen;
     for (std::size_t i = 0; i < tokens.size(); ++i) {
@@ -644,7 +687,7 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                 problems.push_back(std::format("{}.{}: {}", table.name, c.name, *bad));
             }
             if (c.check) {
-                if (const auto bad = check_expression_problem(*c.check)) {
+                if (const auto bad = check_expression_problem(*c.check, dialect)) {
                     problems.push_back(
                         std::format("CHECK on {}.{}: {}", table.name, c.name, *bad));
                 }
@@ -1047,7 +1090,7 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
             if (const auto bad = identifier_problem(check.name, dialect)) {
                 problems.push_back(std::format("CHECK on '{}': {}", table.name, *bad));
             }
-            if (const auto bad = check_expression_problem(check.expression)) {
+            if (const auto bad = check_expression_problem(check.expression, dialect)) {
                 problems.push_back(
                     std::format("CHECK '{}' on '{}': {}", check.name, table.name, *bad));
             }
@@ -1124,7 +1167,7 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
             }
 
             const auto refuse_barred = [&](std::string_view expression, const std::string& what) {
-                for (const auto& column : columns_named(expression, table)) {
+                for (const auto& column : columns_named(expression, table, dialect)) {
                     const auto reason = barred.find(folded(column));
                     if (reason != barred.end()) {
                         problems.push_back(std::format("{} names '{}', which {}", what,
