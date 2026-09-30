@@ -1302,9 +1302,9 @@ void guard_inbound_keys(driver::Connection& c, const SchemaSnapshot& snapshot,
             if (!snapshot.same_table_name(t.name, table)) {
                 continue;
             }
-            for (const auto& c : t.columns) {
-                if (same_ascii(c.name, column)) {
-                    wanted = &c;
+            for (const auto& declared : t.columns) {
+                if (same_ascii(declared.name, column)) {
+                    wanted = &declared;
                 }
             }
         }

@@ -3449,7 +3449,8 @@ void lift_foreign_keys_around_retyped_columns(SchemaDiff& diff, std::vector<int>
                                              [&](const Lift& l) { return l.live == live; });
                 if (it == lifts.end()) {
                     lifts.push_back(Lift{&table, live, &fk, change.severity,
-                                         change.severity_when_clean, change.recollates, what});
+                                         change.severity_when_clean, change.recollates, what,
+                                         {}});
                     if (renamed) {
                         // Renamed as it goes back, so the one statement that
                         // would have renamed it in place, under the column

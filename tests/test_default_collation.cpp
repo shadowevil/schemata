@@ -311,8 +311,15 @@ TEST(core, a_collation_move_under_a_unique_index_asks_the_table_first) {
     auto snapshot =
         healed_table_only(Dialect::mysql, "utf8mb4_0900_bin", "utf8mb4_0900_ai_ci");
     auto& live = snapshot.tables.front();
-    live.indexes.push_back(SnapshotIndex{"UX_title_level", {"title", "level"}, true});
-    live.indexes.push_back(SnapshotIndex{"IX_kind", {"kind"}, false});
+    const auto index = [](std::string name, std::vector<std::string> columns, bool unique) {
+        SnapshotIndex made;
+        made.name    = std::move(name);
+        made.columns = std::move(columns);
+        made.unique  = unique;
+        return made;
+    };
+    live.indexes.push_back(index("UX_title_level", {"title", "level"}, true));
+    live.indexes.push_back(index("IX_kind", {"kind"}, false));
 
     // The model declares neither index, so both are proposed for dropping as
     // well; only the moves are looked at here.
