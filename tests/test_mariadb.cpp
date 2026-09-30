@@ -109,6 +109,8 @@ MARIADB_TEST(a_key_added_as_its_columns_move_is_asked_under_the_new_collation)
 MARIADB_TEST(a_collation_move_under_a_check_is_refused_where_a_row_breaks_it)
 MARIADB_TEST(a_check_on_a_column_the_run_adds_is_asked_whether_the_table_has_rows)
 MARIADB_TEST(a_table_that_cannot_be_asked_is_reported_at_its_worst)
+// A CHECK written beside its column is the column's on MariaDB alone.
+MARIADB_TEST(a_columns_own_check_survives_its_column_being_redefined)
 
 namespace sch_test::mysql_family {
 

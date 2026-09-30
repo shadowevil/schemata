@@ -52,6 +52,12 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   nothing is renamed and nothing is reported. Code that looked a column's
   CHECK up by the server's name on a table built from now on finds it under
   `CK_<table>_<column>`.
+- **`Model::validate()` refuses two CHECKs of one name** where the server
+  would: across the schema on MySQL (3822), within a table on MariaDB (1826)
+  and SQLite. A column's own CHECK is named `CK_<table>_<column>`, so
+  `a_b.c` and `a.b_c` collide on MySQL, and so does a table's `check()` given
+  that name. The server refused the second partway through a run; rename a
+  table, a column or the table's CHECK.
 - **A statement refused a privilege is a `query_error`, not a
   `connection_error`** (R31). MySQL and MariaDB errors 1044, 1045 and 1049
   raised by a statement -- a prepare, an execute, a fetch, `execute()` -- now
@@ -205,12 +211,24 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   definition in an `ADD COLUMN` or a `MODIFY COLUMN` no longer carries it:
   MySQL added another copy of the CHECK on every `MODIFY` (`t_chk_2`,
   `t_chk_3`, ...), and an added column got the server's constraint beside the
-  differ's named one. On MariaDB a `MODIFY` still carries a CHECK the live
-  column holds as its own, since redefining the column without it drops it.
-  A table built under the server's names verifies clean and is not renamed.
+  differ's named one. On MariaDB a `MODIFY` carries a CHECK the live column
+  holds as its own (written beside it, and named after it), since redefining
+  the column without it drops it -- the live clause as the server printed it,
+  whatever the model says about the column: it carried the model's CHECK
+  instead, so widening a column whose model declares none dropped the live
+  rule, and one declaring another replaced it without a word. The model's
+  rule, where it is another, is added beside it as `CK_<table>_<column>`,
+  asked of the rows as any new CHECK is; a live CHECK the model retires goes
+  with a `MODIFY` carrying none, the model's own added the same way. A table
+  built under the server's names verifies clean and is not renamed.
   An added column's CHECK cannot be asked of the rows before the column
   exists, so the table is asked whether it has any (see the entry on R35).
-  SQLite is unchanged. Pinned on both servers.
+  SQLite is unchanged. Pinned on both servers, and on MariaDB a column's own
+  CHECK kept through a widening `MODIFY`, with and without a model rule of
+  its own. `Model::validate()` refuses two CHECKs of one name -- a table's
+  `check()` named `CK_items_qty` beside `qty`'s own, or the `CK_a_b_c` both
+  `a_b.c` and `a.b_c` generate -- across the schema on MySQL, which refuses the
+  second (3822), within a table on MariaDB (1826) and SQLite, naming both.
 - **How a live foreign key is matched is documented** (M3), on
   `ForeignKey::name`: by name, failing that by exact shape as a rename.
 - **The two ends of a text key are held to one collation.**
@@ -218,7 +236,8 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   text columns the model collates differently -- a column's own collation, or
   the model's default where it names none, resolved as the differ resolves it
   -- naming both columns and both collations; the server refuses such a key
-  (3780) at `CREATE TABLE`, or partway through a run that moves one end. A key
+  at `CREATE TABLE` (MySQL 3780, MariaDB 1005 with errno 150, as the message
+  says), or partway through a run that moves one end. A key
   into another schema is held to the same rule against the model bound to it
   (`SchemaBinding::model`). A column the model leaves to its table's default
   is not judged.

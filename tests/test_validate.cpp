@@ -1303,7 +1303,10 @@ TEST(core, a_text_key_whose_two_ends_collate_differently_is_refused) {
         CHECK(reports(parent_names,
                       "foreign key 'FK_fk_uses_code' pairs fk_uses.code, collated utf8mb4_"));
         CHECK(reports(parent_names, "fk_codes.code, collated utf8mb4_unicode_ci"));
-        CHECK(reports(parent_names, "3780"));
+        CHECK(reports(parent_names,
+                      dialect == Dialect::mysql ? "MySQL refuses" : "MariaDB refuses"));
+        CHECK(reports(parent_names,
+                      dialect == Dialect::mysql ? "(3780)" : "(1005, errno 150)"));
 
         // And the other way round.
         const auto child_names = keyed_on_text("", "uni", true).validate(dialect);
@@ -1321,4 +1324,66 @@ TEST(core, a_text_key_whose_two_ends_collate_differently_is_refused) {
 
     // SQLite compares text by the parent's rule whatever the child's is.
     CHECK(!reports(keyed_on_text("", "uni", true).validate(Dialect::sqlite), "3780"));
+}
+
+namespace {
+
+/// `<table> (id, <column> CHECK (<column> > 0))`.
+Table checked_table(std::string name, std::string column) {
+    Column id;
+    id.name        = "id";
+    id.type        = ColumnType::int64;
+    id.primary_key = true;
+    Column checked;
+    checked.name     = column;
+    checked.type     = ColumnType::int64;
+    checked.nullable = true;
+    checked.check    = column + " > 0";
+    Table table;
+    table.name    = std::move(name);
+    table.columns = {id, checked};
+    return table;
+}
+
+} // namespace
+
+TEST(core, two_checks_of_one_name_are_refused_where_the_server_would) {
+    // `a_b.c` and `a.b_c` both name their column's CHECK `CK_a_b_c`. MySQL
+    // keeps a CHECK's name unique across the schema, so the second table's
+    // CREATE was refused (3822) with the first already made; MariaDB keeps
+    // one per table, and SQLite keeps none, so both take the pair.
+    Model generated;
+    generated.add_table(checked_table("a_b", "c"));
+    generated.add_table(checked_table("a", "b_c"));
+    const auto mysql = generated.validate(Dialect::mysql);
+    CHECK(reports(mysql,
+                  "the CHECK on a_b.c and the CHECK on a.b_c are both named 'CK_a_b_c'"));
+    CHECK(reports(mysql, "3822"));
+    CHECK(generated.validate(Dialect::mariadb).empty());
+    CHECK(generated.validate(Dialect::sqlite).empty());
+
+    // A table's CHECK given the name its column's own CHECK has: one table,
+    // so every engine refuses it -- the servers at CREATE TABLE, and SQLite
+    // because retire_check() goes by the name.
+    auto items = checked_table("items", "qty");
+    TableCheck named;
+    named.name       = "CK_items_qty";
+    named.expression = "qty < 100";
+    items.checks.push_back(named);
+    Model explicit_name;
+    explicit_name.add_table(items);
+    for (const auto dialect : {Dialect::mysql, Dialect::mariadb, Dialect::sqlite}) {
+        const auto problems = explicit_name.validate(dialect);
+        CHECK(reports(problems, "the CHECK on items.qty and CHECK 'CK_items_qty' on 'items' "
+                                "are both named 'CK_items_qty'"));
+    }
+    CHECK(reports(explicit_name.validate(Dialect::mariadb), "1826"));
+
+    // Named apart, nothing to say.
+    items.checks.front().name = "CK_items_qty_ceiling";
+    Model apart;
+    apart.add_table(items);
+    for (const auto dialect : {Dialect::mysql, Dialect::mariadb, Dialect::sqlite}) {
+        CHECK(apart.validate(dialect).empty());
+    }
 }

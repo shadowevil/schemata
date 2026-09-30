@@ -1424,24 +1424,40 @@ void ask_about_collation_moves(SchemaDiff& diff, const std::vector<CollationMove
 /// column it took the server's name, and MySQL, which keeps a column's CHECK
 /// as the table's, added another copy of it on every MODIFY.
 ///
-/// Kept on MariaDB where the live column holds it as its own -- a CHECK
-/// written beside the column there belongs to the column, and redefining the
-/// column without it drops it. SQLite spells every column whole.
+/// On MariaDB a CHECK written beside a column belongs to the column, named
+/// after it, and redefining the column without it drops it. So where the live
+/// column holds one the run does not retire, the definition carries that one
+/// -- as the server printed it, whatever the model says about the column. The
+/// model's rule, where it is another, is `diff_checks`' to add beside it as a
+/// constraint of its own, asked of the rows like any new CHECK: carried here
+/// instead, a MODIFY replaced the live rule without a word, and dropped it
+/// where the model had none. SQLite spells every column whole.
+///
+/// `retired` is `retired_live_checks`' answer for the table, and
+/// `session_escapes` as for `recollated_check`.
 [[nodiscard]] Column as_redefined(const Column& column, const SnapshotTable& actual,
-                                  Dialect dialect) {
-    if (!is_mysql_family(dialect) || !column.check) {
-        return column;
-    }
-    const bool its_own =
-        dialect == Dialect::mariadb &&
-        std::any_of(actual.checks.begin(), actual.checks.end(), [&](const SnapshotCheck& c) {
-            return c.column_level && same_name(c.name, column.name);
-        });
-    if (its_own) {
+                                  Dialect                                  dialect,
+                                  const std::vector<const SnapshotCheck*>& retired,
+                                  bool                                     session_escapes) {
+    if (!is_mysql_family(dialect)) {
         return column;
     }
     Column bare = column;
     bare.check.reset();
+    if (dialect != Dialect::mariadb) {
+        return bare;
+    }
+    for (const auto& live : actual.checks) {
+        if (!live.column_level || !same_name(live.name, column.name) ||
+            std::find(retired.begin(), retired.end(), &live) != retired.end()) {
+            continue;
+        }
+        bool unused = false;
+        bare.check =
+            recollated_check(live.expression, {}, {}, session_escapes, dialect, unused)
+                .value_or(live.expression);
+        break;
+    }
     return bare;
 }
 
@@ -1449,6 +1465,7 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
                   Dialect dialect, const Collations& aliases,
                   std::vector<RebuildReason>* rebuild, bool drops_in_place,
                   bool session_escapes) {
+    const auto                 retired = retired_live_checks(wanted, actual, dialect);
     std::vector<CollationMove> moves;
     for (const auto& column : wanted.columns) {
         const SnapshotColumn* live = actual.find_column(column.name);
@@ -1506,8 +1523,8 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
             // Spelled for the table as it is. A STRICT one refuses VARCHAR(n)
             // outright, whether or not the model knows the table is STRICT.
             op.statements.push_back(add_column_sql(
-                wanted.name, as_redefined(column, actual, dialect), dialect, collation,
-                actual.strict));
+                wanted.name, as_redefined(column, actual, dialect, retired, session_escapes),
+                dialect, collation, actual.strict));
             op.description = std::format("add column '{}.{}'", wanted.name, column.name);
             diff.operations.push_back(std::move(op));
             continue;
@@ -1552,7 +1569,8 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
 
         op.kind = OperationKind::alter_column;
         op.statements.push_back(modify_column_sql(
-            wanted.name, as_redefined(column, actual, dialect), dialect, collation));
+            wanted.name, as_redefined(column, actual, dialect, retired, session_escapes),
+            dialect, collation));
         if (op.severity == Severity::additive &&
             collation_differs(collation, *live, dialect)) {
             moves.push_back(CollationMove{diff.operations.size(), column.name, collation});
@@ -1561,9 +1579,7 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
     }
 
     if (!moves.empty()) {
-        ask_about_collation_moves(diff, moves, actual,
-                                  retired_live_checks(wanted, actual, dialect), dialect,
-                                  session_escapes);
+        ask_about_collation_moves(diff, moves, actual, retired, dialect, session_escapes);
     }
 
     for (const auto& live : actual.columns) {
@@ -1759,17 +1775,15 @@ struct DesiredCheck {
 /// it, which is the only place one of these ever goes quietly.
 void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
                  Dialect dialect, const Collations& aliases,
-                 std::vector<RebuildReason>* rebuild) {
+                 std::vector<RebuildReason>* rebuild, bool session_escapes) {
     // The one way a live CHECK the model does not declare goes: retired by
     // name. Relaxing a rule keeps every row valid, so it is widening.
     //
     // What goes no longer counts as enforced below, so a rule the model
     // declares that only the retired CHECK held -- one clause of a compound
-    // one -- is added back. What a MariaDB MODIFY puts back, the column's own
-    // CHECK, does count, so it is not added twice.
-    const bool          escapes = check_escapes(dialect);
-    const auto          retired = retired_live_checks(wanted, actual, dialect);
-    std::set<std::string> put_back;
+    // one -- is added back.
+    const bool escapes = check_escapes(dialect);
+    const auto retired = retired_live_checks(wanted, actual, dialect);
     for (const SnapshotCheck* live : retired) {
         auto description = std::format("drop retired CHECK ({}) from '{}'", live->expression,
                                        wanted.name);
@@ -1784,22 +1798,18 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
         op.object   = live->name;
         if (dialect == Dialect::mariadb && live->column_level) {
             // Named after its column, and only redefining the column drops
-            // it. The model's definition carries the model's own CHECK on the
-            // column, if it has one, and nothing else.
+            // it. The model's definition goes without any CHECK: the model's
+            // own rule for the column, if it has one, is added below as a
+            // constraint of its own, as it is beside a column CHECK kept.
             const Column* column = model_column(wanted, live->name);
             if (column == nullptr) {
                 continue;  // the column goes, and the CHECK with it
             }
             op.statements.push_back(modify_column_sql(
-                wanted.name, *column, dialect,
+                wanted.name, as_redefined(*column, actual, dialect, retired, session_escapes),
+                dialect,
                 expected_collation(*column, actual.find_column(column->name), aliases,
                                    dialect)));
-            if (column->check) {
-                for (auto& term :
-                     detail::check_terms(*column->check, check_escapes(dialect))) {
-                    put_back.insert(std::move(term));
-                }
-            }
         } else {
             op.statements.push_back(drop_check_sql(wanted.name, live->name, dialect));
         }
@@ -1807,8 +1817,7 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
         diff.operations.push_back(std::move(op));
     }
 
-    auto enforced = enforced_terms(actual, dialect, retired);
-    enforced.insert(put_back.begin(), put_back.end());
+    const auto enforced = enforced_terms(actual, dialect, retired);
     // What the table enforces now, retired CHECKs included: a rule it already
     // holds every row to cannot fail on one, however it is re-added.
     const auto held = enforced_terms(actual, dialect);
@@ -4127,7 +4136,7 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
         diff_columns(table_diff, table, *live, dialect, desired.collations(), rebuild,
                      actual.drops_columns_in_place, true);
         diff_indexes(table_diff, table, *live, dialect);
-        diff_checks(table_diff, table, *live, dialect, desired.collations(), rebuild);
+        diff_checks(table_diff, table, *live, dialect, desired.collations(), rebuild, true);
         diff_triggers(table_diff, table, *live, dialect);
         diff_foreign_keys(table_diff, table, *live, actual, desired, dialect, rebuild);
         diff_table_default(table_diff, table, *live, dialect, desired.collations());

@@ -584,6 +584,12 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
     // keeps them unique across the schema.
     std::map<std::string, std::string> foreign_key_owners;
 
+    // CHECK names, folded, to the CHECK that claimed each, in words. MySQL
+    // keeps them unique across the schema, so on MySQL this spans every
+    // table; MariaDB keeps them per table, as does this for SQLite, where a
+    // CHECK is retired by its name.
+    std::map<std::string, std::string> check_owners;
+
     /// Collation aliases with no mapping for this dialect: the first column
     /// that asked for each, and how many did.
     std::map<std::string, std::pair<std::string, std::size_t>> missing_collations;
@@ -1047,6 +1053,46 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
             }
         }
 
+        // Two CHECKs of one name: a column's own, named CK_<table>_<column>
+        // -- which `a_b.c` and `a.b_c` both generate -- or one given its
+        // name. The server refuses the second CREATE or ADD CONSTRAINT partway
+        // through a run, the statements before it committed; SQLite takes both
+        // and leaves `retire_check()` unable to tell them apart.
+        if (dialect != Dialect::mysql) {
+            check_owners.clear();
+        }
+        const auto claim_check = [&](const std::string& name, const std::string& owner) {
+            if (name.empty()) {
+                return;
+            }
+            const auto [holder, fresh] = check_owners.emplace(folded(name), owner);
+            if (fresh) {
+                return;
+            }
+            problems.push_back(std::format(
+                "{} and {} are both named '{}'; {}. Give the table's CHECK another name, or "
+                "rename the column or table a column's own CHECK is named after "
+                "(CK_<table>_<column>)",
+                holder->second, owner, name,
+                dialect == Dialect::mysql
+                    ? "MySQL keeps a CHECK's name unique across the schema and refuses the "
+                      "second (3822)"
+                : dialect == Dialect::mariadb
+                    ? "MariaDB keeps a CHECK's name unique within its table and refuses the "
+                      "second (1826)"
+                    : "a CHECK is retired by its name, and two of one name in a table cannot "
+                      "be told apart"));
+        };
+        for (const auto& c : table.columns) {
+            if (c.check) {
+                claim_check(column_check_name(table.name, c.name),
+                            std::format("the CHECK on {}.{}", table.name, c.name));
+            }
+        }
+        for (const auto& check : table.checks) {
+            claim_check(check.name, std::format("CHECK '{}' on '{}'", check.name, table.name));
+        }
+
         // Columns the MySQL family will not let a CHECK name, which it
         // otherwise says only when CREATE TABLE fails: an AUTO_INCREMENT
         // column (MySQL 3818), and a column a foreign key's action writes to
@@ -1291,9 +1337,10 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                         problems.push_back(std::format(
                             "foreign key '{}' pairs {}.{}, collated {}, with {}.{}, collated "
                             "{}; {} refuses a key whose two sides compare text differently "
-                            "(3780). Give both columns the same collation()",
+                            "({}). Give both columns the same collation()",
                             fk.name, table.name, local->name, mine, target->name, remote->name,
-                            theirs, dialect == Dialect::mysql ? "MySQL" : "MariaDB"));
+                            theirs, dialect == Dialect::mysql ? "MySQL" : "MariaDB",
+                            dialect == Dialect::mysql ? "3780" : "1005, errno 150"));
                     }
                 }
             }

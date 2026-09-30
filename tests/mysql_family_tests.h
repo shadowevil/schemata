@@ -4326,6 +4326,116 @@ inline void a_table_that_cannot_be_asked_is_reported_at_its_worst(std::string_vi
           std::string::npos);
 }
 
+/// `ck_items (id, qty BIGINT NULL)`, with `rule` as the model's CHECK on qty
+/// where it is not empty.
+inline schemata::Model column_check_model(std::string_view rule) {
+    schemata::Column id;
+    id.name        = "id";
+    id.type        = schemata::ColumnType::int64;
+    id.primary_key = true;
+    schemata::Column qty;
+    qty.name     = "qty";
+    qty.type     = schemata::ColumnType::int64;
+    qty.nullable = true;
+    if (!rule.empty()) {
+        qty.check = std::string(rule);
+    }
+    schemata::Table table;
+    table.name    = "ck_items";
+    table.columns = {id, qty};
+    schemata::Model model;
+    model.add_table(std::move(table));
+    return model;
+}
+
+/// The CHECKs `ck_items` holds, as `name:level` in name order -- MariaDB's
+/// `LEVEL`, `Column` for one written beside its column.
+inline std::string column_check_levels(schemata::driver::Connection& db) {
+    std::string out;
+    auto stmt = db.prepare("SELECT CONSTRAINT_NAME, LEVEL FROM "
+                           "information_schema.CHECK_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = "
+                           "DATABASE() AND TABLE_NAME = 'ck_items' ORDER BY CONSTRAINT_NAME");
+    while (stmt->step()) {
+        out += out.empty() ? "" : ",";
+        out += stmt->get_string(0) + ":" + stmt->get_string(1);
+    }
+    return out;
+}
+
+/// MariaDB only. A CHECK written beside a column belongs to the column there,
+/// and a MODIFY without it drops it. A MODIFY carried the model's CHECK for
+/// the column instead: with none, widening the column dropped the live rule;
+/// with another, it replaced it without a word. The live rule is kept as it
+/// is, and the model's, where it is another, is added beside it as a
+/// constraint of its own.
+inline void a_columns_own_check_survives_its_column_being_redefined(std::string_view p,
+                                                                   std::uint16_t    port,
+                                                                   const ConnectFn& c) {
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    {
+        auto  s  = scratch(p, port, c);
+        auto& db = s.db();
+        db.execute("CREATE TABLE ck_items (id BIGINT PRIMARY KEY, qty INT CHECK (qty > 0))");
+        db.execute("INSERT INTO ck_items (id, qty) VALUES (1, 5)");
+        CHECK_EQ(column_check_levels(db), std::string("qty:Column"));
+
+        // Widened, the model saying nothing about a CHECK: the live one stays.
+        const auto model = column_check_model("");
+        const auto drift = schemata::verify_schema(db, model);
+        CHECK_EQ(drift.operations.size(), std::size_t{1});
+        CHECK(!drift.has_destructive());
+        CHECK_NOTHROW(schemata::ensure_schema(db, model, again));
+        {
+            auto type = db.prepare("SELECT DATA_TYPE FROM information_schema.COLUMNS WHERE "
+                                   "TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ck_items' AND "
+                                   "COLUMN_NAME = 'qty'");
+            CHECK(type->step());
+            CHECK_EQ(type->get_string(0), std::string("bigint"));
+        }
+        CHECK_EQ(column_check_levels(db), std::string("qty:Column"));
+        CHECK_THROWS_AS(db.execute("INSERT INTO ck_items (id, qty) VALUES (2, 0)"),
+                        schemata::check_violation);
+        CHECK(schemata::verify_schema(db, model).empty());
+        CHECK_EQ(schemata::ensure_schema(db, model, again).applied, std::size_t{0});
+    }
+    {
+        auto  s  = scratch(p, port, c);
+        auto& db = s.db();
+        db.execute("CREATE TABLE ck_items (id BIGINT PRIMARY KEY, qty INT CHECK (qty > 0))");
+        db.execute("INSERT INTO ck_items (id, qty) VALUES (1, 5)");
+
+        // Another rule: the live one kept, the model's added as its own.
+        const auto model = column_check_model("qty < 100");
+        const auto drift = schemata::verify_schema(db, model);
+        CHECK(!drift.has_destructive());
+        CHECK(drift.report().find("add CHECK (qty < 100) to 'ck_items'") != std::string::npos);
+        CHECK_NOTHROW(schemata::ensure_schema(db, model, again));
+        CHECK_EQ(column_check_levels(db), std::string("CK_ck_items_qty:Table,qty:Column"));
+        CHECK_THROWS_AS(db.execute("INSERT INTO ck_items (id, qty) VALUES (2, 0)"),
+                        schemata::check_violation);
+        CHECK_THROWS_AS(db.execute("INSERT INTO ck_items (id, qty) VALUES (3, 500)"),
+                        schemata::check_violation);
+        CHECK(schemata::verify_schema(db, model).empty());
+        CHECK_EQ(schemata::ensure_schema(db, model, again).applied, std::size_t{0});
+
+        // Retired, the live one goes with the MODIFY that alone drops it, and
+        // the model's stays.
+        const auto base = column_check_model("qty < 100");
+        schemata::Model retiring;
+        for (auto table : base.tables()) {
+            table.retired_checks.push_back("qty > 0");
+            retiring.add_table(std::move(table));
+        }
+        CHECK(!schemata::verify_schema(db, retiring).has_destructive());
+        CHECK_NOTHROW(schemata::ensure_schema(db, retiring, again));
+        CHECK_EQ(column_check_levels(db), std::string("CK_ck_items_qty:Table"));
+        CHECK_NOTHROW(db.execute("INSERT INTO ck_items (id, qty) VALUES (4, 0)"));
+        CHECK(schemata::verify_schema(db, retiring).empty());
+        CHECK_EQ(schemata::ensure_schema(db, retiring, again).applied, std::size_t{0});
+    }
+}
+
 /// The foreign keys `ccx_child` holds, by name.
 inline std::vector<std::string> child_keys(schemata::driver::Connection& db) {
     std::vector<std::string> out;

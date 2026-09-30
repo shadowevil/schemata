@@ -519,9 +519,17 @@ On the MySQL family a column's own CHECK is named `CK_<table>_<column>`
 however it arrives: `CREATE TABLE` writes it as a named table constraint
 rather than beside the column, where the server would name it, and the
 definition an `ADD COLUMN` or a `MODIFY COLUMN` gives the column leaves it
-out -- MySQL added another copy on every MODIFY -- except on MariaDB for a
-CHECK the live column holds as its own, which a MODIFY without it drops. The
-name is for people; a table under the server's names matches all the same.
+out -- MySQL added another copy on every MODIFY. On MariaDB a CHECK written
+beside a column is the column's own, named after it, and a MODIFY without it
+drops it; there the definition carries the live clause, as the server printed
+it, whatever the model says about the column, and the model's rule, where it
+is another, is added beside it as a constraint of its own. Carrying the
+model's instead dropped the live rule where the model had none and replaced
+it without a word where it had another. The name is for people; a table under
+the server's names matches all the same. Two CHECKs of one name are refused by
+`validate()` where the server would refuse the second: across the schema on
+MySQL, within a table on MariaDB -- and on SQLite, whose `retire_check()` goes
+by the name.
 
 Adding one is a question for the table, because rows already there may break
 it; see "Asking the rows" under D4. A CHECK the model does not declare is
