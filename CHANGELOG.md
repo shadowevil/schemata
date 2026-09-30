@@ -33,9 +33,9 @@ is, and what of Schemata's own tables a reader outside it may rely on.
   promise before 1.0). `driver::Statement` gains three virtuals with defaults
   -- `get_text_view()`, `get_blob_view()` and `cell_kind()` -- and two private
   members the defaults keep their copies in; `driver::Connection` gains the
-  virtual `matched_rows()`, `affected_rows()` by default. A driver of one's own
-  compiles as it is, and is best given its own `get_text_view()`: the default
-  copies.
+  virtual `matched_rows()`, `affected_rows()` by default, and the virtual
+  `warning_count()`, nothing by default. A driver of one's own compiles as it
+  is, and is best given its own `get_text_view()`: the default copies.
 - **`DiffOptions` gains `backup_schema` and `backup`, and `EnsureResult`
   `backup_schema`**, each last and initialised, so an initializer written
   before them means what it did. Both default to no copy.
@@ -282,10 +282,10 @@ is, and what of Schemata's own tables a reader outside it may rely on.
   the transaction can be retried. SQLite's plain `SQLITE_LOCKED` is still a
   `lock_timeout` but says **false**: it is the connection's own conflict -- a
   `DROP TABLE` while a read of the table is open on it -- which no wait ends,
-  and a retry loop would spin on it for ever. SQLite reports no deadlock: two transactions that both read and
-  then write get `SQLITE_BUSY` at once for the second writer, a `lock_timeout`.
-  MariaDB's 1020, a write lost under `innodb_snapshot_isolation`, stays a
-  `query_error`, and says false.
+  and a retry loop would spin on it for ever. SQLite reports no deadlock: two
+  transactions that both read and then write get `SQLITE_BUSY` at once for the
+  second writer, a `lock_timeout`. MariaDB's 1020, a write lost under
+  `innodb_snapshot_isolation`, stays a `query_error`, and says false.
 
 ### Rules a model opts into (R41)
 
@@ -331,6 +331,35 @@ is, and what of Schemata's own tables a reader outside it may rely on.
   transaction for the binary log, and a partial copy a lost connection leaves.
   Pinned: a failure part-way drops the copy and puts `sql_mode` and
   `time_zone` back, and an ensure whose copy fails applies and records nothing.
+- **The copy takes an ENUM's error value** (R38): the '' with index 0 that a
+  non-strict insert stores for a value the ENUM does not list, which old data
+  holds. Strict mode refused it -- as '', as 0 and as `CAST(0 AS UNSIGNED)`,
+  bound or not, on both servers; MySQL alone takes the text '0', which is a
+  member where the ENUM lists one -- so every copy and every backup of such a
+  schema failed with 1265. A row holding one, known by reading each ENUM
+  column again as `e + 0 = 0`, is now written on its own with strict mode off
+  for that statement alone (MySQL's `SET_VAR` hint, MariaDB's `SET STATEMENT`),
+  and the copy fails unless it drew exactly one warning for each error value in
+  it; the rows around it are written strictly, in order. The warnings are
+  counted with the new **`Connection::warning_count()`**, the C API's
+  `mysql_warning_count()`: MySQL prepares neither `SHOW WARNINGS` nor `SELECT
+  @@warning_count`, and the count is whole past `max_error_count`. A SET's ''
+  is its empty set, and copies strictly. Pinned on both servers, rows past a
+  page with the error value in one column and in several, a column whose name
+  holds a quote, checksums and index counts equal; and a row drawing a warning
+  besides fails the copy, which leaves nothing.
+- **The copy's engine refusal** says "an unknown engine" where the catalog
+  names none, and the documentation says every engine outside the five is
+  refused -- RocksDB, TokuDB, S3 and ColumnStore included -- not only the
+  examples it names. The UUID test is named for the pages it reads, and
+  counts them.
+- **A filter loop adding an operator node** -- `f = f || (eq(a) && eq(b))`,
+  `f = f && !eq(x)` -- appends in place again, and is linear: copying for every
+  operator node made it quadratic. What is appended is searched, before the
+  lock is taken, for a node over the list it would join, to a bound of 64
+  nodes past which it copies; `a || !a` and its kind are still copied, and
+  freed. Pinned structurally: 50,000 turns of each loop build one node over the
+  list the first turn began.
 
 ### Migrations from a directory (R39)
 

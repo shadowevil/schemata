@@ -453,6 +453,10 @@ TEST(core, a_filter_built_from_itself_is_freed) {
         return recent || (!recent && where::eq("c", 3));
     }));
     CHECK(freed([](const RowFilter& a) { return a || where::eq("c", 3); }));
+    // Found however deep it is held.
+    CHECK(freed([](const RowFilter& a) {
+        return a || (where::eq("z", 3) && (where::eq("y", 4) || !!!a));
+    }));
     CHECK_EQ(filter(where::eq("a", 1) || !where::eq("a", 1)),
              std::string("`a` = ? OR NOT (`a` = ?)"));
 
@@ -476,6 +480,44 @@ TEST(core, a_filter_built_from_itself_is_freed) {
     }
     CHECK(appended.expired());
     CHECK_EQ(filter(negated), std::string("NOT (`id` = ? OR `id` = ?)"));
+}
+
+// A loop adding an operator node each time -- an AND of two, a NOT -- appends
+// it in place as it does a leaf: one node, over the list the loop's first
+// filter began, so the loop is linear. Past the search's bound it copies, and
+// the filter is the same.
+TEST(core, a_loop_adding_operator_nodes_appends_in_place) {
+    constexpr int terms = 50000;
+    RowFilter     any   = where::eq("a", -1) || where::eq("b", -1);
+    const auto*   list  = any.node()->operands.get();
+    for (int i = 0; i < terms; ++i) {
+        any = any || (where::eq("a", i) && where::eq("b", i));
+    }
+    CHECK(any.node()->op == detail::RowFilterOp::or_);
+    CHECK_EQ(any.node()->operand_count, static_cast<std::size_t>(terms + 2));
+    CHECK(any.node()->operands.get() == list);
+    CHECK_EQ(params(any), static_cast<std::size_t>(2 * terms + 2));
+
+    RowFilter every = where::ne("id", -1) && where::ne("id", -2);
+    list            = every.node()->operands.get();
+    for (int i = 0; i < terms; ++i) {
+        every = every && !where::eq("id", i);
+    }
+    CHECK(every.node()->op == detail::RowFilterOp::and_);
+    CHECK_EQ(every.node()->operand_count, static_cast<std::size_t>(terms + 2));
+    CHECK(every.node()->operands.get() == list);
+    CHECK(filter(every).ends_with(" AND NOT (`id` = ?)"));
+
+    // Seventy NOTs deep: more than the search looks at, so copied.
+    RowFilter deep = where::eq("d", 1);
+    for (int i = 0; i < 70; ++i) {
+        deep = !deep;
+    }
+    const RowFilter base = where::eq("a", 1) || where::eq("b", 2);
+    const RowFilter both = base || deep;
+    CHECK(both.node()->operands.get() != base.node()->operands.get());
+    CHECK_EQ(both.node()->operand_count, std::size_t{3});
+    CHECK_EQ(params(both), std::size_t{3});
 }
 
 // A statement binding more than the connection takes is refused as it is

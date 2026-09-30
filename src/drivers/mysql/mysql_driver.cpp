@@ -264,6 +264,9 @@ struct RowCounts {
 
     /// For an UPDATE, the rows its WHERE matched; `affected` otherwise.
     std::int64_t matched = 0;
+
+    /// `mysql_warning_count()`: the warnings, errors and notes it drew.
+    std::int64_t warnings = 0;
 };
 
 /// The rows an UPDATE matched, from the info line the server sent with it:
@@ -292,6 +295,7 @@ void note_counts(RowCounts& counts, MYSQL* handle, my_ulonglong rows, std::strin
     counts.matched = driver::is_update(sql)
                          ? matched_rows_of(mysql_info(handle), counts.affected)
                          : counts.affected;
+    counts.warnings = static_cast<std::int64_t>(mysql_warning_count(handle));
 }
 
 // ---------------------------------------------------------------------------
@@ -1390,6 +1394,10 @@ public:
     [[nodiscard]] std::int64_t affected_rows() const override { return counts_.affected; }
 
     [[nodiscard]] std::int64_t matched_rows() const override { return counts_.matched; }
+
+    [[nodiscard]] std::optional<std::int64_t> warning_count() const override {
+        return counts_.warnings;
+    }
 
     [[nodiscard]] std::int64_t last_insert_id() const override {
         return static_cast<std::int64_t>(mysql_insert_id(handle_));

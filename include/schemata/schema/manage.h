@@ -176,7 +176,15 @@ struct CopySchemaResult {
 /// copy rather than be truncated into it, with `ALLOW_INVALID_DATES` and
 /// without `NO_ZERO_DATE`, so a zero date or a zero in a date an older mode
 /// let in is copied as it is; `NO_AUTO_VALUE_ON_ZERO`, so a key of 0 is copied
-/// as 0; and UTC, so a TIMESTAMP is read and written as itself.
+/// as 0; and UTC, so a TIMESTAMP is read and written as itself. One value no
+/// strict insert takes is an ENUM's error value -- '', index 0, which a
+/// non-strict insert stores for a value the ENUM does not list, and which
+/// neither server takes back strictly as '', as 0 or otherwise. A row holding
+/// one is written on its own, without strict mode for that statement alone
+/// (MySQL's `SET_VAR` hint, MariaDB's `SET STATEMENT`), and the copy fails
+/// unless the statement drew exactly one warning for each error value in it
+/// (`Connection::warning_count()`). A SET's '' is its empty set, which copies
+/// strictly.
 ///
 /// Not `INSERT INTO to.t SELECT * FROM from.t`, which reads `from.t` with
 /// shared locks on every row it passes -- the live server's writers wait for
@@ -193,10 +201,11 @@ struct CopySchemaResult {
 /// MariaDB sequences, routines and events are not copied; a MariaDB
 /// system-versioned table is refused, its history being the server's to write.
 /// So, by name and before `to` is created, is a table of an engine other than
-/// InnoDB, MyISAM, Aria, MEMORY and ARCHIVE: `LIKE` of a MERGE table keeps its
-/// union of the source's own tables, so the copy's rows would be written into
-/// the live ones; a FEDERATED, CONNECT or SPIDER table keeps its rows
-/// elsewhere, and a BLACKHOLE one none.
+/// InnoDB, MyISAM, Aria, MEMORY and ARCHIVE -- every other engine, RocksDB,
+/// TokuDB, S3 and ColumnStore among them, and one the catalog does not name:
+/// `LIKE` of a MERGE table keeps its union of the source's own tables, so the
+/// copy's rows would be written into the live ones; a FEDERATED, CONNECT or
+/// SPIDER table keeps its rows elsewhere, and a BLACKHOLE one none.
 ///
 /// **A table no transaction covers has no snapshot.** One of MyISAM, Aria,
 /// MEMORY or ARCHIVE is copied as it is when it is read, not as it was when

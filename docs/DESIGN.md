@@ -792,8 +792,9 @@ connection a statement runs on, not where threads come from.
   every extended form, and 1205 on the MySQL family, which is the same
   condition there. Plain `SQLITE_LOCKED` alone says `retryable()` false: it is
   a conflict within the connection -- a `DROP TABLE` while a read of the table
-  is open on it -- that no other connection ends, so a retry loop would spin. It is a `query_error`, so a handler written before it
-  still catches it, and it says nothing about the transaction:
+  is open on it -- that no other connection ends, so a retry loop would spin.
+  It is a `query_error`, so a handler written before it still catches it, and
+  it says nothing about the transaction:
   `Connection::transaction_loss()` still says whether a 1205 took that with it.
 - Some `SQLITE_BUSY` is not contention a timeout waits out. SQLite documents
   three cases in WAL mode: another connection holding the file in exclusive
@@ -1637,10 +1638,14 @@ where the list ends where that node does: each node reads the first
 invisible to it. A second filter built from the same node copies its part. So
 the loop is linear, and nothing recurses deeper than the operators alternate.
 
-Two limits keep the sharing honest. Only leaves are appended in place: an
-operator node may hold the node whose list it would join -- `a || !a`,
-`a || (a && z)` -- and a list holding a node that holds the list is a cycle
-of `shared_ptr`s that is never freed, so adding one copies instead. And a
+Two limits keep the sharing honest. Nothing that reads the list is appended
+to it: an operator node may hold the node whose list it would join --
+`a || !a`, `a || (a && z)` -- and a list holding a node that holds the list is
+a cycle of `shared_ptr`s that is never freed, so adding one copies instead.
+Which operator nodes do is searched for before the append, through their
+operands however deep, to a bound of 64 nodes past which the append copies
+too: a loop adding `(a && b)` or `!a` each time appends in place and stays
+linear, where copying every operator node made it quadratic. And a
 node keeps alive whatever later builds appended past its count, for as long
 as it lives; that is the price of sharing, and it is bounded where it can be:
 a node built over one whose list is more than twice its count takes a copy of
@@ -1735,10 +1740,13 @@ of three versions mixed past a page.
 
 `LIKE` is a copy only of a table that holds its own rows, so the engines are an
 allowlist -- InnoDB, MyISAM, Aria, MEMORY, ARCHIVE -- checked before anything is
-created. The reason was found by trial on MySQL 8.4: `LIKE` of a MERGE table
-keeps its `UNION=(source.m1)`, and the copy's INSERT wrote into the live
-source table. FEDERATED, CONNECT and SPIDER point at storage elsewhere in the
-same way, and BLACKHOLE's copy is silently empty.
+created, and every other engine is refused: RocksDB, TokuDB, S3 and ColumnStore
+as well as the ones named here, and an engine the catalog does not name. The
+reason was found by trial on MySQL 8.4: `LIKE` of a MERGE table keeps its
+`UNION=(source.m1)`, and the copy's INSERT wrote into the live source table.
+FEDERATED, CONNECT and SPIDER point at storage elsewhere in the same way, and
+BLACKHOLE's copy is silently empty. An engine not tried is not assumed to be
+like InnoDB.
 
 The copy's `sql_mode` is `STRICT_ALL_TABLES,ALLOW_INVALID_DATES,
 NO_AUTO_VALUE_ON_ZERO,NO_ENGINE_SUBSTITUTION`. Strict, on every engine, so that
@@ -1748,6 +1756,24 @@ flags are left out and invalid dates allowed, so a zero date, a zero month or
 day, or a February 31st that an older mode let in is copied as it is: strict
 mode refuses those only through `NO_ZERO_DATE` and `NO_ZERO_IN_DATE`, checked
 on both servers.
+
+One value strict mode refuses has no spelling it takes: an ENUM's error value,
+the '' with index 0 that a non-strict insert stores for a value the ENUM does
+not list. Old data holds it, and a strict copy failed every backup of a schema
+that did. Tried on MySQL 8.4 and MariaDB 12.3 under the copy's mode: '' fails
+with 1265, and so do the integer 0, `CAST(0 AS UNSIGNED)` and each of those
+bound as a parameter; the text '0' is taken by MySQL alone, and is a member
+where the ENUM lists one. So a row holding the error value -- known by reading
+each ENUM column a second time as `e + 0 = 0`, an integer on both servers where
+MySQL answers `e + 0` as a double -- is written on its own, strict mode off for
+that one statement (MySQL's `SET_VAR` hint, MariaDB's `SET STATEMENT ... FOR`),
+and the warnings it drew are counted: one 1265 for each error value, and any
+more fail the copy, as the value behind them would have strictly. The count is
+the C API's `mysql_warning_count()`, as `Connection::warning_count()`, because
+MySQL prepares neither `SHOW WARNINGS` nor `SELECT @@warning_count` (1295), and
+because the count is whole where `SHOW WARNINGS` lists only `max_error_count`.
+A SET's '' is its empty set, a value like any other, and copies strictly. The
+rows around one are still written strictly, in order, a page at a time.
 
 What `LIKE` does not carry, the copy does not have: foreign keys -- which also
 means the tables can be filled in any order -- triggers, and the AUTO_INCREMENT

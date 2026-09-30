@@ -27,13 +27,14 @@ namespace detail {
 /// appending past a node's count changes nothing it can see: a node stays as
 /// immutable as it was when it held its operands itself. Appending in place
 /// is what makes a filter built in a loop linear rather than quadratic, and
-/// is only done where the list ends where the node does and every operand
-/// appended is a leaf -- a second filter built from the same node copies its
-/// part instead, and so does one adding an operator node, which may hold the
-/// node itself (`a || !a`): appended to the list it holds, it would hold
-/// itself and never be freed. The lock is for two threads combining filters
-/// that share a list; a node's own operands, once counted, are never written
-/// again.
+/// is only done where the list ends where the node does and nothing appended
+/// reads the list -- a second filter built from the same node copies its part
+/// instead, and so does one adding an operator node that holds, however deep,
+/// a node over this list (`a || !a`): appended to the list, it would make the
+/// list hold itself, never to be freed. That is searched for, to a bound, and
+/// a search that reaches the bound copies. The lock is for two threads
+/// combining filters that share a list; a node's own operands, once counted,
+/// are never written again.
 ///
 /// The cost of sharing: a node keeps alive what later filters appended past
 /// its count, for as long as it lives, whether or not they still do. A filter
@@ -101,10 +102,45 @@ using detail::RowFilterPtr;
     return std::make_shared<const RowFilterNode>(std::move(copy));
 }
 
-/// Whether `node` holds no other node, so that appending it to a list can
-/// never make that list hold itself.
-[[nodiscard]] bool is_leaf(const RowFilterPtr& node) noexcept {
-    return !node->operands;
+/// Whether appending `added` to `list` could make the list hold itself:
+/// whether a node among them, or among their operands however deep, reads
+/// `list`. A leaf among them reads nothing; past them the search looks at 64
+/// nodes at most, and past that answers yes -- a copy costs time, a cycle the
+/// memory of every node in it. Nodes are immutable, so the answer stays true;
+/// each node's own lock is taken in turn, and never `list`'s, which the
+/// caller takes after.
+[[nodiscard]] bool may_hold(const std::vector<RowFilterPtr>& added,
+                            const RowFilterOperands*         list) {
+    constexpr std::size_t             bound = 64;
+    std::size_t                       seen  = 0;
+    std::vector<const RowFilterNode*> pending;
+    for (const auto& operand : added) {
+        if (operand->operands) {
+            if (++seen > bound) {
+                return true;
+            }
+            pending.push_back(operand.get());
+        }
+    }
+    while (!pending.empty()) {
+        const RowFilterNode* node = pending.back();
+        pending.pop_back();
+        if (!node->operands) {
+            continue;
+        }
+        if (node->operands.get() == list) {
+            return true;
+        }
+        const std::lock_guard guard(node->operands->lock);
+        const auto&           items = node->operands->items;
+        for (std::size_t i = 0; i < node->operand_count && i < items.size(); ++i) {
+            if (++seen > bound) {
+                return true;
+            }
+            pending.push_back(items[i].get());
+        }
+    }
+    return false;
 }
 
 [[nodiscard]] bool is(const RowFilter& filter, RowFilterOp op) noexcept {
@@ -737,17 +773,17 @@ namespace {
     } else {
         added.push_back(operand_of(rhs.node()));
     }
-    // An operator node may hold `lhs`, and appended to the list `lhs` holds it
-    // would make that list hold itself: `a || !a`, `a || (a && z)`.
-    const bool all_leaves = std::ranges::all_of(added, is_leaf);
-
     RowFilterNode node;
     node.op = op;
     if (is(lhs, op)) {
-        const auto&           left = *lhs.node();
+        const auto& left = *lhs.node();
+        // An operator node may hold `lhs`, and appended to the list `lhs`
+        // holds it would make that list hold itself: `a || !a`,
+        // `a || (a && z)`. Asked before the lock is taken.
+        const bool            appendable = !may_hold(added, left.operands.get());
         const std::lock_guard guard(left.operands->lock);
         auto&                 items = left.operands->items;
-        if (all_leaves && items.size() == left.operand_count) {
+        if (appendable && items.size() == left.operand_count) {
             // Nothing has been appended past `lhs`: append here, and share.
             items.insert(items.end(), added.begin(), added.end());
             node.operands      = left.operands;

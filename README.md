@@ -475,10 +475,15 @@ the lock keeps out other runs, not writers. The copy is one transaction, which
 a large one can take past `max_binlog_cache_size`, and which reaches a replica
 as one. A connection lost mid-copy leaves the part it made, which a later run
 naming it is refused over ("already has a schema"): drop it by hand. A table
-of any other engine -- MERGE, whose copy would write into the live tables,
-FEDERATED, CONNECT, SPIDER, BLACKHOLE -- is refused by name before anything is
-made. The copy runs under `STRICT_ALL_TABLES`, so a value it cannot hold as it
-was fails it rather than be truncated, and zero dates are copied as they are.
+of any other engine is refused by name before anything is made -- every one,
+RocksDB, TokuDB, S3 and ColumnStore included, not only MERGE, whose copy would
+write into the live tables, and FEDERATED, CONNECT, SPIDER and BLACKHOLE. The
+copy runs under `STRICT_ALL_TABLES`, so a value it cannot hold as it was fails
+it rather than be truncated, and zero dates are copied as they are. An ENUM's
+error value -- the '' a lax insert stores for a value the ENUM does not list,
+which no strict insert takes -- is copied too: its row is written on its own
+without strict mode, and fails the copy unless that statement drew exactly one
+warning for each error value in it.
 
 On SQLite a change that has no `ALTER` -- a type, a nullability, a
 constraint -- becomes a table rebuild: the table is built again beside the

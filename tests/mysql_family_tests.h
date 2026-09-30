@@ -6966,6 +6966,16 @@ struct CopyHookGuard {
     CopyHookGuard& operator=(const CopyHookGuard&) = delete;
 };
 
+/// Clears the page hook however the test leaves.
+struct PageHookGuard {
+    explicit PageHookGuard(std::function<void(std::string_view, std::size_t)> hook) {
+        schemata::detail::copy_page_hook() = std::move(hook);
+    }
+    ~PageHookGuard() { schemata::detail::copy_page_hook() = nullptr; }
+    PageHookGuard(const PageHookGuard&)            = delete;
+    PageHookGuard& operator=(const PageHookGuard&) = delete;
+};
+
 /// The pilot's R38: a run whose settled diff drops something, let through,
 /// first copies the schema -- every base table, every row -- under the lock
 /// the run holds, and says what it named the copy.
@@ -7161,6 +7171,30 @@ inline void copy_schema_copies_every_table_and_row(std::string_view p, std::uint
                "(1, '0000-00-00', '0000-00-00 00:00:00', '0000-00-00 00:00:00'), "
                "(2, '2020-00-15', '2020-05-00 10:00:00', NULL), "
                "(3, '2020-02-31', '2020-02-30 10:00:00', NULL)");
+    // An ENUM's error value -- '', index 0 -- which a lax mode stores for a
+    // value the ENUM does not list, and no strict insert takes; beside it a ''
+    // the ENUM lists, a SET's empty set, a NULL, and a column whose name has a
+    // quote in it. Past a page, some rows holding the error value in one
+    // column, some in several.
+    db.execute("CREATE TABLE bk_legacy (id INT NOT NULL PRIMARY KEY, "
+               "e ENUM('x', 'y') NOT NULL, f ENUM('', 'q') NOT NULL, "
+               "s SET('p', 'r') NOT NULL, n ENUM('x') NULL, `o'k` ENUM('u', 'v') NOT NULL)");
+    std::vector<std::vector<Value>> legacy;
+    for (std::int64_t id = 1; id <= 2500; ++id) {
+        legacy.push_back({Value(id), Value(std::string(id % 3 == 0 ? "bogus" : "y")),
+                          Value(std::string(id % 2 == 0 ? "" : "q")),
+                          Value(std::string(id % 5 == 0 ? "" : "p,r")),
+                          id % 7 == 1 ? Value{} : Value(std::string(id % 7 == 0 ? "z" : "x")),
+                          Value(std::string(id % 11 == 0 ? "w" : "v"))});
+    }
+    (void)schemata::insert_rows(db, "bk_legacy", {"id", "e", "f", "s", "n", "o'k"}, legacy);
+    const auto errors = [&](const std::string& schema) {
+        return session_int(db, std::format("SELECT SUM(e + 0 = 0) * 1000000 + "
+                                           "SUM(n + 0 = 0) * 1000 + SUM(`o'k` + 0 = 0) "
+                                           "FROM {}.bk_legacy",
+                                           schema));
+    };
+    CHECK_EQ(errors(s.name()), std::int64_t{833 * 1000000 + 357 * 1000 + 227});
     db.execute("CREATE VIEW bk_view AS SELECT id FROM bk_items");
 
     const auto admin = scratch_options(p, port, s);
@@ -7175,7 +7209,7 @@ inline void copy_schema_copies_every_table_and_row(std::string_view p, std::uint
     CHECK_EQ(session_text(db, "SELECT @@SESSION.time_zone"), std::string("+05:00"));
     const auto rows   = table_rows(db, s.name());
     CHECK_EQ(result.tables, rows.size());
-    CHECK_EQ(result.tables, std::size_t{9});
+    CHECK_EQ(result.tables, std::size_t{10});
     CHECK_EQ(rows.at("bk_enum"), std::int64_t{2403});
     std::int64_t total = 0;
     for (const auto& [table, count] : rows) {
@@ -7201,6 +7235,23 @@ inline void copy_schema_copies_every_table_and_row(std::string_view p, std::uint
                                          copy.name())),
              std::int64_t{3});
     CHECK_EQ(database_collation(db, copy.name()), database_collation(db, s.name()));
+    // The error values as they were, each in its row: the checksums above
+    // say so, and the counts.
+    CHECK_EQ(errors(copy.name()), errors(s.name()));
+    CHECK_EQ(session_int(db, std::format("SELECT COUNT(*) FROM {}.bk_legacy a JOIN "
+                                         "{}.bk_legacy b USING (id) WHERE a.e + 0 = b.e + 0 "
+                                         "AND a.f + 0 = b.f + 0 AND a.s + 0 = b.s + 0 AND "
+                                         "a.n <=> b.n AND a.`o'k` + 0 = b.`o'k` + 0",
+                                         copy.name(), s.name())),
+             std::int64_t{2500});
+
+    // max_error_count bounds the warnings a statement lists, not the number
+    // it counts: a copy under 0 is the same copy.
+    const ExtraDatabase unlisted(admin, c, s.name() + "_e");
+    db.execute("SET SESSION max_error_count = 0");
+    (void)schemata::copy_schema(db, s.name(), unlisted.name());
+    db.execute("SET SESSION max_error_count = DEFAULT");
+    CHECK_EQ(errors(unlisted.name()), errors(s.name()));
 
     // Refused: a target the server has, a source it has not, a name no
     // schema can have, and inside a transaction.
@@ -7304,6 +7355,42 @@ inline void a_copy_that_fails_leaves_nothing_behind(std::string_view p, std::uin
     CHECK_EQ(session_text(db, "SELECT @@SESSION.time_zone"), std::string("+05:00"));
 }
 
+/// A row holding an ENUM's error value is written without strict mode, and
+/// only the error values' own warnings are let through: one more fails the
+/// copy, which leaves nothing.
+inline void an_error_value_row_is_held_to_its_own_warnings(std::string_view p,
+                                                           std::uint16_t    port,
+                                                           const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("SET SESSION sql_mode = ''");
+    db.execute("CREATE TABLE bk_a (id INT NOT NULL PRIMARY KEY)");
+    db.execute("CREATE TABLE bk_b (id INT NOT NULL PRIMARY KEY, e ENUM('x') NOT NULL, "
+               "v VARCHAR(8) NOT NULL)");
+    db.execute("INSERT INTO bk_a VALUES (1)");
+    CHECK(db.warning_count() == std::optional<std::int64_t>(0));
+    db.execute("INSERT INTO bk_b VALUES (1, 'bogus', 'eight ch')");
+    CHECK(db.warning_count() == std::optional<std::int64_t>(1));
+
+    const ExtraDatabase copy(scratch_options(p, port, s), c, s.name() + "_w");
+    auto                other = s.connect();
+    // Once bk_a is copied, bk_b's copy is narrowed on another connection:
+    // its one row's text no longer fits, which a lax insert truncates.
+    const CopyHookGuard hook([&](std::string_view table) {
+        if (table == "bk_a") {
+            other->execute(std::format("ALTER TABLE {}.bk_b MODIFY v VARCHAR(2) NOT NULL",
+                                       copy.name()));
+        }
+    });
+    const auto refused = message_of<schemata::schema_error>(
+        [&] { (void)schemata::copy_schema(db, s.name(), copy.name()); });
+    CHECK(refused.find(std::format("'{}.bk_b'", s.name())) != std::string::npos);
+    CHECK(refused.find("'e'") != std::string::npos);
+    CHECK(refused.find("drew 2 warning(s) where the error values account for 1") !=
+          std::string::npos);
+    CHECK(!schemata::schema_exists(db, copy.name()));
+}
+
 /// The stamped copy's name is held to 64 characters, not 64 bytes: a schema
 /// named in two-byte characters, 30 of them, takes a stamp that makes 50.
 inline void a_stamped_backup_name_counts_characters(std::string_view p, std::uint16_t port,
@@ -7337,9 +7424,10 @@ inline void a_stamped_backup_name_counts_characters(std::string_view p, std::uin
 
 /// MariaDB's UUID orders by its own rules, not as its text sorts, and a
 /// string bound against it compares by the same rules: a table keyed on one,
-/// past a page, is paged in key order and copied whole. INET6 likewise.
-inline void a_uuid_keyed_table_is_copied_whole(std::string_view p, std::uint16_t port,
-                                               const ConnectFn& c) {
+/// past a page, is read in pages in key order and copied whole. INET6
+/// likewise.
+inline void a_uuid_keyed_table_is_copied_in_pages(std::string_view p, std::uint16_t port,
+                                                  const ConnectFn& c) {
     auto  s  = scratch(p, port, c);
     auto& db = s.db();
     db.execute("CREATE TABLE bk_uuid (k UUID NOT NULL PRIMARY KEY, n INT NOT NULL)");
@@ -7355,8 +7443,15 @@ inline void a_uuid_keyed_table_is_copied_whole(std::string_view p, std::uint16_t
                           "FROM bk_uuid) o WHERE nx IS NOT NULL AND "
                           "CAST(nx AS CHAR) < CAST(k AS CHAR)") > 0);
 
+    // Each page the keyset read, by table.
+    std::map<std::string, std::vector<std::size_t>> pages;
+    const PageHookGuard hook([&](std::string_view table, std::size_t rows) {
+        pages[std::string(table)].push_back(rows);
+    });
     const ExtraDatabase copy(scratch_options(p, port, s), c, s.name() + "_uuid");
     const auto          result = schemata::copy_schema(db, s.name(), copy.name());
+    CHECK(pages["bk_uuid"] == std::vector<std::size_t>({2000, 2000, 500}));
+    CHECK(pages["bk_inet"] == std::vector<std::size_t>({2000, 2000, 1000}));
     CHECK_EQ(result.rows, std::int64_t{4500 + 5000});
     CHECK(table_rows(db, copy.name()) == table_rows(db, s.name()));
     for (const auto* table : {"bk_uuid", "bk_inet"}) {

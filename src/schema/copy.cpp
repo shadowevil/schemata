@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <schemata/core/error.h>
@@ -24,6 +25,13 @@ namespace {
 /// copy holds in memory at once, per table with a key it can page by.
 constexpr std::size_t kPageRows = 2000;
 
+/// The copy's sql_mode, and the same without STRICT_ALL_TABLES for the one
+/// statement that writes a row holding an ENUM's error value.
+constexpr std::string_view kStrictMode =
+    "STRICT_ALL_TABLES,ALLOW_INVALID_DATES,NO_AUTO_VALUE_ON_ZERO,NO_ENGINE_SUBSTITUTION";
+constexpr std::string_view kLaxMode =
+    "ALLOW_INVALID_DATES,NO_AUTO_VALUE_ON_ZERO,NO_ENGINE_SUBSTITUTION";
+
 /// One key column, as a page's keyset compares it.
 struct KeyColumn {
     std::string name;
@@ -36,6 +44,19 @@ struct KeyColumn {
     /// would leave the second behind. Empty for every other type, bound as it
     /// was read.
     std::string placeholder = "?";
+};
+
+/// An ENUM column the copy writes, which may hold the ENUM's error value.
+///
+/// A non-strict insert of a value an ENUM does not list stores the error
+/// value: '', index 0, no member of the list. A strict insert -- the copy's
+/// own -- refuses '' for it, as 0 and every other spelling of it, on both
+/// servers, so a row holding it is written on its own, non-strict for that
+/// statement, and let through only where it draws one warning for each error
+/// value in it and no more. A SET's '' is its empty set, which a strict insert
+/// takes as it is.
+struct EnumColumn {
+    std::string name;
 };
 
 /// One table to copy, as the catalog describes it.
@@ -55,6 +76,12 @@ struct TablePlan {
     /// compare as the index orders it, whole rather than a prefix; empty to
     /// read the table in one go.
     std::vector<KeyColumn> keys;
+
+    /// The ENUM columns written. Each is read a second time, after the
+    /// columns in `read`, as whether its index is 0: the error value's. As
+    /// `e + 0 = 0`, which both servers answer as an integer, where MySQL
+    /// answers `e + 0` itself as a double.
+    std::vector<EnumColumn> enums;
 };
 
 /// The column types a page's keyset compares exactly as the primary key
@@ -73,9 +100,11 @@ struct TablePlan {
 
 /// Whether the copy takes a table this engine keeps. Each is one whose
 /// `CREATE TABLE ... LIKE` is a table of its own that holds what is inserted
-/// into it. Not MERGE, whose copy keeps the union of the source's own tables
-/// and would write the copy's rows into them; not FEDERATED, CONNECT or
-/// SPIDER, which keep their rows elsewhere; not BLACKHOLE, which keeps none.
+/// into it, and every engine not listed is refused -- RocksDB, TokuDB, S3 and
+/// ColumnStore as well, and an engine the catalog does not name. Not MERGE,
+/// whose copy keeps the union of the source's own tables and would write the
+/// copy's rows into them; not FEDERATED, CONNECT or SPIDER, which keep their
+/// rows elsewhere; not BLACKHOLE, which keeps none.
 [[nodiscard]] bool copies_engine(std::string_view engine) {
     static constexpr std::string_view engines[] = {"innodb", "myisam", "aria", "memory",
                                                    "archive"};
@@ -116,13 +145,16 @@ struct TablePlan {
             const auto engine = stmt->get_string(2);
             if (!copies_engine(lowered(engine))) {
                 throw schema_error(std::format(
-                    "schemata: '{}.{}' is kept by the {} engine, and CREATE TABLE ... LIKE "
-                    "of it is no table of its own to copy rows into: a MERGE table's copy "
+                    "schemata: '{}.{}' is kept by {}, and the copy takes InnoDB, MyISAM, "
+                    "Aria, MEMORY and ARCHIVE tables only, refusing every other engine: "
+                    "each of those five is one whose CREATE TABLE ... LIKE is a table of "
+                    "its own that holds what is inserted into it. A MERGE table's copy "
                     "writes into the source's own tables, a FEDERATED, CONNECT or SPIDER "
-                    "one into storage elsewhere, and a BLACKHOLE one keeps nothing. The "
-                    "copy takes InnoDB, MyISAM, Aria, MEMORY and ARCHIVE tables only. "
+                    "one into storage elsewhere, and a BLACKHOLE one keeps nothing. "
                     "Nothing was created.",
-                    from, stmt->get_string(0), engine));
+                    from, stmt->get_string(0),
+                    engine.empty() ? std::string("an unknown engine")
+                                   : std::format("the {} engine", engine)));
             }
             TablePlan plan;
             plan.name   = stmt->get_string(0);
@@ -166,6 +198,9 @@ struct TablePlan {
         }
         for (const auto& column : columns) {
             if (!column.generated) {
+                if (column.type == "enum") {
+                    plan.enums.push_back(EnumColumn{column.name});
+                }
                 plan.written.push_back(column.name);
             }
         }
@@ -235,6 +270,9 @@ struct TablePlan {
         sql += i == 0 ? "" : ", ";
         sql += quote_identifier(plan.read[i], dialect);
     }
+    for (const auto& column : plan.enums) {
+        sql += std::format(", {} + 0 = 0", quote_identifier(column.name, dialect));
+    }
     sql += " FROM ";
     sql += detail::qualified_table(from, plan.name, dialect);
     if (plan.keys.empty()) {
@@ -275,6 +313,69 @@ struct TablePlan {
     return params;
 }
 
+/// The ENUM columns of `row`, as read, that hold the error value.
+[[nodiscard]] std::vector<const EnumColumn*> error_values(const TablePlan&         plan,
+                                                        const std::vector<Value>& row) {
+    std::vector<const EnumColumn*> out;
+    for (std::size_t i = 0; i < plan.enums.size(); ++i) {
+        const auto& storage = row.at(plan.read.size() + i).storage();
+        const auto* sign    = std::get_if<std::int64_t>(&storage);
+        const auto* bare    = std::get_if<std::uint64_t>(&storage);
+        if ((sign != nullptr && *sign != 0) || (bare != nullptr && *bare != 0)) {
+            out.push_back(&plan.enums[i]);
+        }
+    }
+    return out;
+}
+
+/// Write one row holding an ENUM's error value in each of `columns`: one
+/// statement, non-strict for itself alone -- MySQL's SET_VAR hint, MariaDB's
+/// SET STATEMENT -- and then the number of warnings it drew. Each of those
+/// columns draws one, 1265, for the '' no member of it matches; one more is a
+/// value the strict copy would have refused, and fails the copy as the strict
+/// insert would have. The count is `Connection::warning_count()`, whole past
+/// `max_error_count`, which bounds only what SHOW WARNINGS lists.
+void write_error_values(driver::Connection& connection, const TablePlan& plan,
+                        std::string_view from, std::string_view to,
+                        const std::vector<Value>&             row,
+                        const std::vector<const EnumColumn*>& columns) {
+    const Dialect dialect = connection.dialect();
+    std::string   insert =
+        dialect == Dialect::mariadb
+            ? std::format("SET STATEMENT sql_mode = '{}' FOR INSERT INTO ", kLaxMode)
+            : std::format("INSERT /*+ SET_VAR(sql_mode = '{}') */ INTO ", kLaxMode);
+    insert += detail::qualified_table(to, plan.name, dialect);
+    for (std::size_t i = 0; i < plan.written.size(); ++i) {
+        insert += i == 0 ? " (" : ", ";
+        insert += quote_identifier(plan.written[i], dialect);
+    }
+    insert += ") VALUES (";
+    for (std::size_t i = 0; i < plan.written.size(); ++i) {
+        insert += i == 0 ? "?" : ", ?";
+    }
+    insert += ")";
+
+    auto stmt = connection.prepare_cached(insert);
+    bind_params(*stmt, std::vector<Value>(row.begin(),
+                                          row.begin() + static_cast<std::ptrdiff_t>(
+                                                            plan.written.size())));
+    (void)stmt->step();
+    const auto drew     = connection.warning_count().value_or(-1);
+    const auto expected = static_cast<std::int64_t>(columns.size());
+    if (drew != expected) {
+        throw schema_error(std::format(
+            "schemata: a row of '{}.{}' holds an ENUM's error value -- '', index 0, which a "
+            "non-strict insert of a value the ENUM does not list stores -- in {}. No strict "
+            "insert takes that value, and the statement that wrote the row without strict "
+            "mode drew {} warning(s) where the error values account for {}: something "
+            "else in the row was not taken as it was. Nothing was kept.",
+            from, plan.name,
+            columns.size() == 1 ? std::format("'{}'", columns.front()->name)
+                                : std::format("{} columns", columns.size()),
+            drew, expected));
+    }
+}
+
 /// Copy one table's rows. \returns the rows written.
 std::int64_t copy_rows(driver::Connection& connection, const TablePlan& plan,
                        std::string_view from, std::string_view to) {
@@ -282,25 +383,46 @@ std::int64_t copy_rows(driver::Connection& connection, const TablePlan& plan,
     into.schema = std::string(to);
 
     const auto width   = plan.written.size();
+    const auto columns = plan.read.size() + plan.enums.size();
     const auto read_of = [&](const driver::Statement& stmt) {
         std::vector<Value> row;
-        row.reserve(plan.read.size());
-        for (std::size_t i = 0; i < plan.read.size(); ++i) {
+        row.reserve(columns);
+        for (std::size_t i = 0; i < columns; ++i) {
             row.push_back(detail::natural_value(stmt, static_cast<int>(i)));
         }
         return row;
     };
-    const auto flush = [&](std::vector<std::vector<Value>>& rows) {
+    const auto write = [&](std::vector<std::vector<Value>>& rows) {
         if (rows.empty()) {
-            return std::int64_t{0};
+            return;
         }
-        if (plan.read.size() != width) {
+        if (columns != width) {
             for (auto& row : rows) {
                 row.resize(width);
             }
         }
-        const auto written = static_cast<std::int64_t>(rows.size());
         (void)insert_rows(connection, plan.name, plan.written, rows, into);
+        rows.clear();
+    };
+    const auto flush = [&](std::vector<std::vector<Value>>& rows) {
+        const auto written = static_cast<std::int64_t>(rows.size());
+        if (plan.enums.empty()) {
+            write(rows);
+            return written;
+        }
+        // In order: the rows before one holding an error value in one strict
+        // statement, as every other table's are written, then that row alone.
+        std::vector<std::vector<Value>> run;
+        for (auto& row : rows) {
+            const auto errors = error_values(plan, row);
+            if (errors.empty()) {
+                run.push_back(std::move(row));
+                continue;
+            }
+            write(run);
+            write_error_values(connection, plan, from, to, row, errors);
+        }
+        write(run);
         rows.clear();
         return written;
     };
@@ -337,6 +459,9 @@ std::int64_t copy_rows(driver::Connection& connection, const TablePlan& plan,
             }
         }
         const bool full = rows.size() == kPageRows;
+        if (const auto& hook = detail::copy_page_hook()) {
+            hook(plan.name, rows.size());
+        }
         if (rows.empty()) {
             break;
         }
@@ -362,16 +487,16 @@ public:
         // STRICT_ALL_TABLES: a value the copy cannot hold as it was -- text
         // the connection's character set cannot carry, say -- fails the copy
         // rather than be truncated into it, on every engine, not only a
-        // transactional one. Without NO_ZERO_DATE and NO_ZERO_IN_DATE, and
-        // with ALLOW_INVALID_DATES, a date an older mode let in -- a zero
-        // date, a zero month or day, February 31st -- is copied as it is,
-        // strict or not. NO_AUTO_VALUE_ON_ZERO: a key of 0 is copied as 0,
-        // not given a new value. UTC: a TIMESTAMP is read and written as UTC
-        // text, so the hour a clock change repeats is not written back as the
-        // other one.
+        // transactional one. An ENUM's error value, which no strict insert
+        // takes, is written by write_error_values(), and only it. Without
+        // NO_ZERO_DATE and NO_ZERO_IN_DATE, and with ALLOW_INVALID_DATES, a
+        // date an older mode let in -- a zero date, a zero month or day,
+        // February 31st -- is copied as it is, strict or not.
+        // NO_AUTO_VALUE_ON_ZERO: a key of 0 is copied as 0, not given a new
+        // value. UTC: a TIMESTAMP is read and written as UTC text, so the hour
+        // a clock change repeats is not written back as the other one.
         connection.execute(
-            "SET SESSION sql_mode = 'STRICT_ALL_TABLES,ALLOW_INVALID_DATES,"
-            "NO_AUTO_VALUE_ON_ZERO,NO_ENGINE_SUBSTITUTION', time_zone = '+00:00'");
+            std::format("SET SESSION sql_mode = '{}', time_zone = '+00:00'", kStrictMode));
         set_ = true;
     }
 
@@ -407,6 +532,11 @@ namespace detail {
 
 std::function<void(std::string_view table)>& copy_schema_hook() {
     static std::function<void(std::string_view)> hook;
+    return hook;
+}
+
+std::function<void(std::string_view table, std::size_t rows)>& copy_page_hook() {
+    static std::function<void(std::string_view, std::size_t)> hook;
     return hook;
 }
 

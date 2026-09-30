@@ -5,6 +5,7 @@
 // Internal: not installed, not part of the public surface. The public faces
 // are `copy_schema()` and `DiffOptions::backup_schema`.
 
+#include <cstddef>
 #include <functional>
 #include <string_view>
 
@@ -30,5 +31,9 @@ CopySchemaResult copy_schema_rows(driver::Connection& connection, std::string_vi
 /// For tests: called with each table's name once its rows are copied, inside
 /// the snapshot's transaction. Empty outside a test.
 [[nodiscard]] std::function<void(std::string_view table)>& copy_schema_hook();
+
+/// For tests: called with a table's name and the rows of each page read by
+/// its key, once the page is read. Never called for a table read in one go.
+[[nodiscard]] std::function<void(std::string_view table, std::size_t rows)>& copy_page_hook();
 
 } // namespace schemata::detail

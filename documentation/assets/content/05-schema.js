@@ -140,10 +140,13 @@ rather than something to reason about disabling.</p>
           indexes, CHECKs and rows, and not its foreign keys, triggers or AUTO_INCREMENT
           counter. <code>EnsureResult::backup_schema</code> names it. <code>copy_schema(db,
           from, to)</code> makes the same copy on its own. A MyISAM, Aria, MEMORY or ARCHIVE
-          table has no snapshot; a table of any other engine (MERGE, FEDERATED, BLACKHOLE,
-          ...) is refused. Rows written between the snapshot and the destructive statement
-          are in neither the copy nor the altered table. The copy is one transaction, and a
-          connection lost mid-copy leaves the part made, to drop by hand.</li>
+          table has no snapshot; a table of any other engine is refused, every one &mdash;
+          MERGE, FEDERATED, BLACKHOLE, RocksDB, TokuDB, S3, ColumnStore. An ENUM's error
+          value (<code>''</code>, index 0) is copied, its row written without strict mode and
+          held to one warning per error value. Rows written between the snapshot and the
+          destructive statement are in neither the copy nor the altered table. The copy is
+          one transaction, and a connection lost mid-copy leaves the part made, to drop by
+          hand.</li>
       <li><strong><code>validation</code></strong> &mdash; design rules to hold the model to
           besides the ones every run applies: <code>unique_columns_not_null</code>, refusing a
           nullable column in a unique key, and <code>foreign_keys_indexed</code>, refusing a
