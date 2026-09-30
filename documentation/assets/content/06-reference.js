@@ -348,10 +348,11 @@ migration.</p>
 
 <pre><code data-lang="text">std::runtime_error
  └─ schemata::error
-     ├─ schemata::database_error          + dialect(), native_code(), sqlstate()
+     ├─ schemata::database_error          + dialect(), native_code(), sqlstate(), retryable()
      │   ├─ schemata::connection_error
      │   ├─ schemata::query_error
-     │   │   └─ schemata::lock_timeout
+     │   │   ├─ schemata::lock_timeout
+     │   │   └─ schemata::deadlock
      │   └─ schemata::constraint_violation
      │       ├─ schemata::unique_violation
      │       ├─ schemata::foreign_key_violation
@@ -372,6 +373,7 @@ or native codes.</p>
     Dialect            dialect()     const noexcept;
     int                native_code() const noexcept;
     const std::string&amp; sqlstate()    const noexcept;
+    virtual bool       retryable()   const noexcept;
 };</div>
   <div class="api-body">
     <p>A failure reported by the server or the client library. It carries the native error code
@@ -379,6 +381,11 @@ or native codes.</p>
     necessarily <em>incomplete</em>: engines invent codes faster than any mapping can track
     them.</p>
     <p><code>sqlstate()</code> is empty on SQLite, which does not supply one.</p>
+    <p><code>retryable()</code> is true for a <code>deadlock</code> and a
+    <code>lock_timeout</code>, and false for every other failure, which running the work again
+    would meet again. After a deadlock the work is the whole transaction; after a lock-wait
+    timeout it is the statement, unless <code>innodb_rollback_on_timeout</code> took the
+    transaction too &mdash; <code>Connection::transaction_loss()</code> says which.</p>
   </div>
 </div>
 
@@ -394,11 +401,27 @@ or native codes.</p>
     <p>A <code>query_error</code>, so a handler for that still catches it. It says nothing about
     the transaction around the statement &mdash; under the default
     <code>innodb_rollback_on_timeout=0</code> a 1205 leaves it open &mdash; which is what
-    <code>Connection::transaction_loss()</code> is for. A deadlock (1213) stays a plain
-    <code>query_error</code>: it always takes the transaction with it.</p>
+    <code>Connection::transaction_loss()</code> is for. A deadlock (1213) is a
+    <code>deadlock</code>.</p>
     <p>SQLite's busy timeout is a wait, not a queue: beside another process that writes
     continuously, a writer can lose every try until the timeout runs out. Code writing beside
     a co-tenant should expect this and retry.</p>
+  </div>
+</div>
+
+<h2 id="deadlock">deadlock</h2>
+
+<div class="api">
+  <div class="api-sig">class schemata::deadlock : public query_error {};</div>
+  <div class="api-body">
+    <p>InnoDB found two transactions each waiting for a lock the other held and ended this one:
+    error 1213 on MySQL and MariaDB, SQLSTATE 40001. The whole transaction was rolled back, not
+    the statement alone, and <code>Connection::transaction_loss()</code> says
+    <code>rolled_back</code>: retry the transaction from its start.</p>
+    <p>A <code>query_error</code>, which is what a deadlock was raised as before it had a name,
+    so a handler for that still catches it, and <code>native_code()</code> is still 1213. SQLite
+    raises none: the second of two writers that both read is refused at once with
+    <code>SQLITE_BUSY</code>, a <code>lock_timeout</code>.</p>
   </div>
 </div>
 
@@ -865,6 +888,7 @@ window.SCHEMATA_DOCS.push({
 <tr><td><code>creation_order</code></td><td>function</td><td><a href="#/diff">The differ</a></td></tr>
 <tr><td><code>database_error</code></td><td>exception</td><td><a href="#/errors">Errors</a></td></tr>
 <tr><td><code>date</code></td><td>alias</td><td><a href="#/values">Value</a></td></tr>
+<tr><td><code>deadlock</code></td><td>exception</td><td><a href="#/errors">Errors</a></td></tr>
 <tr><td><code>delete_statement</code></td><td>function</td><td><a href="#/dml">DML generation</a></td></tr>
 <tr><td><code>Dialect</code></td><td>enum</td><td><a href="#/dialects">Dialects</a></td></tr>
 <tr><td><code>diff_schema</code></td><td>function</td><td><a href="#/diff">The differ</a></td></tr>
