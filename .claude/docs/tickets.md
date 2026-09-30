@@ -47,7 +47,7 @@ backup.
 | `owner_area` | the area the fix lands in: `core` (values, identifiers, errors, version) / `model` (declaring tables, columns, keys) / `schema` (the differ, managing and migrating a database) / `query` (the builder, filters, bulk) / `drivers` (sqlite, mysql, mariadb) / `docs` (docs, the documentation site, CHANGELOG) / `tests` / `build` (CMake, presets, CI) / `release` (tags, versions, packaging) / `tooling` (`tools/`, this ticket system included) |
 | `target_patch` | free text: `next`, a version (`0.1.0-rc.13`), or `backlog` for work nobody has scheduled |
 | `created`, `updated` | ISO 8601 UTC to the second (`2026-09-29T21:40:00Z`). The CLI sets both; `set` bumps `updated` |
-| `author` | who filed it: `user` / `pm` (the main session) / `agent` (a dispatched implementer) / `reviewer` (a dispatched reviewer) / `peer` (the PM, filing an issue a peer project's session sent; sect. 5a) |
+| `author` | who filed it: `user` / `pm` (the main session) / `agent` (a dispatched implementer) / `reviewer` (the PM, filing a dispatched reviewer's finding; a reviewer edits nothing, sect. 5) / `peer` (the PM, filing an issue a peer project's session sent; sect. 5a) |
 | `links.tickets` | related tickets **on this board** - `SCH-` ids that must exist (`validate` fails a dangling one). A peer's `HB-` id is not accepted here; it goes in the body |
 | `links.files` | repo-relative paths, optionally `path:line` or `path:line-line` |
 | `links.commits` | commit hashes (7-40 hex), e.g. the commit that fixed it |
@@ -60,7 +60,7 @@ hand into a JSON string is where tickets break; the CLI takes the body from a fi
 ```
 python tools/tickets/tickets.py new --summary "MariaDB ENUM default is lost on a table rebuild" \
     --severity medium --owner drivers --author pm --tags mariadb,bug \
-    --body-file - --link-file src/drivers/mysql/mysql_driver.cpp --link-ticket SCH-0003
+    --body-file - --link-file src/drivers/mysql/mysql_driver.cpp --link-ticket <SCH-id>
 python tools/tickets/tickets.py set SCH-0005 --status in_progress
 python tools/tickets/tickets.py set SCH-0005 --status done --link-commit 1a2b3c4
 python tools/tickets/tickets.py set 5 --add-tag migration --remove-tag diff --severity low
@@ -156,8 +156,8 @@ python tools/tickets/serve.py --foreground run in this console, Ctrl+C to stop
 - **Who writes.** The PM (the main session) files and updates tickets and owns severity and `target_patch`.
   A dispatched implementer may file and update tickets for the work it was given and names every id it
   touched in its report. A reviewer reports its findings; the PM files them (a reviewer edits nothing).
-- A ticket that becomes a design question moves its reasoning to a plan (`docs/plans/`) and links it; the
-  ticket keeps the ask.
+- A ticket that becomes a design question moves its reasoning to a plan (`docs/plans/`) or
+  `docs/DESIGN.md` and links it; the ticket keeps the ask.
 
 ## 5a. Exchanging issues with another project's board
 
@@ -168,7 +168,8 @@ consumer finds in Schemata is filed on **ours**. The peers that have adopted thi
 |---|---|---|
 | **Helbreath**, the game that consumes Schemata (its R-numbered requirements come to us as tickets tagged `requirement` and `peer_helbreath`) | `Helbreath SDL3` | `C:\Users\ShadowEvil\source\Helbreath-SDL\Helbreath\.claude\tickets\HB-NNNN.json` |
 
-The exchange protocol (the same on both boards):
+The exchange protocol, the same on both boards in substance; Helbreath's doc still replies with a relative
+path, and its session aligns its own doc:
 
 - **One issue per message.** Reach the peer's session with `SendMessage` (`ListAgents` lists it) and ask it to
   file the issue on its own board. The message carries only:

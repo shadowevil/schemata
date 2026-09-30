@@ -384,7 +384,7 @@ def command_show(args):
     for kind in link_kinds:
         items = ticket.get("links", {}).get(kind, [])
         if items:
-            print("{:<15} {}".format("links." + kind + ":", ", ".join(items)))
+            print("{:<15} {}".format("links." + kind + ":", ascii_text(", ".join(items))))
     print("")
     print(ascii_text(ticket.get("body", "")))
 

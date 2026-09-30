@@ -1,0 +1,24 @@
+{
+  "id": "SCH-0002",
+  "summary": "Model::fingerprint() on MySQL hashes lines the MySQL dialect never emits (Helbreath R44)",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "model",
+  "target_patch": "next",
+  "tags": [
+    "peer_helbreath",
+    "requirement",
+    "bug",
+    "mysql",
+    "performance"
+  ],
+  "author": "peer",
+  "created": "2026-09-30T15:00:22Z",
+  "updated": "2026-09-30T15:00:22Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": []
+  },
+  "body": "Sent by Helbreath (session `Helbreath SDL3`) as its R44, 2026-09-30.\n\n**Version:** v0.1.0-rc.11 (fed066f9), MySQL 8.4.8, Windows x64, MSVC. Peer severity: low (correctness of an identity).\n\n**Seen:** removing a line that emits no MySQL DDL changes the fingerprint. From a live fingerprint 71341c2d1ca4adf8, removing `Table::strict` alone gave a78f6c7c..., and removing a `Dialect::sqlite` collation mapping alone gave ec0c49c5.... Both edits produce 0 statements on MySQL. The next boot then does a full live-schema read and a `__schemata_meta` rewrite (about 0.3 s extra per schema).\n\n**Expected:** per the model/model.h doc (\"excludes anything that does not reach the database\"), the fingerprint covers only what the target dialect emits, so it stays unchanged.\n\n**Repro:**\n1. Declare a model with one table marked `strict` and a collation mapping for `Dialect::sqlite`; record its fingerprint against MySQL.\n2. Remove `strict`; fingerprint again -> it differs, although the MySQL DDL diff is empty.\n3. Restore `strict`, remove the sqlite collation mapping; fingerprint again -> it differs, same empty DDL diff.\n\n**Test (acceptance):** on MySQL, models differing only in `strict`, or only in another dialect's collation mapping, fingerprint identically; a change that alters MySQL DDL (e.g. a new column) still changes the fingerprint.\n\n**Note from the peer:** they read only the documentation, not our source. Nothing is needed on their side.\n"
+}

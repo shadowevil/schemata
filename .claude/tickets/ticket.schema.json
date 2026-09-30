@@ -70,7 +70,7 @@
       "$ref": "#/$defs/utc_timestamp"
     },
     "author": {
-      "description": "Who filed it: the user, the PM session, a dispatched agent (implementer or reviewer), or the PM on behalf of a peer project's session.",
+      "description": "Who filed it: the user, the PM session, a dispatched implementer (agent), the PM filing a dispatched reviewer's finding (reviewer; a reviewer edits nothing), or the PM on behalf of a peer project's session (peer).",
       "type": "string",
       "enum": ["user", "pm", "agent", "reviewer", "peer"]
     },
