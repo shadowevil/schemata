@@ -1407,6 +1407,10 @@ struct Recollated {
     /// it has once the run is done.
     bool apart_until_moved = false;
 
+    /// And whether what it has until then is a retype away from text rather
+    /// than a move.
+    bool apart_retyped = false;
+
     /// And the moving column, in `moved`, it is named beside.
     std::size_t apart_of = 0;
 };
@@ -1553,6 +1557,8 @@ struct Recollated {
             }
             result.apart             = spelled;
             result.apart_until_moved = after.empty();
+            result.apart_retyped     = after.empty() && rewrite.settled != nullptr &&
+                                       !rewrite.settled->contains(other);
             result.apart_collation   = after.empty() ? std::move(now) : std::move(after);
             result.apart_of          = m;
             break;
@@ -1575,7 +1581,9 @@ struct Recollated {
         "change itself included, and the rule cannot be asked beforehand whether a row "
         "breaks it under {}",
         said, moving, rewritten.apart, rewritten.apart_collation,
-        rewritten.apart_until_moved ? "until its own move" : "once the run is done",
+        !rewritten.apart_until_moved ? "once the run is done"
+        : rewritten.apart_retyped    ? "until it is retyped"
+                                     : "until its own move",
         dialect == Dialect::mariadb ? "MariaDB" : "MySQL", collation);
 }
 
@@ -1608,6 +1616,21 @@ struct Recollated {
 /// collation, but the MODIFY of `a` finds `b` still under the old one and is
 /// refused (1267), the run half made. A new CHECK is added after every
 /// MODIFY, and `diff_checks` holds it to the settled collations alone.
+///
+/// For the same reason a unique index or primary key over two or more
+/// columns the run moves is not asked at all: the MODIFY of the first meets
+/// the others under the collations they have until their own, a grouping no
+/// single question describes. `UNIQUE (a, b)`, `a` under `utf8mb4_bin` and `b`
+/// case-insensitive, rows `('A', 'x')` and `('a', 'X')`, the model swapping the
+/// two: no two rows are equal once the run is done, and the MODIFY of `a`
+/// was refused (1062), the run half made. Each such move stays destructive,
+/// naming the index.
+///
+/// And a move on a table that has a generated column is not asked either. The
+/// snapshot knows that a column is generated, not what it computes, and an
+/// expression over a moving column can have the MODIFY refused (1267, for
+/// `g AS (a <> b)`) or leave a stored value computed under the old
+/// collation. Every move on such a table stays destructive, naming them.
 void ask_about_collation_moves(SchemaDiff& diff, const std::vector<CollationMove>& moves,
                                const SnapshotTable&                      actual,
                                const std::vector<const SnapshotCheck*>&  retired,
@@ -1633,15 +1656,28 @@ void ask_about_collation_moves(SchemaDiff& diff, const std::vector<CollationMove
         }
     }
     std::vector<std::string> keys;
+    std::vector<std::string> generated;
     for (const auto& column : actual.columns) {
         if (column.primary_key) {
             keys.push_back(column.name);
+        }
+        if (column.generated) {
+            generated.push_back(std::format("'{}'", column.name));
         }
     }
     for (const auto& move : moves) {
         auto&      op        = diff.operations[move.operation];
         const auto table     = quote_identifier(op.table, dialect);
         bool       unaskable = false;
+        if (!generated.empty()) {
+            op.severity = Severity::destructive;
+            op.description +=
+                std::format(" -- the table has generated column(s) {}, whose expressions are "
+                            "not read: one over the column can have the MODIFY refused, or "
+                            "keep a value computed under the old collation",
+                            comma_list(generated));
+            continue;
+        }
         for (const auto& index : actual.indexes) {
             if ((!index.unique && !index.primary) ||
                 std::none_of(index.columns.begin(), index.columns.end(),
@@ -1658,6 +1694,25 @@ void ask_about_collation_moves(SchemaDiff& diff, const std::vector<CollationMove
                                 "over it, which cannot be asked whether the new collation "
                                 "calls two of its rows equal",
                                 index.name);
+                unaskable = true;
+                break;
+            }
+            std::vector<std::string> moving;
+            for (const auto& column : index.columns) {
+                if (moving_to(column) != nullptr) {
+                    moving.push_back(std::format("'{}'", column));
+                }
+            }
+            if (moving.size() > 1) {
+                op.probes.clear();
+                op.severity = Severity::destructive;
+                op.description += std::format(
+                    " -- {} holds {}, which this run moves each in an ALTER of its own: "
+                    "between them it compares its rows under old and new collations at once, "
+                    "and cannot be asked beforehand whether two of them collide",
+                    index.primary ? std::string("the primary key")
+                                  : std::format("unique index '{}'", index.name),
+                    comma_list(moving));
                 unaskable = true;
                 break;
             }
@@ -2170,9 +2225,9 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
         // every row already there takes one value in it: NULL, or its
         // default. Where that is a value the rule reads as the column holds
         // it (`arriving_value`), the rule is asked with it in the column's
-        // place (`arriving_sql`). Where it is not, the table is asked whether it has rows at
-        // all: on an empty one the rule breaks nothing, as a NOT NULL column
-        // with no default costs nothing there.
+        // place (`arriving_sql`). Where it is not, the table is asked whether
+        // it has rows at all: on an empty one the rule breaks nothing, as a
+        // NOT NULL column with no default costs nothing there.
         auto arriving = arriving_columns(check.expression, wanted, actual, escapes);
         std::map<std::string, std::string> values;
         std::vector<std::string>           given;
@@ -2222,13 +2277,16 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
 
         // A column moving to another character set cannot be asked under its
         // new collation as it stands: the server refuses the collation for
-        // the column's character set (1253).
+        // the column's character set (1253). One retyped to text from a type
+        // that has none is not moving between two, and its retype is
+        // destructive already.
         std::string recharset;
         if (asked) {
             for (const auto& [name, collation] : asked->moved) {
                 const SnapshotColumn* now = actual.find_column(name);
-                if (now != nullptr && !same_name(character_set_of(now->collation),
-                                                 character_set_of(collation))) {
+                if (now != nullptr && !now->collation.empty() &&
+                    !same_name(character_set_of(now->collation),
+                               character_set_of(collation))) {
                     recharset = std::format("'{}', which this run moves to another character "
                                             "set ({} -> {})",
                                             name, character_set_of(now->collation),

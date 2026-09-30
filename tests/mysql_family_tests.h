@@ -4456,6 +4456,23 @@ inline void a_check_over_two_columns_that_both_move_is_not_asked(std::string_vie
     CHECK_THROWS_AS((void)schemata::ensure_schema(db, both, anyway), schemata::database_error);
     CHECK_EQ(column_collation(db, "cp_pairs", "a"), std::string("utf8mb4_general_ci"));
     CHECK_EQ(column_collation(db, "cp_pairs", "b"), std::string("utf8mb4_general_ci"));
+
+    // `b` retyped away from text rather than moved: under its collation until
+    // it is retyped.
+    auto retyped = pair_model("uni").tables().front();
+    retyped.columns[2].type       = schemata::ColumnType::int64;
+    retyped.columns[2].max_length = std::nullopt;
+    retyped.columns[2].collation.clear();
+    schemata::Model numbered;
+    numbered.add_table(std::move(retyped));
+    for (const auto dialect : {schemata::Dialect::mysql, schemata::Dialect::mariadb}) {
+        numbered.collation("gen", dialect, "utf8mb4_general_ci")
+            .collation("uni", dialect, "utf8mb4_unicode_ci");
+    }
+    CHECK(schemata::verify_schema(db, numbered)
+              .report()
+              .find("compares 'a' with 'b', which is under utf8mb4_general_ci until it is "
+                    "retyped") != std::string::npos);
 }
 
 /// `cm_codes` built by hand under the case-insensitive collation, `n` beside
@@ -4549,6 +4566,133 @@ inline void a_check_added_as_its_column_changes_character_set_is_not_asked(
                       "this run moves to another character set (utf8mb3 -> utf8mb4)") !=
           std::string::npos);
     CHECK(report.find("could not be asked") == std::string::npos);
+}
+
+/// A column retyped to text from a type that has no character set is not
+/// moving between two: the CHECK the model adds on it is asked, and says
+/// nothing of a move `( -> utf8mb4)`.
+inline void a_check_added_as_its_column_is_retyped_to_text_names_no_character_set(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE cm_codes (id BIGINT NOT NULL PRIMARY KEY, code BIGINT NOT NULL, "
+               "UNIQUE KEY UX_cm_codes_code (code))");
+    db.execute("INSERT INTO cm_codes (id, code) VALUES (1, 5)");
+
+    const auto drift = schemata::verify_schema(db, code_model("bin", true));
+    CHECK(drift.has_destructive());
+    const auto report = drift.report();
+    CHECK(report.find("another character set") == std::string::npos);
+    CHECK(report.find("1 row(s) break CHECK (code IN ('a', 'b')) with 'code' under "
+                      "utf8mb4_bin") != std::string::npos);
+}
+
+/// `cu_pairs (id, a, b)` under `UNIQUE (a, b)`, `a` under the collation
+/// `a_alias` names and `b` under `b_alias`: `bin` is utf8mb4_bin and `gen`
+/// utf8mb4_general_ci on both servers.
+inline schemata::Model unique_pair_model(std::string_view a_alias, std::string_view b_alias) {
+    schemata::Column id;
+    id.name        = "id";
+    id.type        = schemata::ColumnType::int64;
+    id.primary_key = true;
+    const auto text = [](std::string name, std::string_view alias) {
+        schemata::Column column;
+        column.name       = std::move(name);
+        column.type       = schemata::ColumnType::text;
+        column.max_length = 16;
+        column.collation  = std::string(alias);
+        return column;
+    };
+    schemata::Index both;
+    both.name    = "UX_cu_pairs_ab";
+    both.columns = {"a", "b"};
+    both.unique  = true;
+    schemata::Table table;
+    table.name    = "cu_pairs";
+    table.columns = {id, text("a", a_alias), text("b", b_alias)};
+    table.indexes.push_back(both);
+    schemata::Model model;
+    model.add_table(std::move(table));
+    for (const auto dialect : {schemata::Dialect::mysql, schemata::Dialect::mariadb}) {
+        model.collation("bin", dialect, "utf8mb4_bin")
+            .collation("gen", dialect, "utf8mb4_general_ci");
+    }
+    return model;
+}
+
+/// Each collation move is an ALTER of its own, so a unique index over two
+/// moving columns compares its rows under one old and one new collation
+/// between them. `('A', 'x')` and `('a', 'X')`, `a` under utf8mb4_bin and
+/// `b` case-insensitive, the model swapping the two: apart once the run is
+/// done, which the one question asked, and the MODIFY of `a` was refused
+/// (1062), the run half made. Both moves are destructive, naming the index,
+/// and a default run sends nothing.
+inline void a_unique_index_over_two_moving_columns_is_not_asked(std::string_view p,
+                                                                std::uint16_t    port,
+                                                                const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    (void)schemata::ensure_schema(db, unique_pair_model("bin", "gen"));
+    db.execute("INSERT INTO cu_pairs (id, a, b) VALUES (1, 'A', 'x'), (2, 'a', 'X')");
+    const auto swapped = unique_pair_model("gen", "bin");
+
+    const auto drift = schemata::verify_schema(db, swapped);
+    CHECK(drift.has_destructive());
+    const auto report = drift.report();
+    CHECK(report.find("unique index 'UX_cu_pairs_ab' holds 'a', 'b', which this run moves "
+                      "each in an ALTER of its own") != std::string::npos);
+    CHECK(report.find("row(s) hold a value") == std::string::npos);
+
+    const auto altered = session_status(db, "Com_alter_table");
+    CHECK_THROWS_AS((void)schemata::ensure_schema(db, swapped, again), schemata::schema_error);
+    CHECK_EQ(session_status(db, "Com_alter_table"), altered);
+    CHECK_EQ(column_collation(db, "cu_pairs", "a"), std::string("utf8mb4_bin"));
+    CHECK_EQ(column_collation(db, "cu_pairs", "b"), std::string("utf8mb4_general_ci"));
+
+    // One of them moving alone is still asked, and moves.
+    const auto one   = unique_pair_model("bin", "bin");
+    const auto asked = schemata::verify_schema(db, one);
+    if (asked.has_destructive()) {
+        ::sch_test::fail(__FILE__, __LINE__, asked.report());
+    }
+    CHECK_NOTHROW(schemata::ensure_schema(db, one, again));
+    CHECK_EQ(column_collation(db, "cu_pairs", "b"), std::string("utf8mb4_bin"));
+}
+
+/// The snapshot knows a column is generated, not what it computes, and an
+/// expression over a moving column can have the MODIFY refused -- `g AS (a
+/// <> b)` with `a` moving and `b` staying, 1267 -- or keep a stored value
+/// computed under the old collation. A move on a table with a generated
+/// column is destructive, naming it, and a default run sends nothing.
+inline void a_collation_move_on_a_table_with_a_generated_column_is_not_asked(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    db.execute("CREATE TABLE cp_pairs (id BIGINT NOT NULL PRIMARY KEY, a VARCHAR(16) COLLATE "
+               "utf8mb4_general_ci NULL, b VARCHAR(16) COLLATE utf8mb4_general_ci NULL, g INT "
+               "AS (a <> b) VIRTUAL)");
+    auto table = pair_model("uni").tables().front();
+    table.checks.clear();
+    schemata::Model model;
+    model.add_table(std::move(table));
+    for (const auto dialect : {schemata::Dialect::mysql, schemata::Dialect::mariadb}) {
+        model.collation("gen", dialect, "utf8mb4_general_ci")
+            .collation("uni", dialect, "utf8mb4_unicode_ci");
+    }
+
+    const auto drift = schemata::verify_schema(db, model);
+    CHECK(drift.has_destructive());
+    CHECK(drift.report().find("the table has generated column(s) 'g', whose expressions are "
+                              "not read") != std::string::npos);
+
+    const auto altered = session_status(db, "Com_alter_table");
+    CHECK_THROWS_AS((void)schemata::ensure_schema(db, model, again), schemata::schema_error);
+    CHECK_EQ(session_status(db, "Com_alter_table"), altered);
+    CHECK_EQ(column_collation(db, "cp_pairs", "a"), std::string("utf8mb4_general_ci"));
 }
 
 /// A rule on a column the run adds cannot be asked of the rows before the

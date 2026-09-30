@@ -237,7 +237,14 @@ questions are:
   the settled collations alone; one naming a column that moves to another
   character set is not asked at all, since the server will not read the
   column under a collation of a set it does not hold yet (1253), and stays
-  destructive.
+  destructive. For the same reason a unique index or primary key over two or
+  more columns the run moves is not asked: between their MODIFYs it compares
+  its rows under old and new collations at once, which no one `GROUP BY`
+  describes, and each such move stays destructive naming the index. Nor is
+  any move on a table that has a generated column: the snapshot marks the
+  column generated without reading its expression, and one over a moving
+  column can have the MODIFY refused (1267) or keep a stored value computed
+  under the old collation.
 
 The question and the statement it clears are not one step. A row written
 between them that breaks the rule fails the statement instead; both servers

@@ -29,7 +29,9 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   to another collation of the same character set, whether its declared
   collation changed or it follows the model's default, is additive unless the
   table has rows a unique index would refuse under the new one; a column
-  moving to another character set is destructive, as before. Code that
+  moving to another character set is destructive, as before, and so are two
+  columns of one unique index moving together and any move on a table that
+  has a generated column, neither of which can be asked beforehand. Code that
   expected `allow_destructive` to be needed for a collation move now sees it
   applied by a default run.
 - **A new CHECK or foreign key is classed by the table's rows** (R35). Both
@@ -128,19 +130,19 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   every column's collation equal to a fresh build's, and a second run changes
   nothing. A move out of another character set says so too: `collation
   latin1_swedish_ci -> utf8mb4_0900_bin and character set latin1 -> utf8mb4`.
-- **A collation move within one character set is additive.** Moving a
-  column from one collation to another of the same character set rewrites no
-  value; what can go wrong is a unique index finding two rows equal that were
-  not (`'a'` and `'A'` moving from `utf8mb4_bin` to a case-insensitive
-  collation), which the `MODIFY` would refuse (1062), or a child row no longer
-  finding its parent, which the key's re-add would refuse (1452). The move is
-  now additive, and before a run sends anything the table is asked: for each
+- **A collation move within one character set is additive.** Moving a column
+  from one collation to another of the same character set rewrites no value;
+  what can go wrong is a unique index finding two rows equal that were not
+  (`'a'` and `'A'` moving from `utf8mb4_bin` to a case-insensitive collation),
+  which the `MODIFY` would refuse (1062), or a child row no longer finding its
+  parent, which the key's re-add would refuse (1452). The move is now
+  additive, and before a run sends anything the table is asked: for each
   primary key and unique index over the column, how many rows share a value
-  under the new collation; for each key lifted around the move, how many
-  rows find no parent under it; for each CHECK over the column, how many rows
-  break it read under the new collation -- `code IN ('a', 'b')` holds for
-  `'A'` case-insensitively and not under `utf8mb4_bin`, where MySQL refuses
-  the `MODIFY` (3819) and MariaDB makes it, leaving the row breaking the rule.
+  under the new collation; for each key lifted around the move, how many rows
+  find no parent under it; for each CHECK over the column, how many rows break
+  it read under the new collation -- `code IN ('a', 'b')` holds for `'A'`
+  case-insensitively and not under `utf8mb4_bin`, where MySQL refuses the
+  `MODIFY` (3819) and MariaDB makes it, leaving the row breaking the rule.
   None, and a default `ensure_schema()` moves it; any, and it is destructive,
   reported as `... -- 2 row(s) hold a value another row holds under
   utf8mb4_0900_ai_ci, in unique index 'UX_cm_codes_code'` or `... -- 1 row(s)
@@ -148,43 +150,59 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   destructive change is. A unique index over part of a column is not asked
   about and keeps the move destructive, as does a CHECK naming the column
   other than as a quoted identifier, and one naming it beside a text column
-  under another collation once the run is done -- `CHECK (a <> b)`, `a`
-  moving to `utf8mb4_unicode_ci` and `b` staying `utf8mb4_general_ci`: the
-  question's explicit `COLLATE` won the comparison and found nothing, while
-  after the `MODIFY` both collations are the columns' own and the server
-  refuses to compare them (1267, unless one is a `_bin` collation), refusing
-  the `MODIFY` itself, on an empty table too. The description says so:
-  `... -- CHECK 'CK_cp_pairs_apart' (...) compares 'a' with 'b', which is
-  under utf8mb4_general_ci once the run is done: ...`. Each move is a
-  `MODIFY` of its own, so the other column is held to the collation it has
-  as the table stands as well: `a` and `b` both moving to
-  `utf8mb4_unicode_ci` settle under one collation, but the `MODIFY` of `a`
-  finds `b` still under `utf8mb4_general_ci` and is refused (1267), the run
-  half made -- `... which is under utf8mb4_general_ci until its own move:
-  ...`. A CHECK the model adds
-  in the same run is asked under the new collation as well, since it is
-  added after the `MODIFY`: asked as the column stood, `'A'` met `code IN
-  ('a', 'b')` case-insensitively, the rule was additive, and its `ADD` failed
-  (MySQL 3819, MariaDB 4025) once `code` was `utf8mb4_bin`, the `MODIFY`
-  committed. It is now refused before anything is sent, `-- 1 row(s) break
-  CHECK (code IN ('a', 'b')) with 'code' under utf8mb4_bin`, on MariaDB
-  beside a CHECK the column holds as its own as well, and where the table
-  already holds the rule in a compound CHECK the run retires -- held under
-  the old collation, it was additive without being asked. A move to another
-  character set stays destructive, and so does a CHECK the model adds on
-  such a column, which the server cannot be asked under the new collation
-  while the column holds the old set (1253): `-- it names 'code', which this
-  run moves to another character set (utf8mb3 -> utf8mb4), ...`, where it
-  read `(the table could not be asked: ...)`. Pinned on both servers:
-  `'a'`/`'A'` under
-  a unique index is refused moving from `utf8mb4_bin` to a case-insensitive
-  collation, table untouched, and moves once the duplicate is gone; the other
-  way it is additive and made; `'A'` under `code IN ('a', 'b')` is refused
-  moving to `utf8mb4_bin`, whether the table holds the CHECK or the run adds
-  it, and moves once it is `'a'`, the retired compound case included;
-  `CHECK (a <> b)` keeps a move of `a` alone, and of both, destructive and
-  sends nothing, and the server refuses it when allowed; the rc.11 heal of
-  R30 runs with a default `ensure_schema()`.
+  under another collation once the run is done -- `CHECK (a <> b)`, `a` moving
+  to `utf8mb4_unicode_ci` and `b` staying `utf8mb4_general_ci`: the question's
+  explicit `COLLATE` won the comparison and found nothing, while after the
+  `MODIFY` both collations are the columns' own and the server refuses to
+  compare them (1267, unless one is a `_bin` collation), refusing the `MODIFY`
+  itself, on an empty table too. The description says so: `... -- CHECK
+  'CK_cp_pairs_apart' (...) compares 'a' with 'b', which is under
+  utf8mb4_general_ci once the run is done: ...`. Each move is a `MODIFY` of
+  its own, so the other column is held to the collation it has as the table
+  stands as well: `a` and `b` both moving to `utf8mb4_unicode_ci` settle under
+  one collation, but the `MODIFY` of `a` finds `b` still under
+  `utf8mb4_general_ci` and is refused (1267), the run half made -- `... which
+  is under utf8mb4_general_ci until its own move: ...`. A CHECK the model adds
+  in the same run is asked under the new collation as well, since it is added
+  after the `MODIFY`: asked as the column stood, `'A'` met `code IN ('a',
+  'b')` case-insensitively, the rule was additive, and its `ADD` failed (MySQL
+  3819, MariaDB 4025) once `code` was `utf8mb4_bin`, the `MODIFY` committed.
+  It is now refused before anything is sent, `-- 1 row(s) break CHECK (code IN
+  ('a', 'b')) with 'code' under utf8mb4_bin`, on MariaDB beside a CHECK the
+  column holds as its own as well, and where the table already holds the rule
+  in a compound CHECK the run retires -- held under the old collation, it was
+  additive without being asked. A move to another character set stays
+  destructive, and so does a CHECK the model adds on such a column, which the
+  server cannot be asked under the new collation while the column holds the
+  old set (1253): `-- it names 'code', which this run moves to another
+  character set (utf8mb3 -> utf8mb4), ...`, where it read `(the table could
+  not be asked: ...)`; a column retyped to text from a type that has no
+  character set is not moving between two, and is asked. Two kinds of move are
+  not asked at all, and stay destructive. Two or more columns of one unique
+  index or primary key moving in the same run: each moves in an `ALTER` of its
+  own, so between them the index compares its rows under old and new
+  collations at once, which no one question describes -- `UNIQUE (a, b)`
+  holding `('A', 'x')` and `('a', 'X')`, `a` and `b` swapping `utf8mb4_bin`
+  and `utf8mb4_general_ci`, was asked, found apart, and had the `MODIFY` of
+  `a` refused (1062), the run half made; now `... -- unique index
+  'UX_cu_pairs_ab' holds 'a', 'b', which this run moves each in an ALTER of
+  its own: ...`. A single moving column per index is asked as before. And any
+  move on a table that has a generated column, whose expression the snapshot
+  does not read, and which can have the `MODIFY` refused (1267, for `g AS (a
+  <> b)`) or keep a stored value computed under the old collation: `... -- the
+  table has generated column(s) 'g', whose expressions are not read: ...`. A
+  CHECK comparing a moving column with one the run retypes away from text says
+  `until it is retyped` rather than `until its own move`. Pinned on both
+  servers: `'a'`/`'A'` under a unique index is refused moving from
+  `utf8mb4_bin` to a case-insensitive collation, table untouched, and moves
+  once the duplicate is gone; the other way it is additive and made; `'A'`
+  under `code IN ('a', 'b')` is refused moving to `utf8mb4_bin`, whether the
+  table holds the CHECK or the run adds it, and moves once it is `'a'`, the
+  retired compound case included; `CHECK (a <> b)` keeps a move of `a` alone,
+  and of both, destructive and sends nothing, and the server refuses it when
+  allowed; the swap under `UNIQUE (a, b)` and a move beside `g AS (a <> b)`
+  are destructive and send nothing; the rc.11 heal of R30 runs with a default
+  `ensure_schema()`.
 - **A new CHECK or foreign key the rows already meet is additive** (the
   pilot's R35). Both were destructive, as rows already there might break
   them, which refused them on a TEST or PROD world for ever. Each is now
