@@ -9,6 +9,43 @@
 
 namespace schemata::detail {
 
+NamedSchema resolve_schema(Dialect dialect, std::string_view schema,
+                           const SchemaBindings* bindings) {
+    NamedSchema out{std::string(schema), {}};
+    if (bindings != nullptr) {
+        if (const auto bound = bindings->find(schema); bound != bindings->end()) {
+            out.name       = bound->second.name;
+            out.alias_note =
+                std::format(" (the alias '{}' is bound to it)", before_nul(schema));
+        }
+    }
+
+    if (!is_mysql_family(dialect)) {
+        throw schema_error(std::format(
+            "schemata: schema '{}' was asked for, and a target schema is a MySQL and MariaDB "
+            "setting -- a SQLite connection is one database",
+            before_nul(out.name)));
+    }
+    if (const auto bad = identifier_problem(out.name, dialect)) {
+        // Printed up to a NUL alone, or what() would end there without the reason.
+        throw schema_error(std::format("schemata: schema '{}'{}: {}", before_nul(out.name),
+                                       out.alias_note, *bad));
+    }
+    return out;
+}
+
+void require_schema_exists(driver::Connection& connection, const NamedSchema& schema) {
+    auto stmt =
+        connection.prepare("SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?");
+    stmt->bind(0, std::string_view{schema.name});
+    if (!stmt->step()) {
+        throw schema_error(std::format(
+            "schemata: there is no schema '{}'{} on this server; ensure_database() creates "
+            "one",
+            schema.name, schema.alias_note));
+    }
+}
+
 TargetSchema::TargetSchema(driver::Connection& connection, std::string_view schema,
                            const SchemaBindings* bindings)
     : connection_(connection) {
@@ -16,27 +53,9 @@ TargetSchema::TargetSchema(driver::Connection& connection, std::string_view sche
         return;
     }
 
-    std::string name(schema);
-    std::string alias_note;
-    if (bindings != nullptr) {
-        if (const auto bound = bindings->find(schema); bound != bindings->end()) {
-            name       = bound->second.name;
-            alias_note = std::format(" (the alias '{}' is bound to it)", before_nul(schema));
-        }
-    }
-
-    const auto dialect = connection.dialect();
-    if (!is_mysql_family(dialect)) {
-        throw schema_error(std::format(
-            "schemata: schema '{}' was asked for, and a target schema is a MySQL and MariaDB "
-            "setting -- a SQLite connection is one database",
-            before_nul(name)));
-    }
-    if (const auto bad = identifier_problem(name, dialect)) {
-        // Printed up to a NUL alone, or what() would end there without the reason.
-        throw schema_error(std::format("schemata: schema '{}'{}: {}", before_nul(name),
-                                       alias_note, *bad));
-    }
+    const auto  named   = resolve_schema(connection.dialect(), schema, bindings);
+    const auto& name    = named.name;
+    const auto  dialect = connection.dialect();
 
     std::optional<std::string> current;
     {
@@ -49,17 +68,7 @@ TargetSchema::TargetSchema(driver::Connection& connection, std::string_view sche
         return;
     }
 
-    {
-        auto stmt = connection.prepare(
-            "SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?");
-        stmt->bind(0, std::string_view{name});
-        if (!stmt->step()) {
-            throw schema_error(std::format(
-                "schemata: there is no schema '{}'{} on this server; ensure_database() creates "
-                "one",
-                name, alias_note));
-        }
-    }
+    require_schema_exists(connection, named);
 
     if (!current) {
         throw schema_error(std::format(

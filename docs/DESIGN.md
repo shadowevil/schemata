@@ -490,6 +490,9 @@ public APIs take one from the caller instead, and each goes through the same
 
 - `insert_rows()` and `upsert_rows()`, and their `Context` forwarders, which
   write to a table no entity need map: the table and column names.
+- `BulkOptions::schema` of every multi-row write, or the name its alias is
+  bound to in `BulkOptions::schema_bindings`: the schema name, qualifying the
+  table.
 - `driver::Connection::savepoint()`, `release_savepoint()` and
   `rollback_to()`, and the `Context` calls of the same names that reach them:
   the savepoint name.
@@ -508,8 +511,9 @@ public APIs take one from the caller instead, and each goes through the same
 
 Every call there that sends a statement refuses an empty name or one holding
 a NUL as the caller's mistake, before the name is sent, rather than letting
-`quote_identifier()` report it as a defect in the model: the bulk writes and
-the savepoints with `query_build_error`, the schema and database names with
+`quote_identifier()` report it as a defect in the model: the bulk writes'
+tables and columns and the savepoints with `query_build_error`, the schema and
+database names -- a bulk write's target schema among them -- with
 `schema_error`, as `identifier_problem()` finds them (an empty target schema
 is not a name: it means the session's own). The DDL builders only
 produce text, and leave it to `quote_identifier()`'s `std::invalid_argument`.
@@ -1197,6 +1201,20 @@ model does not hold -- because keying on anything else would be keyed
 on something other than what the call says. What the check cannot stop is the
 case it is documented for: keyed on the id, a row whose unique email collides
 with another row's overwrites that row on the servers and fails on SQLite.
+
+The keys `SHOW INDEX` reports are kept on the connection, by target schema
+and table, and forgotten where its statement cache is emptied, since they go
+stale by the same rules: a `USE` moves the session's default schema, DDL
+through the connection may add or drop a key, a session reset drops a
+temporary table. A caller upserting every few milliseconds pays one `SHOW
+INDEX` per connection and table rather than one per call; DDL from elsewhere
+waits for `clear_statement_cache()`, as a renamed column does.
+
+A write into another schema than the session's names the schema in each
+statement rather than switching to it. The schema calls switch -- everything
+they read and write is relative to the session's schema -- but a bulk write
+is one table, qualifying it is complete, and a `USE` would empty the
+statement cache that the write's full statements are kept in.
 
 The two count differently too: SQLite one for each row inserted or
 overwritten, the servers two for an overwrite and none for a row sent with the

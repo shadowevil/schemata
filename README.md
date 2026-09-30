@@ -168,7 +168,8 @@ schema's history its own. The session's default schema is the same
 afterwards. An alias is resolved where the call has bindings --
 `ensure_schema()` and `verify_schema()`; `migrate()`, `applied_migrations()`,
 `pending_migrations()`, `recorded_fingerprint()` and `read_schema()` take the
-physical name, `options.schema_bindings.at("world").name` here. Every call
+physical name, `options.schema_bindings.at("world").name` here. The multi-row
+writes reach one too, through `BulkOptions::schema` -- see below. Every call
 pointed at a schema this way needs the connection to have a default schema of
 its own to go back to, since MySQL cannot put a session back to having none;
 any will do, and a process that creates every schema it uses can connect with
@@ -299,6 +300,23 @@ DO UPDATE`, MySQL with `ON DUPLICATE KEY UPDATE` and a row alias, MariaDB with
 since the server fires on any unique key. Like the set-based writes they
 bypass the change tracker, and a generated key is not read back into the
 entities. See `<schemata/query/bulk.h>`.
+
+On MySQL and MariaDB the rows can go into another schema than the session's
+own, by its physical name or by an alias bound as for `ensure_schema()`:
+
+```cpp
+schemata::BulkOptions into_world;
+into_world.schema          = "world";
+into_world.schema_bindings = {{"world", "hb_dev_world"}};
+schemata::upsert_many(*db, world_model, items, into_world);
+```
+
+No `USE` is sent: each statement names the table as `` `hb_dev_world`.`items` ``,
+so the session's default schema -- `information_schema`, say -- is the same
+afterwards and the statement cache keeps what it holds. For a table the model
+does not hold, an upsert checks its key against the table's unique keys with
+one `SHOW INDEX` per connection and table, remembered until the connection's
+statement cache is next emptied.
 
 ### When the builder is not enough
 

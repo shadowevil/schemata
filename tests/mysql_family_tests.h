@@ -3970,5 +3970,205 @@ inline void a_statement_refused_a_privilege_is_not_a_connection_error(std::strin
     CHECK_THROWS_AS((void)c(options), schemata::connection_error);
 }
 
+// ---------------------------------------------------------------------------
+// Bulk writes into a named schema, and the key check kept per connection
+
+/// A multi-row write names its table's schema rather than switching to it (the
+/// pilot's R29). From a session defaulted to information_schema, where nothing
+/// can be written, every form writes into the schema named; the session's
+/// default is the same afterwards, and the statement cache keeps what it held.
+inline void a_bulk_write_reaches_a_named_schema_without_moving_the_session(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    using schemata::Value;
+    namespace bulk = sch_test::bulk_roundtrip;
+    auto s = scratch(p, port, c);
+    (void)schemata::ensure_schema(s.db(), bulk::model());
+    s.db().execute("CREATE TABLE plain (id INT PRIMARY KEY, v INT)");
+
+    auto options     = scratch_options(p, port, s);
+    options.database = "information_schema";
+    auto db          = c(options);
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 16;
+    db->set_statement_cache(cache);
+    {
+        // Kept, as a USE would not have left it.
+        auto stmt = db->prepare_cached("SELECT 1");
+        CHECK(stmt->step());
+    }
+    CHECK_EQ(db->cached_statements(), std::size_t{1});
+
+    schemata::BulkOptions into;
+    into.schema = s.name();
+    schemata::BulkOptions keyed = into;
+    keyed.key_columns           = {"id"};
+
+    // Every form, each leaving the session and the cache as they were.
+    std::size_t kept = db->cached_statements();
+    const auto  held = [&] {
+        const bool same = db->cached_statements() >= kept &&
+                         current_schema(*db) == "information_schema";
+        kept = db->cached_statements();
+        return same;
+    };
+    CHECK_EQ(schemata::insert_rows(*db, "plain", {"id", "v"},
+                                   {{Value(std::int64_t{1}), Value(std::int64_t{1})},
+                                    {Value(std::int64_t{2}), Value(std::int64_t{2})}},
+                                   into),
+             std::int64_t{2});
+    CHECK(held());
+    (void)schemata::upsert_rows(*db, "plain", {"id", "v"},
+                                {{Value(std::int64_t{2}), Value(std::int64_t{20})},
+                                 {Value(std::int64_t{3}), Value(std::int64_t{3})}},
+                                keyed);
+    CHECK(held());
+    CHECK_EQ(session_int(s.db(), "SELECT COUNT(*) FROM plain"), std::int64_t{3});
+    CHECK_EQ(session_int(s.db(), "SELECT v FROM plain WHERE id = 2"), std::int64_t{20});
+
+    CHECK_EQ(schemata::insert_many(*db, bulk::model(), bulk::items(1, 3), into),
+             std::int64_t{3});
+    CHECK(held());
+    (void)schemata::upsert_many(*db, bulk::model(), bulk::items(3, 5), into);
+    CHECK(held());
+    CHECK_EQ(bulk::count(s.db(), "bulk_items"), std::int64_t{5});
+
+    // The SELECT 1 from before is still there to be lent.
+    {
+        const auto before = db->cached_statements();
+        auto       stmt   = db->prepare_cached("SELECT 1");
+        CHECK_EQ(db->cached_statements(), before - 1);
+    }
+
+    // By alias, resolved as ensure_schema() resolves one.
+    schemata::BulkOptions by_alias;
+    by_alias.schema          = "world";
+    by_alias.schema_bindings = {{"world", s.name()}};
+    CHECK_EQ(schemata::insert_rows(*db, "plain", {"id", "v"},
+                                   {{Value(std::int64_t{10}), Value(std::int64_t{10})}},
+                                   by_alias),
+             std::int64_t{1});
+    CHECK(held());
+
+    // A schema the server does not have is refused by name, nothing written.
+    schemata::BulkOptions missing;
+    missing.schema = "schemata_test_no_such_schema";
+    const auto unknown = bulk::message_of<schemata::schema_error>([&] {
+        (void)schemata::insert_rows(*db, "plain", {"id"}, {{Value(std::int64_t{99})}},
+                                    missing);
+    });
+    CHECK(unknown.find("no schema 'schemata_test_no_such_schema'") != std::string::npos);
+    schemata::BulkOptions missing_alias;
+    missing_alias.schema          = "world";
+    missing_alias.schema_bindings = {{"world", "schemata_test_no_such_schema"}};
+    const auto unbound = bulk::message_of<schemata::schema_error>([&] {
+        (void)schemata::insert_rows(*db, "plain", {"id"}, {{Value(std::int64_t{99})}},
+                                    missing_alias);
+    });
+    CHECK(unbound.find("the alias 'world'") != std::string::npos);
+    CHECK(held());
+
+    // A table the schema does not have, found by the key check, is refused as
+    // the caller's mistake (the pilot's K1), naming schema and table.
+    const std::vector<std::vector<Value>> row{{Value(std::int64_t{1})}};
+    const auto no_table = bulk::message_of<schemata::query_build_error>(
+        [&] { (void)schemata::upsert_rows(*db, "no_such_table", {"id"}, row, keyed); });
+    CHECK(no_table.find(s.name() + ".no_such_table") != std::string::npos);
+    CHECK(no_table.find("found no table of that name in schema") != std::string::npos);
+
+    // information_schema's own 1109, and a session with no default schema at
+    // all (1046), are refused the same way.
+    schemata::BulkOptions by_id;
+    by_id.key_columns = {"id"};
+    CHECK_THROWS_AS(schemata::upsert_rows(*db, "no_such_table", {"id"}, row, by_id),
+                    schemata::query_build_error);
+    options.database.clear();
+    auto none           = c(options);
+    const auto unnamed  = bulk::message_of<schemata::query_build_error>(
+        [&] { (void)schemata::upsert_rows(*none, "plain", {"id"}, row, by_id); });
+    CHECK(unnamed.find("BulkOptions::schema") != std::string::npos);
+    // Named, it needs none: nothing is switched, so nothing is switched back.
+    (void)schemata::upsert_rows(*none, "plain", {"id"}, {{Value(std::int64_t{11})}}, keyed);
+    CHECK(current_schema(*none).empty());
+    CHECK(held());
+
+    // The pilot's own case: 4,700 rows upserted into another schema from a
+    // session defaulted elsewhere, as one statement and cut to a thousand a
+    // statement, the full ones through the cache.
+    s.db().execute("CREATE TABLE big (id INT PRIMARY KEY, name VARCHAR(32), v INT)");
+    std::vector<std::vector<Value>> rows;
+    for (std::int64_t id = 1; id <= 4700; ++id) {
+        rows.push_back({Value(id), Value(std::format("n{}", id)), Value(id)});
+    }
+    CHECK_EQ(schemata::upsert_rows(*db, "big", {"id", "name", "v"}, rows, keyed),
+             std::int64_t{4700});
+    CHECK(held());
+    for (auto& r : rows) {
+        r[2] = Value(r[0].as_int64() * 2);
+    }
+    schemata::BulkOptions cut = keyed;
+    cut.max_rows_per_statement = 1000;
+    CHECK_EQ(schemata::upsert_rows(*db, "big", {"id", "name", "v"}, rows, cut),
+             std::int64_t{2 * 4700});
+    CHECK(held());
+    CHECK_EQ(session_int(s.db(), "SELECT COUNT(*) FROM big"), std::int64_t{4700});
+    CHECK_EQ(session_int(s.db(), "SELECT SUM(v) FROM big"), std::int64_t{4700 * 4701});
+    CHECK_EQ(current_schema(*db), std::string("information_schema"));
+}
+
+/// An upsert into a table the model does not hold reads its unique keys once
+/// per connection (the pilot's K4), with the statement cache off: the second
+/// call sends no SHOW INDEX, DDL through the connection has the next call
+/// read them again, once, and so does `clear_statement_cache()`.
+inline void a_bulk_upsert_reads_a_tables_keys_once_per_connection(std::string_view p,
+                                                                  std::uint16_t    port,
+                                                                  const ConnectFn& c) {
+    using schemata::Value;
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE k (id INT PRIMARY KEY, code VARCHAR(8), v INT)");
+    CHECK_EQ(db.cached_statements(), std::size_t{0});
+
+    const auto probes = [&] { return std::stoll(session_status(db, "Com_show_keys")); };
+    schemata::BulkOptions by_id;
+    by_id.key_columns = {"id"};
+    const auto upsert = [&](std::int64_t id, const schemata::BulkOptions& options) {
+        (void)schemata::upsert_rows(db, "k", {"id", "code", "v"},
+                                    {{Value(id), Value(std::format("c{}", id)), Value(id)}},
+                                    options);
+    };
+
+    const auto a = probes();
+    upsert(1, by_id);
+    const auto b = probes();
+    upsert(1, by_id);
+    upsert(2, by_id);
+    const auto d = probes();
+    CHECK_EQ(b - a, std::int64_t{1});
+    CHECK_EQ(d - b, std::int64_t{0});
+
+    // DDL through the connection may have changed the keys: read again, once,
+    // and the new unique index is one to key on.
+    db.execute("CREATE UNIQUE INDEX u_code ON k (code)");
+    schemata::BulkOptions by_code;
+    by_code.key_columns = {"code"};
+    upsert(3, by_code);
+    upsert(4, by_code);
+    const auto e = probes();
+    CHECK_EQ(e - d, std::int64_t{1});
+
+    // Named by its schema, it is another table as far as the memo goes.
+    schemata::BulkOptions named = by_id;
+    named.schema                = s.name();
+    upsert(5, named);
+    upsert(6, named);
+    const auto f = probes();
+    CHECK_EQ(f - e, std::int64_t{1});
+
+    db.clear_statement_cache();
+    upsert(7, by_id);
+    upsert(8, by_id);
+    CHECK_EQ(probes() - f, std::int64_t{1});
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM k"), std::int64_t{8});
+}
 
 } // namespace sch_test::mysql_family

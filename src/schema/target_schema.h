@@ -14,6 +14,34 @@
 
 namespace schemata::detail {
 
+/// A schema a call names, as the server knows it.
+struct NamedSchema {
+    /// The physical name.
+    std::string name;
+
+    /// For a message: " (the alias 'x' is bound to it)" where `name` came
+    /// from a binding, empty otherwise.
+    std::string alias_note;
+};
+
+/// The schema `schema` names: itself, or the physical name the alias
+/// `schema` is bound to in `bindings`. An alias is looked up by its exact
+/// spelling, before anything else, so a binding shadows a schema of the same
+/// name.
+///
+/// Nothing is sent. Refused with `schema_error`:
+/// - on SQLite, where a connection is one database -- `main` included;
+/// - a name that cannot be an identifier, as `identifier_problem()` finds it.
+///
+/// \param schema not empty: an empty target is the session's own, and needs
+///        no resolving.
+[[nodiscard]] NamedSchema resolve_schema(Dialect dialect, std::string_view schema,
+                                         const SchemaBindings* bindings);
+
+/// Refuse a schema the server has no schema by, with `schema_error` naming
+/// it. One catalog query, compared as the server compares database names.
+void require_schema_exists(driver::Connection& connection, const NamedSchema& schema);
+
 /// For as long as this object lives, the connection's default schema is
 /// `schema`; afterwards it is what it was.
 ///

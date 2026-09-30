@@ -88,6 +88,20 @@ TEST(core, a_mysql_upsert_names_the_new_row_from_8_0_19) {
           std::string::npos);
 }
 
+// A target schema qualifies the table in the statement itself, so no USE is
+// sent and the text -- the statement cache's key -- differs by schema.
+TEST(core, a_bulk_statement_names_its_target_schema) {
+    const BulkUpsert upsert{{"id"}, {"qty"}};
+    CHECK_EQ(detail::bulk_sql(Dialect::mysql, {8, 4, 0}, "items", columns, &upsert, "hb_world")
+                 .text(1),
+             std::string("INSERT INTO `hb_world`.`items` (`id`, `name`, `qty`) VALUES (?, ?, "
+                         "?) AS `schemata_row` ON DUPLICATE KEY UPDATE `qty` = "
+                         "`schemata_row`.`qty`"));
+    CHECK_EQ(detail::bulk_sql(Dialect::mariadb, {11, 8, 0}, "items", columns, nullptr, "a`b")
+                 .text(1),
+             std::string("INSERT INTO `a``b`.`items` (`id`, `name`, `qty`) VALUES (?, ?, ?)"));
+}
+
 TEST(core, a_bulk_statement_binds_no_more_than_the_engine_allows) {
     BulkChunkLimits limits;
     limits.columns        = 7;

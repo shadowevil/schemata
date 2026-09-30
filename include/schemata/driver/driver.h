@@ -13,8 +13,17 @@
 #include <schemata/core/error.h>
 #include <schemata/sql/dialect.h>
 
+namespace schemata::driver {
+class Connection;
+} // namespace schemata::driver
+
 namespace schemata::detail {
 class TargetSchema;
+
+/// Internal: what a connection has learned from its server, kept until its
+/// statement cache is next emptied. Defined where the library uses it.
+struct SessionFacts;
+[[nodiscard]] SessionFacts& session_facts(driver::Connection& connection);
 } // namespace schemata::detail
 
 namespace schemata::driver {
@@ -393,6 +402,14 @@ public:
 
     /// Close every cached statement, keeping the cache's settings. One lent
     /// out now is closed when it is given back, rather than kept.
+    ///
+    /// Also forgets what the connection has learned of its server by asking,
+    /// which goes stale by the same rules: the unique keys `upsert_rows()`
+    /// read with `SHOW INDEX` for a table the model does not hold, and the
+    /// target schemas the multi-row writes found (`BulkOptions::schema`).
+    /// Those are kept whether the statement cache is on or not, and forgotten
+    /// wherever it is emptied -- a `USE` or DDL through this connection,
+    /// `reset_session()`, a pool's catch-up -- so the next call asks again.
     void clear_statement_cache() noexcept;
 
     /// How many times this connection has emptied its statement cache for DDL
@@ -712,6 +729,13 @@ private:
     // wrong schema.
     friend class detail::TargetSchema;
 
+    // What the multi-row upserts learned of a table's unique keys, and the
+    // schemas they found; emptied with the statement cache.
+    friend detail::SessionFacts& detail::session_facts(Connection& connection);
+    struct SessionFactsDeleter {
+        void operator()(detail::SessionFacts* facts) const noexcept;
+    };
+
     bool            in_transaction_         = false;
     std::uint64_t   transaction_generation_ = 0;
     TransactionLoss loss_                   = TransactionLoss::none;
@@ -719,6 +743,9 @@ private:
 
     /// Null until `set_statement_cache()` turns it on.
     std::unique_ptr<StatementCache, StatementCacheDeleter> statement_cache_;
+
+    /// Null until something is learned.
+    std::unique_ptr<detail::SessionFacts, SessionFactsDeleter> session_facts_;
 };
 
 inline void Statement::before_statement(Connection& connection) {

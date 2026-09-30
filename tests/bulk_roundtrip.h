@@ -439,6 +439,25 @@ inline void a_bad_call_is_refused_with_nothing_sent(const OpenFn& open) {
     // Even with no rows to write: the name is wrong whatever is sent.
     CHECK_THROWS_AS(schemata::insert_rows(*db, "", {"id"}, {}), schemata::query_build_error);
 
+    // A target schema no identifier can be is a schema_error, as the schema
+    // calls' is, on every engine; on SQLite any target at all, `main`
+    // included, since a connection is one database.
+    schemata::BulkOptions nul_schema;
+    nul_schema.schema = std::string("hb\0world", 8);
+    CHECK_THROWS_AS(schemata::insert_rows(*db, "bulk_items", {"id"}, one, nul_schema),
+                    schemata::schema_error);
+    schemata::BulkOptions bound_to_nothing;
+    bound_to_nothing.schema          = "world";
+    bound_to_nothing.schema_bindings = {{"world", ""}};
+    CHECK_THROWS_AS(schemata::insert_many(*db, model(), items(1, 1), bound_to_nothing),
+                    schemata::schema_error);
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        schemata::BulkOptions main_schema;
+        main_schema.schema = "main";
+        CHECK_THROWS_AS(schemata::insert_many(*db, model(), items(1, 1), main_schema),
+                        schemata::schema_error);
+    }
+
     // A table the model does not hold has no primary key to default to.
     CHECK_THROWS_AS(schemata::upsert_rows(*db, "bulk_items", {"id"},
                                           {{Value(std::int64_t{1})}}),

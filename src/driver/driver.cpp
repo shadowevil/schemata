@@ -9,6 +9,19 @@
 
 #include <schemata/core/error.h>
 
+#include "driver/session_facts.h"
+
+namespace schemata::detail {
+
+SessionFacts& session_facts(driver::Connection& connection) {
+    if (!connection.session_facts_) {
+        connection.session_facts_.reset(new SessionFacts());
+    }
+    return *connection.session_facts_;
+}
+
+} // namespace schemata::detail
+
 namespace schemata::driver {
 
 namespace {
@@ -91,6 +104,10 @@ struct Connection::StatementCache {
 
 void Connection::StatementCacheDeleter::operator()(StatementCache* cache) const noexcept {
     delete cache;
+}
+
+void Connection::SessionFactsDeleter::operator()(detail::SessionFacts* facts) const noexcept {
+    delete facts;
 }
 
 Connection::~Connection() {
@@ -233,6 +250,11 @@ void Connection::evict_idle_statements() noexcept {
 void Connection::clear_statement_cache() noexcept {
     if (statement_cache_) {
         statement_cache_->clear();
+    }
+    // Stale by the same rules: a USE moves the session's default schema, DDL
+    // may add or drop a unique key, a reset drops temporary tables.
+    if (session_facts_) {
+        session_facts_->clear();
     }
 }
 

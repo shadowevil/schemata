@@ -5,7 +5,8 @@ versioning, with the caveat that everything before 1.0 may change.
 
 ## Unreleased
 
-What the pilot reported from rc.11: R31.
+What the pilot reported from rc.11: R29 and R31, and from its friction list
+K1 and K4.
 
 ### Upgrading from rc.11
 
@@ -21,6 +22,52 @@ What the pilot reported from rc.11: R31.
   `SQLITE_NOTADB`, `SQLITE_PERM` and `SQLITE_AUTH`: a `connection_error` while
   the file is opened, a `query_error` on a statement -- an `ATTACH` of a file
   that cannot be opened, say.
+- **An upsert whose key check cannot find the table is a
+  `query_build_error`** (K1) in three more cases: 1109, from a session
+  defaulted to `information_schema`, and 1046, from one with no default
+  schema, which went on as the server's `query_error`; and 1049, a schema not
+  there, which went on as a `connection_error`. 1146 already was one.
+- **`upsert_rows()` reads a table's unique keys once per connection** (K4).
+  A unique key another connection or process adds or drops is seen after the
+  connection's statement cache is next emptied, not at the next call: follow
+  such DDL with `clear_statement_cache()` or
+  `ConnectionPool::clear_statement_caches()`, as for the statement cache.
+- **`driver::Connection` gains a private member**, so a driver built outside
+  this tree needs a rebuild (there is no ABI promise before 1.0).
+
+### Bulk writes
+
+- **A multi-row write can target a schema** (R29): new `BulkOptions::schema`
+  and `BulkOptions::schema_bindings` (a `SchemaBindings`, the same map
+  `DiffOptions::schema_bindings` takes). `schema` is a physical name, or an
+  alias the bindings bind, resolved as `DiffOptions::schema` resolves one --
+  both now share `detail::resolve_schema()`. No `USE` is sent: every
+  statement names the table as `` `schema`.`table` ``, the key check as `SHOW
+  INDEX FROM` the same, so from a session defaulted to `information_schema`
+  (the pilot's, read-only for writes) an insert or an upsert lands in the
+  schema named, `SELECT DATABASE()` answers the same afterwards, and the
+  statement cache keeps every statement it held; a full statement is cached
+  under its text, which names the schema, so two schemas never share one.
+  Unlike the schema calls' target, it needs no default schema on the
+  connection. A name that cannot be an identifier, and any target on SQLite
+  (`main` included), is refused with `schema_error` before anything is sent;
+  a schema the server does not have is refused with `schema_error` by name,
+  asked once per connection. An upsert of 4,700 rows into another schema from
+  a session defaulted elsewhere is pinned by a test on both servers.
+- **The key check names what it could not find** (K1): a table not there
+  (1146, or 1109 in a schema such as `information_schema`), a schema not there
+  (1049), or no default schema and none named (1046) is a `query_build_error`
+  naming `schema.table`, not the server's `query_error`.
+- **The key check is kept per connection** (K4). `upsert_rows()` on a table
+  the model does not hold sent `SHOW INDEX` on every call; the pilot upserts
+  every 20 ms. The unique keys the server reports are now kept on the
+  connection, by target schema and table, and forgotten wherever its
+  statement cache is emptied -- a `USE` or DDL through the connection,
+  `reset_session()`, a pool's catch-up after DDL another lease sent,
+  `ConnectionPool::clear_statement_caches()`, `clear_statement_cache()`. Kept
+  whether the statement cache is on or not. A call on a table the model holds
+  still costs no round trip for its key; one on a table it does not, one
+  `SHOW INDEX` per connection and table until that is forgotten.
 
 ### Connections
 

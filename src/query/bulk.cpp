@@ -13,6 +13,9 @@
 #include <schemata/query/query.h>
 #include <schemata/sql/expr.h>
 
+#include "driver/session_facts.h"
+#include "schema/target_schema.h"
+
 namespace schemata {
 namespace {
 
@@ -105,7 +108,15 @@ void require_distinct(const std::vector<std::string>& names, std::string_view wh
 
 /// What one call writes, once its arguments have been checked.
 struct Write {
-    std::string              table;
+    std::string table;
+
+    /// `BulkOptions::schema` as the server knows it; an empty name for the
+    /// session's default schema.
+    detail::NamedSchema target;
+
+    /// The table as messages name it: `schema.table`, or `table` alone.
+    std::string shown;
+
     const Table*             modelled = nullptr;
     std::vector<std::string> columns;
 
@@ -153,41 +164,41 @@ void plan_upsert(Write& write, const BulkOptions& options) {
         return;
     }
 
-    auto keys = upsert_keys(write.modelled, write.table, options);
-    require_distinct(keys, "key_columns", write.table);
+    auto keys = upsert_keys(write.modelled, write.shown, options);
+    require_distinct(keys, "key_columns", write.shown);
     for (const auto& key : keys) {
         if (write.modelled != nullptr && mapped_column(*write.modelled, key) == nullptr) {
             throw query_build_error(std::format(
                 "schemata: the upsert into '{}' keys on '{}', which the model does not map "
                 "as a column of it",
-                write.table, key));
+                write.shown, key));
         }
         if (!contains(write.columns, key)) {
             throw query_build_error(std::format(
                 "schemata: the upsert into '{}' keys on '{}', which is not one of the columns "
                 "written. A row's key has to be sent for the engine to find the row it "
                 "collides with.",
-                write.table, key));
+                write.shown, key));
         }
     }
 
     std::vector<std::string> updates;
     if (options.update_columns.has_value()) {
         updates = *options.update_columns;
-        require_distinct(updates, "update_columns", write.table);
+        require_distinct(updates, "update_columns", write.shown);
         for (const auto& name : updates) {
             if (contains(keys, name)) {
                 throw query_build_error(std::format(
                     "schemata: update_columns names '{}', a key column of the upsert into "
                     "'{}'. The key is what finds the row, so it is not overwritten.",
-                    name, write.table));
+                    name, write.shown));
             }
             if (!contains(write.columns, name)) {
                 throw query_build_error(std::format(
                     "schemata: update_columns names '{}', which is not one of the columns "
                     "written to '{}'. An upsert overwrites a column with the value the row "
                     "was sent with, so it has to be sent.",
-                    name, write.table));
+                    name, write.shown));
             }
         }
     } else {
@@ -202,6 +213,45 @@ void plan_upsert(Write& write, const BulkOptions& options) {
     write.plan.updates = std::move(updates);
 }
 
+/// Settle `BulkOptions::schema`, without the server: the physical name an
+/// alias is bound to, refused on SQLite or where it cannot be an identifier.
+void settle_target(Write& write, Dialect dialect, const BulkOptions& options) {
+    if (!options.schema.empty()) {
+        write.target =
+            detail::resolve_schema(dialect, options.schema, &options.schema_bindings);
+    }
+    write.shown = write.target.name.empty()
+                      ? write.table
+                      : std::format("{}.{}", write.target.name, write.table);
+}
+
+/// Refuse a target schema the server does not have. Asked once per connection,
+/// and remembered until its statement cache is next emptied.
+void require_target(driver::Connection& connection, const Write& write) {
+    if (write.target.name.empty()) {
+        return;
+    }
+    auto& facts = detail::session_facts(connection);
+    if (facts.schemas.contains(write.target.name)) {
+        return;
+    }
+    detail::require_schema_exists(connection, write.target);
+    try {
+        facts.schemas.insert(write.target.name);
+    } catch (...) {
+        // Not remembered: the next call asks again, which is all it costs.
+    }
+}
+
+/// The table, quoted, and qualified with the target schema where there is one.
+[[nodiscard]] std::string qualified_table(const Write& write, Dialect dialect) {
+    auto out = quote_identifier(write.table, dialect);
+    if (!write.target.name.empty()) {
+        out = quote_identifier(write.target.name, dialect) + "." + out;
+    }
+    return out;
+}
+
 /// Refuse a value no engine stores alike, as a save refuses it.
 void require_storable_row(const Write& write, const std::vector<Value>& row) {
     for (std::size_t i = 0; i < row.size(); ++i) {
@@ -213,9 +263,49 @@ void require_storable_row(const Write& write, const std::vector<Value>& row) {
         if (std::holds_alternative<double>(row[i].storage()) &&
             !std::isfinite(row[i].as_real())) {
             detail::require_storable(row[i],
-                                     std::format("'{}.{}'", write.table, write.columns[i]));
+                                     std::format("'{}.{}'", write.shown, write.columns[i]));
         }
     }
+}
+
+/// Refuse, as the caller's mistake, the key check's finding no table to read:
+/// no such table (1146, or 1109 in a schema such as information_schema), no
+/// such schema (1049), or no default schema and none named (1046). Any other
+/// error is left to go on as it came.
+void refuse_missing_table(const Write& write, const database_error& e) {
+    const int code = e.native_code();
+    if (code == 1046) {
+        throw query_build_error(std::format(
+            "schemata: the upsert into '{}' found no table to check its key against: the "
+            "connection has no default schema, and BulkOptions::schema names none. Name the "
+            "table's schema there.",
+            write.shown));
+    }
+    if (code == 1049) {
+        throw query_build_error(std::format(
+            "schemata: the upsert into '{}' found no schema {} on this server, so there is no "
+            "table to check its key against",
+            write.shown,
+            write.target.name.empty()
+                ? std::string{"by the connection's default schema's name -- dropped since"}
+                : std::format("'{}'{}", write.target.name, write.target.alias_note)));
+    }
+    if (code != 1146 && code != 1109) {
+        return;
+    }
+    throw query_build_error(std::format(
+        "schemata: the upsert into '{}' found no table of that name in {}, so there is no "
+        "unique key to check its key against.{}",
+        write.shown,
+        write.target.name.empty()
+            ? std::string{"the connection's default schema"}
+            : std::format("schema '{}'{}", write.target.name, write.target.alias_note),
+        write.target.name.empty() && write.table.find('.') != std::string::npos
+            ? std::format(" A schema-qualified name is not supported: '{}' is quoted as one "
+                          "name, dot and all, not as a schema and a table in it. Name the "
+                          "schema in BulkOptions::schema.",
+                          write.table)
+            : std::string{}));
 }
 
 /// The column sets `ON DUPLICATE KEY UPDATE` can fire on: the primary key and
@@ -245,6 +335,16 @@ void require_storable_row(const Write& write, const std::vector<Value>& row) {
         return keys;
     }
 
+    // Asked once per connection, table and target schema, and kept until the
+    // statement cache is next emptied: a USE or DDL through the connection,
+    // a session reset, a pool's catch-up. The pilot upserts every 20 ms, and
+    // a SHOW INDEX each time was a round trip per call.
+    auto&      facts = detail::session_facts(connection);
+    const auto known = std::pair{write.target.name, write.table};
+    if (const auto found = facts.unique_keys.find(known); found != facts.unique_keys.end()) {
+        return found->second;
+    }
+
     // SHOW INDEX rather than information_schema.STATISTICS: it finds the table
     // as a statement would, by its exact name and a TEMPORARY table first,
     // where STATISTICS lists no temporary table and MariaDB matches its name
@@ -254,8 +354,8 @@ void require_storable_row(const Write& write, const std::vector<Value>& row) {
     std::vector<std::string> names;
     std::vector<bool>        usable;
     try {
-        auto stmt = connection.prepare(
-            "SHOW INDEX FROM " + quote_identifier(write.table, connection.dialect()));
+        auto stmt = connection.prepare("SHOW INDEX FROM " +
+                                       qualified_table(write, connection.dialect()));
 
         // By name: MySQL adds Visible and Expression, MariaDB Ignored.
         int non_unique = -1;
@@ -279,7 +379,7 @@ void require_storable_row(const Write& write, const std::vector<Value>& row) {
             throw query_build_error(std::format(
                 "schemata: SHOW INDEX FROM '{}' did not report the columns the upsert's key "
                 "is checked against (Non_unique, Key_name, Column_name, Sub_part)",
-                write.table));
+                write.shown));
         }
 
         while (stmt->step()) {
@@ -308,19 +408,8 @@ void require_storable_row(const Write& write, const std::vector<Value>& row) {
             keys[i].push_back(stmt->get_string(column));
         }
     } catch (const database_error& e) {
-        // ER_NO_SUCH_TABLE.
-        if (e.native_code() != 1146) {
-            throw;
-        }
-        throw query_build_error(std::format(
-            "schemata: the upsert into '{}' found no table of that name in the connection's "
-            "default schema, so there is no unique key to check its key against.{}",
-            write.table,
-            write.table.find('.') == std::string::npos
-                ? std::string{}
-                : std::format(" A schema-qualified name is not supported: '{}' is quoted as "
-                              "one name, dot and all, not as a schema and a table in it.",
-                              write.table)));
+        refuse_missing_table(write, e);
+        throw;
     }
 
     std::vector<std::vector<std::string>> whole;
@@ -328,6 +417,11 @@ void require_storable_row(const Write& write, const std::vector<Value>& row) {
         if (usable[i]) {
             whole.push_back(std::move(keys[i]));
         }
+    }
+    try {
+        facts.unique_keys.emplace(known, whole);
+    } catch (...) {
+        // Not remembered: the next call asks again, which is all it costs.
     }
     return whole;
 }
@@ -353,7 +447,7 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
         "DUPLICATE KEY UPDATE fires on a collision with any unique key of the table, so the "
         "rows would be matched on {} and never on the columns named. Name the columns of the "
         "primary key or of a unique index.",
-        write.table, listed(write.plan.keys),
+        write.shown, listed(write.plan.keys),
         write.modelled != nullptr ? " as the model has it" : "",
         known.empty()
             ? std::format("nothing -- it has no unique key, and every row would be inserted{}",
@@ -430,7 +524,7 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
         throw query_build_error(std::format(
             "schemata: '{}' has no column to write but its generated key, so a multi-row "
             "insert has nothing to put in a row. Save such rows one at a time.",
-            write.table));
+            write.shown));
     }
 
     // Everything that can be refused without the server is refused first, so a
@@ -440,7 +534,7 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
             throw query_build_error(std::format(
                 "schemata: row {} of the write to '{}' holds {} value(s), and {} column(s) "
                 "are named",
-                i, write.table, rows[i].size(), write.columns.size()));
+                i, write.shown, rows[i].size(), write.columns.size()));
         }
         require_storable_row(write, rows[i]);
     }
@@ -454,6 +548,7 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
         // would run each statement on its own, committed at once.
         connection.require_live_transaction("a multi-row write");
     }
+    require_target(connection, write);
 
     const Dialect dialect = connection.dialect();
     if (write.upsert && is_mysql_family(dialect)) {
@@ -464,7 +559,7 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
                                       ? parse_server_version(connection.server_version())
                                       : ServerVersion{};
     const auto sql = detail::bulk_sql(dialect, version, write.table, write.columns,
-                                      write.upsert ? &write.plan : nullptr);
+                                      write.upsert ? &write.plan : nullptr, write.target.name);
 
     detail::BulkChunkLimits limits;
     limits.columns        = write.columns.size();
@@ -472,7 +567,7 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
     limits.max_parameters = connection.max_parameters();
     limits.fixed_bytes    = sql.head.size() + sql.tail.size();
     limits.row_text_bytes = sql.row.size() + 2;
-    limits.table          = write.table;
+    limits.table          = write.shown;
     if (is_mysql_family(dialect)) {
         limits.packet_budget = max_allowed_packet(connection) / 10 * 9;
     }
@@ -547,6 +642,7 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
             name, std::format("a multi-row write's column name for '{}'", table));
     }
     require_distinct(columns, "the column list", table);
+    settle_target(write, connection.dialect(), options);
 
     write.modelled = model != nullptr ? model->find_table(table) : nullptr;
     if (write.modelled != nullptr) {
@@ -583,9 +679,14 @@ std::string BulkSql::text(std::size_t rows) const {
 }
 
 BulkSql bulk_sql(Dialect dialect, ServerVersion version, std::string_view table,
-                 const std::vector<std::string>& columns, const BulkUpsert* upsert) {
+                 const std::vector<std::string>& columns, const BulkUpsert* upsert,
+                 std::string_view schema) {
     BulkSql out;
     out.head = "INSERT INTO ";
+    if (!schema.empty()) {
+        out.head += quote_identifier(schema, dialect);
+        out.head += ".";
+    }
     out.head += quote_identifier(table, dialect);
     out.head += " (";
     out.row = "(";
@@ -739,11 +840,12 @@ std::int64_t bulk_entities(driver::Connection& connection, const Model& model,
     write.table    = table->name;
     write.modelled = table;
     write.upsert   = upsert;
+    settle_target(write, connection.dialect(), options);
 
     // A generated key is the engine's to fill, as on a tracked insert -- unless
     // it is what an upsert keys on, when the row cannot be found without it.
     // Even then a new entity's is left to the engine, below.
-    const auto keys = upsert ? upsert_keys(table, table->name, options)
+    const auto keys = upsert ? upsert_keys(table, write.shown, options)
                              : std::vector<std::string>{};
     for (const Column& column : table->columns) {
         if (column.identity && !contains(keys, column.name)) {
