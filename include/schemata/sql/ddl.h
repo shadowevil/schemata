@@ -221,6 +221,22 @@ private:
 [[nodiscard]] std::string drop_foreign_key_sql(std::string_view table, std::string_view name,
                                                Dialect dialect);
 
+/// Give a foreign key another name, MySQL family only, in one statement:
+/// `ALTER TABLE t DROP FOREIGN KEY <from>, ADD CONSTRAINT <fk.name> FOREIGN
+/// KEY ... <actions>` -- neither server has a RENAME for a key. With
+/// `index_from`, `, RENAME INDEX <index_from> TO <fk.name>` as well: the index
+/// InnoDB made for the key under its old name, which DROP FOREIGN KEY leaves
+/// standing and the new key would go on resting on under that name.
+///
+/// Meant to run with the session's `foreign_key_checks` at 0, so the rows are
+/// not read again: the key given up enforced the same rule on them until the
+/// statement ran. Both servers apply the three clauses together or not at
+/// all. See `SchemaOperation::suspends_foreign_keys`.
+[[nodiscard]] std::string rename_foreign_key_sql(std::string_view  table,
+                                                 std::string_view  from,
+                                                 const ForeignKey& fk, Dialect dialect,
+                                                 std::string_view index_from = {});
+
 /// Add or drop a CHECK constraint on the MySQL family.
 ///
 /// SQLite has no ALTER for either, so both throw there: a CHECK that has to

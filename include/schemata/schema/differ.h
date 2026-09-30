@@ -99,16 +99,23 @@ struct SchemaOperation {
     /// Why this operation is proposed, in a form fit for a drift report.
     std::string description;
 
-    /// True when SQLite has to stop enforcing foreign keys while this runs.
+    /// True when foreign keys are not to be enforced while this runs.
     ///
-    /// A table rebuild drops and recreates a table, and a table caught in a
-    /// reference cycle with others being dropped cannot go first under live
-    /// enforcement whichever one is chosen. Neither can be fixed by ordering,
-    /// and `PRAGMA foreign_keys` is a no-op inside a transaction, so whoever
-    /// applies the diff has to turn enforcement off before it begins. Said here
-    /// rather than inferred from the operation's kind, so that the applier
-    /// does not have to know which kinds need it. Always false on the MySQL
-    /// family, which drops the constraints instead.
+    /// On SQLite: a table rebuild drops and recreates a table, and a table
+    /// caught in a reference cycle with others being dropped cannot go first
+    /// under live enforcement whichever one is chosen. Neither can be fixed by
+    /// ordering, and `PRAGMA foreign_keys` is a no-op inside a transaction, so
+    /// whoever applies the diff has to turn enforcement off before it begins.
+    ///
+    /// On the MySQL family: a foreign key renamed in place -- `DROP FOREIGN
+    /// KEY old, ADD CONSTRAINT new ...` in one statement -- runs with the
+    /// session's `foreign_key_checks` at 0 for that statement alone, and put
+    /// back to what it was afterwards, whether the statement succeeded or
+    /// not. The rows are not read again: the key given up enforced the same
+    /// rule on them until the statement ran.
+    ///
+    /// Said here rather than inferred from the operation's kind, so that the
+    /// applier does not have to know which kinds need it.
     bool suspends_foreign_keys = false;
 
     /// True when the operation can only go through on a table with no rows:

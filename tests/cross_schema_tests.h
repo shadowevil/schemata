@@ -692,4 +692,63 @@ inline void a_text_key_across_schemas_is_refused_a_collation_move_on_one_end(
     CHECK_EQ(count(uses.db(), "code_uses"), std::int64_t{1});
 }
 
+/// R36 across schemas. The composite, cascading key into `player`, left under
+/// a legacy name by another tool, is renamed in place by a default run of
+/// `gamedata`: one additive operation, its index renamed with it, the key
+/// still pointing into `player` and still cascading. The next run finds
+/// nothing.
+inline void a_key_into_another_schema_is_renamed_in_place(std::string_view p,
+                                                          std::uint16_t    port,
+                                                          const ConnectFn& c) {
+    auto world    = scratch(p, port, c);
+    auto player   = scratch(p, port, c);
+    auto gamedata = scratch(p, port, c);
+    build(world, player, gamedata);
+    const auto options = binding("player", player);
+
+    gamedata.db().execute(std::format(
+        "ALTER TABLE buyback_history DROP FOREIGN KEY {0}, ADD CONSTRAINT legacy_buyback "
+        "FOREIGN KEY (character_id, account_id) REFERENCES `{1}`.characters (id, account_id) "
+        "ON DELETE CASCADE, RENAME INDEX {0} TO legacy_buyback",
+        buyback_key, player.name()));
+    player.db().execute(
+        "INSERT INTO characters (id, account_id, name) VALUES (1, 100, 'ann')");
+    gamedata.db().execute(
+        "INSERT INTO buyback_history (id, character_id, account_id) VALUES (1, 1, 100)");
+
+    const auto drift = schemata::verify_schema(gamedata.db(), gamedata_model(),
+                                               options.schema_bindings);
+    CHECK_EQ(drift.operations.size(), std::size_t{1});
+    CHECK(drift.report().find(std::format("rename foreign key 'legacy_buyback' on "
+                                          "'buyback_history' to '{}'",
+                                          buyback_key)) != std::string::npos);
+    if (drift.has_destructive()) {
+        ::sch_test::fail(__FILE__, __LINE__, drift.report());
+    }
+
+    schemata::DiffOptions again = options;
+    again.ignore_fingerprint    = true;
+    CHECK_NOTHROW(schemata::ensure_schema(gamedata.db(), gamedata_model(), again));
+
+    const auto live   = schemata::read_schema(gamedata.db());
+    const auto* table = live.find("buyback_history");
+    CHECK(table != nullptr);
+    if (table != nullptr) {
+        const auto* key = table->find_foreign_key(buyback_key);
+        CHECK(key != nullptr);
+        CHECK(table->find_foreign_key("legacy_buyback") == nullptr);
+        CHECK(table->find_index(buyback_key) != nullptr);
+        CHECK(table->find_index("legacy_buyback") == nullptr);
+        if (key != nullptr) {
+            CHECK_EQ(key->referenced_schema, player.name());
+        }
+    }
+    CHECK(schemata::verify_schema(gamedata.db(), gamedata_model(), options.schema_bindings)
+              .empty());
+    CHECK(schemata::ensure_schema(gamedata.db(), gamedata_model(), again).diff.empty());
+
+    player.db().execute("DELETE FROM characters WHERE id = 1");
+    CHECK_EQ(count(gamedata.db(), "buyback_history"), std::int64_t{0});
+}
+
 } // namespace sch_test::cross_schema

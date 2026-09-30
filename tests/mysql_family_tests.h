@@ -4199,6 +4199,232 @@ inline void a_key_lifted_around_a_collation_move_is_asked_for_orphans(std::strin
     CHECK_EQ(column_collation(db, "ccx_child", "parent_code"), old);
 }
 
+// ---------------------------------------------------------------------------
+// A foreign key the model calls something else is renamed in place (R36)
+// ---------------------------------------------------------------------------
+
+/// `rn_parent (id)`, `rn_pair (a, b)` and `rn_child (id, pid, pa, pb)`, the
+/// child holding a key onto each -- `single` over `pid`, `pair` over `(pa, pb)`
+/// -- both cascading on delete. With `wide`, `rn_parent.id` and `pid` are
+/// BIGINT where they are INT.
+inline schemata::Model rename_model(std::string single, std::string pair, bool wide = false) {
+    const auto integer = [](std::string name, bool key, bool big) {
+        schemata::Column c;
+        c.name        = std::move(name);
+        c.type        = big ? schemata::ColumnType::int64 : schemata::ColumnType::int32;
+        c.primary_key = key;
+        c.nullable    = !key;
+        return c;
+    };
+    schemata::Table parent;
+    parent.name    = "rn_parent";
+    parent.columns = {integer("id", true, wide)};
+
+    schemata::Table pairs;
+    pairs.name    = "rn_pair";
+    pairs.columns = {integer("a", true, false), integer("b", true, false)};
+
+    schemata::Table child;
+    child.name    = "rn_child";
+    child.columns = {integer("id", true, true), integer("pid", false, wide),
+                     integer("pa", false, false), integer("pb", false, false)};
+
+    schemata::ForeignKey to_parent;
+    to_parent.name               = std::move(single);
+    to_parent.columns            = {"pid"};
+    to_parent.referenced_table   = "rn_parent";
+    to_parent.referenced_columns = {"id"};
+    to_parent.on_delete          = schemata::ReferentialAction::cascade;
+    schemata::ForeignKey to_pair;
+    to_pair.name               = std::move(pair);
+    to_pair.columns            = {"pa", "pb"};
+    to_pair.referenced_table   = "rn_pair";
+    to_pair.referenced_columns = {"a", "b"};
+    to_pair.on_delete          = schemata::ReferentialAction::cascade;
+    child.foreign_keys         = {to_parent, to_pair};
+
+    schemata::Model model;
+    model.add_table(std::move(parent));
+    model.add_table(std::move(pairs));
+    model.add_table(std::move(child));
+    return model;
+}
+
+/// The names of `rn_child`'s foreign keys, or of its indexes, sorted and
+/// joined by `,`.
+inline std::string child_names(schemata::driver::Connection& db, bool indexes) {
+    auto stmt = db.prepare(
+        indexes ? "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS "
+                  "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'rn_child' "
+                  "AND INDEX_NAME <> 'PRIMARY' ORDER BY INDEX_NAME"
+                : "SELECT CONSTRAINT_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS "
+                  "WHERE CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME = 'rn_child' "
+                  "ORDER BY CONSTRAINT_NAME");
+    std::string out;
+    while (stmt->step()) {
+        out += (out.empty() ? "" : ",") + stmt->get_string(0);
+    }
+    return out;
+}
+
+/// `rn_child` built under `fk_old_single` and `fk_old_pair`, with a row
+/// under each key and one under neither.
+inline void build_with_old_key_names(schemata::driver::Connection& db, bool wide = false) {
+    (void)schemata::ensure_schema(db, rename_model("fk_old_single", "fk_old_pair", wide));
+    db.execute("INSERT INTO rn_parent (id) VALUES (1)");
+    db.execute("INSERT INTO rn_pair (a, b) VALUES (1, 2)");
+    db.execute("INSERT INTO rn_child (id, pid, pa, pb) VALUES (1, 1, 1, 2), "
+               "(2, NULL, NULL, NULL)");
+}
+
+/// The pilot's R36. A key whose name alone differs from the model's -- a
+/// schema built by another tool, or a key renamed in the model -- was a
+/// destructive drop and an add that read every row again, refused on a TEST
+/// or PROD world. It is one additive operation now, one statement --
+/// `DROP FOREIGN KEY old, ADD CONSTRAINT new ...` with the session's
+/// foreign_key_checks at 0 for it alone -- that renames InnoDB's index for
+/// the key with it, so the next run finds nothing. A composite key, and the
+/// actions, go across as they were.
+inline void a_foreign_key_differing_only_by_name_is_renamed_in_place(std::string_view p,
+                                                                     std::uint16_t    port,
+                                                                     const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    build_with_old_key_names(db);
+    CHECK_EQ(child_names(db, false), std::string("fk_old_pair,fk_old_single"));
+    CHECK_EQ(child_names(db, true), std::string("fk_old_pair,fk_old_single"));
+
+    const auto model  = rename_model("FK_rn_child_parent", "FK_rn_child_pair");
+    const auto drift  = schemata::verify_schema(db, model);
+    const auto report = drift.report();
+    CHECK_EQ(drift.operations.size(), std::size_t{2});
+    CHECK(report.find("rename foreign key 'fk_old_single' on 'rn_child' to "
+                      "'FK_rn_child_parent'") != std::string::npos);
+    CHECK(report.find("rename foreign key 'fk_old_pair' on 'rn_child' to "
+                      "'FK_rn_child_pair'") != std::string::npos);
+    CHECK(report.find("drop") == std::string::npos);
+    if (drift.has_destructive()) {
+        ::sch_test::fail(__FILE__, __LINE__, report);
+    }
+
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    const auto applied       = schemata::ensure_schema(db, model, again);
+    CHECK_EQ(applied.applied, std::size_t{2});
+    CHECK_EQ(session_int(db, "SELECT @@SESSION.foreign_key_checks"), std::int64_t{1});
+    CHECK_EQ(child_names(db, false), std::string("FK_rn_child_pair,FK_rn_child_parent"));
+    CHECK_EQ(child_names(db, true), std::string("FK_rn_child_pair,FK_rn_child_parent"));
+
+    // Still enforced, and still cascading, the composite key included.
+    CHECK_THROWS_AS(db.execute("INSERT INTO rn_child (id, pid) VALUES (3, 99)"),
+                    schemata::constraint_violation);
+    CHECK_THROWS_AS(db.execute("INSERT INTO rn_child (id, pa, pb) VALUES (3, 1, 9)"),
+                    schemata::constraint_violation);
+    db.execute("DELETE FROM rn_pair WHERE a = 1");
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM rn_child"), std::int64_t{1});
+
+    CHECK(schemata::verify_schema(db, model).empty());
+    CHECK(schemata::ensure_schema(db, model, again).diff.empty());
+}
+
+/// A rename that fails -- here the table is held by another session past the
+/// lock wait -- fails as the statement, and leaves the session enforcing keys
+/// as it did, and the key as it was.
+inline void a_refused_rename_leaves_the_key_and_the_session_as_they_were(std::string_view p,
+                                                                         std::uint16_t port,
+                                                                         const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    build_with_old_key_names(db);
+
+    const auto model = rename_model("FK_rn_child_parent", "fk_old_pair");
+    CHECK(schemata::verify_schema(db, model).report().find(
+              "rename foreign key 'fk_old_single' on 'rn_child' to 'FK_rn_child_parent'") !=
+          std::string::npos);
+
+    auto holder = s.connect();
+    holder->begin();
+    (void)session_int(*holder, "SELECT COUNT(*) FROM rn_child");
+    db.execute("SET SESSION lock_wait_timeout = 1");
+
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK_THROWS_AS((void)schemata::ensure_schema(db, model, again), schemata::database_error);
+    CHECK_EQ(session_int(db, "SELECT @@SESSION.foreign_key_checks"), std::int64_t{1});
+
+    // A session that had turned them off keeps them off.
+    db.execute("SET SESSION foreign_key_checks = 0");
+    CHECK_THROWS_AS((void)schemata::ensure_schema(db, model, again), schemata::database_error);
+    CHECK_EQ(session_int(db, "SELECT @@SESSION.foreign_key_checks"), std::int64_t{0});
+    db.execute("SET SESSION foreign_key_checks = 1");
+
+    holder->rollback();
+    CHECK_EQ(child_names(db, false), std::string("fk_old_pair,fk_old_single"));
+    CHECK_THROWS_AS(db.execute("INSERT INTO rn_child (id, pid) VALUES (3, 99)"),
+                    schemata::constraint_violation);
+    CHECK_NOTHROW(schemata::ensure_schema(db, model, again));
+    CHECK_EQ(child_names(db, false), std::string("fk_old_pair,FK_rn_child_parent"));
+}
+
+/// Two live keys of the model's shape, and neither of its name: which one
+/// the model means cannot be told, so nothing is taken for a rename. The key
+/// is added and both others reported as not in the model, as before, and
+/// the report says why.
+inline void a_rename_that_cannot_be_told_apart_is_not_guessed(std::string_view p,
+                                                              std::uint16_t    port,
+                                                              const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    build_with_old_key_names(db);
+    db.execute("ALTER TABLE rn_child ADD CONSTRAINT fk_old_again FOREIGN KEY (pid) "
+               "REFERENCES rn_parent (id) ON DELETE CASCADE");
+
+    const auto drift  = schemata::verify_schema(db, rename_model("FK_rn_child_parent",
+                                                                 "fk_old_pair"));
+    const auto report = drift.report();
+    CHECK(drift.has_destructive());
+    CHECK(report.find("rename foreign key") == std::string::npos);
+    CHECK(report.find("add foreign key 'FK_rn_child_parent' on 'rn_child' (not taken for a "
+                      "rename: live keys ") != std::string::npos);
+    CHECK(report.find("all have its shape") != std::string::npos);
+    CHECK(report.find("drop foreign key 'fk_old_single' on 'rn_child' (not in the model)") !=
+          std::string::npos);
+    CHECK(report.find("drop foreign key 'fk_old_again' on 'rn_child' (not in the model)") !=
+          std::string::npos);
+}
+
+/// A key renamed while a column under it is retyped cannot be renamed in
+/// place: the column work cannot run while it stands. It is lifted as any key
+/// over a retyped column is, under its old name, and goes back under the new
+/// one with its index renamed; a widening, so a default run does it all.
+inline void a_key_renamed_while_its_columns_widen_goes_back_under_its_new_name(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    build_with_old_key_names(db);
+
+    const auto model  = rename_model("FK_rn_child_parent", "FK_rn_child_pair", true);
+    const auto drift  = schemata::verify_schema(db, model);
+    const auto report = drift.report();
+    CHECK(report.find("lift foreign key 'fk_old_single' on 'rn_child' around the change to") !=
+          std::string::npos);
+    CHECK(report.find("add it back as 'FK_rn_child_parent'") != std::string::npos);
+    CHECK(report.find("rename foreign key 'fk_old_single'") == std::string::npos);
+    CHECK(report.find("rename foreign key 'fk_old_pair' on 'rn_child' to "
+                      "'FK_rn_child_pair'") != std::string::npos);
+    if (drift.has_destructive()) {
+        ::sch_test::fail(__FILE__, __LINE__, report);
+    }
+
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK_NOTHROW(schemata::ensure_schema(db, model, again));
+    CHECK_EQ(child_names(db, false), std::string("FK_rn_child_pair,FK_rn_child_parent"));
+    CHECK_EQ(child_names(db, true), std::string("FK_rn_child_pair,FK_rn_child_parent"));
+    CHECK(schemata::verify_schema(db, model).empty());
+    CHECK(schemata::ensure_schema(db, model, again).diff.empty());
+}
+
 /// A model that gives no default says nothing about a column that names no
 /// collation, whatever the server has it under.
 inline void without_a_default_a_columns_collation_is_its_own(std::string_view p,

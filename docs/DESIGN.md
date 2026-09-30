@@ -223,15 +223,36 @@ index or foreign key is two operations, a drop in teardown and a create in
 build-up, so an old definition is never still standing when column work needs
 it gone. Where a kept foreign key rests on an index being dropped, the MySQL
 family replaces that index in the same `ALTER TABLE` with the one InnoDB
-would have made for itself. And where SQLite has to stop enforcing foreign
-keys -- a rebuild, or dropping tables caught in a cycle -- the operation says
-so in `suspends_foreign_keys` rather than leaving the applier to infer it.
+would have made for itself. And where foreign keys must not be enforced while
+an operation runs -- a SQLite rebuild, dropping tables caught in a cycle, a
+key renamed in place on the MySQL family -- the operation says so in
+`suspends_foreign_keys` rather than leaving the applier to infer it.
 
 A foreign key is lifted the same way around a change to the type, length or
 collation of a column at either end of it: dropped in teardown and added back
 in build-up, at the severity of the column change. Neither server will change
 such a column under a standing key -- MySQL refuses a type the other end does
 not share, and MariaDB refuses to touch the column at all.
+
+**A key is found by its name, then by its shape.** On the MySQL family a
+declared key is the live key of its name. Failing that, where exactly one
+live key no declared key names has its shape -- the same columns, target and
+actions -- it is that key under another name: a schema another tool built, or
+a key the model renamed. Renaming it is one additive operation, one
+statement, `ALTER TABLE t DROP FOREIGN KEY old, ADD CONSTRAINT new FOREIGN KEY
+... <actions>`, with `, RENAME INDEX old TO new` where InnoDB made the key's
+index under its old name (which a DROP FOREIGN KEY leaves standing, and which
+would otherwise be an undeclared index on the next run). It runs with the
+session's `foreign_key_checks` at 0 for that statement alone and put back
+after, on failure too, so the rows are not read again: the key being given up
+enforced the same rule on them until the statement ran. Neither server has a
+RENAME for a key, and both apply the clauses together or not at all. Where the
+shape picks out no single key -- two live keys have it, or two declared keys
+found under no name of their own do -- nothing is guessed: the key is added,
+the live ones reported as not in the model, and the add says why. A key
+renamed while a column under it is retyped is lifted instead, under its old
+name, and goes back under its new one with its index renamed. SQLite names no
+key and matches by shape alone, as before.
 
 A table the same run creates has no key to lift, and its `CREATE` comes before
 any existing table's column work -- so a key onto a column the run retypes named

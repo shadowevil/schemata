@@ -791,18 +791,46 @@ std::string modify_column_sql(std::string_view table, const Column& column,
 // Foreign keys
 // ---------------------------------------------------------------------------
 
-std::string add_foreign_key_sql(std::string_view table, const ForeignKey& fk,
-                                Dialect dialect) {
+namespace {
+
+/// `ADD CONSTRAINT <name> FOREIGN KEY (...) REFERENCES ... <actions>`.
+[[nodiscard]] std::string add_foreign_key_clause(const ForeignKey& fk, Dialect dialect) {
     std::string sql = std::format(
-        "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
-        quote(table, dialect), quote(fk.name, dialect), quote_list(fk.columns, dialect),
-        referenced_table_sql(fk, dialect), quote_list(fk.referenced_columns, dialect));
+        "ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})", quote(fk.name, dialect),
+        quote_list(fk.columns, dialect), referenced_table_sql(fk, dialect),
+        quote_list(fk.referenced_columns, dialect));
 
     if (fk.on_delete != ReferentialAction::no_action) {
         sql += std::format(" ON DELETE {}", to_sql(fk.on_delete));
     }
     if (fk.on_update != ReferentialAction::no_action) {
         sql += std::format(" ON UPDATE {}", to_sql(fk.on_update));
+    }
+    return sql;
+}
+
+} // namespace
+
+std::string add_foreign_key_sql(std::string_view table, const ForeignKey& fk,
+                                Dialect dialect) {
+    return std::format("ALTER TABLE {} {}", quote(table, dialect),
+                       add_foreign_key_clause(fk, dialect));
+}
+
+std::string rename_foreign_key_sql(std::string_view table, std::string_view from,
+                                   const ForeignKey& fk, Dialect dialect,
+                                   std::string_view index_from) {
+    if (!is_mysql_family(dialect)) {
+        throw schema_error(std::format(
+            "schemata: SQLite cannot rename foreign key '{}' on '{}'; it names none", from,
+            table));
+    }
+    std::string sql =
+        std::format("ALTER TABLE {} DROP FOREIGN KEY {}, {}", quote(table, dialect),
+                    quote(from, dialect), add_foreign_key_clause(fk, dialect));
+    if (!index_from.empty()) {
+        sql += std::format(", RENAME INDEX {} TO {}", quote(index_from, dialect),
+                           quote(fk.name, dialect));
     }
     return sql;
 }

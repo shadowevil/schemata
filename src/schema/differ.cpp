@@ -2023,6 +2023,87 @@ void diff_triggers(SchemaDiff& diff, const Table& wanted, const SnapshotTable& a
     return nullptr;
 }
 
+/// What a declared key found under no name of its own was called, MySQL
+/// family only: the one live key of exactly its shape -- columns, target and
+/// actions, as `foreign_key_matches` judges them -- that no key the table
+/// declares names. Renaming a key is then one additive statement where it was
+/// a destructive drop and an add that read every row again.
+///
+/// Matched by name first, and only failing that by shape, so a model that
+/// names its keys keeps them apart however alike they are. Where the shape
+/// does not pick out one live key -- two live keys have it, or another
+/// declared key found under no name has it as well -- nothing is taken for a
+/// rename and `ambiguous` names the live keys, so the key is added and the
+/// others reported as they were before.
+[[nodiscard]] const SnapshotForeignKey* renamed_foreign_key(const ForeignKey&     fk,
+                                                            const Table&          wanted,
+                                                            const SnapshotTable&  actual,
+                                                            const SchemaSnapshot& snapshot,
+                                                            Dialect               dialect,
+                                                            std::string* ambiguous = nullptr) {
+    if (!is_mysql_family(dialect) || fk.referenced_table.empty() ||
+        find_live_foreign_key(fk, actual, snapshot, dialect) != nullptr) {
+        return nullptr;
+    }
+    const auto named = [&](const SnapshotForeignKey& live) {
+        return std::any_of(wanted.foreign_keys.begin(), wanted.foreign_keys.end(),
+                           [&](const ForeignKey& other) {
+                               return !other.referenced_table.empty() &&
+                                      find_live_foreign_key(other, actual, snapshot,
+                                                            dialect) == &live;
+                           });
+    };
+
+    std::vector<const SnapshotForeignKey*> shaped;
+    for (const auto& live : actual.foreign_keys) {
+        if (!named(live) && foreign_key_matches(fk, live, snapshot, dialect)) {
+            shaped.push_back(&live);
+        }
+    }
+    if (shaped.empty()) {
+        return nullptr;
+    }
+
+    // Another declared key without a live one of its name, of the same shape.
+    const bool twin = std::any_of(
+        wanted.foreign_keys.begin(), wanted.foreign_keys.end(), [&](const ForeignKey& other) {
+            return &other != &fk && !other.referenced_table.empty() &&
+                   find_live_foreign_key(other, actual, snapshot, dialect) == nullptr &&
+                   foreign_key_matches(other, *shaped.front(), snapshot, dialect);
+        });
+    if (shaped.size() == 1 && !twin) {
+        return shaped.front();
+    }
+    if (ambiguous != nullptr) {
+        std::vector<std::string> names;
+        for (const auto* live : shaped) {
+            names.push_back(std::format("'{}'", live->name));
+        }
+        *ambiguous = comma_list(names);
+    }
+    return nullptr;
+}
+
+/// The index to rename with a key renamed from `from`: InnoDB's own for it,
+/// under the key's old name, where the model declares no index of that name
+/// and none already has the new one. Empty where there is nothing to rename.
+[[nodiscard]] std::string backing_index_to_rename(const Table&         wanted,
+                                                  const SnapshotTable& actual,
+                                                  std::string_view from, std::string_view to) {
+    const SnapshotIndex* own = actual.find_index(from);
+    if (own == nullptr || !own->constraint_backed || own->primary ||
+        actual.find_index(to) != nullptr) {
+        return {};
+    }
+    const auto declared = desired_indexes(wanted);
+    if (std::any_of(declared.begin(), declared.end(), [&](const Index& d) {
+            return same_name(d.name, from) || same_name(d.name, to);
+        })) {
+        return {};
+    }
+    return own->name;
+}
+
 void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
                        const SchemaSnapshot& snapshot, Dialect dialect,
                        std::vector<RebuildReason>* rebuild) {
@@ -2034,6 +2115,28 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         if (live != nullptr && foreign_key_matches(fk, *live, snapshot, dialect)) {
             continue;
         }
+
+        // The same key under another name: renamed in one statement, with the
+        // index InnoDB made for it, reading no row. The rows met the key a
+        // moment earlier, as the live one, so enforcement is off while it runs.
+        std::string ambiguous;
+        if (const auto* from =
+                renamed_foreign_key(fk, wanted, actual, snapshot, dialect, &ambiguous)) {
+            SchemaOperation op;
+            op.kind                  = OperationKind::add_foreign_key;
+            op.severity              = Severity::additive;
+            op.table                 = wanted.name;
+            op.object                = fk.name;
+            op.suspends_foreign_keys = true;
+            op.statements.push_back(rename_foreign_key_sql(
+                wanted.name, from->name, fk, dialect,
+                backing_index_to_rename(wanted, actual, from->name, fk.name)));
+            op.description = std::format("rename foreign key '{}' on '{}' to '{}'", from->name,
+                                         wanted.name, fk.name);
+            diff.operations.push_back(std::move(op));
+            continue;
+        }
+
         // A new key can fail on rows already there that reference nothing, so
         // the table is asked for them. A changed one stays destructive: what
         // it replaces goes as well.
@@ -2089,6 +2192,12 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
                 ? std::format("recreate foreign key '{}' on '{}': add the new definition",
                               fk.name, wanted.name)
                 : std::format("add foreign key '{}' on '{}'", fk.name, wanted.name);
+        if (!ambiguous.empty()) {
+            op.description += std::format(
+                " (not taken for a rename: live keys {} all have its shape, and which one "
+                "it was cannot be told)",
+                ambiguous);
+        }
         diff.operations.push_back(std::move(op));
     }
 
@@ -2116,11 +2225,14 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
 
     std::vector<bool> claimed(actual.foreign_keys.size(), false);
     for (const auto& fk : wanted.foreign_keys) {
+        const SnapshotForeignKey* renamed =
+            renamed_foreign_key(fk, wanted, actual, snapshot, dialect);
         for (std::size_t i = 0; i < actual.foreign_keys.size(); ++i) {
             if (claimed[i]) {
                 continue;
             }
             if (find_live_foreign_key(fk, actual, snapshot, dialect) == &actual.foreign_keys[i] ||
+                renamed == &actual.foreign_keys[i] ||
                 (is_mysql_family(dialect) &&
                  snapshot.same_table_name(actual.foreign_keys[i].name, fk.name))) {
                 claimed[i] = true;
@@ -3247,6 +3359,10 @@ void lift_foreign_keys_around_retyped_columns(SchemaDiff& diff, std::vector<int>
         Severity                  when_clean = Severity::additive;
         bool                      recollates = false;
         std::string               because;
+
+        /// The index InnoDB made for the live key, to rename with it where
+        /// the model calls the key something else. See renamed_foreign_key.
+        std::string index_from;
     };
     std::vector<Lift> lifts;
 
@@ -3272,6 +3388,10 @@ void lift_foreign_keys_around_retyped_columns(SchemaDiff& diff, std::vector<int>
                     continue;
                 }
                 const SnapshotForeignKey* live = find_live_foreign_key(fk, *holder, actual, dialect);
+                const bool                renamed = live == nullptr;
+                if (renamed) {
+                    live = renamed_foreign_key(fk, table, *holder, actual, dialect);
+                }
                 if (live == nullptr) {
                     continue;  // added by this diff, after the column work
                 }
@@ -3292,6 +3412,25 @@ void lift_foreign_keys_around_retyped_columns(SchemaDiff& diff, std::vector<int>
                 if (it == lifts.end()) {
                     lifts.push_back(Lift{&table, live, &fk, change.severity,
                                          change.severity_when_clean, change.recollates, what});
+                    if (renamed) {
+                        // Renamed as it goes back, so the one statement that
+                        // would have renamed it in place, under the column
+                        // work that cannot run while it stands, is dropped.
+                        lifts.back().index_from =
+                            backing_index_to_rename(table, *holder, live->name, fk.name);
+                        for (std::size_t i = 0; i < diff.operations.size(); ++i) {
+                            const auto& op = diff.operations[i];
+                            if (op.kind == OperationKind::add_foreign_key &&
+                                op.suspends_foreign_keys &&
+                                actual.same_table_name(op.table, table.name) &&
+                                actual.same_table_name(op.object, fk.name)) {
+                                diff.operations.erase(diff.operations.begin() +
+                                                      static_cast<std::ptrdiff_t>(i));
+                                ranks.erase(ranks.begin() + static_cast<std::ptrdiff_t>(i));
+                                break;
+                            }
+                        }
+                    }
                 } else {
                     it->severity   = worst(it->severity, change.severity);
                     it->when_clean = worst(it->when_clean, change.severity_when_clean);
@@ -3353,10 +3492,19 @@ void lift_foreign_keys_around_retyped_columns(SchemaDiff& diff, std::vector<int>
         add.severity_when_clean = lift.when_clean;
         add.table    = lift.holder->name;
         add.object   = lift.declared->name;
-        add.statements.push_back(add_foreign_key_sql(lift.holder->name, *lift.declared, dialect));
+        auto sql = add_foreign_key_sql(lift.holder->name, *lift.declared, dialect);
+        if (!lift.index_from.empty()) {
+            sql += std::format(", RENAME INDEX {} TO {}",
+                               quote_identifier(lift.index_from, dialect),
+                               quote_identifier(lift.declared->name, dialect));
+        }
+        add.statements.push_back(std::move(sql));
         add.description =
             std::format("lift foreign key '{}' on '{}' around the change to '{}': add it back",
-                        lift.declared->name, lift.holder->name, lift.because);
+                        lift.live->name, lift.holder->name, lift.because);
+        if (lift.live->name != lift.declared->name) {
+            add.description += std::format(" as '{}'", lift.declared->name);
+        }
         diff.operations.push_back(std::move(add));
         ranks.push_back(diff_rank_for_existing(OperationKind::add_foreign_key));
     }

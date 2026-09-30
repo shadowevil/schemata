@@ -5,8 +5,8 @@ versioning, with the caveat that everything before 1.0 may change.
 
 ## Unreleased
 
-What the pilot reported from rc.11: R29, R30, R31, R35 and R37, and from its
-friction list K1, K2, K4 and K5.
+What the pilot reported from rc.11: R29, R30, R31, R35, R36 and R37, and from
+its friction list K1, K2, K4 and K5.
 
 ### Upgrading from rc.11
 
@@ -139,6 +139,27 @@ friction list K1, K2, K4 and K5.
   run that has something to add. On SQLite the same questions settle the
   rebuild that adds a CHECK or a key, asked inside the run's
   `BEGIN IMMEDIATE`; a changed key stays destructive everywhere.
+- **A foreign key differing from the model's only by name is renamed in
+  place** (the pilot's R36). A key another tool built under another name, or
+  one the model renamed, was a destructive drop and an add that read every row
+  again, so a TEST or PROD world could not converge. On MySQL and MariaDB a
+  declared key found under no name of its own is now matched to the one live
+  key of exactly its shape -- columns, target, actions -- that no declared key
+  names, and renamed by one additive operation, `rename foreign key 'old' on
+  't' to 'new'`: `ALTER TABLE t DROP FOREIGN KEY old, ADD CONSTRAINT new
+  FOREIGN KEY ... <actions>, RENAME INDEX old TO new`, the last clause where
+  InnoDB made the key's index under its old name, so the next run finds
+  nothing. It runs with the session's `foreign_key_checks` at 0 for that
+  statement alone, put back to what it was afterwards whether it succeeded or
+  not; the rows are not read again, as the key given up enforced the same
+  rule on them. Two live keys of the shape, or two declared keys missing theirs
+  with it, are not guessed between: the key is added and the others dropped as
+  before, the add saying why. A key renamed while a column under it is
+  retyped is lifted under its old name and goes back under the new one.
+  `SchemaOperation::suspends_foreign_keys` now applies on the MySQL family too,
+  and new `rename_foreign_key_sql()` spells the statement. Pinned on both
+  servers, a composite cascading key included, and on MySQL for a key into
+  another schema.
 - **The two ends of a text key are held to one collation.**
   `Model::validate()` refuses, on MySQL and MariaDB, a foreign key whose paired
   text columns the model collates differently -- a column's own collation, or

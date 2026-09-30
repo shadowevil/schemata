@@ -857,6 +857,25 @@ TEST(core, adds_a_foreign_key_with_actions) {
                          "ON DELETE CASCADE"));
 }
 
+TEST(core, renames_a_foreign_key_and_its_index_in_one_statement) {
+    ForeignKey fk;
+    fk.name               = "FK_c_pair";
+    fk.columns            = {"pa", "pb"};
+    fk.referenced_table   = "pairs";
+    fk.referenced_columns = {"a", "b"};
+    fk.on_delete          = ReferentialAction::cascade;
+
+    CHECK_EQ(rename_foreign_key_sql("c", "old_pair", fk, Dialect::mariadb, "old_pair"),
+             std::string("ALTER TABLE `c` DROP FOREIGN KEY `old_pair`, ADD CONSTRAINT "
+                         "`FK_c_pair` FOREIGN KEY (`pa`, `pb`) REFERENCES `pairs` (`a`, `b`) "
+                         "ON DELETE CASCADE, RENAME INDEX `old_pair` TO `FK_c_pair`"));
+    CHECK_EQ(rename_foreign_key_sql("c", "old_pair", fk, Dialect::mysql),
+             std::string("ALTER TABLE `c` DROP FOREIGN KEY `old_pair`, ADD CONSTRAINT "
+                         "`FK_c_pair` FOREIGN KEY (`pa`, `pb`) REFERENCES `pairs` (`a`, `b`) "
+                         "ON DELETE CASCADE"));
+    CHECK_THROWS_AS(rename_foreign_key_sql("c", "old_pair", fk, Dialect::sqlite), schema_error);
+}
+
 // ---------------------------------------------------------------------------
 // CHECK constraints
 // ---------------------------------------------------------------------------

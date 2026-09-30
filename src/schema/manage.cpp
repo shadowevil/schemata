@@ -1492,6 +1492,39 @@ void guard_model(const Model& model, Dialect dialect) {
 /// An operation with nothing to run is treated as a defect rather than
 /// silently skipped: reporting success for work that did not happen is worse
 /// than failing.
+/// Run `statements` with the session's `foreign_key_checks` at 0, MySQL
+/// family only, and put back what it was -- after a failure as well, which
+/// is still the failure reported. See `SchemaOperation::suspends_foreign_keys`.
+void run_unchecked(driver::Connection& c, const std::vector<std::string>& statements,
+                   std::size_t& applied) {
+    std::int64_t was = 1;
+    {
+        auto stmt = c.prepare("SELECT @@SESSION.foreign_key_checks");
+        if (stmt->step()) {
+            was = stmt->get_int64(0);
+        }
+    }
+    const auto restore = [&] {
+        c.execute(std::format("SET SESSION foreign_key_checks = {}", was != 0 ? 1 : 0));
+    };
+
+    c.execute("SET SESSION foreign_key_checks = 0");
+    try {
+        for (const auto& statement : statements) {
+            c.execute(statement);
+            ++applied;
+        }
+    } catch (...) {
+        try {
+            restore();
+        } catch (...) {
+            // The statement's own failure is the one worth reporting.
+        }
+        throw;
+    }
+    restore();
+}
+
 std::size_t apply(driver::Connection& c, const SchemaDiff& diff) {
     std::size_t applied = 0;
     for (const auto& op : diff.operations) {
@@ -1500,6 +1533,11 @@ std::size_t apply(driver::Connection& c, const SchemaDiff& diff) {
                 "schemata: operation '{}' on '{}' carries no statements -- {}. "
                 "This is a defect in the differ, not something the schema did.",
                 to_string(op.kind), op.table, op.description));
+        }
+        // SQLite's is set for the whole run, before it begins.
+        if (op.suspends_foreign_keys && is_mysql_family(c.dialect())) {
+            run_unchecked(c, op.statements, applied);
+            continue;
         }
         for (const auto& statement : op.statements) {
             c.execute(statement);
