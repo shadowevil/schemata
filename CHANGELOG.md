@@ -79,7 +79,27 @@ list K1, K2, K4 and K5.
   model without a default, SQLite and the `__schemata_*` tables are
   unchanged. Pinned on both servers: a schema left as rc.11 left it ends with
   every column's collation equal to a fresh build's, and a second run changes
-  nothing.
+  nothing. A move out of another character set says so too: `collation
+  latin1_swedish_ci -> utf8mb4_0900_bin and character set latin1 -> utf8mb4`.
+- **The two ends of a text key are held to one collation.**
+  `Model::validate()` refuses, on MySQL and MariaDB, a foreign key whose paired
+  text columns the model collates differently -- a column's own collation, or
+  the model's default where it names none, resolved as the differ resolves it
+  -- naming both columns and both collations; the server refuses such a key
+  (3780) at `CREATE TABLE`, or partway through a run that moves one end. A key
+  into another schema is held to the same rule against the model bound to it
+  (`SchemaBinding::model`). A column the model leaves to its table's default
+  is not judged.
+- **A text key into another schema is not left dropped by a collation move.**
+  MySQL moves neither end of such a key alone, and a run moves the columns of
+  its own schema only. Ensuring the referencing schema used to lift the key,
+  move its column and fail re-adding it (3780) with the key dropped; now
+  either schema's run is refused before anything is sent, naming the key,
+  both columns, both collations and the order that works -- `ALTER TABLE ...
+  DROP FOREIGN KEY` by hand, ensure the referenced schema, then the
+  referencing one, which moves its column and adds the key back. A new key
+  into another schema whose text columns collate differently is refused the
+  same way, where the server's 3780 came mid-run.
 
 ### Bulk writes
 
@@ -102,8 +122,9 @@ list K1, K2, K4 and K5.
   are the server's, not the session's -- and forgotten on a `USE` or DDL
   through the connection, a pool's catch-up, or `clear_statement_cache()`.
   One dropped since it was found is refused the same way, and forgotten, when
-  the `INSERT` or the key check finds it gone (1049 from MySQL, 1146 from
-  MariaDB, which asks the catalog once more). An upsert of 4,700 rows into
+  the `INSERT` or the key check finds it gone: on 1049 from MySQL or 1146 from
+  MariaDB the catalog is asked once more, and a schema still there leaves the
+  server's error as it came. An upsert of 4,700 rows into
   another schema from a session defaulted elsewhere is pinned by a test on
   both servers. Every refusal of a call's arguments names the table as
   `schema.table`.
@@ -135,9 +156,13 @@ list K1, K2, K4 and K5.
   for ever. `CR_SERVER_LOST_EXTENDED` (2055), MySQL's
   `ER_CLIENT_INTERACTION_TIMEOUT` (4031, a session past `wait_timeout`) and
   MariaDB's `ER_CONNECTION_KILLED` (1927) join 2002, 2003, 2006 and 2013 as a
-  lost connection. SQLite's open-time codes are split the same way, and
-  opening reads the header in every mode, so a file that is no database is
-  refused at open read-only or without WAL as well. `connection_error`'s
+  lost connection -- each only from its own server: 4031 is MariaDB's
+  `ER_REFERENCED_TRG_DOES_NOT_EXIST`, a `CREATE TRIGGER ... FOLLOWS` naming a
+  trigger that is not there, and stays a `query_error` there. SQLite's
+  open-time codes are split the same way, and opening reads the header in
+  every mode (from `sqlite_master`, which a SQLite before 3.33 knows by no
+  other name), so a file that is no database is refused at open read-only or
+  without WAL as well. `connection_error`'s
   documentation says which is which.
 
 ### Documentation

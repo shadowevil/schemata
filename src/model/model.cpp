@@ -13,6 +13,7 @@
 #include <schemata/core/identifier.h>
 #include <schemata/sql/ddl.h>
 
+#include "model/collation_detail.h"
 #include "sql/tokens.h"
 
 namespace schemata {
@@ -531,6 +532,27 @@ Model& Model::default_collation(std::string_view alias) {
         }
     }
     return out;
+}
+
+std::string detail::modelled_collation(const Column& column, const Collations& aliases,
+                                       Dialect dialect) {
+    if (!column.collation.empty()) {
+        const std::string* name = aliases.find(column.collation, dialect);
+        return name != nullptr ? *name : std::string{};
+    }
+    if (column.type != ColumnType::text || !is_mysql_family(dialect)) {
+        return {};
+    }
+    const auto& alias = aliases.table_default();
+    if (alias.empty()) {
+        return {};
+    }
+    const std::string* name = aliases.find(alias, dialect);
+    return name != nullptr ? *name : std::string{};
+}
+
+bool detail::same_collation(std::string_view a, std::string_view b) {
+    return folded(a) == folded(b);
 }
 
 std::vector<std::string> Model::validate(Dialect dialect) const {
@@ -1235,6 +1257,43 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                                 "have",
                                 fk.name, name, target->name));
                         }
+                    }
+                }
+            }
+
+            // The two ends of a text key have to compare text the same way,
+            // or the server refuses the key (3780) -- at CREATE TABLE, or
+            // partway through a run that moves one of them. Judged from the
+            // model: each column's own collation, or the model's default where
+            // it names none. A column the model leaves to its table's default
+            // is the server's to judge. A key into another schema is judged
+            // against the model bound to it, where the caller passes one; see
+            // `SchemaBinding::model`.
+            if (is_mysql_family(dialect) && !elsewhere &&
+                fk.columns.size() == fk.referenced_columns.size()) {
+                if (const Table* target = find_table(fk.referenced_table); target != nullptr) {
+                    for (std::size_t i = 0; i < fk.columns.size(); ++i) {
+                        const Column* local  = table.find_column(fk.columns[i]);
+                        const Column* remote = target->find_column(fk.referenced_columns[i]);
+                        if (local == nullptr || remote == nullptr ||
+                            local->type != ColumnType::text ||
+                            remote->type != ColumnType::text) {
+                            continue;
+                        }
+                        const auto mine =
+                            detail::modelled_collation(*local, collations_, dialect);
+                        const auto theirs =
+                            detail::modelled_collation(*remote, collations_, dialect);
+                        if (mine.empty() || theirs.empty() ||
+                            detail::same_collation(mine, theirs)) {
+                            continue;
+                        }
+                        problems.push_back(std::format(
+                            "foreign key '{}' pairs {}.{}, collated {}, with {}.{}, collated "
+                            "{}; {} refuses a key whose two sides compare text differently "
+                            "(3780). Give both columns the same collation()",
+                            fk.name, table.name, local->name, mine, target->name, remote->name,
+                            theirs, dialect == Dialect::mysql ? "MySQL" : "MariaDB"));
                     }
                 }
             }

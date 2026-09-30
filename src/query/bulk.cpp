@@ -246,17 +246,15 @@ void require_target(driver::Connection& connection, const Write& write) {
 /// Refuse, as `require_target()` does, a target schema dropped since this
 /// connection found it, and forget it so the next call asks again. MySQL
 /// answers a statement naming a schema that is not there with 1049; MariaDB
-/// answers 1146, as for a table that is not there, so on that the server is
-/// asked once more. Otherwise nothing is done, and the failure goes on as it
-/// came.
+/// answers 1146, as for a table that is not there. Neither code says which
+/// schema it means, so on either the server is asked once more, on this
+/// failure path alone. Otherwise -- the schema is there -- nothing is done,
+/// and the failure goes on as it came.
 void refuse_lost_target(driver::Connection& connection, const Write& write, int code) {
     if (write.target.name.empty() || (code != 1049 && code != 1146)) {
         return;
     }
     detail::session_facts(connection).schemas.erase(write.target.name);
-    if (code == 1049) {
-        detail::refuse_missing_schema(write.target);
-    }
     require_target(connection, write);
 }
 

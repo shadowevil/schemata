@@ -275,3 +275,27 @@ TEST(core, a_new_table_or_column_takes_the_default_from_its_table) {
         CHECK(diff.operations.front().statements.front().find("COLLATE") == std::string::npos);
     }
 }
+
+TEST(core, a_collation_move_out_of_another_character_set_says_so) {
+    // A collation names its character set, so a column moved from latin1 onto
+    // the model's utf8mb4 default is converted as well as re-collated, and the
+    // report says both. A move within utf8mb4 says nothing of the set.
+    const auto diff = diff_schema(
+        notes_model(true),
+        healed_table_only(Dialect::mysql, "utf8mb4_0900_bin", "latin1_swedish_ci"),
+        Dialect::mysql);
+    CHECK_EQ(diff.operations.size(), std::size_t{2});
+    for (const auto& op : diff.operations) {
+        CHECK(op.description.find("collation latin1_swedish_ci -> utf8mb4_0900_bin and "
+                                  "character set latin1 -> utf8mb4, rebuilding every index "
+                                  "over it") != std::string::npos);
+    }
+
+    const auto within = diff_schema(
+        notes_model(true),
+        healed_table_only(Dialect::mysql, "utf8mb4_0900_bin", "utf8mb4_0900_ai_ci"),
+        Dialect::mysql);
+    for (const auto& op : within.operations) {
+        CHECK(op.description.find("character set") == std::string::npos);
+    }
+}

@@ -609,4 +609,87 @@ inline void a_change_a_key_in_another_schema_stands_on_is_refused(std::string_vi
     CHECK(said.find("neither the primary key nor a unique index") != std::string::npos);
 }
 
+/// The pilot's R30 across two schemas. A text key into another schema cannot
+/// have either end moved to another collation alone -- MySQL refuses (3780) --
+/// and a run moves the columns of its own schema only. Ensuring the child
+/// schema used to lift the key, move its column and fail putting the key back,
+/// leaving it dropped. Both schemas' runs are refused before anything is sent,
+/// naming the key, both columns, both collations and the order that works;
+/// that order then works.
+inline void a_text_key_across_schemas_is_refused_a_collation_move_on_one_end(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto world = scratch(p, port, c);
+    auto uses  = scratch(p, port, c);
+
+    schemata::Model codes;
+    codes.add<XlCode>();
+    schemata::Model users;
+    users.add<XlCodeUse>();
+    schemata::ensure_schema(world.db(), codes);
+    schemata::ensure_schema(uses.db(), users, binding("world", world));
+    world.db().execute("INSERT INTO codes (id, code) VALUES (1, 'a1')");
+    uses.db().execute("INSERT INTO code_uses (id, code) VALUES (1, 'a1')");
+
+    const auto old = mysql_family::column_collation(uses.db(), "code_uses", "code");
+    const std::string moved = "utf8mb4_0900_bin";
+    CHECK(old != moved);
+    const auto key = std::string("FK_code_uses_codes_code");
+
+    const auto has_key = [&] {
+        const auto live   = schemata::read_schema(uses.db());
+        const auto* table = live.find("code_uses");
+        return table != nullptr && table->find_foreign_key(key) != nullptr;
+    };
+
+    // The child's end: refused with nothing sent, the key where it was.
+    schemata::Model users_moved;
+    users_moved.add<XlCodeUse>();
+    mysql_family::with_default_collation(users_moved);
+    auto everything               = binding("world", world);
+    everything.allow_destructive  = true;
+    everything.ignore_fingerprint = true;
+    const auto altered = mysql_family::session_status(uses.db(), "Com_alter_table");
+    auto said =
+        refusal([&] { return schemata::ensure_schema(uses.db(), users_moved, everything); });
+    CHECK(said.find(key) != std::string::npos);
+    CHECK(said.find(std::format("code_uses.code from {} to {}", old, moved)) !=
+          std::string::npos);
+    CHECK(said.find(std::format("{}.codes.code is collated {}", world.name(), old)) !=
+          std::string::npos);
+    CHECK(said.find("DROP FOREIGN KEY `FK_code_uses_codes_code`") != std::string::npos);
+    CHECK(said.find("ensure 'world' from a model giving codes.code utf8mb4_0900_bin") !=
+          std::string::npos);
+    CHECK_EQ(mysql_family::session_status(uses.db(), "Com_alter_table"), altered);
+    CHECK(has_key());
+    CHECK_EQ(mysql_family::column_collation(uses.db(), "code_uses", "code"), old);
+
+    // The parent's end: refused as before, now naming both collations and the
+    // same order.
+    schemata::Model codes_moved;
+    codes_moved.add<XlCode>();
+    mysql_family::with_default_collation(codes_moved);
+    schemata::DiffOptions heal;
+    heal.allow_destructive  = true;
+    heal.ignore_fingerprint = true;
+    said = refusal([&] { return schemata::ensure_schema(world.db(), codes_moved, heal); });
+    CHECK(said.find(key) != std::string::npos);
+    CHECK(said.find(std::format("{}.code_uses.code is collated {}", uses.name(), old)) !=
+          std::string::npos);
+    CHECK(said.find(std::format("moves codes.code from {} to {}", old, moved)) !=
+          std::string::npos);
+    CHECK(has_key());
+
+    // And the order works: the key off by hand, the parent's schema, then the
+    // child's, which moves its column and puts the key back.
+    uses.db().execute(std::format("ALTER TABLE code_uses DROP FOREIGN KEY {}", key));
+    (void)schemata::ensure_schema(world.db(), codes_moved, heal);
+    CHECK_EQ(mysql_family::column_collation(world.db(), "codes", "code"), moved);
+    (void)schemata::ensure_schema(uses.db(), users_moved, everything);
+    CHECK_EQ(mysql_family::column_collation(uses.db(), "code_uses", "code"), moved);
+    CHECK(has_key());
+    CHECK(schemata::verify_schema(world.db(), codes_moved).empty());
+    CHECK(schemata::verify_schema(uses.db(), users_moved, everything.schema_bindings).empty());
+    CHECK_EQ(count(uses.db(), "code_uses"), std::int64_t{1});
+}
+
 } // namespace sch_test::cross_schema

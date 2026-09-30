@@ -295,6 +295,31 @@ TEST(mariadb, json_is_longtext_with_a_check) {
     CHECK_EQ(stmt->get_string(0), std::string("longtext"));
 }
 
+TEST(mariadb, a_trigger_following_one_that_is_not_there_is_the_statements_error) {
+    // 4031 is MySQL's ER_CLIENT_INTERACTION_TIMEOUT, a lost connection, and
+    // MariaDB's ER_REFERENCED_TRG_DOES_NOT_EXIST, a CREATE TRIGGER naming a
+    // trigger to follow that is not there. Here it is the statement's error,
+    // and the connection goes on.
+    auto  s  = sch_test::mysql_family::scratch(kPrefix, kPort, kConnect);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
+
+    int  code = 0;
+    bool lost = false;
+    try {
+        db.execute("CREATE TRIGGER trg_a BEFORE INSERT ON t FOR EACH ROW "
+                   "FOLLOWS no_such_trigger SET NEW.id = NEW.id");
+    } catch (const schemata::connection_error& e) {
+        lost = true;
+        code = e.native_code();
+    } catch (const schemata::query_error& e) {
+        code = e.native_code();
+    }
+    CHECK(!lost);
+    CHECK_EQ(code, 4031);
+    CHECK_EQ(sch_test::mysql_family::session_int(db, "SELECT 1"), std::int64_t{1});
+}
+
 // ---------------------------------------------------------------------------
 // Schema management, run identically against every engine
 // ---------------------------------------------------------------------------

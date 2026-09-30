@@ -608,8 +608,9 @@ std::unique_ptr<driver::Connection> sqlite(SqliteOptions options) {
     // opens without complaint, and the WAL switch above is the first to read
     // it only when it runs. Read the header here in every mode, so such a
     // file is a connection_error now rather than a query_error from the
-    // first statement a caller sends.
-    exec_raw(handle, "SELECT count(*) FROM sqlite_schema");
+    // first statement a caller sends. `sqlite_master` rather than its newer
+    // name `sqlite_schema`, which a system SQLite before 3.33 does not know.
+    exec_raw(handle, "SELECT count(*) FROM sqlite_master");
 
     if (options.foreign_keys) {
         exec_raw(handle, "PRAGMA foreign_keys=ON");

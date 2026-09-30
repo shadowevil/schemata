@@ -155,8 +155,10 @@ struct SchemaBinding {
     ///
     /// Optional. Given, a key into the schema is checked against it before
     /// the server is asked anything: that the table and the columns exist,
-    /// that the columns are its primary key or a unique index, and that each
-    /// integer column has the width and signedness of the one referencing it.
+    /// that the columns are its primary key or a unique index, that each
+    /// integer column has the width and signedness of the one referencing it,
+    /// and that each text column is collated as the one referencing it -- each
+    /// as its own model collates it, its own collation or its model's default.
     /// The live table is checked either way, once the schema is read.
     /// Borrowed for the call and not kept.
     const Model* model = nullptr;

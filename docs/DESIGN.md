@@ -1016,6 +1016,25 @@ default as they are created, so nothing new is spelled differently. A column's
 own collation stays per column, with `.collation()`. A model that gives no
 default leaves every table's and every column's alone, as before.
 
+The two ends of a text key have to compare text alike, or the server refuses
+the key (3780). So `Model::validate()` refuses a key whose two columns the
+model collates differently -- each its own collation, or the default where it
+names none, resolved as the differ resolves it -- and a key into another
+schema is held to the same rule against `SchemaBinding::model`, where the
+caller passes one. A column the model leaves to its table's default is the
+server's to judge.
+
+A key into another schema also bounds what one run can do. MySQL moves neither
+end of a text key alone, and a run moves the columns of its own schema only.
+Left to itself the referencing schema's run lifted the key, moved its column
+and failed putting the key back, leaving it dropped; the referenced schema's
+run was refused as any change under an inbound key is. Both are now refused
+before anything is sent, naming the key, both columns, both collations and the
+order that works: take the key off by hand (`ALTER TABLE ... DROP FOREIGN
+KEY`), ensure the referenced schema, then the referencing one, which moves its
+column and adds the key back. One schema per run is the limitation; moving both
+ends of a key together would mean one run changing two schemas.
+
 The scaffolder follows the same line. A column that merely inherits its
 table's default is not making a claim and is scaffolded silently; a column
 that deviates from it was chosen on purpose and keeps its collation. On a

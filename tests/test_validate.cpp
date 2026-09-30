@@ -1243,3 +1243,82 @@ TEST(core, an_ordinary_check_is_accepted) {
     CHECK_EQ(model_with_column_check("name <> 'it''s'").validate(Dialect::sqlite).size(),
              std::size_t{0});
 }
+
+namespace {
+
+/// `fk_codes (code)` and `fk_uses (code) -> fk_codes (code)`, each text column
+/// naming the collation alias given, or none for an empty one, in a model whose
+/// default is `bin` when `with_default`.
+Model keyed_on_text(std::string_view parent, std::string_view child, bool with_default) {
+    const auto text = [](std::string name, std::string_view collation, bool key) {
+        Column c;
+        c.name        = std::move(name);
+        c.type        = ColumnType::text;
+        c.max_length  = 16;
+        c.collation   = std::string(collation);
+        c.primary_key = key;
+        return c;
+    };
+    Column id;
+    id.name        = "id";
+    id.type        = ColumnType::int64;
+    id.primary_key = true;
+
+    Table codes;
+    codes.name = "fk_codes";
+    codes.columns.push_back(text("code", parent, true));
+
+    Table uses;
+    uses.name = "fk_uses";
+    uses.columns.push_back(id);
+    uses.columns.push_back(text("code", child, false));
+    ForeignKey fk;
+    fk.name               = "FK_fk_uses_code";
+    fk.columns            = {"code"};
+    fk.referenced_table   = "fk_codes";
+    fk.referenced_columns = {"code"};
+    uses.foreign_keys.push_back(fk);
+
+    Model m;
+    m.add_table(codes);
+    m.add_table(uses);
+    m.collation("bin", Dialect::mysql, "utf8mb4_0900_bin")
+        .collation("bin", Dialect::mariadb, "utf8mb4_bin")
+        .collation("uni", Dialect::mysql, "utf8mb4_unicode_ci")
+        .collation("uni", Dialect::mariadb, "utf8mb4_unicode_ci");
+    if (with_default) {
+        m.default_collation("bin");
+    }
+    return m;
+}
+
+} // namespace
+
+TEST(core, a_text_key_whose_two_ends_collate_differently_is_refused) {
+    // The parent names a collation and the child takes the model's default,
+    // which is another: the server refuses the key (3780) at CREATE TABLE, or
+    // with the key already lifted partway through a run that moves one end.
+    for (const auto dialect : {Dialect::mysql, Dialect::mariadb}) {
+        const auto parent_names = keyed_on_text("uni", "", true).validate(dialect);
+        CHECK(reports(parent_names,
+                      "foreign key 'FK_fk_uses_code' pairs fk_uses.code, collated utf8mb4_"));
+        CHECK(reports(parent_names, "fk_codes.code, collated utf8mb4_unicode_ci"));
+        CHECK(reports(parent_names, "3780"));
+
+        // And the other way round.
+        const auto child_names = keyed_on_text("", "uni", true).validate(dialect);
+        CHECK(reports(child_names, "fk_uses.code, collated utf8mb4_unicode_ci"));
+
+        // The same collation either way passes: declared on both, or the
+        // default on both, or declared as the default on one.
+        CHECK(keyed_on_text("uni", "uni", true).validate(dialect).empty());
+        CHECK(keyed_on_text("", "", true).validate(dialect).empty());
+        CHECK(keyed_on_text("bin", "", true).validate(dialect).empty());
+
+        // Without a default, a column naming none is the server's to judge.
+        CHECK(keyed_on_text("uni", "", false).validate(dialect).empty());
+    }
+
+    // SQLite compares text by the parent's rule whatever the child's is.
+    CHECK(!reports(keyed_on_text("", "uni", true).validate(Dialect::sqlite), "3780"));
+}

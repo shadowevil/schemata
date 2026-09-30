@@ -15,6 +15,7 @@
 #include <schemata/sql/ddl.h>
 
 #include "differ_detail.h"
+#include "model/collation_detail.h"
 #include "sql/check_expr.h"
 
 namespace schemata {
@@ -98,6 +99,44 @@ namespace {
     return column.fixed_length && length.has_value() && *length <= max_fixed_length;
 }
 
+/// A column, index or trigger name folded the way the engines compare them.
+///
+/// All three compare those names without regard to ASCII case, and
+/// `Model::validate` already refuses two that differ only in case for exactly
+/// that reason. Matching them byte for byte here as well turned `name`
+/// becoming `Name` into an `ADD COLUMN` every engine refuses as a duplicate,
+/// beside a drop that loses nothing -- on every run. ASCII only, as
+/// `validate` does it: that is the fold the engines agree on.
+[[nodiscard]] std::string ascii_lower(std::string_view name) {
+    std::string out(name);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] bool same_name(std::string_view a, std::string_view b) {
+    return a.size() == b.size() && ascii_lower(a) == ascii_lower(b);
+}
+
+[[nodiscard]] bool same_names(const std::vector<std::string>& a,
+                              const std::vector<std::string>& b) {
+    return a.size() == b.size() &&
+           std::equal(a.begin(), a.end(), b.begin(),
+                      [](const std::string& x, const std::string& y) { return same_name(x, y); });
+}
+
+/// The character set a collation belongs to, as its name says: what comes
+/// before the first underscore. Every character set on both servers is named
+/// without one -- `utf8mb4`, `utf8mb3`, `latin1`, `binary` -- and every
+/// collation after its set, so `utf8mb4_0900_ai_ci` is utf8mb4's. Empty for
+/// no collation.
+[[nodiscard]] std::string character_set_of(std::string_view collation) {
+    return std::string(collation.substr(0, collation.find('_')));
+}
+
 /// The collation any statement rewriting this column must carry.
 ///
 /// Either what the model asked for, resolved to this engine's own name, or
@@ -156,15 +195,16 @@ namespace {
 /// A new table's columns and a new column are left to take the table's
 /// default as they are created, so nothing new is spelled differently: see
 /// `table_collations` and `diff_columns`.
+///
+/// The model's half is `detail::modelled_collation`, which `Model::validate`
+/// holds the two ends of a foreign key to as well.
 [[nodiscard]] std::string expected_collation(const Column& column, const SnapshotColumn* live,
                                              const Collations& aliases, Dialect dialect) {
-    if (column.collation.empty() && column.type == ColumnType::text &&
-        is_mysql_family(dialect)) {
-        if (const auto& alias = aliases.table_default(); !alias.empty()) {
-            if (const std::string* name = aliases.find(alias, dialect)) {
-                return *name;
-            }
-            // Unmapped is validate()'s to refuse, as for the table default.
+    if (column.collation.empty()) {
+        // A default the model does not map is validate()'s to refuse, as for
+        // the table default, and resolves to nothing here.
+        if (auto name = detail::modelled_collation(column, aliases, dialect); !name.empty()) {
+            return name;
         }
     }
     return collation_for(column, live, aliases, dialect);
@@ -449,10 +489,17 @@ namespace {
 
     if (collation_differs(resolved_collation, actual, dialect)) {
         // MODIFY COLUMN rewrites the column under the new collation, and every
-        // index over it is rebuilt with it.
-        words.push_back(std::format("collation {} -> {}, rebuilding every index over it",
-                                    actual.collation.empty() ? "(none)" : actual.collation,
-                                    resolved_collation));
+        // index over it is rebuilt with it. A collation names its character
+        // set, so one that moves the column out of latin1 or utf8mb3 converts
+        // every value too, and says so.
+        const auto from_set = character_set_of(actual.collation);
+        const auto to_set   = character_set_of(resolved_collation);
+        words.push_back(std::format(
+            "collation {} -> {}{}, rebuilding every index over it",
+            actual.collation.empty() ? "(none)" : actual.collation, resolved_collation,
+            !from_set.empty() && !to_set.empty() && !same_name(from_set, to_set)
+                ? std::format(" and character set {} -> {}", from_set, to_set)
+                : std::string{}));
     }
 
     // Signedness, which on SQLite is a CHECK rather than anything its one
@@ -552,35 +599,6 @@ namespace {
     }
 
     return Severity::destructive;
-}
-
-/// A column, index or trigger name folded the way the engines compare them.
-///
-/// All three compare those names without regard to ASCII case, and
-/// `Model::validate` already refuses two that differ only in case for exactly
-/// that reason. Matching them byte for byte here as well turned `name`
-/// becoming `Name` into an `ADD COLUMN` every engine refuses as a duplicate,
-/// beside a drop that loses nothing -- on every run. ASCII only, as
-/// `validate` does it: that is the fold the engines agree on.
-[[nodiscard]] std::string ascii_lower(std::string_view name) {
-    std::string out(name);
-    for (char& c : out) {
-        if (c >= 'A' && c <= 'Z') {
-            c = static_cast<char>(c - 'A' + 'a');
-        }
-    }
-    return out;
-}
-
-[[nodiscard]] bool same_name(std::string_view a, std::string_view b) {
-    return a.size() == b.size() && ascii_lower(a) == ascii_lower(b);
-}
-
-[[nodiscard]] bool same_names(const std::vector<std::string>& a,
-                              const std::vector<std::string>& b) {
-    return a.size() == b.size() &&
-           std::equal(a.begin(), a.end(), b.begin(),
-                      [](const std::string& x, const std::string& y) { return same_name(x, y); });
 }
 
 /// The model's column of this name, under the same fold.

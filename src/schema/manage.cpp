@@ -2,6 +2,7 @@
 
 #include "bookkeeping.h"
 #include "differ_detail.h"
+#include "model/collation_detail.h"
 #include "schema_lock.h"
 #include "target_schema.h"
 
@@ -776,6 +777,25 @@ void guard_bindings(const Model& model, const SchemaBindings& bindings, Dialect 
                 }
                 const Column* local =
                     i < fk.columns.size() ? table.find_column(fk.columns[i]) : nullptr;
+                if (local != nullptr && local->type == ColumnType::text &&
+                    remote->type == ColumnType::text) {
+                    // Each end as its own model collates it: its own
+                    // collation, or its model's default where it names none.
+                    const auto mine =
+                        detail::modelled_collation(*local, model.collations(), dialect);
+                    const auto theirs =
+                        detail::modelled_collation(*remote, other.collations(), dialect);
+                    if (!mine.empty() && !theirs.empty() &&
+                        !detail::same_collation(mine, theirs)) {
+                        problems.push_back(std::format(
+                            "foreign key '{}' pairs {}.{}, collated {}, with {}.{}, collated "
+                            "{} by the model bound to '{}'; MySQL refuses a key whose two "
+                            "sides compare text differently (3780). Give both columns the "
+                            "same collation",
+                            fk.name, table.name, local->name, mine, target, remote->name,
+                            theirs, fk.referenced_schema));
+                    }
+                }
                 if (local != nullptr && (is_integer(local->type) || is_integer(remote->type)) &&
                     local->type != remote->type) {
                     problems.push_back(std::format(
@@ -850,7 +870,12 @@ void guard_referenced_tables(driver::Connection& c, const SchemaSnapshot& snapsh
         bool                                              schema = false;
         bool                                              table  = false;
         std::string                                       engine;
-        std::map<std::string, std::pair<std::string, std::string>> columns;  // folded name -> (DATA_TYPE, COLUMN_TYPE)
+        struct Column {
+            std::string data_type;    // DATA_TYPE, lower-cased
+            std::string column_type;  // COLUMN_TYPE, lower-cased
+            std::string collation;    // COLLATION_NAME, or empty for none
+        };
+        std::map<std::string, Column> columns;  // by folded name
         std::vector<std::pair<bool, std::vector<std::string>>> indexes;  // (unique, columns)
     };
     std::map<std::pair<std::string, std::string>, Remote> seen;
@@ -888,14 +913,15 @@ void guard_referenced_tables(driver::Connection& c, const SchemaSnapshot& snapsh
             }
         }
         if (r.table) {
-            auto stmt = c.prepare("SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE "
+            auto stmt = c.prepare("SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, COLLATION_NAME "
                                   "FROM information_schema.COLUMNS "
                                   "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?");
             stmt->bind(0, std::string_view{schema});
             stmt->bind(1, std::string_view{table});
             while (stmt->step()) {
-                r.columns[lower(stmt->get_string(0))] = {lower(stmt->get_string(1)),
-                                                         lower(stmt->get_string(2))};
+                r.columns[lower(stmt->get_string(0))] = {
+                    lower(stmt->get_string(1)), lower(stmt->get_string(2)),
+                    stmt->is_null(3) ? std::string{} : stmt->get_string(3)};
             }
         }
         if (r.table) {
@@ -1019,8 +1045,56 @@ void guard_referenced_tables(driver::Connection& c, const SchemaSnapshot& snapsh
                 if (local == nullptr) {
                     continue;
                 }
-                const auto& [data_type, column_type] = found->second;
-                const auto  wanted                   = integer_name(local->type);
+                const auto& data_type   = found->second.data_type;
+                const auto& column_type = found->second.column_type;
+
+                // Text: the collation this column has once the run is done --
+                // the model's, or the one it has now where the model says
+                // nothing -- against the other end's as it stands. A key the
+                // run lifts off a column it moves is re-added here too, and
+                // MySQL refuses it (3780) with the key already dropped.
+                if (const auto& theirs = found->second.collation;
+                    local->type == ColumnType::text && !theirs.empty()) {
+                    const SnapshotTable*  held = snapshot.find(table.name);
+                    const SnapshotColumn* now =
+                        held != nullptr ? held->find_column(local->name) : nullptr;
+                    auto mine =
+                        detail::modelled_collation(*local, model.collations(), c.dialect());
+                    if (mine.empty() && now != nullptr) {
+                        mine = now->collation;
+                    }
+                    const bool moving = now != nullptr && !mine.empty() &&
+                                        !detail::same_collation(mine, now->collation);
+                    if (!mine.empty() && !detail::same_collation(mine, theirs)) {
+                        problems.push_back(
+                            moving
+                                ? std::format(
+                                      "{}, and this run moves {}.{} from {} to {} while "
+                                      "{}.{}.{} is collated {}. MySQL cannot add the key back "
+                                      "across the two (3780), and would leave it dropped; a "
+                                      "run moves the columns of its own schema only. The "
+                                      "order that works: take the key off by hand -- ALTER "
+                                      "TABLE {} DROP FOREIGN KEY {} -- ensure '{}' from a "
+                                      "model giving {}.{} {}, then run this again, which "
+                                      "moves {}.{} and adds the key back",
+                                      what, table.name, local->name, now->collation, mine,
+                                      name,
+                                      fk.referenced_table, fk.referenced_columns[i], theirs,
+                                      quote_identifier(table.name, c.dialect()),
+                                      quote_identifier(fk.name, c.dialect()),
+                                      fk.referenced_schema, fk.referenced_table,
+                                      fk.referenced_columns[i], mine, table.name, local->name)
+                                : std::format(
+                                      "{}, and pairs {}.{}, collated {}, with {}.{}.{}, "
+                                      "collated {}; MySQL refuses a key whose two sides "
+                                      "compare text differently (3780)",
+                                      what, table.name, local->name, mine, name,
+                                      fk.referenced_table, fk.referenced_columns[i], theirs));
+                    }
+                    continue;
+                }
+
+                const auto wanted = integer_name(local->type);
                 const bool  remote_integer =
                     data_type == "tinyint" || data_type == "smallint" ||
                     data_type == "mediumint" || data_type == "int" || data_type == "bigint";
@@ -1087,8 +1161,16 @@ void guard_referenced_tables(driver::Connection& c, const SchemaSnapshot& snapsh
 ///
 /// `allow_destructive` does not lift it: it says yes to losing rows here, not
 /// to changing another schema. The way through is to change that schema first.
-void guard_inbound_keys(const SchemaSnapshot& snapshot, const Model& model,
-                        const SchemaBindings& bindings, const SchemaDiff& diff) {
+///
+/// A collation move is the one of these a run in each schema can make, so it
+/// is refused with the order that makes it. MySQL cannot move either end of a
+/// text key alone, and a run moves the columns of its own schema only: the
+/// key has to come off by hand first. The message names both columns, both
+/// collations and the statement. Asking the other end's collation costs a
+/// query, on the refusal alone.
+void guard_inbound_keys(driver::Connection& c, const SchemaSnapshot& snapshot,
+                        const Model& model, const SchemaBindings& bindings,
+                        const SchemaDiff& diff) {
     if (!is_mysql_family(snapshot.dialect)) {
         return;
     }
@@ -1106,6 +1188,16 @@ void guard_inbound_keys(const SchemaSnapshot& snapshot, const Model& model,
     const auto holds = [](const std::vector<std::string>& names, std::string_view name) {
         return std::any_of(names.begin(), names.end(),
                            [&](const std::string& n) { return same_ascii(n, name); });
+    };
+
+    // The alias this run knows another schema by, or its name where it has none.
+    const auto called = [&](const std::string& schema) -> std::string {
+        for (const auto& [alias, binding] : bindings) {
+            if (snapshot.same_table_name(binding.name, schema)) {
+                return alias;
+            }
+        }
+        return schema;
     };
 
     // The model's column and the live one, for a column of `table`.
@@ -1224,6 +1316,53 @@ void guard_inbound_keys(const SchemaSnapshot& snapshot, const Model& model,
                 "{}: foreign key '{}' on {}.{}{} references {} ({})", op.description, key.name,
                 key.schema, key.table, alias_of(key.schema), live->name,
                 column_list(key.referenced_columns)));
+
+            // A collation move: said with the other end's collation and the
+            // order that makes it.
+            if (op.kind != OperationKind::alter_column) {
+                continue;
+            }
+            const auto [wanted, current] = both_ends(op.table, op.object);
+            if (wanted == nullptr || current == nullptr) {
+                continue;
+            }
+            const auto moving = detail::modelled_collation(*wanted, model.collations(),
+                                                           snapshot.dialect);
+            if (moving.empty() || detail::same_collation(moving, current->collation)) {
+                continue;
+            }
+            std::string holder;
+            std::string theirs;
+            for (std::size_t i = 0; i < key.referenced_columns.size(); ++i) {
+                if (!same_ascii(key.referenced_columns[i], op.object) ||
+                    i >= key.columns.size()) {
+                    continue;
+                }
+                holder = key.columns[i];
+                auto stmt = c.prepare("SELECT COLLATION_NAME FROM information_schema.COLUMNS "
+                                      "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? "
+                                      "AND COLUMN_NAME = ?");
+                stmt->bind(0, std::string_view{key.schema});
+                stmt->bind(1, std::string_view{key.table});
+                stmt->bind(2, std::string_view{holder});
+                if (stmt->step() && !stmt->is_null(0)) {
+                    theirs = stmt->get_string(0);
+                }
+            }
+            if (holder.empty()) {
+                continue;
+            }
+            blocked.back() += std::format(
+                ". {}.{}.{} is collated {}, and MySQL moves neither end of a text key "
+                "alone (3780); a run moves the columns of its own schema only. The order "
+                "that works: take the key off by hand -- ALTER TABLE {}.{} DROP FOREIGN KEY "
+                "{} -- run this again, which moves {}.{} from {} to {}, then ensure '{}' "
+                "from a model giving {}.{} {} too, which moves it and adds the key back",
+                key.schema, key.table, holder, theirs.empty() ? "(unknown)" : theirs,
+                quote_identifier(key.schema, snapshot.dialect),
+                quote_identifier(key.table, snapshot.dialect),
+                quote_identifier(key.name, snapshot.dialect), live->name, op.object,
+                current->collation, moving, called(key.schema), key.table, holder, moving);
         }
     }
 
@@ -1498,7 +1637,7 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
 
     // Before the destructive guard, because neither is about losing rows here
     // and no option lifts them.
-    guard_inbound_keys(snapshot, model, options.schema_bindings, result.diff);
+    guard_inbound_keys(connection, snapshot, model, options.schema_bindings, result.diff);
     guard_referenced_tables(connection, snapshot, model, options.schema_bindings, result.diff);
 
     settle_empty_tables(connection, result.diff, options);
@@ -1700,7 +1839,7 @@ SchemaDiff verify_schema(driver::Connection& connection, const Model& model,
     // would refuse.
     guard_versioned_tables(snapshot, model, diff.operations);
     guard_views(snapshot, model, diff);
-    guard_inbound_keys(snapshot, model, bindings, diff);
+    guard_inbound_keys(connection, snapshot, model, bindings, diff);
     guard_referenced_tables(connection, snapshot, model, bindings, diff);
     return diff;
 }

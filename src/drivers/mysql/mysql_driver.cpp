@@ -67,7 +67,9 @@ constexpr unsigned kLockWaitTimeout      = 1205;  // ER_LOCK_WAIT_TIMEOUT
 constexpr unsigned kNewStmtMetadata      = 2057;  // CR_NEW_STMT_METADATA
 
 // Each defined by one client package's mysqld_error.h and not the other's, so
-// neither could be spelled by name in both builds even if it were included.
+// neither could be spelled by name in both builds even if it were included --
+// and each means something else on the other server, so each is matched
+// together with its dialect. See raise().
 constexpr unsigned kInteractionTimeout   = 4031;  // MySQL ER_CLIENT_INTERACTION_TIMEOUT
 constexpr unsigned kConnectionKilled     = 1927;  // MariaDB ER_CONNECTION_KILLED
 
@@ -89,6 +91,18 @@ constexpr unsigned kConnectionKilled     = 1927;  // MariaDB ER_CONNECTION_KILLE
                                   note);
     const std::string state(sqlstate);
     const int         native = static_cast<int>(code);
+
+    // The server hanging up on a session idle past wait_timeout, as MySQL
+    // 8.0.24 and later say so at the next statement, and a session KILLed
+    // under its statement, as MariaDB says so. By dialect as well as number:
+    // each number is another error on the other server -- 4031 is MariaDB's
+    // ER_REFERENCED_TRG_DOES_NOT_EXIST, a CREATE TRIGGER naming a trigger to
+    // follow that is not there, which is the statement's failure and leaves
+    // the connection as it was.
+    if ((dialect == Dialect::mysql && code == kInteractionTimeout) ||
+        (dialect == Dialect::mariadb && code == kConnectionKilled)) {
+        throw connection_error(what, dialect, native, state);
+    }
 
     switch (code) {
         case kDupEntry:
@@ -126,11 +140,6 @@ constexpr unsigned kConnectionKilled     = 1927;  // MariaDB ER_CONNECTION_KILLE
         case kServerGone:
         case kServerLost:
         case kServerLostExtended:
-        // The server hanging up on a session idle past wait_timeout, as MySQL
-        // 8.0.24 and later say so at the next statement, and a session KILLed
-        // under its statement, as MariaDB says so.
-        case kInteractionTimeout:
-        case kConnectionKilled:
             throw connection_error(what, dialect, native, state);
 
         case kLockWaitTimeout:
