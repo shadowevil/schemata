@@ -268,9 +268,10 @@ std::optional<std::string> collation_problem(std::string_view name) {
         const bool word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                           (c >= '0' && c <= '9') || c == '_';
         if (!word) {
+            // Printed up to a NUL alone, or what() would end there without the reason.
             return std::format("collation name '{}' is not a bare word; "
                                "letters, digits and underscores only",
-                               name);
+                               detail::before_nul(name));
         }
     }
 

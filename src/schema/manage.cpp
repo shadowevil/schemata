@@ -1800,7 +1800,8 @@ EnsureDatabaseResult ensure_database(driver::Connection& connection, std::string
     std::string charset = "utf8mb4";
     if (!collation.empty()) {
         if (const auto bad = collation_problem(collation)) {
-            throw schema_error(std::format("schemata: database '{}': {}", name, *bad));
+            throw schema_error(
+                std::format("schemata: database '{}': {}", detail::before_nul(name), *bad));
         }
         charset = collation_charset(connection, collation);
         if (charset.empty()) {
@@ -1885,7 +1886,7 @@ bool table_exists(driver::Connection& connection, std::string_view table,
             throw schema_error(std::format(
                 "schemata: table_exists() was given schema '{}', and a schema is a MySQL and "
                 "MariaDB setting -- a SQLite connection is one database",
-                schema));
+                detail::before_nul(schema)));
         }
         // `main` alone, as an unqualified sqlite_master is: a TEMP table is the
         // connection's, and an attached database is somebody else's.
@@ -1902,7 +1903,7 @@ bool table_exists(driver::Connection& connection, std::string_view table,
             throw schema_error(std::format(
                 "schemata: table_exists('{}') was asked on a connection with no default "
                 "schema; name the schema to look in",
-                table));
+                detail::before_nul(table)));
         }
         in = stmt->get_string(0);
     }
