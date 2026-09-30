@@ -29,6 +29,7 @@ find_package(Git REQUIRED)
 #   8f169a9  v0.1.0-rc.8, the last before migrations had a phase
 #   b06fa7d  v0.1.0-rc.9, the last before the history table had notes
 #   1da362e  v0.1.0-rc.10, the last before a model's default collation was diffed
+#   fed066f  v0.1.0-rc.11, the last before a column followed the model's default
 #
 # A cache variable, so a build directory configured before a baseline was
 # added keeps its old list until it is given the new one.
@@ -42,6 +43,7 @@ set(SCHEMATA_UPGRADE_BASELINES
     "8f169a9c2b04ffa738430bf1c340d118a1c960a7"
     "b06fa7dbfe6e1ab3c362c434d5cdcc3a14a01ce4"
     "1da362e9d1d90e8822693d94b4e19ead7bc9dc9d"
+    "fed066f9c192359f2f2182804af9648bf8909ece"
     CACHE STRING "Commits whose databases this build must take over")
 
 set(_upgrade_root "${CMAKE_BINARY_DIR}/upgrade")

@@ -3,7 +3,7 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## Unreleased
+## v0.1.0-rc.12 -- 2026-09-30
 
 What the pilot reported from rc.11: R29, R30, R31, R35, R36, R37 and R43, and
 from its friction list K1, K2, K4 and K5; and M3 and M4, from review.
@@ -18,22 +18,27 @@ from its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   rewrites those columns and rebuilds every index over them, so on large
   tables schedule it. It completes rc.11's table-level heal, which gave each
   table the model's default and left the columns created under the old one
-  where they were. The move is additive where it keeps the character set, so
-  a default `ensure_schema()` -- all a TEST or PROD world runs -- makes it,
-  unless a unique index over a column would find two rows equal under the new
-  collation: then it is refused, naming the index and how many rows, until
-  they are told apart or the run is allowed `DiffOptions::allow_destructive`
-  (see below). `verify_schema()` lists the columns first. A model that sets no
-  default keeps its fingerprint, and its columns are not compared.
+  where they were. The move is additive where it keeps the character set, so a
+  default `ensure_schema()` -- all a TEST or PROD world runs -- makes it,
+  unless the table's rows say otherwise or cannot be asked (see the next
+  item): then it is refused, naming why, until the rows are put right or the
+  run is allowed `DiffOptions::allow_destructive`. `verify_schema()` lists the
+  columns first. A model that sets no default keeps its fingerprint, and its
+  columns are not compared. rc.11 joins the upgrade baselines.
 - **A collation change is no longer destructive by itself.** A column moving
   to another collation of the same character set, whether its declared
   collation changed or it follows the model's default, is additive unless the
-  table has rows a unique index would refuse under the new one; a column
-  moving to another character set is destructive, as before, and so are two
-  columns of one unique index moving together and any move on a table that
-  has a generated column, neither of which can be asked beforehand. Code that
-  expected `allow_destructive` to be needed for a collation move now sees it
-  applied by a default run.
+  table's rows would refuse it under the new one: two rows a primary key or
+  unique index over the column finds equal, a row a CHECK over it breaks, a
+  child row that no longer finds its parent under a foreign key lifted around
+  the move. Each is asked with a `SELECT` before the run sends anything, a
+  full scan of the table, by `verify_schema()` as well. A column moving to
+  another character set is destructive, as before, and so is a move that
+  cannot be asked beforehand: two or more columns of one primary key or unique
+  index moving in one run, any move on a table that has a generated column,
+  and one under a CHECK comparing the column with a text column under another
+  collation. Code that expected `allow_destructive` to be needed for a
+  collation move now sees it applied by a default run.
 - **A new CHECK or foreign key is classed by the table's rows** (R35). Both
   were destructive; each is now additive when no row breaks it and
   destructive, naming how many rows and the first, when one does.
@@ -42,11 +47,11 @@ from its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   whose key is materialized once), before the run sends anything;
   `diff_schema()` alone, which reads no rows, still reports them destructive.
   A run that was allowed `allow_destructive` for these alone no longer needs
-  it. A question the server will not answer -- a table the user may not
-  SELECT from, MySQL's `max_execution_time` or MariaDB's `max_statement_time`
-  (1969) -- leaves the operation destructive, its description ending
-  `(the table could not be asked: <why>)`, and
-  `verify_schema()` reports it rather than throwing.
+  it. A question the server will not answer -- a table the user may not SELECT
+  from, MySQL's `max_execution_time` or MariaDB's `max_statement_time` (1969)
+  -- leaves the operation destructive, its description ending `(the table
+  could not be asked: <why>)`, and `verify_schema()` reports it rather than
+  throwing.
 - **`CREATE TABLE` names a column's CHECK on MySQL and MariaDB** (M4), as
   `CK_<table>_<column>`, the name the differ already gave one it added to a
   table already there; the server named one written beside its column
@@ -54,15 +59,20 @@ from its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   already built keep their names: CHECKs are matched by what they say, so
   nothing is renamed and nothing is reported. Code that looked a column's
   CHECK up by the server's name on a table built from now on finds it under
-  `CK_<table>_<column>`.
+  `CK_<table>_<column>`. And an `ADD COLUMN` or `MODIFY COLUMN` no longer
+  writes the CHECK in the column's definition: the differ adds it as its own
+  `ADD CONSTRAINT CK_<table>_<column>`, asked of the rows, so MySQL no longer
+  gains another copy (`t_chk_2`, `t_chk_3`, ...) on every `MODIFY`. On MariaDB
+  a `MODIFY` carries the CHECK the live column holds as its own, as the server
+  printed it, since redefining the column without it would drop it.
 - **`Model::validate()` refuses two CHECKs of one name** where the server
   would: across the schema on MySQL (3822), within a table on MariaDB (1826)
-  and SQLite. A column's own CHECK is named `CK_<table>_<column>` on MySQL
-  and MariaDB, so `a_b.c` and `a.b_c` collide on MySQL, and so does a
-  table's `check()` given that name on both; SQLite keeps a column's own
-  CHECK unnamed, so there only two of a table's `check()`s can collide. The
-  server refused the second partway through a run; rename a table, a column
-  or the table's CHECK.
+  and SQLite. A column's own CHECK is named `CK_<table>_<column>` on MySQL and
+  MariaDB, so `a_b.c` and `a.b_c` collide on MySQL, and so does a table's
+  `check()` given that name on both; SQLite keeps a column's own CHECK
+  unnamed, so there only two of a table's `check()`s can collide. The server
+  refused the second partway through a run; rename a table, a column or the
+  table's CHECK.
 - **`Model::validate()` refuses a hex, bit or national literal in a CHECK on
   MySQL and MariaDB** -- `x'61'`, `0x61`, `b'1100001'`, `0b1100001`, `N'a'`.
   MySQL stores them as `0x61` or `_utf8mb3'a'` and MariaDB as `'a'`, so the
@@ -72,6 +82,26 @@ from its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   either case, `0x` and `0b` in lower case only and followed by digits of
   their base alone -- `0X61`, `0B1` and `0xg` are column names there, and not
   refused. SQLite, which keeps the text it is given, is unchanged.
+- **`Model::validate()` refuses a foreign key whose text columns the model
+  collates differently** on MySQL and MariaDB -- a column's own collation, or
+  the model's default where it names none -- naming both columns and both
+  collations. The server refused such a key at `CREATE TABLE` (MySQL 3780,
+  MariaDB 1005), or partway through a run that moved one end. A key into
+  another schema is held to the model bound to it (`SchemaBinding::model`). A
+  run that would move one end of a text key into or out of another schema is
+  refused before anything is sent, naming the order that works, where it
+  failed re-adding the key with the key dropped.
+- **A foreign key differing from the model's only by name is renamed in
+  place** (R36) on MySQL and MariaDB, by one additive `ALTER TABLE ... DROP
+  FOREIGN KEY old, ADD CONSTRAINT new ...`, where it was dropped and added
+  again as a destructive change that read every row. That statement runs with
+  the session's `foreign_key_checks` at 0 for it alone, put back to what it
+  was afterwards whether it succeeded or not, and the rows are not read again.
+  `SchemaOperation::suspends_foreign_keys`, which was only ever set on SQLite,
+  is set on such an operation: a caller applying a diff's statements itself
+  does the same for it. A run that was allowed `allow_destructive` for such a
+  rename alone no longer needs it; two live keys of the shape are not guessed
+  between, and are dropped and added as before.
 - **A statement refused a privilege is a `query_error`, not a
   `connection_error`** (R31). MySQL and MariaDB errors 1044, 1045 and 1049
   raised by a statement -- a prepare, an execute, a fetch, `execute()` -- now
@@ -84,26 +114,34 @@ from its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   `SQLITE_NOTADB`, `SQLITE_PERM` and `SQLITE_AUTH`: a `connection_error` while
   the file is opened, a `query_error` on a statement -- an `ATTACH` of a file
   that cannot be opened, say. Opening now reads the file's header in every
-  mode, so a file that is no database is a `connection_error` from
-  `sqlite()` read-only or with `wal = false` too, where it was a
-  `query_error` from the first statement.
-- **An upsert whose key check cannot find the table is a
-  `query_build_error`** (K1) in three more cases: 1109, from a session
-  defaulted to `information_schema`, and 1046, from one with no default
-  schema, which went on as the server's `query_error`; and 1049, the
-  connection's default schema no longer there, which went on as a
-  `connection_error`. 1146 already was one. A `BulkOptions::schema` dropped
-  since the connection found it is a `schema_error` naming it, as the up-front
-  check raises.
-- **`upsert_rows()` reads a table's unique keys once per connection** (K4).
-  A unique key another connection or process adds or drops is seen after the
+  mode, so a file that is no database is a `connection_error` from `sqlite()`
+  read-only or with `wal = false` too, where it was a `query_error` from the
+  first statement. And where Schemata moves a session into a named schema --
+  `DiffOptions::schema`, `read_schema(connection, schema)` -- a `USE` the
+  server refuses with 1049 once the schema was found is the `schema_error` a
+  schema not there is refused with.
+- **An upsert whose key check cannot find the table is a `query_build_error`**
+  (K1) in three more cases: 1109, from a session defaulted to
+  `information_schema`, and 1046, from one with no default schema, which went
+  on as the server's `query_error`; and 1049, the connection's default schema
+  no longer there, which went on as a `connection_error`. 1146 already was
+  one. A `BulkOptions::schema` dropped since the connection found it is a
+  `schema_error` naming it, as the up-front check raises.
+- **`upsert_rows()` reads a table's unique keys once per connection** (K4). A
+  unique key another connection or process adds or drops is seen after the
   connection's statement cache is next emptied, not at the next call: follow
   such DDL with `clear_statement_cache()` or
   `ConnectionPool::clear_statement_caches()`, as for the statement cache. A
   pool at the default `reset_session_on_return = true` reads them once per
   lease.
-- **`driver::Connection` gains a private member**, so a driver built outside
-  this tree needs a rebuild (there is no ABI promise before 1.0).
+- **A driver or caller built outside this tree needs a rebuild** (there is no
+  ABI promise before 1.0). `driver::Connection` gains a private member, the
+  facts the multi-row writes keep per connection (`SessionFacts`), beside
+  rc.11's virtual `max_parameters()`. `BulkOptions` gains `schema` and
+  `schema_bindings`, and `SchemaSnapshot` gains `backslash_escapes` (true in a
+  snapshot built by hand), each after every member before it, so a brace
+  initializer written for rc.11 means what it meant; `bulk_sql()` takes a
+  defaulted `schema` last.
 
 ### Schemas
 
