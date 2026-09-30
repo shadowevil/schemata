@@ -22,6 +22,7 @@ add_library(sch_core STATIC
     query/rows.cpp
     query/tracker.cpp
     scaffold/emit.cpp
+    schema/copy.cpp
     schema/differ.cpp
     schema/manage.cpp
     schema/migrate.cpp

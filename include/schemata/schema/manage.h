@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -21,6 +22,11 @@ struct EnsureResult {
     /// True when the live schema was never read because the recorded
     /// fingerprint already matched the model.
     bool skipped_by_fingerprint = false;
+
+    /// The schema the run copied the target into before its first statement
+    /// (`DiffOptions::backup_schema`, `DiffOptions::backup`), as the server
+    /// has it; empty when it made no copy.
+    std::string backup_schema{};
 };
 
 /// Build and heal: bring the database in line with the model.
@@ -135,6 +141,67 @@ struct EnsureDatabaseResult {
 ///         which the implicit commit of CREATE DATABASE would end.
 EnsureDatabaseResult ensure_database(driver::Connection& connection, std::string_view name,
                                      std::string_view collation = {});
+
+/// What `copy_schema()` copied.
+struct CopySchemaResult {
+    /// The base tables created in the new schema.
+    std::size_t tables = 0;
+
+    /// The rows written into them, every table's together.
+    std::int64_t rows = 0;
+};
+
+/// Copy a schema into a new one: every base table, with its rows, as one
+/// consistent snapshot of `from` had them. MySQL and MariaDB only.
+///
+/// `to` is created with `from`'s default character set and collation, and each
+/// base table of `from` in it with `CREATE TABLE to.t LIKE from.t` -- all of
+/// them first, since each commits implicitly. Then, in one transaction at
+/// REPEATABLE READ whatever the session's own level, the snapshot is opened
+/// and each table's rows are read from it -- plain SELECTs, consistent reads
+/// that take no lock, so the live tables' writers are neither blocked nor
+/// seen: a row written after the snapshot opened is not in the copy -- and
+/// written into the copy through the client, as `insert_rows()` writes, a page
+/// of at most 2,000 rows at a time. A table with a primary key of numbers,
+/// strings, dates or times is read in pages in key order; one without, or keyed
+/// on an ENUM, a SET or a prefix of a TEXT or BLOB, is read whole, and holds
+/// its rows in the client while they are written. The session's `sql_mode`
+/// and `time_zone` are set for the copy -- a key of 0 copied as 0, a TIMESTAMP
+/// read and written in UTC -- and put back after it.
+///
+/// Not `INSERT INTO to.t SELECT * FROM from.t`, which reads `from.t` with
+/// shared locks on every row it passes -- the live server's writers wait for
+/// the copy -- and from no snapshot but each statement's own, so no two tables
+/// agree.
+///
+/// **What the copy holds.** Each table's columns -- a generated one as its
+/// expression, recomputed from the copied columns -- its indexes, its CHECK
+/// constraints (on MySQL under names of the server's making, `t_chk_1`; MariaDB
+/// keeps them), its engine, character set, collation and comment, and its
+/// rows. **Not** its foreign keys, which `LIKE` leaves out (the index each
+/// stood on is copied), nor its triggers, nor the AUTO_INCREMENT counter: the
+/// copy's is the next after its highest key, as a reload's would be. Views,
+/// MariaDB sequences, routines and events are not copied; a MariaDB
+/// system-versioned table is refused, its history being the server's to write.
+/// A table another engine keeps than InnoDB -- MyISAM, say -- has no snapshot,
+/// and is copied as it is when it is read. A table altered after the snapshot
+/// opened fails the copy (MySQL error 1412), rather than be copied as neither
+/// version. The rows of each table are held by the transaction until it
+/// commits: a long copy keeps the undo of every write since on the server, as
+/// `mysqldump --single-transaction` does, and an ALTER on a table it has read
+/// waits for it.
+///
+/// A failure after `to` was created drops it again. Values travel through the
+/// client in the connection's character set, which is utf8mb4 unless
+/// `MySqlOptions::charset` says otherwise.
+///
+/// 	hrows schema_error on SQLite -- whose database is one file, copied whole
+///         by the online backup API (`sqlite3_backup_init()`) or `VACUUM INTO`
+///         -- inside a transaction the caller opened, for a name that cannot be
+///         a schema's, for a `from` the server does not have, and for a `to`
+///         it already has; whatever the server raises otherwise.
+CopySchemaResult copy_schema(driver::Connection& connection, std::string_view from,
+                             std::string_view to);
 
 /// Whether the server has a database -- a schema -- by this name.
 ///

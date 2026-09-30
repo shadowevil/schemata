@@ -363,31 +363,10 @@ auto on_target(driver::Connection& connection, const Access& access, Body&& body
 // Reading a value
 // ---------------------------------------------------------------------------
 
-/// A value as the engine hands it back, for a column no model types.
-[[nodiscard]] Value natural_value(const driver::Statement& row, int index) {
-    switch (row.cell_kind(index)) {
-        case driver::CellKind::null:    return Value{};
-        case driver::CellKind::integer: return Value{row.get_int64(index)};
-        case driver::CellKind::unsigned_integer: {
-            // Signed where it fits, so an UNSIGNED column's 5 is the 5 an
-            // INT's is -- and SQLite's, which has no unsigned integer.
-            const auto bits = static_cast<std::uint64_t>(row.get_int64(index));
-            if (bits <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-                return Value{static_cast<std::int64_t>(bits)};
-            }
-            return Value{bits};
-        }
-        case driver::CellKind::real: return Value{row.get_double(index)};
-        case driver::CellKind::text: return Value{row.get_string(index)};
-        case driver::CellKind::blob: return Value{row.get_blob(index)};
-    }
-    return Value{row.get_string(index)};
-}
-
 [[nodiscard]] Value cell_value(const driver::Statement& row, int index, const Column* column,
                                std::string_view table) {
     if (column == nullptr) {
-        return natural_value(row, index);
+        return detail::natural_value(row, index);
     }
     try {
         return read_column(row, index, column->type);
@@ -469,6 +448,26 @@ struct Read {
 // ---------------------------------------------------------------------------
 
 namespace detail {
+
+Value natural_value(const driver::Statement& row, int index) {
+    switch (row.cell_kind(index)) {
+        case driver::CellKind::null:    return Value{};
+        case driver::CellKind::integer: return Value{row.get_int64(index)};
+        case driver::CellKind::unsigned_integer: {
+            // Signed where it fits, so an UNSIGNED column's 5 is the 5 an
+            // INT's is -- and SQLite's, which has no unsigned integer.
+            const auto bits = static_cast<std::uint64_t>(row.get_int64(index));
+            if (bits <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                return Value{static_cast<std::int64_t>(bits)};
+            }
+            return Value{bits};
+        }
+        case driver::CellKind::real: return Value{row.get_double(index)};
+        case driver::CellKind::text: return Value{row.get_string(index)};
+        case driver::CellKind::blob: return Value{row.get_blob(index)};
+    }
+    return Value{row.get_string(index)};
+}
 
 RowFilter compare_filter(RowFilterOp op, std::string_view column, Value value) {
     require_filter_value(value, column);

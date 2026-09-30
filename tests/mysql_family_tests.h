@@ -25,6 +25,7 @@
 #include <schemata/context/pool.h>
 #include <schemata/query/query.h>
 
+#include "schema/copy.h"
 #include "schema/schema_lock.h"
 #include "driver/session_facts.h"
 #include "schema/target_schema.h"
@@ -84,6 +85,25 @@ struct schemata::Entity<sch_test::mysql_family::UnsignedKeyed> {
         e.table("unsigned_keyed");
         SCH_KEY(e, id);
         SCH_PROP(e, label).max_length(32);
+    }
+};
+
+namespace sch_test::mysql_family {
+
+/// A table a run drops a column of: the destructive change a backup is for.
+struct BackupItem {
+    std::int32_t id = 0;
+    std::string  name;
+};
+
+} // namespace sch_test::mysql_family
+
+template <>
+struct schemata::Entity<sch_test::mysql_family::BackupItem> {
+    static void describe(schemata::EntityBuilder<sch_test::mysql_family::BackupItem>& e) {
+        e.table("bk_items");
+        e.key("id", &sch_test::mysql_family::BackupItem::id);
+        e.prop("name", &sch_test::mysql_family::BackupItem::name).max_length(32);
     }
 };
 
@@ -6743,6 +6763,388 @@ inline void a_read_by_name_types_values_as_the_server_sends_them(std::string_vie
     for (std::size_t i = 1; i < second.size(); ++i) {
         CHECK(second[i].is_null());
     }
+}
+
+// ---------------------------------------------------------------------------
+// A copy of the schema before a destructive change (R38)
+// ---------------------------------------------------------------------------
+
+using sch_test::bulk_roundtrip::message_of;
+
+inline bool schema_has_column(schemata::driver::Connection& db, std::string_view schema,
+                              std::string_view table, std::string_view column) {
+    auto stmt = db.prepare("SELECT 1 FROM information_schema.COLUMNS "
+                           "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?");
+    stmt->bind(0, schema);
+    stmt->bind(1, table);
+    stmt->bind(2, column);
+    return stmt->step();
+}
+
+/// A session variable's value, as text.
+inline std::string session_text(schemata::driver::Connection& db, std::string_view sql) {
+    auto stmt = db.prepare(sql);
+    return stmt->step() ? stmt->get_string(0) : std::string{};
+}
+
+inline const schemata::Model& backup_model() {
+    static const schemata::Model model = [] {
+        schemata::Model m;
+        m.add<BackupItem>();
+        return m;
+    }();
+    return model;
+}
+
+/// Base tables of a schema, by name, each with its rows counted.
+inline std::map<std::string, std::int64_t> table_rows(schemata::driver::Connection& db,
+                                                      std::string_view            schema) {
+    std::vector<std::string> names;
+    {
+        auto stmt = db.prepare("SELECT TABLE_NAME FROM information_schema.TABLES "
+                               "WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'");
+        stmt->bind(0, schema);
+        while (stmt->step()) {
+            names.push_back(stmt->get_string(0));
+        }
+    }
+    std::map<std::string, std::int64_t> out;
+    for (const auto& name : names) {
+        out[name] = session_int(
+            db, std::format("SELECT COUNT(*) FROM {}.{}",
+                            schemata::quote_identifier(schema, db.dialect()),
+                            schemata::quote_identifier(name, db.dialect())));
+    }
+    return out;
+}
+
+/// The table a run drops a column of, with rows past one page, a table keyed
+/// on two columns, one with no key at all, and one with a key into the first:
+/// every one of them base tables the copy must hold.
+inline void build_backup_fixture(schemata::driver::Connection& db) {
+    db.execute("CREATE TABLE bk_items (id INT NOT NULL PRIMARY KEY, "
+               "name VARCHAR(32) NOT NULL, extra INT NULL) ENGINE=InnoDB "
+               "DEFAULT CHARSET=utf8mb4");
+    db.execute("CREATE TABLE bk_pairs (a INT NOT NULL, b VARCHAR(8) NOT NULL, v INT, "
+               "PRIMARY KEY (a, b)) ENGINE=InnoDB");
+    db.execute("CREATE TABLE bk_loose (v INT, w VARCHAR(8)) ENGINE=InnoDB");
+    db.execute("CREATE TABLE bk_refs (id BIGINT AUTO_INCREMENT PRIMARY KEY, "
+               "item INT NOT NULL, CONSTRAINT fk_bk_refs_item FOREIGN KEY (item) "
+               "REFERENCES bk_items (id)) ENGINE=InnoDB");
+    using schemata::Value;
+    std::vector<std::vector<Value>> items;
+    std::vector<std::vector<Value>> pairs;
+    std::vector<std::vector<Value>> loose;
+    for (std::int64_t i = 1; i <= 4100; ++i) {
+        items.push_back({Value(i), Value(std::format("item {}", i)), Value(i * 3)});
+        pairs.push_back({Value(i % 7), Value(std::format("b{}", i)), Value(i)});
+        loose.push_back({Value(i % 11), Value(std::format("w{}", i % 13))});
+    }
+    (void)schemata::insert_rows(db, "bk_items", {"id", "name", "extra"}, items);
+    (void)schemata::insert_rows(db, "bk_pairs", {"a", "b", "v"}, pairs);
+    (void)schemata::insert_rows(db, "bk_loose", {"v", "w"}, loose);
+    db.execute("INSERT INTO bk_refs (item) SELECT id FROM bk_items WHERE id <= 50");
+}
+
+/// The lock's holder, asked from another connection in the same schema: the
+/// name every Schemata build takes, MD5 where the server has it.
+inline std::int64_t schema_lock_holder(schemata::driver::Connection& other) {
+    for (const auto* name : {"CONCAT('schemata_migrate_', MD5(IFNULL(DATABASE(), '')))",
+                             "CONCAT('schemata_migrate_', "
+                             "LEFT(SHA2(IFNULL(DATABASE(), ''), 256), 32))"}) {
+        try {
+            auto stmt = other.prepare(std::format("SELECT IS_USED_LOCK({})", name));
+            if (stmt->step() && !stmt->is_null(0)) {
+                return stmt->get_int64(0);
+            }
+        } catch (const schemata::database_error&) {
+            // No MD5() on this server: the other name is the one.
+        }
+    }
+    return -1;
+}
+
+/// Clears the copy hook however the test leaves.
+struct CopyHookGuard {
+    explicit CopyHookGuard(std::function<void(std::string_view)> hook) {
+        schemata::detail::copy_schema_hook() = std::move(hook);
+    }
+    ~CopyHookGuard() { schemata::detail::copy_schema_hook() = nullptr; }
+    CopyHookGuard(const CopyHookGuard&)            = delete;
+    CopyHookGuard& operator=(const CopyHookGuard&) = delete;
+};
+
+/// The pilot's R38: a run whose settled diff drops something, let through,
+/// first copies the schema -- every base table, every row -- under the lock
+/// the run holds, and says what it named the copy.
+inline void ensure_copies_the_schema_before_a_destructive_change(std::string_view p,
+                                                                 std::uint16_t    port,
+                                                                 const ConnectFn& c) {
+    auto s = scratch(p, port, c);
+    build_backup_fixture(s.db());
+    const auto before = table_rows(s.db(), s.name());
+    CHECK_EQ(before.size(), std::size_t{4});
+
+    auto       other  = s.connect();
+    const auto self   = session_int(s.db(), "SELECT CONNECTION_ID()");
+    int        copied = 0;
+    const CopyHookGuard hook([&](std::string_view) {
+        // Taken under the run's own lock: the other connection sees it held,
+        // by this one.
+        CHECK_EQ(schema_lock_holder(*other), self);
+        ++copied;
+    });
+
+    schemata::DiffOptions options;
+    options.allow_destructive = true;
+    options.backup            = true;
+    const auto result         = schemata::ensure_schema(s.db(), backup_model(), options);
+    const ExtraDatabase copy(scratch_options(p, port, s), c, result.backup_schema);
+
+    CHECK(result.diff.has_destructive());
+    CHECK(result.backup_schema.starts_with(s.name() + "__bk_"));
+    CHECK_EQ(result.backup_schema.size(), s.name().size() + 20);
+    CHECK(schemata::schema_exists(s.db(), result.backup_schema));
+    CHECK_EQ(copied, 4);
+
+    // Every base table, every row -- the column the run dropped included.
+    CHECK(table_rows(s.db(), result.backup_schema) == before);
+    CHECK(!schema_has_column(s.db(), s.name(), "bk_items", "extra"));
+    CHECK(schema_has_column(s.db(), result.backup_schema, "bk_items", "extra"));
+    CHECK_EQ(session_int(s.db(), std::format("SELECT SUM(extra) FROM {}.bk_items",
+                                             result.backup_schema)),
+             std::int64_t{3 * 4100 * 4101 / 2});
+    // No foreign key: LIKE leaves them out.
+    CHECK_EQ(session_int(s.db(), std::format(
+                                     "SELECT COUNT(*) FROM information_schema."
+                                     "REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = '{}'",
+                                     result.backup_schema)),
+             std::int64_t{0});
+    CHECK_EQ(current_schema(s.db()), s.name());
+}
+
+/// A run with nothing destructive copies nothing, and neither does one whose
+/// destructive change is refused.
+inline void ensure_copies_nothing_without_a_destructive_change(std::string_view p,
+                                                               std::uint16_t    port,
+                                                               const ConnectFn& c) {
+    auto s = scratch(p, port, c);
+    s.db().execute("CREATE TABLE bk_items (id INT NOT NULL PRIMARY KEY, name VARCHAR(32) "
+                   "NOT NULL, extra INT NULL)");
+    const auto named = [&](std::string_view like) {
+        return session_int(s.db(),
+                           std::format("SELECT COUNT(*) FROM information_schema.SCHEMATA "
+                                       "WHERE SCHEMA_NAME LIKE '{}'",
+                                       like));
+    };
+
+    // Refused: allow_destructive is not set, so there is no copy either.
+    schemata::DiffOptions refused;
+    refused.backup = true;
+    CHECK_THROWS_AS(schemata::ensure_schema(s.db(), backup_model(), refused),
+                    schemata::schema_error);
+    CHECK_EQ(named(s.name() + "\\_\\_bk\\_%"), std::int64_t{0});
+
+    // Nothing destructive: an additive change, the column the model has and
+    // the table lacks.
+    s.db().execute("ALTER TABLE bk_items DROP COLUMN extra, DROP COLUMN name");
+    schemata::DiffOptions allowed;
+    allowed.allow_destructive = true;
+    allowed.backup_schema     = s.name() + "_never";
+    const auto result         = schemata::ensure_schema(s.db(), backup_model(), allowed);
+    CHECK(!result.diff.empty());
+    CHECK(!result.diff.has_destructive());
+    CHECK(result.backup_schema.empty());
+    CHECK(!schemata::schema_exists(s.db(), s.name() + "_never"));
+    CHECK_EQ(named(s.name() + "\\_\\_bk\\_%"), std::int64_t{0});
+}
+
+/// A name the copy could never have is refused before anything is read, and
+/// one the server already has before the run's first statement: either way
+/// nothing is changed.
+inline void a_backup_name_that_cannot_be_made_is_refused_first(std::string_view p,
+                                                               std::uint16_t    port,
+                                                               const ConnectFn& c) {
+    auto s = scratch(p, port, c);
+    s.db().execute("CREATE TABLE bk_items (id INT NOT NULL PRIMARY KEY, name VARCHAR(32) "
+                   "NOT NULL, extra INT NULL)");
+    const auto untouched = [&] {
+        return schema_has_column(s.db(), s.name(), "bk_items", "extra") &&
+               schemata::recorded_fingerprint(s.db()).empty();
+    };
+
+    schemata::DiffOptions options;
+    options.allow_destructive = true;
+
+    // Past 64 characters.
+    options.backup_schema = s.name() + std::string(40, 'x');
+    const auto too_long   = message_of<schemata::schema_error>(
+        [&] { (void)schemata::ensure_schema(s.db(), backup_model(), options); });
+    CHECK(too_long.find("backup_schema") != std::string::npos);
+    CHECK(untouched());
+
+    // Named after a schema whose own name leaves no room for the stamp.
+    const auto   admin = scratch_options(p, port, s);
+    const ExtraDatabase long_schema(admin, c, s.name() + "_" + std::string(20, 'l'));
+    s.db().execute(std::format("CREATE DATABASE {}", long_schema.name()));
+    s.db().execute(std::format("CREATE TABLE {}.bk_items (id INT NOT NULL PRIMARY KEY, "
+                               "name VARCHAR(32) NOT NULL, extra INT NULL)",
+                               long_schema.name()));
+    schemata::DiffOptions stamped;
+    stamped.allow_destructive = true;
+    stamped.backup            = true;
+    stamped.schema            = long_schema.name();
+    const auto no_room        = message_of<schemata::schema_error>(
+        [&] { (void)schemata::ensure_schema(s.db(), backup_model(), stamped); });
+    CHECK(no_room.find("64") != std::string::npos);
+    CHECK(schema_has_column(s.db(), long_schema.name(), "bk_items", "extra"));
+
+    // One the server has: refused once the run knows it would copy, and
+    // before it changes anything.
+    const ExtraDatabase taken(admin, c, s.name() + "_taken");
+    s.db().execute(std::format("CREATE DATABASE {}", taken.name()));
+    options.backup_schema = taken.name();
+    const auto exists     = message_of<schemata::schema_error>(
+        [&] { (void)schemata::ensure_schema(s.db(), backup_model(), options); });
+    CHECK(exists.find("already has a schema") != std::string::npos);
+    CHECK(untouched());
+    CHECK(table_rows(s.db(), taken.name()).empty());
+
+    // A name no identifier can be.
+    options.backup_schema = "bad name ";
+    CHECK_THROWS_AS(schemata::ensure_schema(s.db(), backup_model(), options),
+                    schemata::schema_error);
+    CHECK(untouched());
+}
+
+/// copy_schema(): every table and row, whatever it is keyed on, the new
+/// schema under the old one's defaults; and what it refuses.
+inline void copy_schema_copies_every_table_and_row(std::string_view p, std::uint16_t port,
+                                                   const ConnectFn& c) {
+    using schemata::Value;
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    build_backup_fixture(db);
+    // Keys a double cannot tell apart, compared as DECIMALs; a key of 0 in an
+    // AUTO_INCREMENT column; a key the keyset cannot page (ENUM); a generated
+    // column; bytes; a TIMESTAMP in the hour a clock change repeats elsewhere.
+    db.execute("CREATE TABLE bk_decimal (k DECIMAL(30, 0) NOT NULL PRIMARY KEY, v INT)");
+    std::vector<std::vector<Value>> decimals;
+    for (int i = 0; i < 2500; ++i) {
+        decimals.push_back(
+            {Value(std::format("1000000000000000000{:04}", i)), Value(std::int64_t{i})});
+    }
+    (void)schemata::insert_rows(db, "bk_decimal", {"k", "v"}, decimals);
+    db.execute("CREATE TABLE bk_zero (id INT AUTO_INCREMENT PRIMARY KEY, v INT) "
+               "AUTO_INCREMENT = 500");
+    db.execute("SET SESSION sql_mode = CONCAT(@@sql_mode, ',NO_AUTO_VALUE_ON_ZERO')");
+    db.execute("INSERT INTO bk_zero VALUES (0, 1), (7, 2)");
+    db.execute("CREATE TABLE bk_enum (e ENUM('z', 'a', 'm') NOT NULL PRIMARY KEY, "
+               "g INT AS (LENGTH(e) * 2) STORED, b VARBINARY(8), t TIMESTAMP(3) NULL)");
+    db.execute("SET SESSION time_zone = '+00:00'");
+    db.execute("INSERT INTO bk_enum (e, b, t) VALUES "
+               "('m', X'00FF', '2026-10-25 01:30:00.125'), ('z', X'', NULL), "
+               "('a', NULL, '2026-10-25 00:30:00.500')");
+    db.execute("CREATE VIEW bk_view AS SELECT id FROM bk_items");
+
+    const auto admin  = scratch_options(p, port, s);
+    const ExtraDatabase copy(admin, c, s.name() + "_copy");
+    const auto mode   = session_text(db, "SELECT @@SESSION.sql_mode");
+    const auto result = schemata::copy_schema(db, s.name(), copy.name());
+    // The session's settings are its own again.
+    CHECK_EQ(session_text(db, "SELECT @@SESSION.sql_mode"), mode);
+    CHECK_EQ(session_text(db, "SELECT @@SESSION.time_zone"), std::string("+00:00"));
+    const auto rows   = table_rows(db, s.name());
+    CHECK_EQ(result.tables, rows.size());
+    CHECK_EQ(result.tables, std::size_t{7});
+    std::int64_t total = 0;
+    for (const auto& [table, count] : rows) {
+        total += count;
+    }
+    CHECK_EQ(result.rows, total);
+    CHECK(table_rows(db, copy.name()) == rows);
+    CHECK(!schema_has_table(db, copy.name(), "bk_view"));
+
+    // Each row as it was: the checksum of every table the same in both.
+    for (const auto& [table, count] : rows) {
+        const auto sum = [&](const std::string& schema) {
+            auto stmt = db.prepare(std::format("CHECKSUM TABLE {}.{}", schema, table));
+            return stmt->step() ? stmt->get_int64(1) : -1;
+        };
+        CHECK_EQ(sum(copy.name()), sum(s.name()));
+    }
+    CHECK_EQ(session_int(db, std::format("SELECT COUNT(*) FROM {}.bk_zero WHERE id = 0",
+                                         copy.name())),
+             std::int64_t{1});
+    CHECK_EQ(database_collation(db, copy.name()), database_collation(db, s.name()));
+
+    // Refused: a target the server has, a source it has not, a name no
+    // schema can have, and inside a transaction.
+    const auto exists = message_of<schemata::schema_error>(
+        [&] { (void)schemata::copy_schema(db, s.name(), copy.name()); });
+    CHECK(exists.find("already there") != std::string::npos);
+    const auto missing = message_of<schemata::schema_error>([&] {
+        (void)schemata::copy_schema(db, "schemata_test_no_such_schema", s.name() + "_n");
+    });
+    CHECK(missing.find("no schema 'schemata_test_no_such_schema'") != std::string::npos);
+    CHECK(!schemata::schema_exists(db, s.name() + "_n"));
+    CHECK_THROWS_AS(schemata::copy_schema(db, s.name(), std::string(65, 'n')),
+                    schemata::schema_error);
+    db.begin();
+    CHECK_THROWS_AS(schemata::copy_schema(db, s.name(), s.name() + "_t"),
+                    schemata::schema_error);
+    db.rollback();
+}
+
+/// The copy reads one snapshot, and takes no lock on what it reads: rows
+/// written on another connection once it has begun -- into a table already
+/// copied and into one not yet read -- neither wait for it nor reach it.
+inline void a_copy_reads_one_snapshot_and_blocks_no_writer(std::string_view p,
+                                                           std::uint16_t    port,
+                                                           const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE snap_a (id INT PRIMARY KEY, v INT) ENGINE=InnoDB");
+    db.execute("CREATE TABLE snap_b (id INT PRIMARY KEY, v INT) ENGINE=InnoDB");
+    db.execute("INSERT INTO snap_a VALUES (1, 10), (2, 20), (3, 30)");
+    db.execute("INSERT INTO snap_b VALUES (1, 100), (2, 200)");
+
+    auto writer = s.connect();
+    // A second, not the default fifty: a write the copy's reads had locked
+    // out would fail here, rather than pass once they were done.
+    writer->execute("SET SESSION innodb_lock_wait_timeout = 1");
+    bool wrote = false;
+    const CopyHookGuard hook([&](std::string_view table) {
+        if (table != "snap_a") {
+            return;
+        }
+        // snap_a is copied, snap_b is not yet read.
+        writer->execute("INSERT INTO snap_a VALUES (4, 40)");
+        writer->execute("UPDATE snap_a SET v = 11 WHERE id = 1");
+        writer->execute("DELETE FROM snap_a WHERE id = 3");
+        writer->execute("INSERT INTO snap_b VALUES (3, 300)");
+        writer->execute("UPDATE snap_b SET v = 101 WHERE id = 1");
+        wrote = true;
+    });
+
+    const ExtraDatabase copy(scratch_options(p, port, s), c, s.name() + "_snap");
+    (void)schemata::copy_schema(db, s.name(), copy.name());
+    CHECK(wrote);
+
+    const auto in = [&](const std::string& schema, std::string sql) {
+        sql.replace(sql.find("{}"), 2, schema);
+        return session_int(db, sql);
+    };
+    // The live tables have every write.
+    CHECK_EQ(in(s.name(), "SELECT COUNT(*) FROM {}.snap_a"), std::int64_t{3});
+    CHECK_EQ(in(s.name(), "SELECT COUNT(*) FROM {}.snap_b"), std::int64_t{3});
+    // The copy has none: both tables as they were when it began, snap_b
+    // included, though it was read after the writes committed.
+    CHECK_EQ(in(copy.name(), "SELECT COUNT(*) FROM {}.snap_a"), std::int64_t{3});
+    CHECK_EQ(in(copy.name(), "SELECT v FROM {}.snap_a WHERE id = 1"), std::int64_t{10});
+    CHECK_EQ(in(copy.name(), "SELECT COUNT(*) FROM {}.snap_a WHERE id = 3"), std::int64_t{1});
+    CHECK_EQ(in(copy.name(), "SELECT COUNT(*) FROM {}.snap_b"), std::int64_t{2});
+    CHECK_EQ(in(copy.name(), "SELECT v FROM {}.snap_b WHERE id = 1"), std::int64_t{100});
 }
 
 } // namespace sch_test::mysql_family

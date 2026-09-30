@@ -311,6 +311,39 @@ struct DiffOptions {
     /// process that creates every schema it uses may connect with
     /// `information_schema` as its default.
     std::string schema{};
+
+    /// Copy the schema into a new one before a run that destroys something,
+    /// under this name. See `backup`, which names the copy itself.
+    ///
+    /// MySQL and MariaDB only. The copy is made only when the diff the run is
+    /// about to apply -- settled, after the rows were asked (see
+    /// `SchemaOperation::probes`) -- holds a destructive operation, which it
+    /// can only once `allow_destructive` lets it through: inside the schema
+    /// lock `ensure_schema()` holds for the run, after everything was read and
+    /// before its first statement. A run with nothing destructive copies
+    /// nothing. `EnsureResult::backup_schema` names the copy made.
+    ///
+    /// What the copy holds, and how it is taken, is `copy_schema()`'s: every
+    /// base table, each created `LIKE` its original and filled from one
+    /// consistent snapshot of the schema, without a lock on the live tables;
+    /// no foreign key, no trigger. It is the caller's to keep or drop.
+    ///
+    /// Refused with `schema_error` before anything is read: on SQLite, and a
+    /// name that cannot be a schema's (`identifier_problem()`, 64 characters
+    /// at most). One the server already has is refused as the copy is about to
+    /// be made -- still before the run's first statement, and so before
+    /// anything is changed. A copy that fails stops the run there, with
+    /// nothing applied.
+    std::string backup_schema{};
+
+    /// Copy the schema before a run that destroys something, as
+    /// `backup_schema` does, into one named `<schema>__bk_<yyyymmdd>_<hhmmss>`
+    /// after the schema the run changes and the UTC time the call began:
+    /// `hb_world__bk_20260930_141503`. Letters, digits and underscores, so
+    /// valid unquoted, and they sort by time. A schema name longer than 43
+    /// characters makes one longer than the 64 a schema may have, and is
+    /// refused. `backup_schema`, where it is set, is the name instead.
+    bool backup = false;
 };
 
 /// Compare the model against a live schema.

@@ -1594,6 +1594,44 @@ sent: an `in()` list is where that happens, and its length is the caller's to
 split. Each length of list is also its own statement text, so lists of many
 lengths fill the statement cache with one statement per length.
 
+### A schema copy reads one snapshot through the client, and exists only on the servers
+
+`ensure_schema()` copies the schema before a destructive change when asked
+(`DiffOptions::backup_schema`, `backup`), and `copy_schema()` makes the same
+copy on its own. The obvious copy is the server's own, `CREATE TABLE ... LIKE`
+and `INSERT INTO copy.t SELECT * FROM live.t` per table, and it is the one the
+pilot ran. Under InnoDB's REPEATABLE READ the `SELECT` half of that statement
+is not a consistent read: InnoDB reads the live table with shared next-key
+locks, so that the statement means the same replayed from a binary log, and
+reads the latest committed rows. Every writer to the table waits for the copy,
+and each table is copied as of its own statement -- thirty tables, thirty
+moments.
+
+So the copy creates every shell first -- `LIKE` is DDL, and commits -- and then
+opens one transaction at REPEATABLE READ, whatever the session's level, takes
+its snapshot with a first consistent read, and reads every table from it with
+plain `SELECT`s, which take no lock. The rows cross the client and go back in
+through the bulk writer of `insert_rows()`, a page of at most 2,000 at a time,
+read in primary-key order after the last page's final key; a DECIMAL key is
+compared as a DECIMAL, since the server compares one with a string as a double.
+One connection does both, because the MySQL family's client stores a result
+whole before the first row is stepped to, so the writes can go between reads.
+The transaction the rows are written in is the snapshot's own: committing a
+page would end the snapshot.
+
+It costs a round trip of every row: on thirty tables and 91,394 rows it took
+about 2.1 s on MySQL 8.4 where the server-side copy took 1.5 s, and 0.85 s on
+MariaDB 12.3 where that took 0.4 s. What that buys is a copy that is one moment
+of the schema, with the live server writing throughout.
+
+What `LIKE` does not carry, the copy does not have: foreign keys -- which also
+means the tables can be filled in any order -- triggers, and the AUTO_INCREMENT
+counter. MySQL renames the CHECKs it copies. Views, sequences, routines and
+events are not base tables and are left out. SQLite has no schemas to copy
+between, and its database is a file that the online backup API and `VACUUM
+INTO` copy whole and consistently; asked for a copy, it is refused, pointing at
+those.
+
 ## Settled, for now
 
 ### Licence -- none, all rights reserved

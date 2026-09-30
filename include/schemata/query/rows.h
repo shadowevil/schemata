@@ -407,6 +407,10 @@ namespace detail {
 /// `NO_BACKSLASH_ESCAPES` is set, and which is no escape at all on SQLite.
 inline constexpr char like_escape = '!';
 
+/// A value as the engine hands it back, for a column no model types
+/// (`Statement::cell_kind()`): what `select_rows()` reads without a model.
+[[nodiscard]] Value natural_value(const driver::Statement& row, int index);
+
 /// `prefix` as a `LIKE` pattern matching what begins with it: each `!`, `%`
 /// and `_` escaped with `!`, and a `%` after.
 [[nodiscard]] std::string like_prefix(std::string_view prefix);

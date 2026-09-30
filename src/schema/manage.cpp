@@ -1,12 +1,14 @@
 #include <schemata/schema/manage.h>
 
 #include "bookkeeping.h"
+#include "copy.h"
 #include "differ_detail.h"
 #include "model/collation_detail.h"
 #include "schema_lock.h"
 #include "target_schema.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -1767,9 +1769,89 @@ void guard_views(const SchemaSnapshot& snapshot, const Model& model, const Schem
     return wanted.bindings.empty() || recorded_value(c, bindings_key) == wanted.bindings;
 }
 
+/// The schema the session is in: the target, once `TargetSchema` has moved it.
+[[nodiscard]] std::string current_schema(driver::Connection& connection) {
+    auto stmt = connection.prepare("SELECT DATABASE()");
+    if (!stmt->step() || stmt->is_null(0)) {
+        return {};
+    }
+    return stmt->get_string(0);
+}
+
+/// The copy a run makes before its first destructive statement, named and
+/// checked before anything is read: `DiffOptions::backup_schema`, or for
+/// `DiffOptions::backup` one after the target and the time. Empty when the
+/// options ask for none.
+[[nodiscard]] std::string backup_name(driver::Connection& connection,
+                                      const DiffOptions&  options) {
+    if (options.backup_schema.empty() && !options.backup) {
+        return {};
+    }
+    const auto dialect = connection.dialect();
+    if (!is_mysql_family(dialect)) {
+        throw schema_error(
+            "schemata: DiffOptions::backup_schema and backup copy a MySQL or MariaDB schema "
+            "before a destructive change. A SQLite database is one file, and ensure_schema() "
+            "changes it in one transaction: copy the file first with SQLite's online backup "
+            "API (sqlite3_backup_init()) or VACUUM INTO 'file'.");
+    }
+
+    std::string name = options.backup_schema;
+    if (name.empty()) {
+        const auto schema = current_schema(connection);
+        if (schema.empty()) {
+            throw schema_error(
+                "schemata: DiffOptions::backup names the copy after the schema the run "
+                "changes, and this connection is in none. Name the copy in backup_schema, or "
+                "the schema in DiffOptions::schema.");
+        }
+        // To the second, in UTC: `20260930_141503`, which sorts as the time does.
+        const auto now =
+            std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+        name = std::format("{}__bk_{:%Y%m%d_%H%M%S}", schema, now);
+        if (name.size() > detail::max_schema_name_length) {
+            throw schema_error(std::format(
+                "schemata: DiffOptions::backup would name the copy '{}', {} characters, and a "
+                "schema name has {} at most. Name it in DiffOptions::backup_schema.",
+                name, name.size(), detail::max_schema_name_length));
+        }
+    }
+    if (const auto bad = identifier_problem(name, dialect)) {
+        throw schema_error(std::format("schemata: DiffOptions::backup_schema '{}': {}",
+                                       detail::before_nul(name), *bad));
+    }
+    return name;
+}
+
+/// Copy the schema the run is in into `backup`, where one is asked for and
+/// the settled diff destroys something. Before the run's first statement.
+void make_backup(driver::Connection& connection, const SchemaDiff& diff,
+                 const std::string& backup, EnsureResult& result) {
+    if (backup.empty() || !diff.has_destructive()) {
+        return;
+    }
+    if (schema_exists(connection, backup)) {
+        throw schema_error(std::format(
+            "schemata: the copy to make before this run's destructive change would be '{}', "
+            "and the server already has a schema by that name. Nothing was changed. The copy "
+            "is made into a new schema only: drop that one, or name another in "
+            "DiffOptions::backup_schema.",
+            backup));
+    }
+    const auto from = current_schema(connection);
+    if (from.empty()) {
+        throw schema_error(
+            "schemata: the copy before this run's destructive change needs the schema the run "
+            "changes, and the connection is in none. Nothing was changed.");
+    }
+    (void)detail::copy_schema_rows(connection, from, backup);
+    result.backup_schema = backup;
+}
+
 /// The MySQL family: under the advisory lock, one statement at a time.
 EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& model,
-                                 const DiffOptions& options, const Alignment& wanted) {
+                                 const DiffOptions& options, const Alignment& wanted,
+                                 const std::string& backup) {
     EnsureResult result;
 
     // Held for the read and everything that follows from it. Without it two
@@ -1799,6 +1881,11 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
 
     settle_rows(connection, result.diff, options, true);
     guard_destructive(result.diff, options);
+
+    // Last before the first statement, and still under the lock: the copy is
+    // of the schema this diff was read from, and nothing else changes it
+    // through Schemata between the two.
+    make_backup(connection, result.diff, backup, result);
 
     // DDL causes an implicit commit here, so a transaction would be a lie.
     // Statements land one at a time; the fingerprint is written only after
@@ -2015,6 +2102,9 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
     const detail::TargetSchema target(connection, options.schema, &options.schema_bindings);
 
     const auto dialect = connection.dialect();
+    // Named and checked before anything is read, so a name that could never
+    // be made stops the call before it does anything at all.
+    const auto backup = backup_name(connection, options);
     guard_model(model, dialect);
     guard_bindings(model, options.schema_bindings, dialect);
 
@@ -2038,7 +2128,7 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
     }
 
     if (is_mysql_family(dialect)) {
-        return ensure_mysql_family(connection, model, options, wanted);
+        return ensure_mysql_family(connection, model, options, wanted, backup);
     }
     return ensure_sqlite(connection, model, options, wanted);
 }

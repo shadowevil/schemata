@@ -4986,3 +4986,26 @@ TEST(sqlite, delete_rows_counts_neither_a_cascade_nor_a_trigger) {
     CHECK_EQ(schemata::count_rows(*db, "c"), std::int64_t{1});
     CHECK_EQ(schemata::count_rows(*db, "log"), std::int64_t{1});
 }
+
+// A schema copy is the MySQL family's: a SQLite database is one file, copied
+// whole by the backup API or VACUUM INTO, and ensure_schema() changes it in
+// one transaction. Asked for, either is refused before anything is read.
+TEST(sqlite, a_schema_copy_is_refused_and_names_the_way_to_copy_the_file) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+    try {
+        (void)copy_schema(*db, "main", "backup");
+        CHECK(false);
+    } catch (const schema_error& e) {
+        CHECK(std::string_view(e.what()).find("VACUUM INTO") != std::string_view::npos);
+    }
+
+    DiffOptions options;
+    options.allow_destructive = true;
+    options.backup            = true;
+    CHECK_THROWS_AS((void)ensure_schema(*db, Model{}, options), schema_error);
+    options.backup        = false;
+    options.backup_schema = "backup";
+    CHECK_THROWS_AS((void)ensure_schema(*db, Model{}, options), schema_error);
+    CHECK(recorded_fingerprint(*db).empty());
+}

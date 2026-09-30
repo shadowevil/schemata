@@ -9,7 +9,9 @@ What the pilot asked for after rc.12: R32 and its addendum, R33 and R34 --
 Schemata owning the reads and writes the pilot's facade built as text, by
 table and column name, into a named schema, with every name quoted, every
 value bound and every statement through the statement cache. The new calls are
-in `<schemata/query/rows.h>`, included by `<schemata/schemata.h>`.
+in `<schemata/query/rows.h>`, included by `<schemata/schemata.h>`. And R38, a
+copy of the schema before a destructive change, made inside `ensure_schema()`'s
+lock.
 
 ### Upgrading from rc.12
 
@@ -31,6 +33,9 @@ in `<schemata/query/rows.h>`, included by `<schemata/schemata.h>`.
   virtual `matched_rows()`, `affected_rows()` by default. A driver of one's own
   compiles as it is, and is best given its own `get_text_view()`: the default
   copies.
+- **`DiffOptions` gains `backup_schema` and `backup`, and `EnsureResult`
+  `backup_schema`**, each last and initialised, so an initializer written
+  before them means what it did. Both default to no copy.
 
 ### Reads by name (R32)
 
@@ -161,6 +166,64 @@ in `<schemata/query/rows.h>`, included by `<schemata/schemata.h>`.
   (`<schemata/core/identifier.h>`, D8): quoted by `quote_identifier()`, and an
   empty one or one holding a NUL refused with `query_build_error` before
   anything is sent.
+
+### A copy before a destructive change (R38)
+
+- **`DiffOptions::backup_schema`** names a schema for `ensure_schema()` to copy
+  the target into before a destructive change; **`DiffOptions::backup`** has it
+  named `<schema>__bk_<yyyymmdd>_<hhmmss>`, after the target and the UTC time
+  the call began (`hb_world__bk_20260930_141503`: letters, digits and
+  underscores, valid unquoted, sorting by time). The copy is made only when the
+  diff about to be applied -- settled, after R35's row probes -- holds a
+  destructive operation, which `allow_destructive` let through: inside the
+  schema lock the run holds, after everything was read and immediately before
+  its first statement. Nothing destructive, nothing copied.
+  **`EnsureResult::backup_schema`** names the copy made, and is empty
+  otherwise. MySQL and MariaDB only.
+- Refused with `schema_error` before anything is read: on SQLite, a name that
+  cannot be a schema's, and a stamped name past 64 characters (a target past
+  43). A name the server already has is refused as the copy is about to be made,
+  still before the run's first statement. A copy that fails stops the run
+  there, with nothing applied, and drops what it had made.
+- **How it is taken.** Every base table's shell first, `CREATE TABLE copy.t LIKE
+  schema.t` -- each commits implicitly -- then one transaction at REPEATABLE
+  READ, whatever the session's level, whose snapshot is opened at once and from
+  which every table is read with plain SELECTs: consistent reads, which take no
+  lock. The live server's writers are not blocked, and what they write after
+  the snapshot opened is not in the copy -- a row inserted, updated or deleted
+  on another connection mid-copy, in a table already copied and in one not yet
+  read, pinned on both servers. The rows go into the copy through the client
+  with the bulk writer of `insert_rows()`, at most 2,000 at a time, read in
+  primary-key order a page after the last, a DECIMAL key compared as a DECIMAL.
+  A table with no key, or one keyed on an ENUM, a SET or a prefix, is read in
+  one go. The session's `sql_mode` (`NO_AUTO_VALUE_ON_ZERO`, so a key of 0 stays
+  0) and `time_zone` (UTC, so a TIMESTAMP in a repeated hour stays itself) are
+  set for the copy and put back after.
+  **Not `INSERT ... SELECT`**, the pilot's way, which under InnoDB's REPEATABLE
+  READ is a locking read of the live table -- shared next-key locks on every
+  row, the latest committed rather than a snapshot -- so the live server's
+  writers waited, and no two tables agreed on a moment.
+- **What the copy holds**: each table's columns (a generated one as its
+  expression), indexes, CHECK constraints (MySQL renames them `t_chk_1`, ...;
+  MariaDB keeps their names), engine, character set, collation and comment, and
+  its rows. **Not** foreign keys, which `LIKE` leaves out -- the index each stood
+  on is copied -- nor triggers, nor the AUTO_INCREMENT counter: the copy's is
+  the next after its highest key. Views, MariaDB sequences, routines and events
+  are not copied; a MariaDB system-versioned table is refused. The schema is
+  created with the target's default character set and collation.
+- **Cost**, against the pilot's `CREATE TABLE ... LIKE` and `INSERT ... SELECT`
+  per table, on 30 tables of five columns holding 91,394 rows, 50,794 in the
+  largest, over TCP on one machine, in a Release build: MySQL 8.4, about 2.1 s
+  (2.0-2.8 s) against 1.5 s; MariaDB 12.3, about 0.85 s against 0.4 s. The rows
+  make a round trip through the client, which the server-side copy does not;
+  what that buys is a copy that is one moment, and a live server that goes on
+  writing.
+- **`copy_schema(connection, from, to)`** makes the same copy on its own,
+  returning the tables and rows copied (`CopySchemaResult`). `to` must not
+  exist; `from` must; both are held to `identifier_problem()`. Refused inside a
+  transaction the caller opened, and on SQLite, pointing at SQLite's online
+  backup API and `VACUUM INTO`, each a consistent copy of the whole file.
+- The schema names both take are on the D8 list of caller-supplied identifiers.
 
 ## v0.1.0-rc.12 -- 2026-09-30
 

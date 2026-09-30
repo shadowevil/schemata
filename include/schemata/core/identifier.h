@@ -35,6 +35,10 @@ namespace schemata {
 ///   `rollback_to()`, and `Context::savepoint()`, `release_savepoint()` and
 ///   `rollback_to()`, which reach them: a savepoint name.
 /// - `ensure_database()`: a database name.
+/// - `copy_schema()`: the schema copied and the schema made, and
+///   `DiffOptions::backup_schema`, the schema `ensure_schema()` copies into
+///   before a destructive change: a schema name, in `CREATE DATABASE` and in
+///   every table the copy names.
 /// - The target schema of `DiffOptions::schema` (`ensure_schema()`),
 ///   `MigrateOptions::schema` (`migrate()`), and the `schema` argument of
 ///   `verify_schema()`, `Context::verify_schema()`, `read_schema()`,
@@ -52,7 +56,7 @@ namespace schemata {
 /// NUL, as the caller's mistake before the name is sent: the tables and
 /// columns of the bulk writes and of the reads and writes by name, and the
 /// savepoints, with `query_build_error`, the schema and database names -- a
-/// `TableTarget`'s schema among them -- with `schema_error`, as
+/// `TableTarget`'s schema and a copy's among them -- with `schema_error`, as
 /// `identifier_problem()` finds them (an empty target schema is not a name:
 /// it means the session's own). The DDL builders only produce text, and leave
 /// that to `quote_identifier()`.

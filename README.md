@@ -434,6 +434,25 @@ and widen unless destruction is opted into for that call. `verify_schema`
 always reads the live schema and reports what differs, in a form fit for a
 log or a startup check.
 
+On MySQL and MariaDB a run allowed to destroy can copy the schema first:
+
+```cpp
+schemata::DiffOptions options;
+options.allow_destructive = true;
+options.backup            = true;  // or backup_schema = "hb_world_before_v7"
+const auto result = schemata::ensure_schema(*db, model, options);
+// result.backup_schema: "hb_world__bk_20260930_141503", or empty
+```
+
+The copy is made only when the diff about to be applied destroys something,
+inside the schema lock the run holds and before its first statement. Each base
+table is created `LIKE` its original and filled from one consistent snapshot
+of the schema, read without locking the live tables: writers go on, and what
+they write after the snapshot is not in the copy. It holds the columns,
+indexes, CHECKs and rows, not the foreign keys, triggers or AUTO_INCREMENT
+counters. `copy_schema(db, from, to)` makes the same copy on its own. On
+SQLite, copy the file: the online backup API, or `VACUUM INTO`.
+
 On SQLite a change that has no `ALTER` -- a type, a nullability, a
 constraint -- becomes a table rebuild: the table is built again beside the
 old one, the rows copied across and the two swapped over, with the triggers
