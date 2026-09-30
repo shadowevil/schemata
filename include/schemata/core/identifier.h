@@ -16,13 +16,35 @@ namespace schemata {
 /// real injection surface in any mapping library.
 ///
 /// Schemata closes that surface structurally rather than by filtering. Every
-/// identifier is quoted on emit by the functions below, and every one
-/// originates in the model -- with one exception, named: `insert_rows()` and
-/// `upsert_rows()` in `<schemata/query/bulk.h>`, and their `Context`
-/// forwarders, take a table and column names from the caller. Those are
-/// quoted by the same `quote_identifier()`, and an empty one or one holding a
-/// NUL is refused there as the caller's mistake (`query_build_error`) before
-/// it gets here. No other public API accepts a caller-supplied identifier.
+/// identifier is quoted on emit by the functions below. Most originate in the
+/// model; these public APIs take one from the caller instead, and each is
+/// quoted by the same `quote_identifier()` as the model's names:
+///
+/// - `insert_rows()` and `upsert_rows()` in `<schemata/query/bulk.h>`, and
+///   their `Context` forwarders: a table and its column names.
+/// - `driver::Connection::savepoint()`, `release_savepoint()` and
+///   `rollback_to()`, and `Context::savepoint()`, `release_savepoint()` and
+///   `rollback_to()`, which reach them: a savepoint name.
+/// - `ensure_database()`: a database name.
+/// - The target schema of `DiffOptions::schema` (`ensure_schema()`),
+///   `MigrateOptions::schema` (`migrate()`), and the `schema` argument of
+///   `verify_schema()`, `Context::verify_schema()`, `read_schema()`,
+///   `recorded_fingerprint()`, `applied_migrations()` and
+///   `pending_migrations()`: a schema name, sent as `USE`.
+/// - `SchemaBinding::name` in `DiffOptions::schema_bindings`: a schema name,
+///   in the `REFERENCES` of a key into it.
+/// - The DDL builders of `<schemata/sql/ddl.h>` that take a name as a string
+///   -- `drop_table_sql()`, `rename_table_sql()`, `drop_index_sql()`,
+///   `drop_column_sql()`, `drop_trigger_sql()`, `drop_foreign_key_sql()`,
+///   `add_check_sql()`, `drop_check_sql()` and the table argument of the
+///   rest: whatever they are handed.
+///
+/// The calls that send a statement refuse an empty name, or one holding a
+/// NUL, as the caller's mistake before the name is sent: the bulk writes and
+/// the savepoints with `query_build_error`, the schema and database names
+/// with `schema_error`, as `identifier_problem()` finds them (an empty target
+/// schema is not a name: it means the session's own). The DDL builders only
+/// produce text, and leave that to `quote_identifier()`.
 
 /// Quote an identifier for the given dialect.
 ///
@@ -32,9 +54,11 @@ namespace schemata {
 /// double quotes. The result is therefore safe for any input that is a
 /// valid C++ string without an embedded NUL.
 ///
-/// \throws std::invalid_argument if \p name is empty or contains a NUL.
-///         Both indicate a defect in the model rather than bad user input,
-///         so they are programmer errors and are reported as such.
+/// \throws std::invalid_argument if \p name is empty or contains a NUL. From
+///         a name the model holds that is a defect in the model; from one a
+///         caller handed a DDL builder directly, the caller's. The APIs that
+///         send a statement check a caller's name first and raise their own
+///         error, so this is not what their callers see.
 [[nodiscard]] std::string quote_identifier(std::string_view name, Dialect d);
 
 /// Check an identifier against the dialect's own rules.
@@ -110,5 +134,20 @@ namespace schemata {
 /// out the same every time, which is what a differ comparing names needs.
 /// Shortened by characters, never through the middle of one.
 [[nodiscard]] std::string generated_identifier(std::string name, Dialect d);
+
+namespace detail {
+
+/// Refuse a name a caller handed the library that `quote_identifier()` cannot
+/// quote: an empty one, or one holding a NUL. `what` is the message's subject
+/// -- "the savepoint name", say.
+///
+/// Called before anything is sent, so the mistake is reported as the caller's
+/// rather than as the model defect `quote_identifier()` would take it for. A
+/// driver of one's own calls it from its savepoint calls, as the two here do.
+///
+/// \throws query_build_error
+void require_quotable(std::string_view name, std::string_view what);
+
+} // namespace detail
 
 } // namespace schemata

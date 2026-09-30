@@ -711,9 +711,10 @@ void guard_folded_table_names(driver::Connection& c, const Model& model) {
 /// and that each integer column has the width and signedness of the one
 /// referencing it, which MySQL requires of the two sides of a key (3780). The
 /// live table is checked once the diff says the key is to be made.
-void guard_bindings(const Model& model, const SchemaBindings& bindings) {
+void guard_bindings(const Model& model, const SchemaBindings& bindings, Dialect dialect) {
     std::vector<std::string> problems;
     std::set<std::string>    unbound;
+    std::set<std::string>    misnamed;
 
     for (const auto& table : model.tables()) {
         for (const auto& fk : table.foreign_keys) {
@@ -732,6 +733,18 @@ void guard_bindings(const Model& model, const SchemaBindings& bindings) {
                         "bindings to verify_schema()",
                         fk.name, table.name, target, fk.referenced_schema,
                         fk.referenced_schema));
+                }
+                continue;
+            }
+            // The name goes into the key's REFERENCES as an identifier, so it
+            // is held to what one can be before anything is sent.
+            if (const auto bad = identifier_problem(it->second.name, dialect)) {
+                if (misnamed.insert(fk.referenced_schema).second) {
+                    const auto& name = it->second.name;
+                    problems.push_back(std::format(
+                        "the schema alias '{}' is bound to '{}', which cannot be a schema's "
+                        "name: {}",
+                        fk.referenced_schema, name.substr(0, name.find('\0')), *bad));
                 }
                 continue;
             }
@@ -1669,7 +1682,7 @@ SchemaDiff verify_schema(driver::Connection& connection, const Model& model,
     // and then refused outright by ensure_schema. A deploy gate that passes
     // what the deploy will reject is worse than one that fails.
     guard_model(model, connection.dialect());
-    guard_bindings(model, bindings);
+    guard_bindings(model, bindings, connection.dialect());
     guard_folded_table_names(connection, model);
 
     const auto snapshot = read_schema(connection);
@@ -1702,7 +1715,7 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
 
     const auto dialect = connection.dialect();
     guard_model(model, dialect);
-    guard_bindings(model, options.schema_bindings);
+    guard_bindings(model, options.schema_bindings, dialect);
 
     // Before the fingerprint. A model naming such a table could have been
     // applied once, fingerprint and all, before this was checked -- and the

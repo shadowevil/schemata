@@ -482,6 +482,15 @@ inline void a_key_the_referenced_schema_cannot_take_is_refused_naming_it(std::st
     CHECK(said.find("has no schema") != std::string::npos);
     CHECK(said.find("no_such_world") != std::string::npos);
 
+    // Bound to a name no schema can have: the binding's problem, where quoting
+    // it into the key would have raised std::invalid_argument.
+    schemata::DiffOptions misnamed;
+    misnamed.schema_bindings = {{"world", std::string("w\0x", 3)}};
+    said = refusal(
+        [&] { return schemata::ensure_schema(player.db(), player_model(), misnamed); });
+    CHECK(said.find("cannot be a schema's name") != std::string::npos);
+    CHECK(schemata::read_schema(player.db()).tables.empty());
+
     // A key onto an unsigned column from a signed one.
     schemata::Model unsigned_world;
     unsigned_world.add<XlUnsignedItem>();

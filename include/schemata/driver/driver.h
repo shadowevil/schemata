@@ -597,6 +597,11 @@ public:
     /// committed and the `ROLLBACK TO` fails with "SAVEPOINT does not exist"
     /// having undone nothing. That divergence is the server's, and it is
     /// left intact here rather than papered over -- these are the raw calls.
+    ///
+    /// The name is the caller's, quoted as an identifier. An empty one, or
+    /// one holding a NUL, is refused with `query_build_error` before anything
+    /// is sent (`detail::require_quotable()`, which a driver of one's own
+    /// calls too).
     virtual void savepoint(std::string_view name)    = 0;
     virtual void release_savepoint(std::string_view name) = 0;
     virtual void rollback_to(std::string_view name)  = 0;

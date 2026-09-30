@@ -103,23 +103,6 @@ void require_distinct(const std::vector<std::string>& names, std::string_view wh
     return false;
 }
 
-/// Refuse a table or column name `quote_identifier()` cannot quote: an empty
-/// one, or one holding a NUL.
-void require_quotable(std::string_view name, std::string_view what, std::string_view table) {
-    if (name.empty()) {
-        throw query_build_error(std::format(
-            "schemata: a multi-row write names an empty {} name{}, and no engine has one",
-            what, what == "table" ? std::string{} : std::format(" for '{}'", table)));
-    }
-    if (name.find('\0') != std::string_view::npos) {
-        // Printed up to the NUL alone, so the message stays a C string.
-        throw query_build_error(std::format(
-            "schemata: a multi-row write names the {} '{}', which holds a NUL byte; no "
-            "identifier can",
-            what, name.substr(0, name.find('\0'))));
-    }
-}
-
 /// What one call writes, once its arguments have been checked.
 struct Write {
     std::string              table;
@@ -372,8 +355,12 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
         "primary key or of a unique index.",
         write.table, listed(write.plan.keys),
         write.modelled != nullptr ? " as the model has it" : "",
-        known.empty() ? "nothing -- it has no unique key, and every row would be inserted"
-                      : std::format("its unique keys, {},", known)));
+        known.empty()
+            ? std::format("nothing -- it has no unique key, and every row would be inserted{}",
+                          write.modelled != nullptr
+                              ? ""
+                              : " (a view has no keys of its own; upsert into its base table)")
+            : std::format("its unique keys, {},", known)));
 }
 
 /// The server's `max_allowed_packet`, for this session.
@@ -547,15 +534,16 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
     write.columns = columns;
     write.upsert  = upsert;
 
-    // The one place a caller hands the library a name to quote, so a name
-    // quoting cannot take is the caller's mistake, not the model's defect.
-    require_quotable(table, "table", table);
+    // A name the caller hands the library to quote, so a name quoting cannot
+    // take is the caller's mistake, not the model's defect.
+    detail::require_quotable(table, "a multi-row write's table name");
     if (columns.empty()) {
         throw query_build_error(
             std::format("schemata: the write to '{}' names no columns", table));
     }
     for (const auto& name : columns) {
-        require_quotable(name, "column", table);
+        detail::require_quotable(
+            name, std::format("a multi-row write's column name for '{}'", table));
     }
     require_distinct(columns, "the column list", table);
 

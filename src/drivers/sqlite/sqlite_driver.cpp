@@ -429,14 +429,17 @@ public:
     }
 
     void savepoint(std::string_view name) override {
+        detail::require_quotable(name, "the savepoint name");
         execute(std::format("SAVEPOINT {}", quote_identifier(name, Dialect::sqlite)));
     }
 
     void release_savepoint(std::string_view name) override {
+        detail::require_quotable(name, "the savepoint name");
         execute(std::format("RELEASE {}", quote_identifier(name, Dialect::sqlite)));
     }
 
     void rollback_to(std::string_view name) override {
+        detail::require_quotable(name, "the savepoint name");
         execute(std::format("ROLLBACK TO {}", quote_identifier(name, Dialect::sqlite)));
     }
 

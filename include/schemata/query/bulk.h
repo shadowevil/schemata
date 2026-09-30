@@ -235,9 +235,11 @@ std::int64_t insert_many(driver::Connection& connection, const Model& model, con
 /// zero of an entity never saved -- sends NULL there, so the row is inserted
 /// with a key the engine generates, on every engine and whatever the MySQL
 /// family's `sql_mode` (`NO_AUTO_VALUE_ON_ZERO` included); as on
-/// `insert_many()`, that key is not read back into the entity. Where the key is
-/// another unique key, a generated one is left out: a row inserted is given
-/// one, a row overwritten keeps its own.
+/// `insert_many()`, that key is not read back into the entity. So a stored row
+/// whose generated key is 0 cannot be reached by this call: an entity holding
+/// 0 is new, and is inserted under a key of its own. Where the key is another
+/// unique key, a generated one is left out: a row inserted is given one, a row
+/// overwritten keeps its own.
 ///
 /// SQL per engine, with `k` the key and `c` a column overwritten:
 ///
@@ -266,10 +268,11 @@ std::int64_t upsert_many(driver::Connection& connection, const Model& model, con
 /// each row.
 ///
 /// For a table no entity maps, or rows that are not entities. These and
-/// `upsert_rows()` (and their `Context` forwarders) are the one place the
-/// library takes a table or column name from the caller rather than the
-/// model: each is quoted by the same `quote_identifier()` as the model's, and
-/// an empty one, or one holding a NUL, is refused with `query_build_error`.
+/// `upsert_rows()` (and their `Context` forwarders) take the table and column
+/// names from the caller rather than the model -- one of the few APIs that do,
+/// listed in `<schemata/core/identifier.h>`: each is quoted by the same
+/// `quote_identifier()` as the model's, and an empty one, or one holding a
+/// NUL, is refused with `query_build_error` before anything is sent.
 /// Every value is a bound parameter. A row of the wrong width is refused
 /// naming it, and so is a column named twice -- in any case, since no engine
 /// tells column names apart by case. No rows returns 0 with nothing sent.
@@ -301,7 +304,9 @@ std::int64_t insert_rows(driver::Connection& connection, const Model& model,
 /// checked against the table's unique indexes as the server reports them
 /// (`SHOW INDEX`, which sees a `TEMPORARY` table and takes the name exactly),
 /// a prefix or functional index not counting. A table the server does not
-/// find there is refused with `query_build_error`, nothing sent.
+/// find there is refused with `query_build_error`, nothing sent. A view has no
+/// indexes of its own, so an upsert into one is refused as keyed on nothing;
+/// upsert into its base table.
 std::int64_t upsert_rows(driver::Connection& connection, std::string_view table,
                          const std::vector<std::string>&        columns,
                          const std::vector<std::vector<Value>>& rows,

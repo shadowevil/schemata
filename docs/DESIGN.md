@@ -484,14 +484,37 @@ SQL cannot parameterise a table or column name. Identifiers are therefore
 the only place text reaches the server as syntax rather than as data.
 
 Schemata closes this structurally: every identifier is delimiter-quoted on
-emit, and every identifier originates in the model -- with one exception.
-`insert_rows()` and `upsert_rows()`, and their `Context` forwarders, write to
-a table no entity need map, so they take the table and column names from the
-caller. Those go through the same `quote_identifier()` as the model's, and an
-empty name or one holding a NUL is refused as the caller's mistake
-(`query_build_error`), not reported as a defect in the model. No other public
-API accepts a caller-supplied identifier. Values are bound, always; there is
-no interpolation path in the query API at all.
+emit, by the one `quote_identifier()`. Most originate in the model. These
+public APIs take one from the caller instead, and each goes through the same
+`quote_identifier()` as the model's names:
+
+- `insert_rows()` and `upsert_rows()`, and their `Context` forwarders, which
+  write to a table no entity need map: the table and column names.
+- `driver::Connection::savepoint()`, `release_savepoint()` and
+  `rollback_to()`, and the `Context` calls of the same names that reach them:
+  the savepoint name.
+- `ensure_database()`: the database name.
+- The target schema of `DiffOptions::schema` (`ensure_schema()`) and
+  `MigrateOptions::schema` (`migrate()`), and the `schema` argument of
+  `verify_schema()` (free and on `Context`), `read_schema()`,
+  `recorded_fingerprint()`, `applied_migrations()` and `pending_migrations()`:
+  the schema name, sent as `USE`.
+- `SchemaBinding::name` in `DiffOptions::schema_bindings`: the schema name, in
+  the `REFERENCES` of a key into it.
+- The DDL builders of `<schemata/sql/ddl.h>` that take a name as a string --
+  `drop_table_sql()`, `rename_table_sql()`, `drop_index_sql()`,
+  `drop_column_sql()`, `drop_trigger_sql()`, `drop_foreign_key_sql()`,
+  `add_check_sql()`, `drop_check_sql()`, and the table argument of the rest.
+
+Every call there that sends a statement refuses an empty name or one holding
+a NUL as the caller's mistake, before the name is sent, rather than letting
+`quote_identifier()` report it as a defect in the model: the bulk writes and
+the savepoints with `query_build_error`, the schema and database names with
+`schema_error`, as `identifier_problem()` finds them (an empty target schema
+is not a name: it means the session's own). The DDL builders only
+produce text, and leave it to `quote_identifier()`'s `std::invalid_argument`.
+Values are bound, always; there is no interpolation path in the query API at
+all.
 
 A name the library makes up -- `FK_`, `IX_`, `UX_` and `CK_`, built from table
 and column names -- is held to 64 characters on every engine, SQLite included,

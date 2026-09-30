@@ -736,6 +736,17 @@ inline void a_savepoint_outside_a_transaction_is_refused(const OpenFn& open) {
         CHECK_THROWS_AS(ctx.rollback_to("never"), schemata::query_build_error);
         scope.rollback();
     }
+
+    // A name no identifier can be is the caller's mistake, not a quoting fault.
+    {
+        auto              scope = ctx.begin();
+        const std::string nul("s\0p", 3);
+        CHECK_THROWS_AS(ctx.savepoint(""), schemata::query_build_error);
+        CHECK_THROWS_AS(ctx.savepoint(nul), schemata::query_build_error);
+        CHECK_THROWS_AS(ctx.rollback_to(""), schemata::query_build_error);
+        CHECK_THROWS_AS(ctx.release_savepoint(nul), schemata::query_build_error);
+        scope.rollback();
+    }
 }
 
 inline void a_rolled_back_parent_key_is_not_written_into_a_child(const OpenFn& open) {

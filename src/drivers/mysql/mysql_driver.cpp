@@ -1317,14 +1317,17 @@ public:
     }
 
     void savepoint(std::string_view name) override {
+        detail::require_quotable(name, "the savepoint name");
         execute(std::format("SAVEPOINT {}", quote_identifier(name, dialect_)));
     }
 
     void release_savepoint(std::string_view name) override {
+        detail::require_quotable(name, "the savepoint name");
         execute(std::format("RELEASE SAVEPOINT {}", quote_identifier(name, dialect_)));
     }
 
     void rollback_to(std::string_view name) override {
+        detail::require_quotable(name, "the savepoint name");
         execute(std::format("ROLLBACK TO SAVEPOINT {}", quote_identifier(name, dialect_)));
     }
 

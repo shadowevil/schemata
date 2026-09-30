@@ -4,6 +4,7 @@
 #include <chrono>
 
 #include <schemata/scaffold/emit.h>
+#include <schemata/schema/manage.h>
 #include <schemata/schema/snapshot.h>
 #include <schemata/sqlite.h>
 #include <schemata/query/query.h>
@@ -383,6 +384,35 @@ TEST(sqlite, savepoint_release_keeps_work) {
     auto sel = db->prepare("SELECT COUNT(*) FROM t");
     CHECK(sel->step());
     CHECK_EQ(sel->get_int64(0), std::int64_t{1});
+}
+
+TEST(sqlite, a_savepoint_name_no_identifier_can_be_is_refused_unsent) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (v INTEGER)");
+    const std::string nul("s\0p", 3);
+
+    // Outside a transaction, where a SAVEPOINT sent would have opened one and
+    // the BEGIN below would fail.
+    CHECK_THROWS_AS(db->savepoint(""), schemata::query_build_error);
+    CHECK_THROWS_AS(db->savepoint(nul), schemata::query_build_error);
+
+    db->begin();
+    db->execute("INSERT INTO t (v) VALUES (1)");
+    db->savepoint("sp");
+    db->execute("INSERT INTO t (v) VALUES (2)");
+    CHECK_THROWS_AS(db->rollback_to(""), schemata::query_build_error);
+    CHECK_THROWS_AS(db->rollback_to(nul), schemata::query_build_error);
+    CHECK_THROWS_AS(db->release_savepoint(""), schemata::query_build_error);
+    CHECK_THROWS_AS(db->release_savepoint(nul), schemata::query_build_error);
+    db->release_savepoint("sp");
+    db->commit();
+
+    auto sel = db->prepare("SELECT COUNT(*) FROM t");
+    CHECK(sel->step());
+    CHECK_EQ(sel->get_int64(0), std::int64_t{2});
+
+    // ensure_database() is refused on SQLite whatever the name.
+    CHECK_THROWS_AS((void)schemata::ensure_database(*db, ""), schemata::schema_error);
 }
 
 // ---------------------------------------------------------------------------

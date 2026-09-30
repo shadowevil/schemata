@@ -2694,6 +2694,49 @@ inline void ensure_database_creates_and_sets_its_default(std::string_view p, std
     admin->rollback();
 }
 
+/// A savepoint or database name no identifier can be is the caller's mistake,
+/// refused before anything is sent -- the server's own statement counters do
+/// not move.
+inline void a_name_no_identifier_can_be_is_refused_unsent(std::string_view p,
+                                                          std::uint16_t    port,
+                                                          const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE t (v INT) ENGINE=InnoDB");
+
+    const auto counted = [&](std::string_view name) {
+        return std::stoll(session_status(db, name));
+    };
+    const std::string nul("s\0p", 3);
+
+    const auto savepoints = counted("Com_savepoint");
+    const auto releases   = counted("Com_release_savepoint");
+    const auto rollbacks  = counted("Com_rollback_to_savepoint");
+
+    db.begin();
+    db.execute("INSERT INTO t (v) VALUES (1)");
+    CHECK_THROWS_AS(db.savepoint(""), schemata::query_build_error);
+    CHECK_THROWS_AS(db.savepoint(nul), schemata::query_build_error);
+    CHECK_THROWS_AS(db.rollback_to(""), schemata::query_build_error);
+    CHECK_THROWS_AS(db.rollback_to(nul), schemata::query_build_error);
+    CHECK_THROWS_AS(db.release_savepoint(""), schemata::query_build_error);
+    CHECK_THROWS_AS(db.release_savepoint(nul), schemata::query_build_error);
+    db.commit();
+
+    CHECK_EQ(counted("Com_savepoint"), savepoints);
+    CHECK_EQ(counted("Com_release_savepoint"), releases);
+    CHECK_EQ(counted("Com_rollback_to_savepoint"), rollbacks);
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM t"), std::int64_t{1});
+
+    const auto creates = counted("Com_create_db");
+    const auto alters  = counted("Com_alter_db");
+    CHECK_THROWS_AS((void)schemata::ensure_database(db, ""), schemata::schema_error);
+    CHECK_THROWS_AS((void)schemata::ensure_database(db, std::string("x\0y", 3)),
+                    schemata::schema_error);
+    CHECK_EQ(counted("Com_create_db"), creates);
+    CHECK_EQ(counted("Com_alter_db"), alters);
+}
+
 /// The finding behind the model default: a database's default collation
 /// does not reach the tables ensure_schema() creates, and the model's does.
 inline void a_model_default_collation_reaches_the_tables_it_creates(std::string_view p,

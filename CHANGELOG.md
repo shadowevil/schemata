@@ -32,6 +32,10 @@ versioning, with the caveat that everything before 1.0 may change.
   to `World_X` on one run and `world_x` on the next no longer reads as a
   move and a reason to read the whole schema again. A record an earlier release
   wrote with upper case in it is read once and rewritten.
+- **A schema binding's name is checked before it is used.** A
+  `SchemaBinding::name` that cannot be an identifier -- one holding a NUL, say
+  -- is refused with `schema_error` along with the other binding problems,
+  rather than as `std::invalid_argument` from the DDL that quotes it.
 
 ### Migrations
 
@@ -56,6 +60,11 @@ versioning, with the caveat that everything before 1.0 may change.
   one, per engine, pinned by new tests. README: drop the schemas that hold
   keys before the ones they reference, and the model's default collation
   reaches tables already there.
+- **Every API that takes an identifier from the caller is listed** in D8 and
+  `<schemata/core/identifier.h>`: the bulk writes, the savepoints,
+  `ensure_database()`, the target schema of the schema and migration calls,
+  `SchemaBinding::name`, and the name-taking DDL builders of
+  `<schemata/sql/ddl.h>`. Each is quoted by the same `quote_identifier()`.
 
 ### Bulk writes
 
@@ -92,15 +101,20 @@ versioning, with the caveat that everything before 1.0 may change.
   stay, and `BEGIN`, `ROLLBACK` and savepoints undo nothing. The change
   tracker is bypassed, and generated keys are not read back into the
   entities. Each engine's affected-row count is documented on
-  `upsert_many()`. `insert_rows()` and `upsert_rows()` are the one API that
-  takes table and column names from the caller (D8 and
-  `<schemata/core/identifier.h>` now say so): they are quoted as the model's
-  are, and an empty one or one holding a NUL is a `query_build_error`.
+  `upsert_many()`. `insert_rows()` and `upsert_rows()` take table and column
+  names from the caller: they are quoted as the model's are, and an empty one
+  or one holding a NUL is a `query_build_error`.
   `driver::Connection::max_parameters()` is a new virtual, so a driver built
   outside this tree needs a rebuild (there is no ABI promise before 1.0).
 
 ### Connections
 
+- **A savepoint name no identifier can be is refused up front.**
+  `Connection::savepoint()`, `release_savepoint()` and `rollback_to()`, and
+  the `Context` calls of the same names, refuse an empty name or one holding a
+  NUL with `query_build_error` before anything is sent, where they raised
+  `std::invalid_argument` from quoting it. New `detail::require_quotable()`
+  is the check, for a driver built outside this tree to call too.
 - **Re-running a prepared statement is one round trip on MySQL and MariaDB**
   (the pilot's R26). `Statement::reset()` no longer sends COM_STMT_RESET,
   which waited for a reply: results are stored client-side at execute and the

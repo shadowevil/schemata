@@ -14,6 +14,7 @@
 #include <schemata/context/pool.h>
 #include <schemata/core/converter.h>
 #include <schemata/core/error.h>
+#include <schemata/core/identifier.h>
 #include <schemata/driver/driver.h>
 #include <schemata/model/model.h>
 #include <schemata/query/bulk.h>
@@ -329,7 +330,11 @@ public:
     ///
     /// These three keep the two in step. `connection().savepoint()` still
     /// exists and still works; it simply does not know about the tracker.
+    ///
+    /// An empty name, or one holding a NUL, is refused by all three with
+    /// `query_build_error` before anything is sent.
     void savepoint(std::string name) {
+        detail::require_quotable(name, "the savepoint name");
         require_transaction("savepoint()");
         connection_->savepoint(name);
         // Re-taking a name moves it, exactly as the engines do.
@@ -340,6 +345,7 @@ public:
     /// Return to a savepoint, putting the work staged since it back to
     /// pending.
     void rollback_to(const std::string& name) {
+        detail::require_quotable(name, "the savepoint name");
         require_transaction("rollback_to()");
         const auto mark = find_savepoint(name);
         connection_->rollback_to(name);
@@ -353,6 +359,7 @@ public:
 
     /// Release a savepoint. What it held stays part of the transaction.
     void release_savepoint(const std::string& name) {
+        detail::require_quotable(name, "the savepoint name");
         require_transaction("release_savepoint()");
         connection_->release_savepoint(name);
         forget_savepoints_after(name);
