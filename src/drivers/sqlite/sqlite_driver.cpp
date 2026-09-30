@@ -46,14 +46,21 @@ namespace {
 ///
 /// `note` is appended as it stands: the sentence a connection adds when the
 /// failure took the whole transaction with it.
+/// The message for a failure: what was being done, SQLite's own words, the
+/// code, and `note`.
+[[nodiscard]] std::string describe(sqlite3* db, int code, std::string_view context,
+                                   std::string_view note = {}) {
+    const char* message = db ? sqlite3_errmsg(db) : sqlite3_errstr(code);
+    return std::format("schemata: {}: {} (sqlite {}){}",
+                       context,
+                       message ? message : "unknown error",
+                       code,
+                       note);
+}
+
 [[noreturn]] void raise(sqlite3* db, int code, std::string_view context,
                         std::string_view note = {}) {
-    const char* message = db ? sqlite3_errmsg(db) : sqlite3_errstr(code);
-    const auto  what    = std::format("schemata: {}: {} (sqlite {}){}",
-                                      context,
-                                      message ? message : "unknown error",
-                                      code,
-                                      note);
+    const auto what = describe(db, code, context, note);
 
     // SQLite has no SQLSTATE.
     constexpr auto d = Dialect::sqlite;
@@ -82,13 +89,32 @@ namespace {
             // LOCKED_SHAREDCACHE are each a lock somebody else holds, met at a
             // different moment, and each is cured the same way: try again.
             throw lock_timeout(what, d, code);
+        default:
+            // SQLITE_CANTOPEN, SQLITE_NOTADB, SQLITE_PERM and SQLITE_AUTH among
+            // them: on a statement they are that statement's -- an ATTACH of
+            // a file that cannot be opened or is no database, an authorizer's
+            // refusal -- and the connection is still there to run the next
+            // one. While the file is opened they are the connection's; see
+            // raise_opening().
+            throw query_error(what, d, code);
+    }
+}
+
+/// Raise the failure of a statement run while the file is being opened.
+///
+/// A file that cannot be opened, is no database, or is refused makes a
+/// connection that was never handed out, so those are a connection_error
+/// here, as a failed `sqlite3_open_v2()` is. Anything else is raised as a
+/// statement's.
+[[noreturn]] void raise_opening(sqlite3* db, int code, std::string_view context) {
+    switch (code & 0xFF) {
         case SQLITE_CANTOPEN:
         case SQLITE_NOTADB:
         case SQLITE_PERM:
         case SQLITE_AUTH:
-            throw connection_error(what, d, code);
+            throw connection_error(describe(db, code, context), Dialect::sqlite, code);
         default:
-            throw query_error(what, d, code);
+            raise(db, code, context);
     }
 }
 
@@ -478,7 +504,7 @@ void exec_raw(sqlite3* db, const char* sql) {
     char* message = nullptr;
     if (sqlite3_exec(db, sql, nullptr, nullptr, &message) != SQLITE_OK) {
         sqlite3_free(message);
-        raise(db, sqlite3_extended_errcode(db), std::format("executing '{}'", sql));
+        raise_opening(db, sqlite3_extended_errcode(db), std::format("executing '{}'", sql));
     }
 }
 
@@ -528,8 +554,8 @@ void enable_wal(sqlite3* db, std::chrono::milliseconds budget) {
 
         if ((primary != SQLITE_BUSY && primary != SQLITE_LOCKED) ||
             std::chrono::steady_clock::now() >= deadline) {
-            raise(db, sqlite3_extended_errcode(db),
-                  "executing 'PRAGMA journal_mode=WAL'");
+            raise_opening(db, sqlite3_extended_errcode(db),
+                          "executing 'PRAGMA journal_mode=WAL'");
         }
         std::this_thread::sleep_for(pause);
     }

@@ -3920,4 +3920,55 @@ inline void a_bulk_write_leaves_the_callers_savepoints_alone(std::string_view p,
     CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM sp"), std::int64_t{1});
 }
 
+// ---------------------------------------------------------------------------
+// A statement refused a privilege
+
+/// A statement the server refuses a privilege for, or that names a database
+/// that is not there, fails as a statement (the pilot's R31): a query_error
+/// carrying the server's code, never a connection_error, and the connection
+/// runs the next statement. Named in the options, a database that is not
+/// there still fails the connection.
+inline void a_statement_refused_a_privilege_is_not_a_connection_error(std::string_view p,
+                                                                     std::uint16_t    port,
+                                                                     const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+
+    std::string state;
+    const auto  refused = [&](const auto& body) {
+        try {
+            body();
+        } catch (const schemata::connection_error&) {
+            return -1;
+        } catch (const schemata::query_error& e) {
+            state = e.sqlstate();
+            return e.native_code();
+        }
+        return 0;
+    };
+
+    // Nobody writes into information_schema, root included: 1044, through
+    // execute() and through a prepared statement alike.
+    const std::string create = "CREATE TABLE information_schema.schemata_nope (a INT)";
+    CHECK_EQ(refused([&] { db.execute(create); }), 1044);
+    CHECK_EQ(state, std::string("42000"));
+    CHECK_EQ(session_int(db, "SELECT 1"), std::int64_t{1});
+    CHECK_EQ(refused([&] {
+                 auto stmt = db.prepare(create);
+                 (void)stmt->step();
+             }),
+             1044);
+    CHECK_EQ(session_int(db, "SELECT 1"), std::int64_t{1});
+
+    // A database a statement names that is not there: 1049.
+    CHECK_EQ(refused([&] { db.execute("USE schemata_test_no_such_schema"); }), 1049);
+    CHECK_EQ(session_int(db, "SELECT 1"), std::int64_t{1});
+    CHECK_EQ(current_schema(db), s.name());
+
+    auto options     = scratch_options(p, port, s);
+    options.database = "schemata_test_no_such_schema";
+    CHECK_THROWS_AS((void)c(options), schemata::connection_error);
+}
+
+
 } // namespace sch_test::mysql_family

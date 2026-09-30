@@ -70,6 +70,23 @@ TEST(sqlite, opening_an_unwritable_path_raises_connection_error) {
     CHECK_THROWS_AS(sqlite(options), connection_error);
 }
 
+// The same SQLITE_CANTOPEN on a statement is that statement's failure: the
+// connection is there to run the next one, and reconnecting would not help.
+TEST(sqlite, a_statement_that_cannot_open_a_file_is_not_a_connection_error) {
+    auto db   = sqlite(":memory:");
+    int  code = 0;
+    try {
+        db->execute("ATTACH DATABASE '/nonexistent-directory-xyz/db.sqlite' AS elsewhere");
+    } catch (const connection_error&) {
+        code = -1;
+    } catch (const query_error& e) {
+        code = e.native_code();
+    }
+    CHECK_EQ(code & 0xFF, 14);  // SQLITE_CANTOPEN, in any extended form
+    auto stmt = db->prepare("SELECT 1");
+    CHECK(stmt->step());
+}
+
 // ---------------------------------------------------------------------------
 // Binding and reading
 // ---------------------------------------------------------------------------

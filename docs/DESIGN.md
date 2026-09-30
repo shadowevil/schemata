@@ -613,6 +613,14 @@ mapped to `bool`. It names the column it came from. It is not a
 used to raise `std::invalid_argument` for it, so one such row escaped every
 handler for `error` and took a whole-table read down with it.
 
+`connection_error` is a connection that could not be made or was lost, and
+nothing else, because it is what a caller reconnects on. MySQL's 1044, 1045
+and 1049 -- a privilege refused, a database not there -- are one while
+connecting, and a `query_error` on a statement: the session is still there to
+run the next one, and a caller that reconnected on them would be refused
+again, for ever. SQLite's `CANTOPEN`, `NOTADB`, `PERM` and `AUTH` split the
+same way, at open and on a statement.
+
 `constraint_violation` and its subtypes are **normalised across engines**:
 the same logical violation raises the same C++ type from SQLite, MySQL and
 MariaDB, which report entirely unrelated numbers for it. The native code and

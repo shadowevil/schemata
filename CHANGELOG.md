@@ -3,6 +3,36 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## Unreleased
+
+What the pilot reported from rc.11: R31.
+
+### Upgrading from rc.11
+
+- **A statement refused a privilege is a `query_error`, not a
+  `connection_error`** (R31). MySQL and MariaDB errors 1044, 1045 and 1049
+  raised by a statement -- a prepare, an execute, a fetch, `execute()` -- now
+  throw `query_error`, carrying the same `native_code()` and `sqlstate()`,
+  where they threw `connection_error`. Code that caught `connection_error` for
+  them on a statement no longer sees them there; catch `query_error`, or
+  `database_error` and look at the code. Connecting is unchanged: a wrong
+  password, or a `MySqlOptions::database` the server does not have, is still a
+  `connection_error`. On SQLite the same holds for `SQLITE_CANTOPEN`,
+  `SQLITE_NOTADB`, `SQLITE_PERM` and `SQLITE_AUTH`: a `connection_error` while
+  the file is opened, a `query_error` on a statement -- an `ATTACH` of a file
+  that cannot be opened, say.
+
+### Connections
+
+- **A privilege or unknown-database error on a statement is not a lost
+  connection** (R31): 1044, 1045 and 1049 map to `connection_error` only
+  while connecting, where `mysql_real_connect()` failing already raised one
+  whatever the code, and to `query_error` on a statement, so a caller that
+  reconnects on `connection_error` no longer reconnects, and is refused again,
+  for ever. `CR_SERVER_LOST_EXTENDED` (2055) joins 2002, 2003, 2006 and 2013
+  as a lost connection. SQLite's open-time codes are split the same way.
+  `connection_error`'s documentation says which is which.
+
 ## v0.1.0-rc.11 -- 2026-09-29
 
 What the pilot reported from rc.10: R25-R28, and from its friction list N1,

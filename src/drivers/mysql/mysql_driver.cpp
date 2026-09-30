@@ -62,6 +62,7 @@ constexpr unsigned kCantConnect          = 2002;  // CR_CONNECTION_ERROR
 constexpr unsigned kCantConnectHost      = 2003;  // CR_CONN_HOST_ERROR
 constexpr unsigned kServerGone           = 2006;  // CR_SERVER_GONE_ERROR
 constexpr unsigned kServerLost           = 2013;  // CR_SERVER_LOST
+constexpr unsigned kServerLostExtended   = 2055;  // CR_SERVER_LOST_EXTENDED
 constexpr unsigned kLockWaitTimeout      = 1205;  // ER_LOCK_WAIT_TIMEOUT
 constexpr unsigned kNewStmtMetadata      = 2057;  // CR_NEW_STMT_METADATA
 
@@ -104,13 +105,22 @@ constexpr unsigned kNewStmtMetadata      = 2057;  // CR_NEW_STMT_METADATA
         case kConstraintFailed:
             throw check_violation(what, dialect, native, state);
 
+        // Refused a privilege, or named a database that is not there: this
+        // statement's failure, and the connection is still there to run the
+        // next one. Raised as a connection_error, a caller that reconnects on
+        // one reconnected and was refused again, for ever. Refused while
+        // connecting, they are a connection_error, which connect() raises
+        // itself for whatever code the handshake failed with.
         case kAccessDenied:
         case kDbAccessDenied:
         case kUnknownDatabase:
+            throw query_error(what, dialect, native, state);
+
         case kCantConnect:
         case kCantConnectHost:
         case kServerGone:
         case kServerLost:
+        case kServerLostExtended:
             throw connection_error(what, dialect, native, state);
 
         case kLockWaitTimeout:

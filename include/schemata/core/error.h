@@ -64,6 +64,13 @@ private:
 };
 
 /// Could not establish or maintain a connection.
+///
+/// What connecting refuses -- a wrong password, a database the options name
+/// that is not there, a certificate that does not verify -- and a connection
+/// lost under a statement. A statement the server refuses for want of a
+/// privilege, or for naming a database that is not there (MySQL's 1044, 1045
+/// and 1049), is a `query_error` instead: the connection is still there to run
+/// the next one, and reconnecting would only be refused again.
 class connection_error : public database_error {
 public:
     using database_error::database_error;

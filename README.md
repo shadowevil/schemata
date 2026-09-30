@@ -539,7 +539,9 @@ schemata::ConnectionPool pool([options] { return schemata::mysql(options); });
 Session statements run on every new session and again after each reset the
 pool does on return. There is no automatic reconnect: a lost connection is a
 `connection_error`, and the pool's ping on checkout replaces a dead one through
-the same options.
+the same options. A statement the server refuses for want of a privilege, or
+for naming a database that is not there, is a `query_error` like any other
+refused statement; the connection is fine.
 
 ### Scaffolding
 
