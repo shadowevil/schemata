@@ -3,6 +3,131 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## Unreleased
+
+What the pilot asked for after rc.12: R32 and its addendum, R33 and R34 --
+Schemata owning the reads and writes the pilot's facade built as text, by
+table and column name, into a named schema, with every name quoted, every
+value bound and every statement through the statement cache. The new calls are
+in `<schemata/query/rows.h>`, included by `<schemata/schemata.h>`.
+
+### Upgrading from rc.12
+
+- **`BulkOptions` is a `TableTarget`.** Its `schema` and `schema_bindings`
+  moved into the new base `TableTarget` (`<schemata/query/table_target.h>`),
+  which `ReadOptions` and the writes by name share. `options.schema = ...`
+  compiles and means what it did. A brace initializer of `BulkOptions` that
+  gave its members by position now starts with the base; one designating them
+  (`{.max_rows_per_statement = 4}`) still compiles, and GCC's
+  `-Wmissing-field-initializers` warns of the base it leaves out. Assign the
+  members by name instead.
+- **A driver or caller built outside this tree needs a rebuild** (no ABI
+  promise before 1.0). `driver::Statement` gains three virtuals with defaults
+  -- `get_text_view()`, `get_blob_view()` and `cell_kind()` -- and two private
+  members the defaults keep their copies in; `driver::Connection` gains the
+  virtual `matched_rows()`, `affected_rows()` by default. A driver of one's own
+  compiles as it is, and is best given its own `get_text_view()`: the default
+  copies.
+
+### Reads by name (R32)
+
+- **`select_rows(connection, [model,] table, columns, filter, ReadOptions)`**
+  reads the columns named of the rows a `RowFilter` matches, into a `RowSet`:
+  the column names and a row of `Value`s per row. `ReadOptions` is a
+  `TableTarget` -- `schema` and `schema_bindings`, resolved, checked and
+  remembered as a bulk write's are -- with `order_by` (a list of `OrderBy`,
+  `OrderBy::asc("c")` and `OrderBy::desc("c")`), `limit` and `offset`, each
+  bound. With a model that holds the table, empty `columns` is every mapped
+  column in model order, the default order is the primary key ascending, a
+  column the model does not map is refused, and values are typed as the model
+  types them. Without one, `columns` must be named -- no `SELECT *` -- no
+  `ORDER BY` is sent unless asked, and each value is what the engine hands
+  back (`driver::CellKind`): an integer as `int64_t`, an unsigned one above
+  that range as `uint64_t`, a double, text, a blob for a binary string or a
+  BLOB; on the servers a DECIMAL, a date, a JSON document as their text.
+- **`where::`** builds a `RowFilter` by column name, separate from the entity
+  builder's `Predicate`: `eq`, `ne`, `lt`, `le`, `gt`, `ge` against a value;
+  `in` over a list, where no values match no row (`1 = 0`, never `IN ()`);
+  `is_null`, `is_not_null`; `starts_with`; `all()`; and `&&`, `||`, `!` (`NOT
+  (...)`, always parenthesised, so `HIGH_NOT_PRECEDENCE` cannot misread it). A
+  comparison with NULL or NaN, and a NULL in an `in` list, is refused with
+  `query_build_error` as the filter is built.
+- **`where::starts_with(column, prefix)`** sends `column LIKE ? ESCAPE '!'`,
+  bound to the prefix with `!`, `%` and `_` escaped and a `%` after, so the
+  prefix is taken literally on every engine and under `NO_BACKSLASH_ESCAPES`.
+  On MySQL a prefix on an indexed column is read as a range of the index
+  (checked with `EXPLAIN`, on both servers). It compares as each engine's
+  `LIKE` does: under the column's collation on the servers, and on SQLite
+  ASCII letters without regard to case, every other character exactly.
+- **`count_rows()`** counts the rows a filter matches; **`max_of()`** returns
+  the largest value of a column among them, typed as `select_rows()` types it,
+  and a null `Value` where no row matched or every one held NULL.
+
+### Cheap text and streaming reads (R33)
+
+- **`for_each_row(connection, [model,] table, columns, filter, ReadOptions,
+  fn)`** reads as `select_rows()` does, one row at a time, into `fn(const
+  RowView&)`, returning the rows handed over. `fn` returns `bool` -- false
+  stops, and no row after is read -- or nothing. A `RowView` reads the
+  statement's current row in place by position (`column_index()` finds one by
+  name, once): `is_null()`, `get_int64()`, `get_double()`, `get_text()` and
+  `get_blob()` as views, and `get_value()` for a `Value`; nothing is copied
+  that is not asked for. On MySQL 8.4, 6,600 cells (275 rows, 12 integer and
+  12 short text columns) read in about 0.90 ms with `select_rows()` and 0.55
+  ms with `for_each_row()` reading views, in a Release build; 9.1 ms and
+  0.95 ms in a Debug build.
+- **`driver::Statement::get_text_view(i)`** and **`get_blob_view(i)`** return a
+  column's text and bytes without a copy, valid until the next `step()`,
+  `reset()` or the statement's destruction -- for a statement lent by the
+  cache, until it is given back. SQLite's is the engine's own text;
+  the MySQL family's the buffer the row was fetched into, and for a number
+  column a buffer of the statement's own it is formatted into.
+  **`Statement::cell_kind(i)`** says what the current row holds in a column.
+- **`Value::take() &&`, `take_text() &&` and `take_blob() &&`** move what a
+  value holds out -- a string's or a blob's buffer as it is -- and leave it
+  null: `std::move(row[1]).take_text()`.
+
+### Writes by name (R34)
+
+- **`update_rows(connection, [model,] table, set, filter, TableTarget)`**
+  assigns ordered column-value pairs (`ColumnValues`) to the rows a filter
+  matches and returns the rows **matched**, a row already holding the values
+  included, on every engine and with or without `MySqlOptions::found_rows`:
+  SQLite's `sqlite3_changes()` counts that way, and on the servers the new
+  **`Connection::matched_rows()`** reads the UPDATE's info line (`Rows matched:
+  N  Changed: M  Warnings: W`) with `mysql_info()`, for a prepared statement
+  as for `execute()`. `affected_rows()` is unchanged.
+- **`delete_rows(connection, [model,] table, filter, TableTarget)`** returns
+  the rows deleted from its own table; rows `ON DELETE CASCADE` deletes
+  elsewhere are not counted, on either family.
+- **An update or delete given an empty filter is refused** with
+  `query_build_error`, nothing sent, so a filter built up to nothing does not
+  reach every row; `where::all()` is how to mean every row.
+- **`insert_row(connection, [model,] table, columns, values, TableTarget)`**
+  inserts one row -- with no columns, a row of defaults -- and returns the
+  generated key where the table has a column the engine fills: an
+  AUTO_INCREMENT column on the servers (`mysql_insert_id()`), an INTEGER
+  PRIMARY KEY rowid alias on SQLite (not `BIGINT`, `DESC`, a composite key or
+  a `WITHOUT ROWID` table); the value written where the caller wrote the key;
+  nothing for a table without one. The column comes from the model where it
+  holds the table, and otherwise from `SHOW COLUMNS` or `PRAGMA table_info` and
+  `index_list`, asked once per connection, table and target schema, and
+  forgotten with the unique keys `upsert_rows()` reads.
+- Every read and write by name takes the same `TableTarget` as a bulk write:
+  from a session defaulted to `information_schema` (the pilot's), each reaches
+  the schema named with no `USE`, `DATABASE()` answers the same afterwards,
+  and the statement cache keeps what it held -- the pilot's acceptance, pinned
+  on both servers. A schema on SQLite is refused as for a bulk write.
+- `Context` forwards each: `select_rows()`, `for_each_row()`, `count_rows()`,
+  `max_of()`, `insert_row()`, `update_rows()` and `delete_rows()`, with its
+  model.
+- Every table and column name these take -- the table, the columns read,
+  written or assigned, `max_of()`'s column, every column a filter or an order
+  names -- is on the list of caller-supplied identifiers
+  (`<schemata/core/identifier.h>`, D8): quoted by `quote_identifier()`, and an
+  empty one or one holding a NUL refused with `query_build_error` before
+  anything is sent.
+
 ## v0.1.0-rc.12 -- 2026-09-30
 
 What the pilot reported from rc.11: R29, R30, R31, R35, R36, R37 and R43, and

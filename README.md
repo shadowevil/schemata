@@ -318,6 +318,70 @@ does not hold, an upsert checks its key against the table's unique keys with
 one `SHOW INDEX` per connection and table, remembered until the connection's
 statement cache is next emptied.
 
+### Reads and writes by table and column name
+
+For a table no entity maps, or code that works in rows: every name quoted,
+every value bound, every statement through the statement cache.
+
+```cpp
+namespace where = schemata::where;
+using schemata::Value;
+
+schemata::ReadOptions read;
+read.schema   = "hb_dev_world";                     // no USE: the table is qualified
+read.order_by = {schemata::OrderBy::desc("level")};
+read.limit    = 50;
+auto top = schemata::select_rows(*db, "characters", {"id", "name", "level"},
+                                 where::eq("guild", 7) && where::starts_with("name", "Sw"),
+                                 read);
+for (const auto& row : top.rows) { /* row[1].as_text(), ... */ }
+
+schemata::TableTarget world;
+world.schema = "hb_dev_world";
+auto id      = schemata::insert_row(*db, "items", {"owner", "kind"},
+                                    {Value(std::int64_t{7}), Value("sword")}, world);
+auto matched = schemata::update_rows(*db, "items", {{"kind", Value("axe")}},
+                                     where::eq("owner", 7) && where::eq("kind", "sword"),
+                                     world);
+auto deleted = schemata::delete_rows(*db, "items", where::in("id", {1, 2, 3}), world);
+auto count   = schemata::count_rows(*db, "items", where::is_null("owner"), world);
+auto newest  = schemata::max_of(*db, "items", "id", {}, world);   // NULL on no row
+```
+
+`where::` builds a filter from `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `in`,
+`is_null`, `is_not_null` and `starts_with`, combined with `&&`, `||` and `!`.
+An empty `in` matches no row; a comparison with NULL is refused as it is built.
+`starts_with` binds its prefix as `LIKE ? ESCAPE '!'` with `%`, `_` and `!`
+escaped, so it is taken literally, and a prefix on an indexed column is a range
+of the index on MySQL; it compares as each engine's `LIKE` does -- under the
+column's collation on the servers, ASCII-case-insensitively on SQLite.
+
+- `update_rows()` returns the rows **matched**, on every engine, a row already
+  holding the values included: SQLite counts that way, and on MySQL and MariaDB
+  it is read from the server's info line (`Connection::matched_rows()`), with or
+  without `found_rows`.
+- `delete_rows()` returns the rows deleted from its own table; what `ON DELETE
+  CASCADE` takes elsewhere is not counted.
+- `insert_row()` returns the generated key where the table has one -- an
+  AUTO_INCREMENT column, SQLite's INTEGER PRIMARY KEY -- the value written where
+  the caller wrote the key, and nothing for a table without one.
+- An update or delete with an empty filter is refused; `where::all()` says every
+  row.
+- Without a model, `select_rows()` needs its columns named and sends no `ORDER
+  BY` unless asked. The overloads taking a model check a table it holds, read
+  every mapped column in model order sorted by the key by default, and type
+  each value as the model does.
+
+`for_each_row()` reads a row at a time into a callback, with nothing copied
+that is not asked for -- `RowView::get_text()` is a view of the row's own
+buffer, valid until the callback returns -- and stops when the callback returns
+false. On MySQL, reading 6,600 cells (275 rows of 24 columns, half numbers,
+half short text) took about 0.9 ms through `select_rows()` and 0.55 ms through
+`for_each_row()` with views, in a Release build; in a Debug build, 9 ms and
+1 ms. `Value` hands its text or bytes over without a copy with
+`std::move(v).take_text()`, `take_blob()` or `take()`. See
+`<schemata/query/rows.h>`.
+
 ### When the builder is not enough
 
 Hand-written SQL still comes back typed:

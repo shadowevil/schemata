@@ -685,9 +685,14 @@ public APIs take one from the caller instead, and each goes through the same
 
 - `insert_rows()` and `upsert_rows()`, and their `Context` forwarders, which
   write to a table no entity need map: the table and column names.
-- `BulkOptions::schema` of every multi-row write, or the name its alias is
-  bound to in `BulkOptions::schema_bindings`: the schema name, qualifying the
-  table.
+- `select_rows()`, `for_each_row()`, `count_rows()`, `max_of()`,
+  `insert_row()`, `update_rows()` and `delete_rows()`, and their `Context`
+  forwarders, which read and write a table by name: the table, the columns
+  read, written or assigned, `max_of()`'s column, and every column a
+  `RowFilter` from `where::` names or an `OrderBy` sorts by.
+- `TableTarget::schema` -- of `BulkOptions`, `ReadOptions` and the writes by
+  name -- or the name its alias is bound to in `TableTarget::schema_bindings`:
+  the schema name, qualifying the table.
 - `driver::Connection::savepoint()`, `release_savepoint()` and
   `rollback_to()`, and the `Context` calls of the same names that reach them:
   the savepoint name.
@@ -706,11 +711,12 @@ public APIs take one from the caller instead, and each goes through the same
 
 Every call there that sends a statement refuses an empty name or one holding
 a NUL as the caller's mistake, before the name is sent, rather than letting
-`quote_identifier()` report it as a defect in the model: the bulk writes'
-tables and columns and the savepoints with `query_build_error`, the schema and
-database names -- a bulk write's target schema among them -- with
-`schema_error`, as `identifier_problem()` finds them (an empty target schema
-is not a name: it means the session's own). The DDL builders only
+`quote_identifier()` report it as a defect in the model: the tables and
+columns of the bulk writes and of the reads and writes by name, and the
+savepoints, with `query_build_error`, the schema and database names -- a
+`TableTarget`'s schema among them -- with `schema_error`, as
+`identifier_problem()` finds them (an empty target schema is not a name: it
+means the session's own). The DDL builders only
 produce text, and leave it to `quote_identifier()`'s `std::invalid_argument`.
 Values are bound, always; there is no interpolation path in the query API at
 all.
@@ -1484,6 +1490,80 @@ multi-row insert, SQLite the last, and under InnoDB's default
 `innodb_autoinc_lock_mode` = 2 the ids of one statement need not be
 consecutive, so which row got which cannot be told from either. The tracker's
 one-row inserts are the path for a caller who needs the keys.
+
+### An UPDATE by name counts the rows it matched, on every engine
+
+`update_rows()` returns the rows its filter matched, whether or not the
+assignment changed them. SQLite counts that way itself: `sqlite3_changes()`
+counts every row an UPDATE's WHERE finds. The MySQL family's affected rows are
+the rows *changed* -- a row already holding the values is not one -- unless the
+connection was opened with `MySqlOptions::found_rows`, and a caller asking
+"did my row exist?" would read 0 for a row that is there. So the servers are
+asked what they matched, and not what they changed: the info line an UPDATE's
+OK packet carries (`Rows matched: 1  Changed: 0  Warnings: 0`), read with
+`mysql_info()` once the statement has run, prepared or not, and kept as
+`Connection::matched_rows()` beside `affected_rows()`. Its first number is
+taken; a line without one, or none, falls back to the affected rows. Only an
+UPDATE is read this way (`driver::is_update()`): a multi-row INSERT has an info
+line too, whose first number is the rows it was sent.
+
+`delete_rows()` returns the rows deleted from its own table. Rows a foreign
+key's `ON DELETE CASCADE` takes from another are counted by neither family:
+InnoDB counts the statement's table, and `sqlite3_changes()` leaves out what a
+foreign key action or a trigger does.
+
+### A generated key is the engine's own, and read only where there is one
+
+`insert_row()` gives back a key only where the table has a column the engine
+fills with one: an AUTO_INCREMENT column on the servers, a rowid alias on
+SQLite -- the one primary-key column declared exactly `INTEGER`, in a rowid
+table, and not `DESC`. `last_insert_id()` answers something for every table,
+which is why it cannot say by itself whether there was a key: `mysql_insert_id()`
+is 0 for a table without an AUTO_INCREMENT column, and SQLite's last rowid is a
+rowid whether or not anything names it. Which column that is comes from the
+model where it holds the table, and otherwise from the table as the engine
+describes it -- `SHOW COLUMNS`, which finds the table as a statement does, a
+`TEMPORARY` one first; `PRAGMA table_info` and `index_list` on SQLite -- asked
+once per connection, table and target schema, and forgotten with the unique
+keys `upsert_rows()` reads, by the same rules. A key the caller writes
+explicitly is the one given back: it is the row's key, and it is what both
+engines report.
+
+### A read by name without a model names its columns, and sorts only when told
+
+`select_rows()` without a model holding the table refuses an empty column list
+rather than sending `SELECT *`: that reads whatever the table has today, in its
+order, into the positions a caller wrote against the columns it had before --
+the positional read `materialise()` is careful never to do. With a model, an
+empty list is the model's columns in the model's order.
+
+The default order follows the same line. With a model holding the table it is
+the primary key ascending, so a table read in pages sees each row once while
+nothing writes. Without one there is no key the library knows of, and no
+`ORDER BY` is sent: an order it made up -- the first column, say -- would cost
+a sort the caller may not want and promise a stability it cannot keep. The
+rows come as the engine reads them, which is documented as no order at all.
+
+### A prefix is escaped with `!`, and `LIKE` compares as its engine does
+
+`where::starts_with()` binds its prefix as a `LIKE` pattern with `!`, `%` and
+`_` escaped and a `%` after it, under `ESCAPE '!'`. Not a backslash: the MySQL
+family reads one inside a string literal unless `NO_BACKSLASH_ESCAPES` is set,
+so `ESCAPE '\\'` would mean two different things by `sql_mode`, and SQLite has
+no default escape at all. `!` is a plain character in every string literal on
+all three, so the clause reads the same everywhere and a backslash in the prefix
+is an ordinary character. The pattern is bound, and a prefix on an indexed
+column is read by the MySQL optimiser as a range of the index, as a literal
+prefix would be.
+
+What `LIKE` then compares is each engine's own. The servers compare under the
+column's collation: a `_ci` one without regard to case, an `_ai` one without
+regard to accents, a `_bin` one exactly; unlike `=`, trailing spaces count.
+SQLite compares the 26 ASCII letters without regard to case and every other
+character exactly, whatever the column's collation, unless `PRAGMA
+case_sensitive_like` is on. The library does not paper over that: a case- and
+accent-folding prefix match on SQLite would need a function of its own, and on
+the servers the collation is the schema's decision, as it is for `=`.
 
 ## Settled, for now
 
