@@ -432,6 +432,52 @@ TEST(core, a_filter_built_in_a_loop_is_one_node) {
              std::string("NOT (`a` = ? OR `b` = ? OR `c` = ?) AND `a` = ?"));
 }
 
+// A filter combined with an operator node built from itself does not come to
+// hold itself: every node is freed once the filters that named it are gone.
+TEST(core, a_filter_built_from_itself_is_freed) {
+    const auto freed = [](auto build) {
+        std::weak_ptr<const detail::RowFilterNode> left;
+        std::weak_ptr<const detail::RowFilterNode> built;
+        {
+            const auto a = where::eq("a", 1) || where::eq("b", 2);
+            left         = a.node();
+            const auto f = build(a);
+            built        = f.node();
+            CHECK(!filter(f).empty());
+        }
+        return left.expired() && built.expired();
+    };
+    CHECK(freed([](const RowFilter& a) { return a || !a; }));
+    CHECK(freed([](const RowFilter& a) { return a || (a && where::eq("z", 3)); }));
+    CHECK(freed([](const RowFilter& recent) {
+        return recent || (!recent && where::eq("c", 3));
+    }));
+    CHECK(freed([](const RowFilter& a) { return a || where::eq("c", 3); }));
+    CHECK_EQ(filter(where::eq("a", 1) || !where::eq("a", 1)),
+             std::string("`a` = ? OR NOT (`a` = ?)"));
+
+    // A filter kept from the start of a loop keeps what the loop appended; a
+    // node built over it holds only that filter's own operands.
+    std::weak_ptr<const detail::RowFilterNode> appended;
+    RowFilter                                  negated;
+    {
+        const RowFilter early = where::eq("id", 0) || where::eq("id", 1);
+        {
+            RowFilter grown = early;
+            for (int i = 2; i < 100; ++i) {
+                const auto term = where::eq("id", i);
+                appended        = term.node();
+                grown           = grown || term;
+            }
+            CHECK(grown.node()->operands == early.node()->operands);
+        }
+        CHECK(!appended.expired());
+        negated = !early;
+    }
+    CHECK(appended.expired());
+    CHECK_EQ(filter(negated), std::string("NOT (`id` = ? OR `id` = ?)"));
+}
+
 // A statement binding more than the connection takes is refused as it is
 // built, naming both numbers, and nothing is prepared.
 TEST(core, a_read_binding_past_the_parameter_limit_is_refused) {

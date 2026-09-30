@@ -7118,8 +7118,10 @@ inline void copy_schema_copies_every_table_and_row(std::string_view p, std::uint
     auto& db = s.db();
     build_backup_fixture(db);
     // Keys a double cannot tell apart, compared as DECIMALs; a key of 0 in an
-    // AUTO_INCREMENT column; a key the keyset cannot page (ENUM); a generated
-    // column; bytes; a TIMESTAMP in the hour a clock change repeats elsewhere.
+    // AUTO_INCREMENT column; a key the keyset cannot page (ENUM), past a page
+    // and declared out of alphabetical order, so that paging it by its text
+    // would miss rows; a generated column; bytes; a TIMESTAMP in the hour a
+    // clock change repeats elsewhere; a key on a prefix; zero dates.
     db.execute("CREATE TABLE bk_decimal (k DECIMAL(30, 0) NOT NULL PRIMARY KEY, v INT)");
     std::vector<std::vector<Value>> decimals;
     for (int i = 0; i < 2500; ++i) {
@@ -7131,24 +7133,50 @@ inline void copy_schema_copies_every_table_and_row(std::string_view p, std::uint
                "AUTO_INCREMENT = 500");
     db.execute("SET SESSION sql_mode = CONCAT(@@sql_mode, ',NO_AUTO_VALUE_ON_ZERO')");
     db.execute("INSERT INTO bk_zero VALUES (0, 1), (7, 2)");
-    db.execute("CREATE TABLE bk_enum (e ENUM('z', 'a', 'm') NOT NULL PRIMARY KEY, "
-               "g INT AS (LENGTH(e) * 2) STORED, b VARBINARY(8), t TIMESTAMP(3) NULL)");
+    db.execute("CREATE TABLE bk_enum (e ENUM('z', 'a', 'm') NOT NULL, n INT NOT NULL, "
+               "g INT AS (LENGTH(e) * 2) STORED, b VARBINARY(8), t TIMESTAMP(3) NULL, "
+               "PRIMARY KEY (e, n))");
     db.execute("SET SESSION time_zone = '+00:00'");
-    db.execute("INSERT INTO bk_enum (e, b, t) VALUES "
-               "('m', X'00FF', '2026-10-25 01:30:00.125'), ('z', X'', NULL), "
-               "('a', NULL, '2026-10-25 00:30:00.500')");
+    db.execute("INSERT INTO bk_enum (e, n, b, t) VALUES "
+               "('m', 0, X'00FF', '2026-10-25 01:30:00.125'), ('z', 0, X'', NULL), "
+               "('a', 0, NULL, '2026-10-25 00:30:00.500')");
+    std::vector<std::vector<Value>> enums;
+    for (std::int64_t n = 1; n <= 800; ++n) {
+        for (const auto* e : {"z", "a", "m"}) {
+            enums.push_back({Value(std::string(e)), Value(n)});
+        }
+    }
+    (void)schemata::insert_rows(db, "bk_enum", {"e", "n"}, enums);
+    db.execute("CREATE TABLE bk_prefix (v VARCHAR(40) NOT NULL, w INT, PRIMARY KEY (v(6)))");
+    std::vector<std::vector<Value>> prefixed;
+    for (std::int64_t i = 0; i < 2500; ++i) {
+        prefixed.push_back({Value(std::format("{:06}-{}", 2500 - i, i)), Value(i)});
+    }
+    (void)schemata::insert_rows(db, "bk_prefix", {"v", "w"}, prefixed);
+    // Dates only a lax mode lets in: the copy's strict mode still takes them.
+    db.execute("SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO,ALLOW_INVALID_DATES'");
+    db.execute("CREATE TABLE bk_dates (id INT NOT NULL PRIMARY KEY, d DATE, dt DATETIME, "
+               "ts TIMESTAMP NULL)");
+    db.execute("INSERT INTO bk_dates VALUES "
+               "(1, '0000-00-00', '0000-00-00 00:00:00', '0000-00-00 00:00:00'), "
+               "(2, '2020-00-15', '2020-05-00 10:00:00', NULL), "
+               "(3, '2020-02-31', '2020-02-30 10:00:00', NULL)");
     db.execute("CREATE VIEW bk_view AS SELECT id FROM bk_items");
 
-    const auto admin  = scratch_options(p, port, s);
+    const auto admin = scratch_options(p, port, s);
     const ExtraDatabase copy(admin, c, s.name() + "_copy");
+    // Neither UTC nor the copy's own mode, so that putting them back shows.
+    db.execute("SET SESSION time_zone = '+05:00', "
+               "sql_mode = 'ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_VALUE_ON_ZERO'");
     const auto mode   = session_text(db, "SELECT @@SESSION.sql_mode");
     const auto result = schemata::copy_schema(db, s.name(), copy.name());
     // The session's settings are its own again.
     CHECK_EQ(session_text(db, "SELECT @@SESSION.sql_mode"), mode);
-    CHECK_EQ(session_text(db, "SELECT @@SESSION.time_zone"), std::string("+00:00"));
+    CHECK_EQ(session_text(db, "SELECT @@SESSION.time_zone"), std::string("+05:00"));
     const auto rows   = table_rows(db, s.name());
     CHECK_EQ(result.tables, rows.size());
-    CHECK_EQ(result.tables, std::size_t{7});
+    CHECK_EQ(result.tables, std::size_t{9});
+    CHECK_EQ(rows.at("bk_enum"), std::int64_t{2403});
     std::int64_t total = 0;
     for (const auto& [table, count] : rows) {
         total += count;
@@ -7168,6 +7196,10 @@ inline void copy_schema_copies_every_table_and_row(std::string_view p, std::uint
     CHECK_EQ(session_int(db, std::format("SELECT COUNT(*) FROM {}.bk_zero WHERE id = 0",
                                          copy.name())),
              std::int64_t{1});
+    CHECK_EQ(session_int(db, std::format("SELECT COUNT(*) FROM {}.bk_dates WHERE "
+                                         "d = '0000-00-00' OR MONTH(d) = 0 OR DAY(d) = 31",
+                                         copy.name())),
+             std::int64_t{3});
     CHECK_EQ(database_collation(db, copy.name()), database_collation(db, s.name()));
 
     // Refused: a target the server has, a source it has not, a name no
@@ -7186,6 +7218,153 @@ inline void copy_schema_copies_every_table_and_row(std::string_view p, std::uint
     CHECK_THROWS_AS(schemata::copy_schema(db, s.name(), s.name() + "_t"),
                     schemata::schema_error);
     db.rollback();
+}
+
+/// A table whose CREATE TABLE ... LIKE is no table of its own to copy rows
+/// into -- a MERGE table, whose copy writes into the source's own tables; a
+/// BLACKHOLE one, whose copy keeps nothing -- is refused by name before the
+/// new schema is created, and the source is not written.
+inline void a_copy_refuses_a_table_that_keeps_no_rows_of_its_own(std::string_view p,
+                                                                 std::uint16_t    port,
+                                                                 const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE m1 (id INT NOT NULL, KEY (id)) ENGINE=MyISAM");
+    db.execute("INSERT INTO m1 VALUES (1), (2)");
+    db.execute("CREATE TABLE m_all (id INT NOT NULL, KEY (id)) ENGINE=MERGE UNION=(m1)");
+
+    const auto          admin = scratch_options(p, port, s);
+    const ExtraDatabase copy(admin, c, s.name() + "_merge");
+    const auto          refused = message_of<schemata::schema_error>(
+        [&] { (void)schemata::copy_schema(db, s.name(), copy.name()); });
+    CHECK(refused.find(std::format("'{}.m_all'", s.name())) != std::string::npos);
+    CHECK(refused.find("MRG_") != std::string::npos);
+    CHECK(!schemata::schema_exists(db, copy.name()));
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM m1"), std::int64_t{2});
+
+    // BLACKHOLE, where the server has it: MySQL does, MariaDB 12.3 by default
+    // does not.
+    db.execute("DROP TABLE m_all");
+    if (session_int(db, "SELECT COUNT(*) FROM information_schema.ENGINES WHERE "
+                        "ENGINE = 'BLACKHOLE' AND SUPPORT IN ('YES', 'DEFAULT')") == 1) {
+        db.execute("CREATE TABLE sink (id INT) ENGINE=BLACKHOLE");
+        const auto sink = message_of<schemata::schema_error>(
+            [&] { (void)schemata::copy_schema(db, s.name(), copy.name()); });
+        CHECK(sink.find("BLACKHOLE") != std::string::npos);
+        CHECK(!schemata::schema_exists(db, copy.name()));
+        db.execute("DROP TABLE sink");
+    }
+
+    // The engines it takes, MyISAM among them.
+    const auto result = schemata::copy_schema(db, s.name(), copy.name());
+    CHECK_EQ(result.tables, std::size_t{1});
+    CHECK_EQ(result.rows, std::int64_t{2});
+}
+
+/// A copy that fails part-way drops what it made and puts the session's
+/// settings back; under ensure_schema() the run stops there, having applied
+/// nothing and recorded nothing.
+inline void a_copy_that_fails_leaves_nothing_behind(std::string_view p, std::uint16_t port,
+                                                    const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    build_backup_fixture(db);
+    db.execute("SET SESSION time_zone = '+05:00', "
+               "sql_mode = 'ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_VALUE_ON_ZERO'");
+    const auto mode = session_text(db, "SELECT @@SESSION.sql_mode");
+
+    int                 copied = 0;
+    const CopyHookGuard hook([&](std::string_view) {
+        if (++copied == 1) {
+            throw std::runtime_error("the copy failed after its first table");
+        }
+    });
+
+    const auto          admin = scratch_options(p, port, s);
+    const ExtraDatabase copy(admin, c, s.name() + "_failed");
+    CHECK_THROWS_AS(schemata::copy_schema(db, s.name(), copy.name()), std::runtime_error);
+    CHECK_EQ(copied, 1);
+    CHECK(!schemata::schema_exists(db, copy.name()));
+    CHECK_EQ(session_text(db, "SELECT @@SESSION.sql_mode"), mode);
+    CHECK_EQ(session_text(db, "SELECT @@SESSION.time_zone"), std::string("+05:00"));
+    CHECK(!db.in_transaction());
+
+    // The run whose copy failed: nothing applied, nothing recorded, no copy.
+    copied = 0;
+    schemata::DiffOptions options;
+    options.allow_destructive = true;
+    options.backup_schema     = s.name() + "_bk";
+    const ExtraDatabase backup(admin, c, options.backup_schema);
+    CHECK_THROWS_AS(schemata::ensure_schema(db, backup_model(), options), std::runtime_error);
+    CHECK_EQ(copied, 1);
+    CHECK(schema_has_column(db, s.name(), "bk_items", "extra"));
+    CHECK(schemata::recorded_fingerprint(db).empty());
+    CHECK(!schemata::schema_exists(db, options.backup_schema));
+    CHECK_EQ(session_text(db, "SELECT @@SESSION.sql_mode"), mode);
+    CHECK_EQ(session_text(db, "SELECT @@SESSION.time_zone"), std::string("+05:00"));
+}
+
+/// The stamped copy's name is held to 64 characters, not 64 bytes: a schema
+/// named in two-byte characters, 30 of them, takes a stamp that makes 50.
+inline void a_stamped_backup_name_counts_characters(std::string_view p, std::uint16_t port,
+                                                    const ConnectFn& c) {
+    auto        s     = scratch(p, port, c);
+    const auto  admin = scratch_options(p, port, s);
+    std::string name(scratch_prefix);
+    for (int i = 0; i < 16; ++i) {
+        name += "\xC3\xA9";  // U+00E9, two bytes
+    }
+    const ExtraDatabase wide(admin, c, name);
+    const auto          quoted = schemata::quote_identifier(name, s.db().dialect());
+    s.db().execute(std::format("CREATE DATABASE {} CHARACTER SET utf8mb4", quoted));
+    s.db().execute(std::format("CREATE TABLE {}.bk_items (id INT NOT NULL PRIMARY KEY, "
+                               "name VARCHAR(32) NOT NULL, extra INT NULL)",
+                               quoted));
+
+    schemata::DiffOptions options;
+    options.allow_destructive = true;
+    options.backup            = true;
+    options.schema            = name;
+    const auto          result = schemata::ensure_schema(s.db(), backup_model(), options);
+    const ExtraDatabase copy(admin, c, result.backup_schema);
+    CHECK(result.backup_schema.starts_with(name + "__bk_"));
+    CHECK_EQ(result.backup_schema.size(), name.size() + 20);
+    CHECK(result.backup_schema.size() > 64);
+    CHECK(schemata::schema_exists(s.db(), result.backup_schema));
+    CHECK(schema_has_column(s.db(), result.backup_schema, "bk_items", "extra"));
+    CHECK(!schema_has_column(s.db(), name, "bk_items", "extra"));
+}
+
+/// MariaDB's UUID orders by its own rules, not as its text sorts, and a
+/// string bound against it compares by the same rules: a table keyed on one,
+/// past a page, is paged in key order and copied whole. INET6 likewise.
+inline void a_uuid_keyed_table_is_copied_whole(std::string_view p, std::uint16_t port,
+                                               const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE bk_uuid (k UUID NOT NULL PRIMARY KEY, n INT NOT NULL)");
+    db.execute("INSERT INTO bk_uuid SELECT UUID(), seq FROM seq_1_to_1500");
+    db.execute("INSERT INTO bk_uuid SELECT UUID_v4(), seq FROM seq_1_to_1500");
+    db.execute("INSERT INTO bk_uuid SELECT UUID_v7(), seq FROM seq_1_to_1500");
+    db.execute("CREATE TABLE bk_inet (k INET6 NOT NULL PRIMARY KEY)");
+    db.execute("INSERT INTO bk_inet SELECT CONCAT('2001:db8::', HEX(seq)) FROM seq_1_to_2500");
+    db.execute("INSERT INTO bk_inet SELECT CONCAT('10.0.', seq DIV 256, '.', seq MOD 256) "
+               "FROM seq_1_to_2500");
+    // The text order is not the key order, or this would prove nothing.
+    CHECK(session_int(db, "SELECT COUNT(*) FROM (SELECT k, LEAD(k) OVER (ORDER BY k) AS nx "
+                          "FROM bk_uuid) o WHERE nx IS NOT NULL AND "
+                          "CAST(nx AS CHAR) < CAST(k AS CHAR)") > 0);
+
+    const ExtraDatabase copy(scratch_options(p, port, s), c, s.name() + "_uuid");
+    const auto          result = schemata::copy_schema(db, s.name(), copy.name());
+    CHECK_EQ(result.rows, std::int64_t{4500 + 5000});
+    CHECK(table_rows(db, copy.name()) == table_rows(db, s.name()));
+    for (const auto* table : {"bk_uuid", "bk_inet"}) {
+        CHECK_EQ(session_int(db, std::format("SELECT COUNT(*) FROM {0}.{2} a JOIN {1}.{2} b "
+                                             "USING (k)",
+                                             s.name(), copy.name(), table)),
+                 session_int(db, std::format("SELECT COUNT(*) FROM {}", table)));
+    }
 }
 
 /// The copy reads one snapshot, and takes no lock on what it reads: rows

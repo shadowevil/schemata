@@ -1809,11 +1809,16 @@ void guard_views(const SchemaSnapshot& snapshot, const Model& model, const Schem
         const auto now =
             std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
         name = std::format("{}__bk_{:%Y%m%d_%H%M%S}", schema, now);
-        if (name.size() > detail::max_schema_name_length) {
+        // In characters, as identifier_problem() and the server count them:
+        // the schema's name is the server's, so it is UTF-8, and a character
+        // is every byte that does not continue one.
+        const auto characters = static_cast<std::size_t>(std::ranges::count_if(
+            name, [](char c) { return (static_cast<unsigned char>(c) & 0xC0) != 0x80; }));
+        if (characters > detail::max_schema_name_length) {
             throw schema_error(std::format(
                 "schemata: DiffOptions::backup would name the copy '{}', {} characters, and a "
                 "schema name has {} at most. Name it in DiffOptions::backup_schema.",
-                name, name.size(), detail::max_schema_name_length));
+                name, characters, detail::max_schema_name_length));
         }
     }
     if (const auto bad = identifier_problem(name, dialect)) {

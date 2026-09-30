@@ -52,19 +52,34 @@ struct TablePlan {
     std::vector<std::string> read;
 
     /// The primary key, where every column of it is a type the keyset can
-    /// compare as the index orders it; empty to read the table in one go.
+    /// compare as the index orders it, whole rather than a prefix; empty to
+    /// read the table in one go.
     std::vector<KeyColumn> keys;
 };
 
 /// The column types a page's keyset compares exactly as the primary key
 /// orders them. An ENUM or SET orders by its index and compares as text, and
 /// a TEXT or BLOB key is a prefix; a table keyed on one is read in one go.
+/// MariaDB's UUID, INET4 and INET6 order by their own rules -- a UUID not as
+/// its text sorts -- and a string bound against one is converted to the type
+/// and compared by the same rules, so the keyset and the index agree.
 [[nodiscard]] bool pages_by(std::string_view type) {
     static constexpr std::string_view types[] = {
-        "tinyint", "smallint", "mediumint", "int",      "bigint",    "decimal",
-        "float",   "double",   "bit",       "char",     "varchar",   "binary",
-        "varbinary", "date",   "datetime",  "timestamp", "time",     "year"};
+        "tinyint", "smallint", "mediumint", "int",       "bigint", "decimal", "float",
+        "double",  "bit",      "char",      "varchar",   "binary", "varbinary", "date",
+        "datetime", "timestamp", "time",    "year",      "uuid",   "inet4",   "inet6"};
     return std::find(std::begin(types), std::end(types), type) != std::end(types);
+}
+
+/// Whether the copy takes a table this engine keeps. Each is one whose
+/// `CREATE TABLE ... LIKE` is a table of its own that holds what is inserted
+/// into it. Not MERGE, whose copy keeps the union of the source's own tables
+/// and would write the copy's rows into them; not FEDERATED, CONNECT or
+/// SPIDER, which keep their rows elsewhere; not BLACKHOLE, which keeps none.
+[[nodiscard]] bool copies_engine(std::string_view engine) {
+    static constexpr std::string_view engines[] = {"innodb", "myisam", "aria", "memory",
+                                                   "archive"};
+    return std::find(std::begin(engines), std::end(engines), engine) != std::end(engines);
 }
 
 [[nodiscard]] std::string lowered(std::string text) {
@@ -98,9 +113,20 @@ struct TablePlan {
             if (type != "BASE TABLE") {
                 continue;  // a view, or a MariaDB sequence: no rows of its own to copy
             }
+            const auto engine = stmt->get_string(2);
+            if (!copies_engine(lowered(engine))) {
+                throw schema_error(std::format(
+                    "schemata: '{}.{}' is kept by the {} engine, and CREATE TABLE ... LIKE "
+                    "of it is no table of its own to copy rows into: a MERGE table's copy "
+                    "writes into the source's own tables, a FEDERATED, CONNECT or SPIDER "
+                    "one into storage elsewhere, and a BLACKHOLE one keeps nothing. The "
+                    "copy takes InnoDB, MyISAM, Aria, MEMORY and ARCHIVE tables only. "
+                    "Nothing was created.",
+                    from, stmt->get_string(0), engine));
+            }
             TablePlan plan;
             plan.name   = stmt->get_string(0);
-            plan.innodb = lowered(stmt->get_string(2)) == "innodb";
+            plan.innodb = lowered(engine) == "innodb";
             plans.push_back(std::move(plan));
         }
     }
@@ -145,15 +171,24 @@ struct TablePlan {
         }
         plan.read = plan.written;
 
+        // A key over a prefix of a column is no order of the column itself:
+        // paged by the whole column, each page would sort what is left rather
+        // than read the index. Such a table is read in one go.
         std::vector<std::string> key;
         {
             auto stmt = connection.prepare(
-                "SELECT COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? "
-                "AND TABLE_NAME = ? AND INDEX_NAME = 'PRIMARY' ORDER BY SEQ_IN_INDEX");
+                "SELECT COLUMN_NAME, SUB_PART IS NOT NULL FROM information_schema.STATISTICS "
+                "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME = 'PRIMARY' "
+                "ORDER BY SEQ_IN_INDEX");
             stmt->bind(0, from);
             stmt->bind(1, std::string_view{plan.name});
+            bool prefix = false;
             while (stmt->step()) {
                 key.push_back(stmt->get_string(0));
+                prefix = prefix || stmt->get_int64(1) != 0;
+            }
+            if (prefix) {
+                key.clear();
             }
         }
         std::vector<KeyColumn> keys;
@@ -324,14 +359,19 @@ public:
             sql_mode_  = stmt->get_string(0);
             time_zone_ = stmt->get_string(1);
         }
-        // NO_AUTO_VALUE_ON_ZERO: a key of 0 is copied as 0, not given a new
-        // value. No strict mode: the rows are already in columns of these
-        // types, and a zero date an older mode let in is copied as it is.
-        // UTC: a TIMESTAMP is read and written as UTC text, so the hour a
-        // clock change repeats is not written back as the other one.
+        // STRICT_ALL_TABLES: a value the copy cannot hold as it was -- text
+        // the connection's character set cannot carry, say -- fails the copy
+        // rather than be truncated into it, on every engine, not only a
+        // transactional one. Without NO_ZERO_DATE and NO_ZERO_IN_DATE, and
+        // with ALLOW_INVALID_DATES, a date an older mode let in -- a zero
+        // date, a zero month or day, February 31st -- is copied as it is,
+        // strict or not. NO_AUTO_VALUE_ON_ZERO: a key of 0 is copied as 0,
+        // not given a new value. UTC: a TIMESTAMP is read and written as UTC
+        // text, so the hour a clock change repeats is not written back as the
+        // other one.
         connection.execute(
-            "SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO,NO_ENGINE_SUBSTITUTION', "
-            "time_zone = '+00:00'");
+            "SET SESSION sql_mode = 'STRICT_ALL_TABLES,ALLOW_INVALID_DATES,"
+            "NO_AUTO_VALUE_ON_ZERO,NO_ENGINE_SUBSTITUTION', time_zone = '+00:00'");
         set_ = true;
     }
 

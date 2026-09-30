@@ -167,11 +167,16 @@ struct CopySchemaResult {
 /// seen: a row written after the snapshot opened is not in the copy -- and
 /// written into the copy through the client, as `insert_rows()` writes, a page
 /// of at most 2,000 rows at a time. A table with a primary key of numbers,
-/// strings, dates or times is read in pages in key order; one without, or keyed
-/// on an ENUM, a SET or a prefix of a TEXT or BLOB, is read whole, and holds
-/// its rows in the client while they are written. The session's `sql_mode`
-/// and `time_zone` are set for the copy -- a key of 0 copied as 0, a TIMESTAMP
-/// read and written in UTC -- and put back after it.
+/// strings, dates or times -- or MariaDB's UUID, INET4 and INET6 -- is read in
+/// pages in key order; one without, or keyed on an ENUM or a SET, or on a
+/// prefix of any column (as a TEXT or BLOB key always is), is read whole, and
+/// holds its rows in the client while they are written. The session's
+/// `sql_mode` and `time_zone` are set for the copy and put back after it:
+/// `STRICT_ALL_TABLES`, so a value the copy cannot hold as it was fails the
+/// copy rather than be truncated into it, with `ALLOW_INVALID_DATES` and
+/// without `NO_ZERO_DATE`, so a zero date or a zero in a date an older mode
+/// let in is copied as it is; `NO_AUTO_VALUE_ON_ZERO`, so a key of 0 is copied
+/// as 0; and UTC, so a TIMESTAMP is read and written as itself.
 ///
 /// Not `INSERT INTO to.t SELECT * FROM from.t`, which reads `from.t` with
 /// shared locks on every row it passes -- the live server's writers wait for
@@ -187,17 +192,30 @@ struct CopySchemaResult {
 /// copy's is the next after its highest key, as a reload's would be. Views,
 /// MariaDB sequences, routines and events are not copied; a MariaDB
 /// system-versioned table is refused, its history being the server's to write.
-/// A table another engine keeps than InnoDB -- MyISAM, say -- has no snapshot,
-/// and is copied as it is when it is read. A table altered after the snapshot
-/// opened fails the copy (MySQL error 1412), rather than be copied as neither
-/// version. The rows of each table are held by the transaction until it
-/// commits: a long copy keeps the undo of every write since on the server, as
-/// `mysqldump --single-transaction` does, and an ALTER on a table it has read
-/// waits for it.
+/// So, by name and before `to` is created, is a table of an engine other than
+/// InnoDB, MyISAM, Aria, MEMORY and ARCHIVE: `LIKE` of a MERGE table keeps its
+/// union of the source's own tables, so the copy's rows would be written into
+/// the live ones; a FEDERATED, CONNECT or SPIDER table keeps its rows
+/// elsewhere, and a BLACKHOLE one none.
 ///
-/// A failure after `to` was created drops it again. Values travel through the
-/// client in the connection's character set, which is utf8mb4 unless
-/// `MySqlOptions::charset` says otherwise.
+/// **A table no transaction covers has no snapshot.** One of MyISAM, Aria,
+/// MEMORY or ARCHIVE is copied as it is when it is read, not as it was when
+/// the snapshot opened, and its rows need not agree with the InnoDB tables'.
+/// A table altered after the snapshot opened fails the copy (MySQL error
+/// 1412), rather than be copied as neither version. The rows of each table
+/// are held by the transaction until it commits: a long copy keeps the undo of
+/// every write since on the server, as `mysqldump --single-transaction` does,
+/// and an ALTER on a table it has read waits for it. **The copy is one
+/// transaction**: with the binary log on, every row written is logged at the
+/// commit as one transaction, which a large copy can take past
+/// `max_binlog_cache_size` -- failing the copy -- and which reaches a replica
+/// as one transaction to apply.
+///
+/// A failure after `to` was created drops it again -- unless the connection is
+/// what failed: a connection lost mid-copy cannot drop anything, and leaves
+/// the part of `to` it had made, which is the caller's to drop. Values travel
+/// through the client in the connection's character set, which is utf8mb4
+/// unless `MySqlOptions::charset` says otherwise.
 ///
 /// 	hrows schema_error on SQLite -- whose database is one file, copied whole
 ///         by the online backup API (`sqlite3_backup_init()`) or `VACUUM INTO`

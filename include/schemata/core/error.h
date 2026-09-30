@@ -58,8 +58,10 @@ public:
     [[nodiscard]] const std::string& sqlstate() const noexcept { return sqlstate_; }
 
     /// Whether the same work, run again unchanged, may succeed: true for a
-    /// `deadlock` and a `lock_timeout`, and false for every other failure,
-    /// which a retry would meet again.
+    /// `deadlock` and a `lock_timeout` -- except SQLite's plain
+    /// `SQLITE_LOCKED`, a conflict within the connection itself that no wait
+    /// ends (see `lock_timeout`) -- and false for every other failure, which a
+    /// retry would meet again.
     ///
     /// Which work is not the same for the two. A `deadlock` rolled the whole
     /// transaction back: retry the transaction from its first statement, not
@@ -129,11 +131,23 @@ public:
 /// have the write lock is refused at once with `SQLITE_BUSY` -- the busy
 /// timeout is not waited out, since waiting could not end it -- which is one
 /// of these.
+///
+/// `retryable()` is true for each, but one: SQLite's plain `SQLITE_LOCKED`
+/// (native code 6, no extended form). That is a conflict within the
+/// connection itself -- a `DROP TABLE` while a read of the table is still
+/// open on it -- which no other connection will end, so running the
+/// statement again meets it again until the caller finishes or resets the
+/// read. `SQLITE_LOCKED_SHAREDCACHE`, a lock another connection of a shared
+/// cache holds, is retryable.
 class lock_timeout : public query_error {
 public:
     using query_error::query_error;
 
-    [[nodiscard]] bool retryable() const noexcept override { return true; }
+    [[nodiscard]] bool retryable() const noexcept override {
+        // SQLITE_LOCKED, which the connection itself holds.
+        constexpr int sqlite_locked = 6;
+        return !(dialect() == Dialect::sqlite && native_code() == sqlite_locked);
+    }
 };
 
 /// The engine found two transactions each waiting for a lock the other held,

@@ -357,8 +357,9 @@ of the index on MySQL; it compares as each engine's `LIKE` does -- under the
 column's collation on the servers, ASCII-case-insensitively on SQLite. Each
 value in an `in` list is a bound parameter, and a statement binding more than
 the connection takes (32766 on SQLite, 65,535 on the servers) is refused as it
-is built. A filter built in a loop, `f = f || where::eq(...)`, is one node of
-many operands rather than a tree as deep as the loop.
+is built. A filter built in a loop of one operator, `f = f || where::eq(...)`,
+is one node of many operands rather than a tree as deep as the loop; operators
+that alternate still nest, one level each.
 
 - `update_rows()` returns the rows **matched**, on every engine, a row already
   holding the values included: SQLite counts that way, and on MySQL and MariaDB
@@ -465,6 +466,19 @@ they write after the snapshot is not in the copy. It holds the columns,
 indexes, CHECKs and rows, not the foreign keys, triggers or AUTO_INCREMENT
 counters. `copy_schema(db, from, to)` makes the same copy on its own. On
 SQLite, copy the file: the online backup API, or `VACUUM INTO`.
+
+What it does not promise: a table no transaction covers -- MyISAM, Aria,
+MEMORY, ARCHIVE -- has no snapshot, and is copied as it is when read. A row
+written after the snapshot and before the destructive statement is in neither
+the copy nor, where that statement drops what it went into, the altered table:
+the lock keeps out other runs, not writers. The copy is one transaction, which
+a large one can take past `max_binlog_cache_size`, and which reaches a replica
+as one. A connection lost mid-copy leaves the part it made, which a later run
+naming it is refused over ("already has a schema"): drop it by hand. A table
+of any other engine -- MERGE, whose copy would write into the live tables,
+FEDERATED, CONNECT, SPIDER, BLACKHOLE -- is refused by name before anything is
+made. The copy runs under `STRICT_ALL_TABLES`, so a value it cannot hold as it
+was fails it rather than be truncated, and zero dates are copied as they are.
 
 On SQLite a change that has no `ALTER` -- a type, a nullability, a
 constraint -- becomes a table rebuild: the table is built again beside the

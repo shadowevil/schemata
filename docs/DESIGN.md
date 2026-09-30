@@ -1599,6 +1599,15 @@ where the list ends where that node does: each node reads the first
 invisible to it. A second filter built from the same node copies its part. So
 the loop is linear, and nothing recurses deeper than the operators alternate.
 
+Two limits keep the sharing honest. Only leaves are appended in place: an
+operator node may hold the node whose list it would join -- `a || !a`,
+`a || (a && z)` -- and a list holding a node that holds the list is a cycle
+of `shared_ptr`s that is never freed, so adding one copies instead. And a
+node keeps alive whatever later builds appended past its count, for as long
+as it lives; that is the price of sharing, and it is bounded where it can be:
+a node built over one whose list is more than twice its count takes a copy of
+that node holding only its own operands.
+
 A statement binding more parameters than the engine takes is refused as it is
 built, with the number and the limit, rather than by the server's error once
 sent: an `in()` list is where that happens, and its length is the caller's to
@@ -1634,6 +1643,30 @@ It costs a round trip of every row: on thirty tables and 91,394 rows it took
 about 2.1 s on MySQL 8.4 where the server-side copy took 1.5 s, and 0.85 s on
 MariaDB 12.3 where that took 0.4 s. What that buys is a copy that is one moment
 of the schema, with the live server writing throughout.
+
+A key over a prefix of a column -- any TEXT or BLOB key, or `PRIMARY KEY
+(v(6))` -- is read whole: paged by the whole column the keyset is right, but
+`ORDER BY` cannot read the prefix index in the column's order, and every page
+would sort what is left. MariaDB's UUID, INET4 and INET6 are paged: each orders
+by its own rules (a UUID not as its text sorts), and a string bound against one
+is converted to the type and compared by the same rules, pinned with a UUID key
+of three versions mixed past a page.
+
+`LIKE` is a copy only of a table that holds its own rows, so the engines are an
+allowlist -- InnoDB, MyISAM, Aria, MEMORY, ARCHIVE -- checked before anything is
+created. The reason was found by trial on MySQL 8.4: `LIKE` of a MERGE table
+keeps its `UNION=(source.m1)`, and the copy's INSERT wrote into the live
+source table. FEDERATED, CONNECT and SPIDER point at storage elsewhere in the
+same way, and BLACKHOLE's copy is silently empty.
+
+The copy's `sql_mode` is `STRICT_ALL_TABLES,ALLOW_INVALID_DATES,
+NO_AUTO_VALUE_ON_ZERO,NO_ENGINE_SUBSTITUTION`. Strict, on every engine, so that
+a value the copy cannot hold as it was -- text the connection's character set
+cannot carry -- fails the copy rather than be truncated into it. The zero-date
+flags are left out and invalid dates allowed, so a zero date, a zero month or
+day, or a February 31st that an older mode let in is copied as it is: strict
+mode refuses those only through `NO_ZERO_DATE` and `NO_ZERO_IN_DATE`, checked
+on both servers.
 
 What `LIKE` does not carry, the copy does not have: foreign keys -- which also
 means the tables can be filled in any order -- triggers, and the AUTO_INCREMENT

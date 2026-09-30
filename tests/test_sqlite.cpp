@@ -1120,6 +1120,31 @@ TEST(sqlite, a_database_locked_past_the_busy_timeout_is_a_lock_timeout) {
     std::filesystem::remove(path.string() + "-shm", ec);
 }
 
+// Plain SQLITE_LOCKED is the connection's own conflict: a DROP TABLE while a
+// read of the table is open on the same connection. No other connection ends
+// it, so a retry loop would spin for ever: it says it is not retryable.
+TEST(sqlite, a_lock_the_connection_itself_holds_is_not_retryable) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    db->execute("INSERT INTO t (id) VALUES (1), (2)");
+
+    auto read = db->prepare("SELECT id FROM t");
+    CHECK(read->step());
+    bool refused = false;
+    try {
+        db->execute("DROP TABLE t");
+    } catch (const schemata::lock_timeout& e) {
+        refused = true;
+        CHECK_EQ(e.native_code(), 6);
+        CHECK(!e.retryable());
+    }
+    CHECK(refused);
+
+    // Once the read is done the same statement runs.
+    read.reset();
+    db->execute("DROP TABLE t");
+}
+
 TEST(sqlite, a_wait_shorter_than_a_second_is_still_a_wait) {
     // SQLite's busy handler sleeps in milliseconds only where it has been told
     // it can: on Windows, or where HAVE_USLEEP is defined. The amalgamation

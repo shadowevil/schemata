@@ -382,8 +382,10 @@ or native codes.</p>
     them.</p>
     <p><code>sqlstate()</code> is empty on SQLite, which does not supply one.</p>
     <p><code>retryable()</code> is true for a <code>deadlock</code> and a
-    <code>lock_timeout</code>, and false for every other failure, which running the work again
-    would meet again. After a deadlock the work is the whole transaction; after a lock-wait
+    <code>lock_timeout</code> &mdash; except SQLite's plain <code>SQLITE_LOCKED</code>, the
+    connection's own conflict (a <code>DROP TABLE</code> while a read of the table is open on
+    it), which no wait ends &mdash; and false for every other failure, which running the work
+    again would meet again. After a deadlock the work is the whole transaction; after a lock-wait
     timeout it is the statement, unless <code>innodb_rollback_on_timeout</code> took the
     transaction too &mdash; <code>Connection::transaction_loss()</code> says which.</p>
   </div>
@@ -397,7 +399,8 @@ or native codes.</p>
     <p>A statement waited for a lock another connection held, and gave up: SQLite's
     <code>SQLITE_BUSY</code> or <code>SQLITE_LOCKED</code> in any extended form, or error 1205 on
     MySQL and MariaDB. The statement did not run, so this is the failure that trying again
-    cures.</p>
+    cures &mdash; except plain <code>SQLITE_LOCKED</code> (native code 6), a lock the
+    connection itself holds, for which <code>retryable()</code> says false.</p>
     <p>A <code>query_error</code>, so a handler for that still catches it. It says nothing about
     the transaction around the statement &mdash; under the default
     <code>innodb_rollback_on_timeout=0</code> a 1205 leaves it open &mdash; which is what

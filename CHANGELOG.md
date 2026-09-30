@@ -90,7 +90,12 @@ M2, from review, what of Schemata's own tables a reader outside it may rely on.
   checking its columns and freeing it recurse no deeper than the operators
   alternate. A binary tree, as first written, overflowed the stack on all
   three. `RowFilterNode`'s `lhs` and `rhs` are replaced by `operands` and
-  `operand_count` (it is in `detail`).
+  `operand_count` (it is in `detail`). Only leaves are appended in place: an
+  operator node built from the left filter -- `a || !a`, `a || (a && z)` --
+  would make the list it joins hold itself, a `shared_ptr` cycle never freed,
+  so adding one copies. A node keeps alive what later builds appended past its
+  count; one built over a node whose list is more than twice its count holds a
+  copy of that node with only its own operands.
 - **A read or write binding more parameters than the connection takes is
   refused as it is built** -- `query_build_error` naming the count and the
   connection's `max_parameters()` (32766 on SQLite from 3.32, 65,535 on the
@@ -205,11 +210,15 @@ M2, from review, what of Schemata's own tables a reader outside it may rely on.
   on another connection mid-copy, in a table already copied and in one not yet
   read, pinned on both servers. The rows go into the copy through the client
   with the bulk writer of `insert_rows()`, at most 2,000 at a time, read in
-  primary-key order a page after the last, a DECIMAL key compared as a DECIMAL.
-  A table with no key, or one keyed on an ENUM, a SET or a prefix, is read in
-  one go. The session's `sql_mode` (`NO_AUTO_VALUE_ON_ZERO`, so a key of 0 stays
-  0) and `time_zone` (UTC, so a TIMESTAMP in a repeated hour stays itself) are
-  set for the copy and put back after.
+  primary-key order a page after the last, a DECIMAL key compared as a DECIMAL,
+  and MariaDB's UUID, INET4 and INET6 keys by their own order. A table with no
+  key, or one keyed on an ENUM or a SET, or on a prefix of any column (a TEXT or
+  BLOB key always is one), is read in one go. The session's `sql_mode`
+  (`STRICT_ALL_TABLES,ALLOW_INVALID_DATES,NO_AUTO_VALUE_ON_ZERO,
+  NO_ENGINE_SUBSTITUTION`: a value the copy cannot hold as it was fails it
+  rather than be truncated, a zero date is copied as it is, a key of 0 stays 0)
+  and `time_zone` (UTC, so a TIMESTAMP in a repeated hour stays itself) are set
+  for the copy and put back after.
   **Not `INSERT ... SELECT`**, the pilot's way, which under InnoDB's REPEATABLE
   READ is a locking read of the live table -- shared next-key locks on every
   row, the latest committed rather than a snapshot -- so the live server's
@@ -220,8 +229,21 @@ M2, from review, what of Schemata's own tables a reader outside it may rely on.
   its rows. **Not** foreign keys, which `LIKE` leaves out -- the index each stood
   on is copied -- nor triggers, nor the AUTO_INCREMENT counter: the copy's is
   the next after its highest key. Views, MariaDB sequences, routines and events
-  are not copied; a MariaDB system-versioned table is refused. The schema is
-  created with the target's default character set and collation.
+  are not copied; a MariaDB system-versioned table is refused. So, by name and
+  before anything is created, is a table of an engine other than InnoDB,
+  MyISAM, Aria, MEMORY and ARCHIVE: `LIKE` of a MERGE table keeps its union of
+  the live tables, and the copy's rows were written into them (MySQL 8.4);
+  FEDERATED, CONNECT and SPIDER keep their rows elsewhere, BLACKHOLE none. The
+  schema is created with the target's default character set and collation.
+- **What it does not promise.** A MyISAM, Aria, MEMORY or ARCHIVE table has no
+  snapshot, and is copied as it is when read. Under `ensure_schema()` a row
+  written between the copy's snapshot and the destructive statement is in
+  neither the copy nor, where that statement drops what it went into, the
+  altered table: the lock keeps out other runs, not writers. The copy is one
+  transaction: a large one can pass `max_binlog_cache_size`, and reaches a
+  replica as one. A connection lost mid-copy leaves the part made -- the DROP
+  cannot run -- and a later run naming it is refused "already has a schema":
+  drop it by hand.
 - **Cost**, against the pilot's `CREATE TABLE ... LIKE` and `INSERT ... SELECT`
   per table, on 30 tables of five columns holding 91,394 rows, 50,794 in the
   largest, over TCP on one machine, in a Release build: MySQL 8.4, about 2.1 s
@@ -249,10 +271,13 @@ M2, from review, what of Schemata's own tables a reader outside it may rely on.
   `lock_timeout`, and false for every other failure. A deadlock is retried as
   the whole transaction; a lock-wait timeout (1205) failed only its statement
   under the default `innodb_rollback_on_timeout=0`, with the transaction still
-  open, and the whole transaction under `=1`; on SQLite (`SQLITE_BUSY`,
-  `SQLITE_LOCKED`) the statement did not run, and inside a transaction whose
-  snapshot went stale (`SQLITE_BUSY_SNAPSHOT`) only the transaction can be
-  retried. SQLite reports no deadlock: two transactions that both read and
+  open, and the whole transaction under `=1`; on SQLite (`SQLITE_BUSY` and its
+  extended forms, `SQLITE_LOCKED_SHAREDCACHE`) the statement did not run, and
+  inside a transaction whose snapshot went stale (`SQLITE_BUSY_SNAPSHOT`) only
+  the transaction can be retried. SQLite's plain `SQLITE_LOCKED` is still a
+  `lock_timeout` but says **false**: it is the connection's own conflict -- a
+  `DROP TABLE` while a read of the table is open on it -- which no wait ends,
+  and a retry loop would spin on it for ever. SQLite reports no deadlock: two transactions that both read and
   then write get `SQLITE_BUSY` at once for the second writer, a `lock_timeout`.
   MariaDB's 1020, a write lost under `innodb_snapshot_isolation`, stays a
   `query_error`, and says false.
@@ -278,6 +303,29 @@ M2, from review, what of Schemata's own tables a reader outside it may rely on.
   **`verify_schema(connection, model, bindings, schema, validation)`** gives a
   gate the same rules. Pinned on every engine: each rule on refuses its case,
   and the same model passes with it off.
+
+### From review, before release
+
+- **Filters**: a filter combined with an operator node built from itself (`a ||
+  !a`, `recent || (!recent && c)`) leaked every node of it and a mutex; each is
+  now freed with the last filter naming it, pinned with `weak_ptr`s. A node
+  built over an early filter of a long loop no longer keeps the loop's
+  operands alive. The README says a loop *of one operator* is one node.
+- **SQLite's plain `SQLITE_LOCKED` says `retryable()` false** (R40): it is the
+  connection's own conflict -- a `DROP TABLE` with a read of the table open --
+  and the documented retry loop spun on it for ever.
+- **The schema copy** (R38): refuses a table of an engine outside InnoDB,
+  MyISAM, Aria, MEMORY and ARCHIVE before it creates anything (a MERGE table's
+  copy wrote into the live source tables); runs under `STRICT_ALL_TABLES` with
+  `ALLOW_INVALID_DATES`, so a value it cannot hold fails it rather than be
+  truncated, and zero dates still copy; reads a table keyed on a prefix whole;
+  pages MariaDB's UUID, INET4 and INET6 keys; counts a stamped name's 64 in
+  characters, not bytes, so a schema named in two-byte characters takes its
+  stamp. Its caveats are documented: no snapshot for a non-transactional
+  table, rows written between the snapshot and the destructive statement, one
+  transaction for the binary log, and a partial copy a lost connection leaves.
+  Pinned: a failure part-way drops the copy and puts `sql_mode` and
+  `time_zone` back, and an ensure whose copy fails applies and records nothing.
 
 ### Schemata's own tables, read from outside (M2)
 

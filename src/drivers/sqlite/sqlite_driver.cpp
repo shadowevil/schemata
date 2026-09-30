@@ -88,6 +88,8 @@ namespace {
             // Every extended form alike. BUSY_RECOVERY, BUSY_SNAPSHOT and
             // LOCKED_SHAREDCACHE are each a lock somebody else holds, met at a
             // different moment, and each is cured the same way: try again.
+            // Plain LOCKED is the connection's own -- a DROP TABLE while a read
+            // of the table is open -- and retryable() says false for it.
             throw lock_timeout(what, d, code);
         default:
             // SQLITE_CANTOPEN, SQLITE_NOTADB, SQLITE_PERM and SQLITE_AUTH among

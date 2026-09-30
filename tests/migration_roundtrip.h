@@ -805,7 +805,8 @@ inline void the_history_reads_by_its_stable_columns_without_the_library(const Op
     auto db = open();
     Migration first{"0001_sc", "", {"CREATE TABLE sc_a (id INTEGER NOT NULL PRIMARY KEY)"}};
     first.note = "ticket 7";
-    const Migration second{"0002_sc", "", {"CREATE TABLE sc_b (id INTEGER NOT NULL PRIMARY KEY)"}};
+    const Migration second{"0002_sc", "",
+                           {"CREATE TABLE sc_b (id INTEGER NOT NULL PRIMARY KEY)"}};
     schemata::MigrateOptions by;
     by.applied_by = "ci";
     (void)schemata::migrate(*db, {first}, by);

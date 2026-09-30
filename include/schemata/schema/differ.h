@@ -328,6 +328,17 @@ struct DiffOptions {
     /// consistent snapshot of the schema, without a lock on the live tables;
     /// no foreign key, no trigger. It is the caller's to keep or drop.
     ///
+    /// **What it misses.** The snapshot is InnoDB's: a MyISAM, Aria, MEMORY or
+    /// ARCHIVE table is copied as it is when read. The copy is taken inside
+    /// the run's lock, but the lock keeps out other runs, not writers: a row
+    /// written after the snapshot opened and before the destructive statement
+    /// is in neither the copy nor -- where that statement drops what it was
+    /// written into -- the altered table. The copy is one transaction, so a
+    /// large one can pass `max_binlog_cache_size` and reaches a replica as
+    /// one. A connection lost mid-copy leaves the part it had made, since the
+    /// DROP of it cannot run, and a later run naming that copy is refused as
+    /// the server already having the schema: drop it by hand.
+    ///
     /// Refused with `schema_error` before anything is read: on SQLite, and a
     /// name that cannot be a schema's (`identifier_problem()`, 64 characters
     /// at most). One the server already has is refused as the copy is about to

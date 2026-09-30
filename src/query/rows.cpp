@@ -27,10 +27,20 @@ namespace detail {
 /// appending past a node's count changes nothing it can see: a node stays as
 /// immutable as it was when it held its operands itself. Appending in place
 /// is what makes a filter built in a loop linear rather than quadratic, and
-/// is only done where the list ends where the node does -- a second filter
-/// built from the same node copies its part instead. The lock is for two
-/// threads combining filters that share a list; a node's own operands, once
-/// counted, are never written again.
+/// is only done where the list ends where the node does and every operand
+/// appended is a leaf -- a second filter built from the same node copies its
+/// part instead, and so does one adding an operator node, which may hold the
+/// node itself (`a || !a`): appended to the list it holds, it would hold
+/// itself and never be freed. The lock is for two threads combining filters
+/// that share a list; a node's own operands, once counted, are never written
+/// again.
+///
+/// The cost of sharing: a node keeps alive what later filters appended past
+/// its count, for as long as it lives, whether or not they still do. A filter
+/// kept from the start of a loop holds every operand the loop added. Where a
+/// node is built over one whose list is more than twice its count, it takes a
+/// copy of that node holding only its own operands, so a filter built from an
+/// early one does not add to what it keeps.
 struct RowFilterOperands {
     std::mutex                lock;
     std::vector<RowFilterPtr> items;
@@ -64,6 +74,37 @@ using detail::RowFilterPtr;
 
 [[nodiscard]] RowFilter make_filter(RowFilterNode node) {
     return RowFilter(std::make_shared<const RowFilterNode>(std::move(node)));
+}
+
+/// `node` to hold as an operand: itself, or -- where its list has grown past
+/// twice what it counts -- a copy holding only its own operands, so the new
+/// node does not keep alive what later builds appended to that list.
+[[nodiscard]] RowFilterPtr operand_of(const RowFilterPtr& node) {
+    if (!node->operands) {
+        return node;
+    }
+    RowFilterNode copy;
+    {
+        const std::lock_guard guard(node->operands->lock);
+        const auto&           items = node->operands->items;
+        if (items.size() <= 2 * node->operand_count) {
+            return node;
+        }
+        copy.operands = std::make_shared<RowFilterOperands>();
+        copy.operands->items.assign(
+            items.begin(), items.begin() + static_cast<std::ptrdiff_t>(node->operand_count));
+    }
+    copy.op            = node->op;
+    copy.column        = node->column;
+    copy.values        = node->values;
+    copy.operand_count = node->operand_count;
+    return std::make_shared<const RowFilterNode>(std::move(copy));
+}
+
+/// Whether `node` holds no other node, so that appending it to a list can
+/// never make that list hold itself.
+[[nodiscard]] bool is_leaf(const RowFilterPtr& node) noexcept {
+    return !node->operands;
 }
 
 [[nodiscard]] bool is(const RowFilter& filter, RowFilterOp op) noexcept {
@@ -683,14 +724,22 @@ namespace {
     // or be it.
     std::vector<RowFilterPtr> added;
     if (is(rhs, op)) {
-        const auto&           right = *rhs.node();
-        const std::lock_guard guard(right.operands->lock);
-        const auto&           items = right.operands->items;
-        added.assign(items.begin(),
-                     items.begin() + static_cast<std::ptrdiff_t>(right.operand_count));
+        {
+            const auto&           right = *rhs.node();
+            const std::lock_guard guard(right.operands->lock);
+            const auto&           items = right.operands->items;
+            added.assign(items.begin(),
+                         items.begin() + static_cast<std::ptrdiff_t>(right.operand_count));
+        }
+        for (auto& operand : added) {
+            operand = operand_of(operand);
+        }
     } else {
-        added.push_back(rhs.node());
+        added.push_back(operand_of(rhs.node()));
     }
+    // An operator node may hold `lhs`, and appended to the list `lhs` holds it
+    // would make that list hold itself: `a || !a`, `a || (a && z)`.
+    const bool all_leaves = std::ranges::all_of(added, is_leaf);
 
     RowFilterNode node;
     node.op = op;
@@ -698,7 +747,7 @@ namespace {
         const auto&           left = *lhs.node();
         const std::lock_guard guard(left.operands->lock);
         auto&                 items = left.operands->items;
-        if (items.size() == left.operand_count) {
+        if (all_leaves && items.size() == left.operand_count) {
             // Nothing has been appended past `lhs`: append here, and share.
             items.insert(items.end(), added.begin(), added.end());
             node.operands      = left.operands;
@@ -710,7 +759,7 @@ namespace {
             items.begin(), items.begin() + static_cast<std::ptrdiff_t>(left.operand_count));
     } else {
         node.operands = std::make_shared<RowFilterOperands>();
-        node.operands->items.push_back(lhs.node());
+        node.operands->items.push_back(operand_of(lhs.node()));
     }
     node.operands->items.insert(node.operands->items.end(), added.begin(), added.end());
     node.operand_count = node.operands->items.size();
@@ -758,7 +807,7 @@ RowFilter operator!(const RowFilter& operand) {
         default:
             node.op       = RowFilterOp::not_;
             node.operands = std::make_shared<RowFilterOperands>();
-            node.operands->items.push_back(operand.node());
+            node.operands->items.push_back(operand_of(operand.node()));
             node.operand_count = 1;
             break;
     }
