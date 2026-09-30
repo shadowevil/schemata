@@ -657,7 +657,10 @@ inline void a_text_key_across_schemas_is_refused_a_collation_move_on_one_end(
           std::string::npos);
     CHECK(said.find(std::format("{}.codes.code is collated {}", world.name(), old)) !=
           std::string::npos);
-    CHECK(said.find("DROP FOREIGN KEY `FK_code_uses_codes_code`") != std::string::npos);
+    // Named with its schema, so it runs as given from any session.
+    CHECK(said.find(std::format("ALTER TABLE `{}`.`code_uses` DROP FOREIGN KEY "
+                                "`FK_code_uses_codes_code`",
+                                uses.name())) != std::string::npos);
     CHECK(said.find("ensure 'world' from a model giving codes.code utf8mb4_0900_bin") !=
           std::string::npos);
     CHECK_EQ(mysql_family::session_status(uses.db(), "Com_alter_table"), altered);

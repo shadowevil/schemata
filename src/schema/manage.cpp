@@ -1094,6 +1094,16 @@ void guard_referenced_tables(driver::Connection& c, const SchemaSnapshot& snapsh
                            });
     };
 
+    // A table of this schema as a statement run from anywhere names it, as the
+    // recipe guard_inbound_keys gives names the other schema's table.
+    const auto here_qualified = [&](const std::string& table) {
+        const auto quoted = quote_identifier(table, c.dialect());
+        return snapshot.schema.empty()
+                   ? quoted
+                   : std::format("{}.{}", quote_identifier(snapshot.schema, c.dialect()),
+                                 quoted);
+    };
+
     std::vector<std::string> problems;
     for (const auto& table : model.tables()) {
         for (const auto& fk : table.foreign_keys) {
@@ -1188,7 +1198,7 @@ void guard_referenced_tables(driver::Connection& c, const SchemaSnapshot& snapsh
                                       what, table.name, local->name, now->collation, mine,
                                       name,
                                       fk.referenced_table, fk.referenced_columns[i], theirs,
-                                      quote_identifier(table.name, c.dialect()),
+                                      here_qualified(table.name),
                                       quote_identifier(fk.name, c.dialect()),
                                       fk.referenced_schema, fk.referenced_table,
                                       fk.referenced_columns[i], mine, table.name, local->name)
@@ -1501,11 +1511,6 @@ void guard_model(const Model& model, Dialect dialect) {
     throw schema_error(detail);
 }
 
-/// Apply every statement, reporting how many ran.
-///
-/// An operation with nothing to run is treated as a defect rather than
-/// silently skipped: reporting success for work that did not happen is worse
-/// than failing.
 /// Run `statements` with the session's `foreign_key_checks` at 0, MySQL
 /// family only, and put back what it was -- after a failure as well, which
 /// is still the failure reported. See `SchemaOperation::suspends_foreign_keys`.
@@ -1539,6 +1544,11 @@ void run_unchecked(driver::Connection& c, const std::vector<std::string>& statem
     restore();
 }
 
+/// Apply every statement, reporting how many ran.
+///
+/// An operation with nothing to run is treated as a defect rather than
+/// silently skipped: reporting success for work that did not happen is worse
+/// than failing.
 std::size_t apply(driver::Connection& c, const SchemaDiff& diff) {
     std::size_t applied = 0;
     for (const auto& op : diff.operations) {

@@ -873,7 +873,8 @@ TEST(core, renames_a_foreign_key_and_its_index_in_one_statement) {
              std::string("ALTER TABLE `c` DROP FOREIGN KEY `old_pair`, ADD CONSTRAINT "
                          "`FK_c_pair` FOREIGN KEY (`pa`, `pb`) REFERENCES `pairs` (`a`, `b`) "
                          "ON DELETE CASCADE"));
-    CHECK_THROWS_AS(rename_foreign_key_sql("c", "old_pair", fk, Dialect::sqlite), schema_error);
+    CHECK_THROWS_AS(rename_foreign_key_sql("c", "old_pair", fk, Dialect::sqlite),
+                    schema_error);
 }
 
 // ---------------------------------------------------------------------------

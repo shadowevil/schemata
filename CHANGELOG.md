@@ -252,8 +252,9 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   its own schema only. Ensuring the referencing schema used to lift the key,
   move its column and fail re-adding it (3780) with the key dropped; now
   either schema's run is refused before anything is sent, naming the key,
-  both columns, both collations and the order that works -- `ALTER TABLE ...
-  DROP FOREIGN KEY` by hand, ensure the referenced schema, then the
+  both columns, both collations and the order that works -- `ALTER TABLE
+  <schema>.<table> DROP FOREIGN KEY ...` by hand, the table named with its
+  schema whichever run says it, ensure the referenced schema, then the
   referencing one, which moves its column and adds the key back. The index
   InnoDB made for the key, which the `DROP FOREIGN KEY` leaves under the key's
   name, is not reported as undeclared meanwhile -- unless an index the model
