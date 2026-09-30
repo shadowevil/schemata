@@ -441,8 +441,11 @@ public:
     /// read with `SHOW INDEX` for a table the model does not hold, and the
     /// target schemas the multi-row writes found (`BulkOptions::schema`).
     /// Those are kept whether the statement cache is on or not, and forgotten
-    /// wherever it is emptied -- a `USE` or DDL through this connection,
-    /// `reset_session()`, a pool's catch-up -- so the next call asks again.
+    /// wherever it is emptied -- a `USE` or DDL through this connection, a
+    /// pool's catch-up -- so the next call asks again. `reset_session()`
+    /// empties the cache and forgets the unique keys, a temporary table's
+    /// going with the session, but keeps the schemas found: they are the
+    /// server's, not the session's.
     void clear_statement_cache() noexcept;
 
     /// How many times this connection has emptied its statement cache for DDL
@@ -627,6 +630,10 @@ public:
     /// has no session to reset, it is the settings the driver applied at open:
     /// the busy timeout and `foreign_keys`. What that leaves behind is
     /// documented on `ConnectionPool::Lease::release()`.
+    ///
+    /// The statement cache is emptied first, and the unique keys `upsert_rows()`
+    /// read are forgotten; the target schemas the multi-row writes found are
+    /// kept (see `clear_statement_cache()`).
     ///
     /// \throws whatever the reset raises; a connection that cannot be cleaned
     ///         is not one to hand to anybody else.

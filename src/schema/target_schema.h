@@ -42,6 +42,10 @@ struct NamedSchema {
 /// it. One catalog query, compared as the server compares database names.
 void require_schema_exists(driver::Connection& connection, const NamedSchema& schema);
 
+/// The `schema_error` `require_schema_exists()` raises, for a schema already
+/// known to be gone.
+[[noreturn]] void refuse_missing_schema(const NamedSchema& schema);
+
 /// For as long as this object lives, the connection's default schema is
 /// `schema`; afterwards it is what it was.
 ///
@@ -65,9 +69,11 @@ void require_schema_exists(driver::Connection& connection, const NamedSchema& sc
 ///
 /// The session's own schema is put back on every way out, exceptions
 /// included, and past a caller's transaction the server ended during the
-/// call: `USE` is session state, not part of any transaction. Only a
-/// connection that can take no statement at all is left as it is, and that
-/// one reconnects into the schema its options name.
+/// call: `USE` is session state, not part of any transaction. Left in the
+/// target: a connection that can take no statement at all, which reconnects
+/// into the schema its options name, and a session whose restoring `USE` the
+/// server refuses -- its own schema dropped during the call (1049), or the
+/// privilege on it revoked (1044) -- which is not raised.
 class TargetSchema {
 public:
     /// \param bindings where `schema` may be an alias: the physical name it is

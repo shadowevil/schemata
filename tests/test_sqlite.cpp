@@ -87,6 +87,45 @@ TEST(sqlite, a_statement_that_cannot_open_a_file_is_not_a_connection_error) {
     CHECK(stmt->step());
 }
 
+// A file that is no database is refused at open in every mode. Only the WAL
+// switch read the header, so read-only or with wal = false the file opened and
+// the first statement raised SQLITE_NOTADB as its own query_error.
+TEST(sqlite, a_file_that_is_no_database_is_refused_at_open_in_every_mode) {
+    const auto path = std::filesystem::temp_directory_path() /
+                      std::format("schemata_notadb_{}.db", std::chrono::steady_clock::now()
+                                                               .time_since_epoch()
+                                                               .count());
+    {
+        std::ofstream out(path, std::ios::binary);
+        for (int i = 0; i < 64; ++i) {
+            out << "this is not a SQLite database, only text in its place. ";
+        }
+    }
+
+    const auto refused_at_open = [&](bool read_only, bool wal) {
+        SqliteOptions options;
+        options.path      = path.string();
+        options.read_only = read_only;
+        options.wal       = wal;
+        int code          = 0;
+        try {
+            (void)sqlite(options);
+        } catch (const connection_error& e) {
+            code = e.native_code();
+        } catch (const database_error&) {
+            code = -1;
+        }
+        return code & 0xFF;
+    };
+    CHECK_EQ(refused_at_open(true, true), 26);  // SQLITE_NOTADB
+    CHECK_EQ(refused_at_open(false, false), 26);
+    CHECK_EQ(refused_at_open(true, false), 26);
+    CHECK_EQ(refused_at_open(false, true), 26);
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 // ---------------------------------------------------------------------------
 // Binding and reading
 // ---------------------------------------------------------------------------

@@ -34,15 +34,18 @@ NamedSchema resolve_schema(Dialect dialect, std::string_view schema,
     return out;
 }
 
+void refuse_missing_schema(const NamedSchema& schema) {
+    throw schema_error(std::format(
+        "schemata: there is no schema '{}'{} on this server; ensure_database() creates one",
+        schema.name, schema.alias_note));
+}
+
 void require_schema_exists(driver::Connection& connection, const NamedSchema& schema) {
     auto stmt =
         connection.prepare("SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?");
     stmt->bind(0, std::string_view{schema.name});
     if (!stmt->step()) {
-        throw schema_error(std::format(
-            "schemata: there is no schema '{}'{} on this server; ensure_database() creates "
-            "one",
-            schema.name, schema.alias_note));
+        refuse_missing_schema(schema);
     }
 }
 
@@ -100,10 +103,13 @@ TargetSchema::~TargetSchema() {
         connection_.execute(
             std::format("USE {}", quote_identifier(restore_, connection_.dialect())));
     } catch (...) {
-        // Only a connection that can take no statement at all gets here, and
-        // it reconnects into the schema its options name. A destructor may be
-        // running because of that very failure, and raising here would
-        // replace it.
+        // A connection that can take no statement at all gets here, and
+        // reconnects into the schema its options name. So does a restoring
+        // USE the server refuses as a statement -- 1049, the original schema
+        // dropped during the call, or 1044, the privilege on it revoked --
+        // and that is swallowed too, leaving the session in the target
+        // schema. A destructor may be running because of the call's own
+        // failure, and raising here would replace it.
     }
     connection_.clear_statement_cache();
     connection_.in_transaction_ = counted;

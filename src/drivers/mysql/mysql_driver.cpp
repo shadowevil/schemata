@@ -66,6 +66,11 @@ constexpr unsigned kServerLostExtended   = 2055;  // CR_SERVER_LOST_EXTENDED
 constexpr unsigned kLockWaitTimeout      = 1205;  // ER_LOCK_WAIT_TIMEOUT
 constexpr unsigned kNewStmtMetadata      = 2057;  // CR_NEW_STMT_METADATA
 
+// Each defined by one client package's mysqld_error.h and not the other's, so
+// neither could be spelled by name in both builds even if it were included.
+constexpr unsigned kInteractionTimeout   = 4031;  // MySQL ER_CLIENT_INTERACTION_TIMEOUT
+constexpr unsigned kConnectionKilled     = 1927;  // MariaDB ER_CONNECTION_KILLED
+
 /// Raise the exception matching a server error.
 ///
 /// `note` is appended as it stands: the sentence a connection adds when the
@@ -121,6 +126,11 @@ constexpr unsigned kNewStmtMetadata      = 2057;  // CR_NEW_STMT_METADATA
         case kServerGone:
         case kServerLost:
         case kServerLostExtended:
+        // The server hanging up on a session idle past wait_timeout, as MySQL
+        // 8.0.24 and later say so at the next statement, and a session KILLed
+        // under its statement, as MariaDB says so.
+        case kInteractionTimeout:
+        case kConnectionKilled:
             throw connection_error(what, dialect, native, state);
 
         case kLockWaitTimeout:

@@ -118,8 +118,12 @@ struct BulkOptions {
     /// anything is sent: on SQLite, where a connection is one database --
     /// `main` included -- and a name that cannot be an identifier. A schema
     /// the server does not have is refused by name with `schema_error`, before
-    /// a row is written: asked once per connection, and remembered until its
-    /// statement cache is next emptied (`Connection::clear_statement_cache()`).
+    /// a row is written: asked once per connection, and remembered until a
+    /// `USE` or DDL through it, a pool's catch-up, or
+    /// `Connection::clear_statement_cache()` -- not across `reset_session()`,
+    /// which keeps it, so a pooled connection asks once and not once per
+    /// lease. A remembered schema dropped since is refused the same way, and
+    /// forgotten, when a write finds it gone.
     /// Unlike the schema calls' target, this needs no default schema on the
     /// connection: nothing is switched, so nothing is switched back.
     std::string schema{};
@@ -357,13 +361,16 @@ std::int64_t insert_rows(driver::Connection& connection, const Model& model,
 /// DDL sent through it, `reset_session()` (a pool's return, by default), a
 /// pool's catch-up after DDL another lease sent, or
 /// `Connection::clear_statement_cache()`. That holds whether the statement
-/// cache is on or not. A unique key added or dropped by another connection or
-/// process is not seen until then, as a column renamed there is not seen by
-/// the statement cache: follow such DDL with `clear_statement_cache()`, or
-/// `ConnectionPool::clear_statement_caches()`. Until then an upsert keyed on
-/// a unique index since dropped is let through, and `ON DUPLICATE KEY UPDATE`
-/// matches rows on whatever unique keys the table has left; one keyed on an
-/// index since added is refused.
+/// cache is on or not. So a pooled caller at the default
+/// `PoolOptions::reset_session_on_return` = true pays one `SHOW INDEX` per
+/// lease for such a table, and no lookup of `BulkOptions::schema` after the
+/// connection's first write into it: the reset keeps that. A unique key added
+/// or dropped by another connection or process is not seen until then, as a
+/// column renamed there is not seen by the statement cache: follow such DDL
+/// with `clear_statement_cache()`, or `ConnectionPool::clear_statement_caches()`.
+/// Until then an upsert keyed on a unique index since dropped is let through,
+/// and `ON DUPLICATE KEY UPDATE` matches rows on whatever unique keys the table
+/// has left; one keyed on an index since added is refused.
 std::int64_t upsert_rows(driver::Connection& connection, std::string_view table,
                          const std::vector<std::string>&        columns,
                          const std::vector<std::vector<Value>>& rows,

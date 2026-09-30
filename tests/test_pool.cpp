@@ -28,6 +28,8 @@
 #include <schemata/context/pool.h>
 #include <schemata/core/error.h>
 
+#include "driver/session_facts.h"
+
 using namespace schemata;
 
 namespace {
@@ -829,6 +831,60 @@ TEST(core, a_connection_counts_the_ddl_it_ran) {
     f.clear_statement_cache();
     f.reset_session();
     CHECK_EQ(f.schema_changes_seen(), std::uint64_t{2});
+}
+
+// What a connection learned of its server is forgotten with its statement
+// cache, save the target schemas a write found: a session reset takes the
+// unique keys, a temporary table's going with the session, and keeps those,
+// which are the server's. A pooled caller asks for a schema once per
+// connection, not once per lease.
+TEST(core, a_session_reset_keeps_the_schemas_a_write_found) {
+    Ledger         ledger;
+    FakeConnection f(ledger);
+    const auto     learn = [&] {
+        auto& facts = detail::session_facts(f);
+        facts.schemas.insert("world");
+        facts.unique_keys[{"world", "t"}] = {{"id"}};
+    };
+    const auto schemas = [&] { return detail::session_facts(f).schemas.size(); };
+    const auto keys    = [&] { return detail::session_facts(f).unique_keys.size(); };
+
+    learn();
+    f.reset_session();
+    CHECK_EQ(schemas(), std::size_t{1});
+    CHECK_EQ(keys(), std::size_t{0});
+
+    for (const std::string_view forgets :
+         {"USE other", "ALTER TABLE t ADD UNIQUE (code)", "DROP DATABASE world"}) {
+        learn();
+        f.ran(forgets);
+        CHECK_EQ(schemas(), std::size_t{0});
+        CHECK_EQ(keys(), std::size_t{0});
+    }
+    learn();
+    f.clear_statement_cache();
+    CHECK_EQ(schemas(), std::size_t{0});
+    CHECK_EQ(keys(), std::size_t{0});
+
+    // Through a pool that resets on return, and one catching up.
+    ConnectionPool  pool([&] { return std::make_unique<FakeConnection>(ledger); });
+    FakeConnection* fake = nullptr;
+    {
+        auto lease  = pool.acquire();
+        fake        = static_cast<FakeConnection*>(&*lease);
+        auto& facts = detail::session_facts(*fake);
+        facts.schemas.insert("world");
+        facts.unique_keys[{"world", "t"}] = {{"id"}};
+    }
+    CHECK_EQ(fake->session_resets, 1);
+    CHECK_EQ(detail::session_facts(*fake).schemas.size(), std::size_t{1});
+    CHECK_EQ(detail::session_facts(*fake).unique_keys.size(), std::size_t{0});
+    pool.clear_statement_caches();
+    {
+        auto lease = pool.acquire();
+        CHECK(&*lease == fake);
+        CHECK_EQ(detail::session_facts(*fake).schemas.size(), std::size_t{0});
+    }
 }
 
 TEST(core, a_pool_keeping_sessions_empties_the_others_caches_after_ddl) {

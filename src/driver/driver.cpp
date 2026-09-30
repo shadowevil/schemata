@@ -252,7 +252,7 @@ void Connection::clear_statement_cache() noexcept {
         statement_cache_->clear();
     }
     // Stale by the same rules: a USE moves the session's default schema, DDL
-    // may add or drop a unique key, a reset drops temporary tables.
+    // may add or drop a unique key or a schema.
     if (session_facts_) {
         session_facts_->clear();
     }
@@ -412,7 +412,14 @@ void Connection::reset_session() {
     reset_transaction();
     // Before the reset: on the MySQL family it drops every prepared statement
     // on the server, and one kept here would fail on its next run.
-    clear_statement_cache();
+    if (statement_cache_) {
+        statement_cache_->clear();
+    }
+    // A temporary table goes with the session, and the unique keys read of
+    // one with it. The schemas a write found are the server's, and stay.
+    if (session_facts_) {
+        session_facts_->forget_session();
+    }
     do_reset_session();
 }
 

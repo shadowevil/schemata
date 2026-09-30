@@ -21,17 +21,25 @@ K1, K2, K4 and K5.
   `connection_error`. On SQLite the same holds for `SQLITE_CANTOPEN`,
   `SQLITE_NOTADB`, `SQLITE_PERM` and `SQLITE_AUTH`: a `connection_error` while
   the file is opened, a `query_error` on a statement -- an `ATTACH` of a file
-  that cannot be opened, say.
+  that cannot be opened, say. Opening now reads the file's header in every
+  mode, so a file that is no database is a `connection_error` from
+  `sqlite()` read-only or with `wal = false` too, where it was a
+  `query_error` from the first statement.
 - **An upsert whose key check cannot find the table is a
   `query_build_error`** (K1) in three more cases: 1109, from a session
   defaulted to `information_schema`, and 1046, from one with no default
-  schema, which went on as the server's `query_error`; and 1049, a schema not
-  there, which went on as a `connection_error`. 1146 already was one.
+  schema, which went on as the server's `query_error`; and 1049, the
+  connection's default schema no longer there, which went on as a
+  `connection_error`. 1146 already was one. A `BulkOptions::schema` dropped
+  since the connection found it is a `schema_error` naming it, as the up-front
+  check raises.
 - **`upsert_rows()` reads a table's unique keys once per connection** (K4).
   A unique key another connection or process adds or drops is seen after the
   connection's statement cache is next emptied, not at the next call: follow
   such DDL with `clear_statement_cache()` or
-  `ConnectionPool::clear_statement_caches()`, as for the statement cache.
+  `ConnectionPool::clear_statement_caches()`, as for the statement cache. A
+  pool at the default `reset_session_on_return = true` reads them once per
+  lease.
 - **`driver::Connection` gains a private member**, so a driver built outside
   this tree needs a rebuild (there is no ABI promise before 1.0).
 
@@ -52,12 +60,20 @@ K1, K2, K4 and K5.
   connection. A name that cannot be an identifier, and any target on SQLite
   (`main` included), is refused with `schema_error` before anything is sent;
   a schema the server does not have is refused with `schema_error` by name,
-  asked once per connection. An upsert of 4,700 rows into another schema from
-  a session defaulted elsewhere is pinned by a test on both servers.
+  asked once per connection, a session reset included -- the schemas found
+  are the server's, not the session's -- and forgotten on a `USE` or DDL
+  through the connection, a pool's catch-up, or `clear_statement_cache()`.
+  One dropped since it was found is refused the same way, and forgotten, when
+  the `INSERT` or the key check finds it gone (1049 from MySQL, 1146 from
+  MariaDB, which asks the catalog once more). An upsert of 4,700 rows into
+  another schema from a session defaulted elsewhere is pinned by a test on
+  both servers. Every refusal of a call's arguments names the table as
+  `schema.table`.
 - **The key check names what it could not find** (K1): a table not there
-  (1146, or 1109 in a schema such as `information_schema`), a schema not there
-  (1049), or no default schema and none named (1046) is a `query_build_error`
-  naming `schema.table`, not the server's `query_error`.
+  (1146, or 1109 in a schema such as `information_schema`), the connection's
+  default schema no longer there (1049), or no default schema and none named
+  (1046) is a `query_build_error` naming `schema.table`, not the server's
+  `query_error`.
 - **The key check is kept per connection** (K4). `upsert_rows()` on a table
   the model does not hold sent `SHOW INDEX` on every call; the pilot upserts
   every 20 ms. The unique keys the server reports are now kept on the
@@ -67,7 +83,9 @@ K1, K2, K4 and K5.
   `ConnectionPool::clear_statement_caches()`, `clear_statement_cache()`. Kept
   whether the statement cache is on or not. A call on a table the model holds
   still costs no round trip for its key; one on a table it does not, one
-  `SHOW INDEX` per connection and table until that is forgotten.
+  `SHOW INDEX` per connection and table until that is forgotten -- per lease,
+  from a pool that resets the session on return, while the target schema is
+  asked for once per connection.
 
 ### Connections
 
@@ -76,9 +94,13 @@ K1, K2, K4 and K5.
   while connecting, where `mysql_real_connect()` failing already raised one
   whatever the code, and to `query_error` on a statement, so a caller that
   reconnects on `connection_error` no longer reconnects, and is refused again,
-  for ever. `CR_SERVER_LOST_EXTENDED` (2055) joins 2002, 2003, 2006 and 2013
-  as a lost connection. SQLite's open-time codes are split the same way.
-  `connection_error`'s documentation says which is which.
+  for ever. `CR_SERVER_LOST_EXTENDED` (2055), MySQL's
+  `ER_CLIENT_INTERACTION_TIMEOUT` (4031, a session past `wait_timeout`) and
+  MariaDB's `ER_CONNECTION_KILLED` (1927) join 2002, 2003, 2006 and 2013 as a
+  lost connection. SQLite's open-time codes are split the same way, and
+  opening reads the header in every mode, so a file that is no database is
+  refused at open read-only or without WAL as well. `connection_error`'s
+  documentation says which is which.
 
 ### Documentation
 

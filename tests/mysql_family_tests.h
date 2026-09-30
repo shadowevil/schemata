@@ -25,6 +25,7 @@
 #include <schemata/query/query.h>
 
 #include "schema/schema_lock.h"
+#include "driver/session_facts.h"
 #include "schema/target_schema.h"
 
 #include <atomic>
@@ -4169,6 +4170,131 @@ inline void a_bulk_upsert_reads_a_tables_keys_once_per_connection(std::string_vi
     upsert(8, by_id);
     CHECK_EQ(probes() - f, std::int64_t{1});
     CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM k"), std::int64_t{8});
+}
+
+/// A target schema a connection found, dropped since by another, is refused by
+/// name as the up-front check refuses one, and forgotten -- whether the INSERT
+/// or the key check is the first to find it gone (MySQL answers 1049 there,
+/// MariaDB 1146). A session reset is not what drops a schema, so the schemas
+/// found are kept across one.
+inline void a_bulk_write_into_a_schema_dropped_since_is_a_schema_error(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    using schemata::Value;
+    namespace bulk = sch_test::bulk_roundtrip;
+    auto                s       = scratch(p, port, c);
+    auto&               db      = s.db();
+    const auto          options = scratch_options(p, port, s);
+    const ExtraDatabase y(options, c, make_scratch_name() + "_y");
+    auto                admin_options = options;
+    admin_options.database.clear();
+    auto admin = c(admin_options);
+
+    const auto quoted = schemata::quote_identifier(y.name(), db.dialect());
+    const auto make   = [&] {
+        admin->execute(std::format("CREATE DATABASE {}", quoted));
+        admin->execute(std::format("CREATE TABLE {}.t (id INT PRIMARY KEY, v INT)", quoted));
+        admin->execute(std::format("CREATE TABLE {}.u (id INT PRIMARY KEY, v INT)", quoted));
+    };
+    const auto drop  = [&] { admin->execute(std::format("DROP DATABASE {}", quoted)); };
+    const auto known = [&] {
+        return schemata::detail::session_facts(db).schemas.contains(y.name());
+    };
+
+    schemata::BulkOptions into;
+    into.schema                 = y.name();
+    schemata::BulkOptions keyed = into;
+    keyed.key_columns           = {"id"};
+    const std::vector<std::vector<Value>> row{
+        {Value(std::int64_t{1}), Value(std::int64_t{1})}};
+    const auto gone = std::format("there is no schema '{}' on this server", y.name());
+
+    make();
+    CHECK_EQ(schemata::insert_rows(db, "t", {"id", "v"}, row, into), std::int64_t{1});
+    CHECK(known());
+    db.reset_session();
+    CHECK(known());
+
+    // The INSERT is the first to find it gone.
+    drop();
+    CHECK(bulk::message_of<schemata::schema_error>([&] {
+              (void)schemata::insert_rows(db, "t", {"id", "v"}, row, into);
+          }).find(gone) != std::string::npos);
+    CHECK(!known());
+
+    // The key check is: `u` has not been upserted into, so SHOW INDEX runs.
+    make();
+    (void)schemata::upsert_rows(db, "t", {"id", "v"}, row, keyed);
+    CHECK(known());
+    drop();
+    CHECK(bulk::message_of<schemata::schema_error>([&] {
+              (void)schemata::upsert_rows(db, "u", {"id", "v"}, row, keyed);
+          }).find(gone) != std::string::npos);
+    CHECK(!known());
+
+    // An upsert whose key is remembered goes straight to the INSERT.
+    make();
+    (void)schemata::upsert_rows(db, "t", {"id", "v"}, row, keyed);
+    CHECK(known());
+    drop();
+    CHECK(bulk::message_of<schemata::schema_error>([&] {
+              (void)schemata::upsert_rows(db, "t", {"id", "v"}, row, keyed);
+          }).find(gone) != std::string::npos);
+    CHECK(!known());
+
+    // Asked afresh, and found, once it is back.
+    make();
+    CHECK_EQ(schemata::insert_rows(db, "t", {"id", "v"}, row, into), std::int64_t{1});
+    CHECK(known());
+    CHECK_EQ(session_int(db, "SELECT 1"), std::int64_t{1});
+}
+
+/// A session the server ended is a lost connection: one past wait_timeout,
+/// and one KILLed under its statement. The clients here read 2013 for both;
+/// where a client reads the server's own farewell first -- MySQL's
+/// ER_CLIENT_INTERACTION_TIMEOUT (4031), MariaDB's ER_CONNECTION_KILLED
+/// (1927) -- that is mapped to connection_error too.
+inline void a_session_the_server_ended_is_a_connection_error(std::string_view p,
+                                                              std::uint16_t    port,
+                                                              const ConnectFn& c) {
+    auto       s       = scratch(p, port, c);
+    const auto options = scratch_options(p, port, s);
+
+    // The code of the connection_error raised, or the negated code of any
+    // other database_error.
+    const auto lost = [](const auto& body) {
+        try {
+            body();
+        } catch (const schemata::connection_error& e) {
+            return e.native_code();
+        } catch (const schemata::database_error& e) {
+            return -e.native_code();
+        }
+        return 0;
+    };
+
+    {
+        auto db = c(options);
+        db->execute("SET SESSION wait_timeout = 1");
+        std::this_thread::sleep_for(std::chrono::milliseconds{2500});
+        CHECK(lost([&] { (void)session_int(*db, "SELECT 1"); }) > 0);
+    }
+
+    auto               victim = c(options);
+    const std::int64_t id     = session_int(*victim, "SELECT CONNECTION_ID()");
+    std::atomic<int>   code{0};
+    std::thread sleeper([&] { code = lost([&] { victim->execute("DO SLEEP(30)"); }); });
+    const auto  asleep = [&] {
+        return session_int(s.db(), std::format("SELECT COUNT(*) FROM "
+                                                "information_schema.PROCESSLIST WHERE ID = {} "
+                                                "AND INFO LIKE 'DO SLEEP%'",
+                                                id));
+    };
+    for (int i = 0; i < 500 && asleep() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    s.db().execute(std::format("KILL CONNECTION {}", id));
+    sleeper.join();
+    CHECK(code.load() > 0);
 }
 
 } // namespace sch_test::mysql_family

@@ -623,7 +623,9 @@ and 1049 -- a privilege refused, a database not there -- are one while
 connecting, and a `query_error` on a statement: the session is still there to
 run the next one, and a caller that reconnected on them would be refused
 again, for ever. SQLite's `CANTOPEN`, `NOTADB`, `PERM` and `AUTH` split the
-same way, at open and on a statement.
+same way, at open and on a statement. Opening reads the file's header in every
+mode, read-only and without WAL included, so a file that is no database is
+refused there and not by the first statement.
 
 `constraint_violation` and its subtypes are **normalised across engines**:
 the same logical violation raises the same C++ type from SQLite, MySQL and
@@ -1208,7 +1210,13 @@ stale by the same rules: a `USE` moves the session's default schema, DDL
 through the connection may add or drop a key, a session reset drops a
 temporary table. A caller upserting every few milliseconds pays one `SHOW
 INDEX` per connection and table rather than one per call; DDL from elsewhere
-waits for `clear_statement_cache()`, as a renamed column does.
+waits for `clear_statement_cache()`, as a renamed column does. The target
+schemas a write found are kept beside them but are the server's, not the
+session's, so a session reset keeps them: a pooled caller with
+`reset_session_on_return = true` pays one `SHOW INDEX` per lease for a table
+the model does not hold, and no schema lookup after the connection's first. A
+schema dropped since is forgotten, and refused by name, when a write finds it
+gone.
 
 A write into another schema than the session's names the schema in each
 statement rather than switching to it. The schema calls switch -- everything

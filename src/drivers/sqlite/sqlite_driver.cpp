@@ -36,16 +36,6 @@ namespace {
     return true;
 }
 
-/// Translate a SQLite result code into the matching Schemata exception.
-///
-/// SQLite reports constraint failures through extended result codes, which
-/// pack a sub-code into the high bits of SQLITE_CONSTRAINT. Extended codes
-/// are enabled on connect; without that, every constraint failure arrives as
-/// the same undifferentiated SQLITE_CONSTRAINT and the normalisation below
-/// cannot happen.
-///
-/// `note` is appended as it stands: the sentence a connection adds when the
-/// failure took the whole transaction with it.
 /// The message for a failure: what was being done, SQLite's own words, the
 /// code, and `note`.
 [[nodiscard]] std::string describe(sqlite3* db, int code, std::string_view context,
@@ -58,6 +48,16 @@ namespace {
                        note);
 }
 
+/// Translate a SQLite result code into the matching Schemata exception.
+///
+/// SQLite reports constraint failures through extended result codes, which
+/// pack a sub-code into the high bits of SQLITE_CONSTRAINT. Extended codes
+/// are enabled on connect; without that, every constraint failure arrives as
+/// the same undifferentiated SQLITE_CONSTRAINT and the normalisation below
+/// cannot happen.
+///
+/// `note` is appended as it stands: the sentence a connection adds when the
+/// failure took the whole transaction with it.
 [[noreturn]] void raise(sqlite3* db, int code, std::string_view context,
                         std::string_view note = {}) {
     const auto what = describe(db, code, context, note);
@@ -602,6 +602,14 @@ std::unique_ptr<driver::Connection> sqlite(SqliteOptions options) {
         // mode of "memory"; asking anyway is harmless but pointless.
         enable_wal(handle, options.busy_timeout);
     }
+
+    // sqlite3_open_v2() reads nothing of the file, so a file that is no
+    // database -- or one encrypted under a key this build does not have --
+    // opens without complaint, and the WAL switch above is the first to read
+    // it only when it runs. Read the header here in every mode, so such a
+    // file is a connection_error now rather than a query_error from the
+    // first statement a caller sends.
+    exec_raw(handle, "SELECT count(*) FROM sqlite_schema");
 
     if (options.foreign_keys) {
         exec_raw(handle, "PRAGMA foreign_keys=ON");
