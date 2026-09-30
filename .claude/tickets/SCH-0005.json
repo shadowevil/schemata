@@ -10,7 +10,7 @@
   ],
   "author": "pm",
   "created": "2026-09-30T16:19:19Z",
-  "updated": "2026-09-30T16:19:56Z",
+  "updated": "2026-09-30T16:20:34Z",
   "links": {
     "commits": [
       "d6dbc11"
@@ -18,5 +18,5 @@
     "files": [],
     "tickets": []
   },
-  "body": "Ticket Master released ticket system 1.0.0 on 2026-09-30 (tag `tickets-v1.0.0`). It is a baseline: Helbreath's copy byte-for-byte, with nothing to install. Ticket Master asked us to record the version in the skill's Settings table.\n\n`release.py identify` on this repo, read-only:\n- 4 files match; 12 are unverified (the per-project edits 1.0.0 required); 1 local change (the skill).\n- `.claude/docs/portable_workflow.md` shows as missing. We never received it.\n\nDiffed `tickets.py`, `serve.py` and `app.js` against Helbreath 6d7f3af with `-w`. They hold only the per-project adaptations (prefix, port 18510, service marker, brand, install depth, `vendor/` routes), plus the known B9 `ascii_text` change. No other local change was found.\n\n**Done when:** the Settings row `| Ticket system version | 1.0.0 |` is in `.claude/skills/tickets/SKILL.md` after a read-only review, the change is committed, and Ticket Master has been told \"running 1.0.0\".\n\n**Done, 2026-09-30:** the row was installed after a read-only review returned PASS: one added line, ASCII, LF, and the format matches UPGRADING.md sect. 2. Committed as d6dbc11. Ticket Master was told \"running 1.0.0\".\n"
+  "body": "Ticket Master released ticket system 1.0.0 on 2026-09-30 (tag `tickets-v1.0.0`). It is a baseline: Helbreath's copy byte-for-byte, with nothing to install. Ticket Master asked us to record the version in the skill's Settings table.\n\n`release.py identify` on this repo, read-only:\n- 4 files match; 12 are unverified (the per-project edits 1.0.0 required); 1 local change (the skill).\n- `.claude/docs/portable_workflow.md` shows as missing. We never received it.\n\nDiffed `tickets.py`, `serve.py` and `app.js` against Helbreath 6d7f3af with `-w`. They hold only the per-project adaptations (prefix, port 18510, service marker, brand, install depth, `vendor/` routes), plus the known B9 `ascii_text` change. No other local change was found.\n\n**Done when:** the Settings row `| Ticket system version | 1.0.0 |` is in `.claude/skills/tickets/SKILL.md` after a read-only review, the change is committed, and Ticket Master has been told \"running 1.0.0\".\n\n**Done, 2026-09-30:** the row was installed after a read-only review returned PASS: one added line, ASCII, LF, and the format matches UPGRADING.md sect. 2. Committed as d6dbc11. Ticket Master was told \"running 1.0.0\".\n\n**Upstream reply, 2026-09-30:**\n- `portable_workflow.md` is not part of the ticket system; it is Helbreath's workflow doc. We don't need it.\n- Ticket Master logged the identify mismatch as **B14**, fixed in 1.1.0.\n- It has recorded that we run 1.0.0 (d6dbc11), with no local changes beyond the adaptations and B9.\n"
 }
