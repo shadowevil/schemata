@@ -999,10 +999,22 @@ sorts text differently depending on which server built the table.
 `Model::default_collation()` says it once for every table. It is a
 table-level setting and is diffed as one: a table under another default is
 drift, healed by `ALTER TABLE ... COLLATE=`, which moves the default a new
-column takes and touches no column or row already there. A column's own
-collation stays per column, with `.collation()`, because re-collating one
-rebuilds every index over it. A model that gives no default leaves every
-table's alone, as before.
+column takes and touches no column or row already there.
+
+That alone left the columns behind. The server records a collation on every
+text column, so a table built under one default and moved to the model's
+keeps its old columns under the old one, while a fresh build of the same
+model gives them the new -- and the two recorded the same fingerprint. So a
+text column that declares no collation follows the model's default and is
+compared with it, as a declared one is with its own: one under another is
+drift, moved by the `MODIFY COLUMN ... COLLATE` a declared change is moved by,
+with the severity a declared change has. That is destructive, because
+re-collating rebuilds every index over the column and a unique one can refuse
+rows it held; `ensure_schema()` makes it only under `allow_destructive`. A new
+table's columns and a new column still name no collation and take the table's
+default as they are created, so nothing new is spelled differently. A column's
+own collation stays per column, with `.collation()`. A model that gives no
+default leaves every table's and every column's alone, as before.
 
 The scaffolder follows the same line. A column that merely inherits its
 table's default is not making a claim and is scaffolded silently; a column

@@ -94,6 +94,9 @@ MYSQL_TEST(the_statement_cache_lends_one_statement_per_caller)
 MYSQL_TEST(a_cached_statement_follows_the_session_into_another_schema)
 MYSQL_TEST(a_table_under_another_default_collation_is_healed)
 MYSQL_TEST(a_default_collation_recorded_by_rc10_is_healed)
+MYSQL_TEST(a_column_left_on_an_old_default_is_moved_onto_the_models)
+MYSQL_TEST(a_default_collation_recorded_by_rc11_is_read_again)
+MYSQL_TEST(without_a_default_a_columns_collation_is_its_own)
 // MariaDB refuses a key into another schema, so this one is MySQL's alone.
 MYSQL_TEST(a_default_collation_survives_schema_bindings)
 

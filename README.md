@@ -424,7 +424,8 @@ A collation the model does not map for the dialect in use is refused by
 the engine's default.
 
 A column that declares nothing is never compared, and keeps whatever the
-database gave it. That half matters more than it sounds: `MODIFY COLUMN`
+database gave it -- unless the model gives a default (below), which it is then
+held to. That half matters more than it sounds: `MODIFY COLUMN`
 resets a column's collation to the table default whenever the statement does
 not name one, so without this a `token_hash` pinned to `utf8mb4_bin` would
 become case-insensitive because somebody lengthened a neighbouring column.
@@ -449,8 +450,17 @@ schemata::ensure_database(*admin, "hb_world", "utf8mb4_0900_bin");
 The default reaches every table of the model: one created gets it, and one
 already there under another default is reported by `verify_schema()` and
 given it by `ensure_schema()` with `ALTER TABLE ... COLLATE=`, which changes
-no column and no row. Schemata's own `__schemata_*` tables stay under utf8mb4's
-own default; nothing they hold is compared under a collation.
+no column and no row. It reaches the columns too. The server records a
+collation on every text column, so a table's default moving leaves the
+columns it already has where they were; a text column that declares no
+collation is held to the model's default, and one under another -- created
+under an earlier default -- is reported and moved with `MODIFY COLUMN ...
+COLLATE`, which rewrites the column and rebuilds every index over it. That is
+destructive, as any collation change is (a unique index can refuse rows it
+held), so `ensure_schema()` makes it only with `allow_destructive`. A column
+that declares its own keeps it. Schemata's own `__schemata_*` tables stay
+under utf8mb4's own default; nothing they hold is compared under a
+collation.
 
 A CHECK the database holds and the model does not declare is left alone,
 since it may be a rule the database keeps for its own reasons. To take one

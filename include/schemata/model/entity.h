@@ -207,7 +207,9 @@ public:
     ///
     /// Leaving this off is not the same as asking for the default: a column
     /// that says nothing is not compared, and keeps whatever collation the
-    /// database already gave it.
+    /// database already gave it -- unless the model gives a default
+    /// (`Model::default_collation`), which a text column that says nothing is
+    /// then held to.
     ColumnBuilder& collation(std::string alias) {
         col().collation = std::move(alias);
         return *this;

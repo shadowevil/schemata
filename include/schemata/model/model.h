@@ -431,10 +431,19 @@ public:
     /// Every table of the model: one created gets it, and one already there
     /// under another default is reported by `verify_schema()` and given it by
     /// `ensure_schema()` -- `ALTER TABLE ... COLLATE=`, which changes the
-    /// default and nothing else. Columns keep theirs: a column that declares
-    /// no collation is never compared, and re-collating one is a rebuild of
-    /// every index on it, which is a change to ask for per column with
-    /// `collation()`.
+    /// default and nothing else.
+    ///
+    /// And every text column that declares no collation of its own: it is
+    /// compared with the default, as a declared one is with its own. The
+    /// server records a collation on every text column -- `CHAR`, `VARCHAR`,
+    /// the `TEXT` sizes, an `ENUM` -- so one created under an earlier default
+    /// keeps it when the table's moves. Such a column is reported by
+    /// `verify_schema()` and moved by `ensure_schema()` with `MODIFY COLUMN
+    /// ... COLLATE`, which rewrites it and rebuilds every index over it:
+    /// destructive, as every collation change is, so made only under
+    /// `DiffOptions::allow_destructive`. A column that declares a collation is
+    /// held to that one. Without a default, a column that declares none is
+    /// never compared.
     ///
     /// Not Schemata's own `__schemata_meta` and `__schemata_migrations`,
     /// which stay under utf8mb4's own default whatever the model or the

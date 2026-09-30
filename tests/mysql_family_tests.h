@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <format>
 #include <limits>
+#include <map>
 #include <span>
 #include <thread>
 #include <vector>
@@ -3500,6 +3501,19 @@ struct DcChild {
     std::int32_t id        = 0;
     std::int32_t parent_id = 0;
 };
+struct CcParent {
+    std::string code;
+    std::string title;
+    std::string kind;
+    std::string label;
+    std::string body;
+    std::int32_t n = 0;
+};
+struct CcChild {
+    std::int32_t id = 0;
+    std::string  parent_code;
+    std::string  note;
+};
 
 } // namespace sch_test::mysql_family
 
@@ -3518,6 +3532,33 @@ struct schemata::Entity<sch_test::mysql_family::DcChild> {
         SCH_KEY(e, id);
         SCH_PROP(e, parent_id);
         e.references({"parent_id"}, "world", "dcx_parent", {"id"});
+    }
+};
+
+// Every text column but `label` names no collation, and `label` names one of
+// its own; `code` is a text primary key another table's text key references.
+template <>
+struct schemata::Entity<sch_test::mysql_family::CcParent> {
+    static void describe(schemata::EntityBuilder<sch_test::mysql_family::CcParent>& e) {
+        e.table("ccx_parent");
+        SCH_KEY(e, code).max_length(8);
+        SCH_PROP(e, title).max_length(40).unique();
+        SCH_PROP(e, kind).one_of({"a", "b"});
+        SCH_PROP(e, label).max_length(20).collation("uni");
+        SCH_PROP(e, body);
+        SCH_PROP(e, n);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::mysql_family::CcChild> {
+    static void describe(schemata::EntityBuilder<sch_test::mysql_family::CcChild>& e) {
+        e.table("ccx_child");
+        SCH_KEY(e, id);
+        SCH_PROP(e, parent_code).max_length(8);
+        SCH_PROP(e, note).max_length(30);
+        e.index({"note"});
+        e.belongs_to<sch_test::mysql_family::CcParent>(
+            &sch_test::mysql_family::CcChild::parent_code);
     }
 };
 
@@ -3645,6 +3686,174 @@ inline void a_default_collation_survives_schema_bindings(std::string_view p, std
     (void)schemata::ensure_schema(db, model, heal);
     CHECK_EQ(table_collation(db, "dcx_child"), wanted);
     CHECK(schemata::verify_schema(db, model, options.schema_bindings).empty());
+}
+
+// ---------------------------------------------------------------------------
+// A column that names no collation follows the model's default (R30)
+
+/// `ccx_parent` and `ccx_child`, whose text columns name no collation but
+/// `label`'s, which names one of its own; with the model's default, or
+/// without.
+inline schemata::Model column_collation_model(bool with_default) {
+    schemata::Model model;
+    model.add<CcParent>().add<CcChild>();
+    model.collation("uni", schemata::Dialect::mysql, "utf8mb4_unicode_ci")
+        .collation("uni", schemata::Dialect::mariadb, "utf8mb4_unicode_ci");
+    if (with_default) {
+        with_default_collation(model);
+    }
+    return model;
+}
+
+/// Every column of the schema's tables but Schemata's own, by `table.column`,
+/// with the collation the server records for it (empty where it has none).
+inline std::map<std::string, std::string> column_collations(schemata::driver::Connection& db) {
+    std::map<std::string, std::string> out;
+    auto stmt = db.prepare("SELECT TABLE_NAME, COLUMN_NAME, COLLATION_NAME FROM "
+                           "information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
+                           "AND TABLE_NAME NOT LIKE '\\_\\_schemata\\_%'");
+    while (stmt->step()) {
+        out[stmt->get_string(0) + "." + stmt->get_string(1)] =
+            stmt->is_null(2) ? std::string{} : stmt->get_string(2);
+    }
+    return out;
+}
+
+/// What rc.11 left: tables built without the model's default -- so every
+/// column that names no collation took the character set's own -- whose
+/// table defaults were then healed to the model's, leaving the columns where
+/// they were. A row in each. Returns the collation the columns were left on.
+inline std::string build_as_rc11_left_it(schemata::driver::Connection& db) {
+    (void)schemata::ensure_schema(db, column_collation_model(false));
+    db.execute("INSERT INTO ccx_parent (code, title, kind, label, body, n) "
+               "VALUES ('p1', 'Title', 'a', 'Label', 'body', 1)");
+    db.execute("INSERT INTO ccx_child (id, parent_code, note) VALUES (1, 'p1', 'note')");
+    const auto old = column_collation(db, "ccx_parent", "title");
+    for (const char* table : {"ccx_parent", "ccx_child"}) {
+        db.execute(std::format("ALTER TABLE {} DEFAULT CHARSET=utf8mb4 COLLATE={}", table,
+                               default_collation_for(db)));
+    }
+    return old;
+}
+
+/// The pilot's R30. rc.11 healed a table's default to the model's and left
+/// its columns on the old one: a column that names no collation is now held
+/// to the model's default. verify_schema() reports each, naming it and both
+/// collations; ensure_schema() refuses the move as destructive -- every
+/// index over the column is rebuilt, a unique one can refuse rows -- and with
+/// allow_destructive makes it, key and all, leaving every column as a fresh
+/// build of the model has it. Then nothing more.
+inline void a_column_left_on_an_old_default_is_moved_onto_the_models(std::string_view p,
+                                                                     std::uint16_t    port,
+                                                                     const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    const std::string wanted = default_collation_for(db);
+    const auto        model  = column_collation_model(true);
+
+    const auto old = build_as_rc11_left_it(db);
+    CHECK(old != wanted);
+    CHECK_EQ(table_collation(db, "ccx_parent"), wanted);
+
+    const auto drift  = schemata::verify_schema(db, model);
+    const auto report = drift.report();
+    for (const char* column : {"ccx_parent.code", "ccx_parent.title", "ccx_parent.kind",
+                               "ccx_parent.body", "ccx_child.parent_code", "ccx_child.note"}) {
+        CHECK(report.find(std::format("alter column '{}': collation {} -> {}, rebuilding "
+                                      "every index over it",
+                                      column, old, wanted)) != std::string::npos);
+    }
+    CHECK(report.find("ccx_parent.label") == std::string::npos);
+    CHECK(report.find("ccx_parent.n'") == std::string::npos);
+    CHECK(drift.has_destructive());
+
+    schemata::DiffOptions plain;
+    plain.ignore_fingerprint = true;
+    CHECK_THROWS_AS((void)schemata::ensure_schema(db, model, plain), schemata::schema_error);
+    CHECK_EQ(column_collation(db, "ccx_parent", "title"), old);
+
+    schemata::DiffOptions heal = plain;
+    heal.allow_destructive     = true;
+    const auto healed          = schemata::ensure_schema(db, model, heal);
+    CHECK(!healed.skipped_by_fingerprint);
+
+    // Every column as a fresh build of the same model has it.
+    auto fresh = scratch(p, port, c);
+    (void)schemata::ensure_schema(fresh.db(), model);
+    const auto built = column_collations(fresh.db());
+    CHECK_EQ(built.size(), std::size_t{9});
+    CHECK(column_collations(db) == built);
+    CHECK_EQ(column_collation(db, "ccx_parent", "title"), wanted);
+    CHECK_EQ(column_collation(db, "ccx_parent", "label"), std::string("utf8mb4_unicode_ci"));
+    CHECK_EQ(column_collation(db, "ccx_parent", "n"), std::string{});
+
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM ccx_parent"), std::int64_t{1});
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM ccx_child"), std::int64_t{1});
+    CHECK(schemata::verify_schema(db, model).empty());
+    CHECK(schemata::ensure_schema(db, model, plain).diff.operations.empty());
+    CHECK(schemata::ensure_schema(db, model).skipped_by_fingerprint);
+}
+
+/// A database rc.11 recorded under the "D2" tag is not trusted: the
+/// fingerprint moved to "D3", so the first ensure_schema() after the upgrade
+/// reads the schema and finds the columns rc.11 left behind.
+inline void a_default_collation_recorded_by_rc11_is_read_again(std::string_view p,
+                                                               std::uint16_t    port,
+                                                               const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    const std::string wanted = default_collation_for(db);
+    const auto        model  = column_collation_model(true);
+    (void)build_as_rc11_left_it(db);
+
+    // What v0.1.0-rc.11 recorded for this model: its fingerprint under tag
+    // "D2", checked by building this tree with the tag in model.cpp set back
+    // to "D2" and printing column_collation_model(true).fingerprint(). The
+    // test passes with any constant that is not the new fingerprint, so it is
+    // only as right as that check was.
+    const std::string rc11 = "31d15c1aed6f4f3d";
+    db.execute(std::format("UPDATE __schemata_meta SET `value` = '{}'"
+                           " WHERE `key` = 'model_fingerprint'",
+                           rc11));
+    CHECK(model.fingerprint() != rc11);
+
+    // Read, and refused as destructive, as any collation move is.
+    CHECK_THROWS_AS((void)schemata::ensure_schema(db, model), schemata::schema_error);
+
+    schemata::DiffOptions heal;
+    heal.allow_destructive = true;
+    const auto healed      = schemata::ensure_schema(db, model, heal);
+    CHECK(!healed.skipped_by_fingerprint);
+    std::size_t moved = 0;
+    for (const auto& op : healed.diff.operations) {
+        moved += op.kind == schemata::OperationKind::alter_column ? 1 : 0;
+        CHECK(op.kind != schemata::OperationKind::alter_table_collation);
+    }
+    CHECK_EQ(moved, std::size_t{6});
+    CHECK_EQ(column_collation(db, "ccx_child", "parent_code"), wanted);
+
+    CHECK(schemata::ensure_schema(db, model).skipped_by_fingerprint);
+    CHECK(schemata::verify_schema(db, model).empty());
+}
+
+/// A model that gives no default says nothing about a column that names no
+/// collation, whatever the server has it under.
+inline void without_a_default_a_columns_collation_is_its_own(std::string_view p,
+                                                              std::uint16_t    port,
+                                                              const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    const auto model = column_collation_model(false);
+    (void)schemata::ensure_schema(db, model);
+    db.execute("ALTER TABLE ccx_parent MODIFY COLUMN title VARCHAR(40) NOT NULL "
+               "COLLATE utf8mb4_general_ci");
+    db.execute("ALTER TABLE ccx_child MODIFY COLUMN note VARCHAR(30) NOT NULL "
+               "COLLATE utf8mb4_bin");
+    CHECK(schemata::verify_schema(db, model).empty());
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK(schemata::ensure_schema(db, model, again).diff.operations.empty());
+    CHECK_EQ(column_collation(db, "ccx_parent", "title"), std::string("utf8mb4_general_ci"));
 }
 
 // ---------------------------------------------------------------------------

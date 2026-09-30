@@ -5,11 +5,25 @@ versioning, with the caveat that everything before 1.0 may change.
 
 ## Unreleased
 
-What the pilot reported from rc.11: R29 and R31, and from its friction list
-K1, K2, K4 and K5.
+What the pilot reported from rc.11: R29, R30 and R31, and from its friction
+list K1, K2, K4 and K5.
 
 ### Upgrading from rc.11
 
+- **A model that sets `Model::default_collation()` has a new fingerprint**
+  (tag "D3"), now that the columns follow the default too. The first
+  `ensure_schema()` after upgrading reads the schema once and moves every text
+  column that declares no collation onto the model's default -- and any column
+  whose declared collation differs -- with `MODIFY COLUMN ... COLLATE`. That
+  rewrites those columns and rebuilds every index over them, so on large
+  tables schedule it. It completes rc.11's table-level heal, which gave each
+  table the model's default and left the columns created under the old one
+  where they were. Like every collation change it is destructive -- a unique
+  index can refuse rows under the new collation -- so `ensure_schema()`
+  refuses it, naming each column, until it is run once with
+  `DiffOptions::allow_destructive`; `verify_schema()` lists the columns first.
+  A model that sets no default keeps its fingerprint, and its columns are not
+  compared.
 - **A statement refused a privilege is a `query_error`, not a
   `connection_error`** (R31). MySQL and MariaDB errors 1044, 1045 and 1049
   raised by a statement -- a prepare, an execute, a fetch, `execute()` -- now
@@ -42,6 +56,30 @@ K1, K2, K4 and K5.
   lease.
 - **`driver::Connection` gains a private member**, so a driver built outside
   this tree needs a rebuild (there is no ABI promise before 1.0).
+
+### Schemas
+
+- **A column that names no collation follows the model's default** (the
+  pilot's R30). After rc.11 healed rc.10-built MySQL 8.4 schemas with
+  `alter_table_collation`, 13 text columns stayed `utf8mb4_0900_ai_ci` under
+  tables now `utf8mb4_0900_bin`: the server records a collation on every text
+  column, and those were created under the old default. A fresh build of the
+  same model gave `utf8mb4_0900_bin`, `verify_schema()` reported nothing, and
+  both recorded the same fingerprint. Where the model sets
+  `default_collation()`, on MySQL and MariaDB, a `CHAR`, `VARCHAR`, `TEXT` or
+  `ENUM` column that declares no collation is now expected to have the
+  default, and one that does not is drift: reported by `verify_schema()` as
+  `alter column 't.c': collation <old> -> <new>, rebuilding every index over
+  it` and moved by `ensure_schema()` with the `MODIFY COLUMN ... COLLATE` a
+  declared collation change is moved by, at its severity (destructive), a
+  foreign key over it lifted and put back as for any retyped column. The
+  table default and the columns move in one run, the default first. A column
+  that declares a collation is held to that one, as before; a new table's
+  columns and a new column still name none and take the table's default; a
+  model without a default, SQLite and the `__schemata_*` tables are
+  unchanged. Pinned on both servers: a schema left as rc.11 left it ends with
+  every column's collation equal to a fresh build's, and a second run changes
+  nothing.
 
 ### Bulk writes
 

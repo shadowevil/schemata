@@ -140,11 +140,44 @@ namespace {
     return *name;
 }
 
+/// The collation the model expects a column already there to have, and so
+/// the one a statement rewriting it carries.
+///
+/// What `collation_for` gives, except for a text column that names no
+/// collation of its own in a model that gives a default
+/// (`Model::default_collation`), on the MySQL family: that column is expected
+/// to have the default. The server records a collation on every text column,
+/// so one created under an earlier table default keeps it when the table's
+/// default moves, and a table healed to the model's default still held its
+/// columns on the old one -- where a fresh build of the same model gives them
+/// the new. Text is every column that carries a collation here: `CHAR`,
+/// `VARCHAR`, the `TEXT` sizes and an `ENUM`.
+///
+/// A new table's columns and a new column are left to take the table's
+/// default as they are created, so nothing new is spelled differently: see
+/// `table_collations` and `diff_columns`.
+[[nodiscard]] std::string expected_collation(const Column& column, const SnapshotColumn* live,
+                                             const Collations& aliases, Dialect dialect) {
+    if (column.collation.empty() && column.type == ColumnType::text &&
+        is_mysql_family(dialect)) {
+        if (const auto& alias = aliases.table_default(); !alias.empty()) {
+            if (const std::string* name = aliases.find(alias, dialect)) {
+                return *name;
+            }
+            // Unmapped is validate()'s to refuse, as for the table default.
+        }
+    }
+    return collation_for(column, live, aliases, dialect);
+}
+
 /// The same, for every column of a table at once.
 [[nodiscard]] ColumnCollations table_collations(const Table&         table,
                                                 const SnapshotTable* live,
                                                 const Collations&    aliases,
                                                 Dialect              dialect) {
+    // collation_for rather than expected_collation: a column that names no
+    // collation is created with none, and takes the table's default -- the
+    // model's, where it gives one -- as the server creates it.
     ColumnCollations out;
     for (const auto& column : table.columns) {
         const SnapshotColumn* existing =
@@ -160,14 +193,17 @@ namespace {
 /// True when the model speaks for this column's collation and disagrees with
 /// what the database has.
 ///
-/// A column that says nothing is never compared, which is what keeps every
-/// model written before collations existed -- which is all of them -- from
-/// drifting the moment they arrive.
-[[nodiscard]] bool collation_differs(const Column& wanted, std::string_view resolved,
-                                     const SnapshotColumn& actual, Dialect dialect) {
-    return !wanted.collation.empty() &&
-           comparable_collation(resolved, dialect) !=
-               comparable_collation(actual.collation, dialect);
+/// `resolved` is `expected_collation`'s answer for the column. The model
+/// speaks for a column that declares a collation, and on the MySQL family for
+/// a text column under the model's default; for any other `resolved` is what
+/// the database already has, or nothing, and so never differs. A column that
+/// says nothing in a model that gives no default is never compared, which is
+/// what keeps every model written before collations existed -- which is all
+/// of them -- from drifting the moment they arrive.
+[[nodiscard]] bool collation_differs(std::string_view resolved, const SnapshotColumn& actual,
+                                     Dialect dialect) {
+    return !resolved.empty() && comparable_collation(resolved, dialect) !=
+                                    comparable_collation(actual.collation, dialect);
 }
 
 /// The canonical form of `<column> >= 0`, the CHECK SQLite uses to mean
@@ -335,7 +371,7 @@ namespace {
         return false;
     }
 
-    if (collation_differs(wanted, resolved_collation, actual, dialect)) {
+    if (collation_differs(resolved_collation, actual, dialect)) {
         return false;
     }
 
@@ -411,12 +447,12 @@ namespace {
                                                 : "on update clause removed");
     }
 
-    if (collation_differs(wanted, resolved_collation, actual, dialect)) {
-        words.push_back(std::format("collation {} -> {}",
+    if (collation_differs(resolved_collation, actual, dialect)) {
+        // MODIFY COLUMN rewrites the column under the new collation, and every
+        // index over it is rebuilt with it.
+        words.push_back(std::format("collation {} -> {}, rebuilding every index over it",
                                     actual.collation.empty() ? "(none)" : actual.collation,
-                                    resolved_collation.empty()
-                                        ? "(none)"
-                                        : std::string{resolved_collation}));
+                                    resolved_collation));
     }
 
     // Signedness, which on SQLite is a CHECK rather than anything its one
@@ -448,7 +484,7 @@ namespace {
         }
     }
 
-    if (collation_differs(wanted, resolved_collation, actual, dialect)) {
+    if (collation_differs(resolved_collation, actual, dialect)) {
         // Re-collating changes what equality and ordering mean: every index
         // over the column is rebuilt, and a unique one can start rejecting
         // rows it accepted yesterday. Not something to do on a run that was
@@ -769,7 +805,8 @@ struct RebuildReason {
 /// The MySQL family only, and only where the model gives one. What moves is
 /// the default a column that names no collation of its own is created with:
 /// `ALTER TABLE ... COLLATE=` touches no column already there and no row,
-/// so it is additive. A column's own collation is `diff_columns`' business.
+/// so it is additive. The columns already there are `diff_columns`' business,
+/// those that name no collation included: see `expected_collation`.
 void diff_table_default(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
                         Dialect dialect, const Collations& aliases) {
     const auto& alias = aliases.table_default();
@@ -868,9 +905,12 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
     for (const auto& column : wanted.columns) {
         const SnapshotColumn* live = actual.find_column(column.name);
 
-        const auto collation = collation_for(column, live, aliases, dialect);
-
         if (live == nullptr) {
+            // Added as it is spelled today: a column that names no collation
+            // names none, and takes the table's default -- the model's, which
+            // `diff_table_default` puts in place in an earlier phase.
+            const auto collation = collation_for(column, live, aliases, dialect);
+
             // SQLite refuses ADD COLUMN outright when the default is not a
             // constant -- on a table that has rows, and on any table at all
             // before 3.35. The column was classified additive and the
@@ -924,6 +964,10 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
             continue;
         }
 
+        // A text column under the model's default is expected to have it, so
+        // one created under an earlier default is drift like any other
+        // collation change, and healed the same way.
+        const auto collation = expected_collation(column, live, aliases, dialect);
         if (column_matches(column, *live, dialect, collation)) {
             continue;
         }
@@ -1178,7 +1222,8 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
             }
             op.statements.push_back(modify_column_sql(
                 wanted.name, *column, dialect,
-                collation_for(*column, actual.find_column(column->name), aliases, dialect)));
+                expected_collation(*column, actual.find_column(column->name), aliases,
+                                   dialect)));
             if (column->check) {
                 for (auto& term : detail::check_terms(*column->check)) {
                     put_back.insert(std::move(term));
@@ -2768,7 +2813,7 @@ void alter_primary_key(SchemaDiff& table_diff, const Table& wanted, const Snapsh
     return !type_matches(wanted, live, dialect) ||
            (!is_mysql_family(dialect) && sqlite_signedness_differs(wanted, live)) ||
            !identity_matches(wanted, live, dialect) || wanted.allowed != live.allowed ||
-           collation_differs(wanted, collation_for(wanted, &live, aliases, dialect), live,
+           collation_differs(expected_collation(wanted, &live, aliases, dialect), live,
                              dialect);
 }
 
