@@ -278,10 +278,14 @@ inline constexpr std::string_view meta_table = "__schemata_meta";
 /// Read the recorded model fingerprint, or an empty string when absent.
 ///
 /// Once `ensure_schema()` has brought a schema in line, this is the model's
-/// `Model::fingerprint()` -- a model with keys into other schemas included.
+/// `Model::fingerprint(connection.dialect())` -- a model with keys into other
+/// schemas included. The dialect is part of it because three properties are
+/// hashed only on the engines that emit them (see `Model::fingerprint()`), so
+/// compare this with a fingerprint taken for the same engine and not with one
+/// taken for another.
 /// Where those schemas were bound is recorded as a row of its own in
 /// `__schemata_meta`, never folded into this, so one model bound in two
-/// environments records one fingerprint in both.
+/// environments of the one engine records one fingerprint in both.
 ///
 /// `schema` reads another schema's than the session's own, leaving the session
 /// where it was. Naming one needs the connection to have a default schema of

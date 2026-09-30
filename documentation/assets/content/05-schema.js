@@ -81,13 +81,18 @@ rather than something to reason about disabling.</p>
   <div class="api-sig">inline constexpr std::string_view schemata::meta_table = "__schemata_meta";
 
 [[nodiscard]] std::string recorded_fingerprint(driver::Connection&amp; connection);
-[[nodiscard]] std::string Model::fingerprint() const;</div>
+[[nodiscard]] std::string Model::fingerprint(Dialect dialect) const;</div>
   <div class="api-body">
     <p>Sixteen hex digits of FNV-1a over everything in the model that reaches the database:
     every table and column name, type, nullability, key and identity flags, uniqueness,
     lengths, fixed length, precision, scale, allowed values, the on-update flag, the collation
     alias, the default; every index and foreign key; and the collation alias table.</p>
-    <p>It excludes anything that does not reach the database, such as navigations.</p>
+    <p>It excludes anything that does not reach the database, such as navigations. Three
+    properties are hashed only on the engines that emit them: <code>strict()</code> on
+    SQLite, the tables' default collation on the MySQL family, and an alias mapping on the
+    engine it names. <code>ensure_schema()</code> passes the connection's own dialect, so a
+    change to one of those that the engine cannot see costs it no read. Every other property
+    is hashed on every engine.</p>
   </div>
 </div>
 

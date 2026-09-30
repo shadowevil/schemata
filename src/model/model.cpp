@@ -296,7 +296,7 @@ void Model::resolve_references() {
     }
 }
 
-std::string Model::fingerprint() const {
+std::string Model::fingerprint(Dialect dialect) const {
     // Tables are hashed in name order rather than declaration order: the
     // order entities were registered in is not a property of the schema.
     std::vector<const Table*> ordered;
@@ -322,14 +322,27 @@ std::string Model::fingerprint() const {
     //
     // 3: a foreign key is compared on the schema it references as well as the
     // table, so a key into `world.items` no longer matches a model's `items`.
+    //
+    // Not bumped for hashing per dialect (v0.1.0-rc.14): that changed what is
+    // hashed, not how a schema is read or compared. The three inputs it gates
+    // below are each left out only where their engine emits nothing, so a
+    // model using none of them hashes exactly as it did, and only a database
+    // whose model does use one is read once more.
     h.add("rules 3");
 
     for (const Table* table : ordered) {
         h.add("T");
         h.add(table->name);
         // Only when set, so a model that never says it hashes as it always
-        // did and no database is read again for a feature it does not use.
-        if (table->strict) {
+        // did and no database is read again for a feature it does not use --
+        // and only on SQLite, which is the only engine that can be given it.
+        // `) STRICT` is emitted nowhere else (sql/ddl.cpp), the rebuild that
+        // makes a table STRICT is SQLite's alone (schema/differ.cpp), and the
+        // guard that refuses one returns at once on the MySQL family
+        // (schema/manage.cpp). Marking a table STRICT is therefore a line a
+        // MySQL database could never hold, and asking it to read its schema
+        // over one bought nothing.
+        if (table->strict && dialect == Dialect::sqlite) {
             h.add("strict");
         }
 
@@ -435,9 +448,18 @@ std::string Model::fingerprint() const {
     // Remapping "ci" from one engine name to another changes the schema as
     // surely as changing a column's type does, and the fast path has to
     // notice.
+    //
+    // This engine's entries alone. `Collations::find` matches the dialect as
+    // well as the alias, so an entry naming another one can never become a
+    // COLLATE clause here -- saying what "ci" means on SQLite is not a change
+    // a MySQL database has any way of seeing, and reading its schema over one
+    // was the whole of R44's complaint.
     std::vector<const Collations::Entry*> collations;
     collations.reserve(collations_.entries().size());
     for (const auto& entry : collations_.entries()) {
+        if (entry.dialect != dialect) {
+            continue;
+        }
         collations.push_back(&entry);
     }
     std::sort(collations.begin(), collations.end(),
@@ -458,7 +480,13 @@ std::string Model::fingerprint() const {
     // columns that name no collation are held to it too: a database rc.11
     // recorded under "D2" had its tables' defaults healed and their columns
     // left on the old one, and is read once more so they are moved.
-    if (!collations_.table_default().empty()) {
+    //
+    // And only on the MySQL family, which is the only place it is emitted:
+    // `CREATE TABLE ... COLLATE=` and `diff_table_default` both stand behind
+    // `is_mysql_family`, and `modelled_collation` reaches the default only
+    // there. SQLite has no table default to give, so naming one moves nothing
+    // it could read back.
+    if (is_mysql_family(dialect) && !collations_.table_default().empty()) {
         h.add("D3");
         h.add(collations_.table_default());
     }

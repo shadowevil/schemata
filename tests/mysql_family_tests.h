@@ -3100,7 +3100,7 @@ inline void a_named_schema_is_ensured_without_moving_the_session(std::string_vie
 
     // The ledger and the reader follow the argument, and the session's own
     // schema still reads as what it is.
-    CHECK_EQ(schemata::recorded_fingerprint(db, y.name()), model.fingerprint());
+    CHECK_EQ(schemata::recorded_fingerprint(db, y.name()), model.fingerprint(db.dialect()));
     CHECK(schemata::recorded_fingerprint(db).empty());
     CHECK(schemata::read_schema(db, y.name()).find("text_default") != nullptr);
     CHECK(schemata::read_schema(db).find("text_default") == nullptr);
@@ -4114,11 +4114,19 @@ inline void a_default_collation_recorded_by_rc10_is_healed(std::string_view p,
     // "D", checked by reproducing rc.10's hash. The test passes with any
     // constant that is not the new fingerprint, so it is only as right as
     // that check was.
+    //
+    // v0.1.0-rc.14 hashes only the dialect's own aliases, and this model maps
+    // "dc" for two, so reverting the tag in this tree no longer reproduces
+    // rc.10 and this constant cannot be re-derived that way again. It stands
+    // as what rc.10 wrote -- every dialect's aliases hashed, tag "D", and so
+    // the same value on MySQL and on MariaDB, which is why one constant still
+    // serves both. The point it makes is unchanged: a database rc.10 recorded
+    // is read once more.
     const std::string rc10 = "498e767ab596e852";
     db.execute(std::format("UPDATE __schemata_meta SET `value` = '{}'"
                            " WHERE `key` = 'model_fingerprint'",
                            rc10));
-    CHECK(model.fingerprint() != rc10);
+    CHECK(model.fingerprint(db.dialect()) != rc10);
 
     const auto healed = schemata::ensure_schema(db, model);
     CHECK(!healed.skipped_by_fingerprint);
@@ -4285,14 +4293,21 @@ inline void a_default_collation_recorded_by_rc11_is_read_again(std::string_view 
 
     // What v0.1.0-rc.11 recorded for this model: its fingerprint under tag
     // "D2", checked by building this tree with the tag in model.cpp set back
-    // to "D2" and printing column_collation_model(true).fingerprint(). The
-    // test passes with any constant that is not the new fingerprint, so it is
-    // only as right as that check was.
+    // to "D2" and printing column_collation_model(true).fingerprint(dialect).
+    // The test passes with any constant that is not the new fingerprint, so
+    // it is only as right as that check was.
+    //
+    // That recipe no longer reproduces it: v0.1.0-rc.14 hashes only the
+    // dialect's own aliases, and this model maps its aliases for both servers,
+    // so reverting the tag alone now gives a value rc.11 never wrote. The
+    // constant stands as recorded -- every dialect's aliases, tag "D2", and
+    // therefore one value on both servers -- and says what it always did: a
+    // database rc.11 left under "D2" is read again rather than trusted.
     const std::string rc11 = "31d15c1aed6f4f3d";
     db.execute(std::format("UPDATE __schemata_meta SET `value` = '{}'"
                            " WHERE `key` = 'model_fingerprint'",
                            rc11));
-    CHECK(model.fingerprint() != rc11);
+    CHECK(model.fingerprint(db.dialect()) != rc11);
 
     // Read, and the columns moved by a default run: nothing collides.
     const auto healed = schemata::ensure_schema(db, model);

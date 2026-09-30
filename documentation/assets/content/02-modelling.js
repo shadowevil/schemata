@@ -831,11 +831,11 @@ template &lt;typename T&gt;
 <h2 id="fingerprint">fingerprint()</h2>
 
 <div class="api">
-  <div class="api-sig">[[nodiscard]] std::string fingerprint() const;</div>
+  <div class="api-sig">[[nodiscard]] std::string fingerprint(Dialect dialect) const;</div>
   <div class="api-body">
-    <p>A stable 16-hex-digit hash of everything the schema depends on. Recorded in
-    <code>__schemata_meta</code> so that startup can skip reading the live schema when
-    the model has not changed.</p>
+    <p>A stable 16-hex-digit hash of everything the schema depends on <em>on that
+    engine</em>. Recorded in <code>__schemata_meta</code> so that startup can skip reading
+    the live schema when the model has not changed.</p>
   </div>
 </div>
 
@@ -844,6 +844,17 @@ flags, uniqueness, length, fixed-length, precision, scale, enumerated values, th
 on-update flag, its collation alias, and its default; every index and foreign key; and
 the collation alias table. It excludes anything that does not reach the database, such
 as which C++ member a column maps to.</p>
+
+<p><strong>Three properties are hashed only on the engines that emit them.</strong>
+<code>Table::strict</code> on SQLite, <code>default_collation()</code> on the MySQL
+family, and a <code>collation()</code> mapping on the one dialect it names. Marking a
+table <code>strict()</code>, or declaring what an alias means on SQLite, leaves a MySQL
+database's fingerprint exactly where it was, and that database keeps its fast path.
+Every other property is hashed on every engine, a few that one engine does not emit
+among them &mdash; a timestamp's precision on SQLite, for one &mdash; so changing such
+a property costs that engine a needless read, never a missed migration. One model
+hashes differently on two engines, which costs nothing: a fingerprint is only ever
+compared with the record in the database it was computed for.</p>
 
 <ul>
   <li>Tables are hashed in <strong>name</strong> order &mdash; registration order is not

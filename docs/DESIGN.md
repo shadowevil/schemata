@@ -407,6 +407,25 @@ release, and a table the new rules find wanting is reported by
 `ensure_schema()` rather than trusted past. `verify_schema()` never consults
 the fingerprint.
 
+The hash is taken for one engine, which is why `fingerprint()` takes a
+`Dialect` and `ensure_schema()` hands it the connection's own. Three
+properties are hashed only where they are emitted: `Table::strict` on SQLite,
+`default_collation()` on the MySQL family, and a `collation()` mapping on the
+dialect it names. Until v0.1.0-rc.14 all three were hashed everywhere, and a
+MySQL database read its whole live schema and rewrote `__schemata_meta`
+because a model had marked a table STRICT or said what an alias meant on
+SQLite -- about 0.3 s per schema for a line that engine could never hold.
+Every other property is still hashed on every engine, a few that one engine
+does not emit among them; each costs that engine a needless read at worst,
+never a skipped migration.
+
+That was not a rules change, and the rules number stayed at 3: nothing is
+read or compared differently, only hashed. A model using none of the three
+hashes exactly as it did, so only a database whose model uses one is read
+again. One model hashes differently on two engines, which costs nothing: a
+fingerprint is only ever compared with the record in the database it was
+computed for.
+
 ### D5 -- Backends are chosen at link time
 
 Four archives:
@@ -1471,8 +1490,8 @@ the reader does not yet compare.
 The alias is the model's and the schema's name is the environment's. The model
 says `world`; `DiffOptions::schema_bindings` says, for this run, that `world`
 is `hb_dev_world`. So the fingerprint hashes the alias and one model hashes
-alike in every environment, while the binding is recorded beside the
-fingerprint in `__schemata_meta`, so that a database whose keys were made
+alike in every environment of an engine, while the binding is recorded beside
+the fingerprint in `__schemata_meta`, so that a database whose keys were made
 against one schema is not trusted when bound to another. The differ binds the
 aliases to names before it compares anything (D4), and from there on sees only
 what the server sees.

@@ -286,7 +286,10 @@ TEST(core, indexed_creates_a_named_index) {
 // ---------------------------------------------------------------------------
 
 TEST(core, fingerprint_is_stable_across_builds_of_the_same_model) {
-    CHECK_EQ(sample_model().fingerprint(), sample_model().fingerprint());
+    CHECK_EQ(sample_model().fingerprint(Dialect::mysql),
+             sample_model().fingerprint(Dialect::mysql));
+    CHECK_EQ(sample_model().fingerprint(Dialect::sqlite),
+             sample_model().fingerprint(Dialect::sqlite));
 }
 
 TEST(core, fingerprint_ignores_entity_registration_order) {
@@ -294,16 +297,16 @@ TEST(core, fingerprint_ignores_entity_registration_order) {
     a.add<User>().add<Post>();
     Model b;
     b.add<Post>().add<User>();
-    CHECK_EQ(a.fingerprint(), b.fingerprint());
+    CHECK_EQ(a.fingerprint(Dialect::mysql), b.fingerprint(Dialect::mysql));
 }
 
 TEST(core, fingerprint_changes_when_the_schema_changes) {
     Model base = sample_model();
-    const auto before = base.fingerprint();
+    const auto before = base.fingerprint(Dialect::mysql);
 
     Model wider;
     wider.add<User>().add<Post>().add<Keyless>();
-    CHECK(wider.fingerprint() != before);
+    CHECK(wider.fingerprint(Dialect::mysql) != before);
 }
 
 namespace {
@@ -320,6 +323,7 @@ struct Shaped {
     std::string         label;
     double              amount = 0.0;
     schemata::timestamp at;
+    std::string         note;  // mapped by variant 9 alone
 };
 
 } // namespace
@@ -343,6 +347,9 @@ struct schemata::Entity<Shaped> {
             case 6: label.one_of({"a", "b"}); break;
             case 7: label.collation("ci"); break;
             case 8: e.strict(); break;
+            // Not a shape but a column, and one every engine emits: the
+            // control for the properties that only one of them does.
+            case 9: e.prop("note", &Shaped::note).max_length(10); break;
             default: break;
         }
     }
@@ -356,20 +363,79 @@ TEST(core, fingerprint_covers_every_shape_a_column_can_have) {
     // whose only change was .precision(3) to .precision(6) hashed the same as
     // the one before it and the fast path stepped straight over the drift it
     // was meant to heal.
-    const auto hash = [](int variant) {
+    const auto hash = [](int variant, Dialect dialect) {
         shaped_variant = variant;
         Model m;
         m.add<Shaped>();
         m.collation("ci", Dialect::mysql, "utf8mb4_bin");
-        const auto fp  = m.fingerprint();
+        const auto fp  = m.fingerprint(dialect);
         shaped_variant = 0;
         return fp;
     };
 
-    const auto base = hash(0);
-    for (int variant = 1; variant <= 8; ++variant) {
-        CHECK(hash(variant) != base);
+    // Both engines, because the hash is taken for one of them and a shape
+    // covered on only one is a shape the other's fast path steps over.
+    for (const Dialect dialect : {Dialect::mysql, Dialect::sqlite}) {
+        const auto base = hash(0, dialect);
+        for (int variant = 1; variant <= 8; ++variant) {
+            // Bar STRICT, which is SQLite's alone: on MySQL it emits nothing,
+            // so leaving the hash alone there is the point rather than a gap.
+            // `fingerprint_ignores_what_this_engine_never_emits` holds it to
+            // that.
+            if (variant == 8 && dialect != Dialect::sqlite) {
+                continue;
+            }
+            // Variant 4 on SQLite is a known false positive: SCH-0006.
+            CHECK(hash(variant, dialect) != base);
+        }
     }
+}
+
+TEST(core, fingerprint_ignores_what_this_engine_never_emits) {
+    // Helbreath's R44. STRICT and a SQLite collation mapping have no DDL on
+    // the MySQL family, so they are not a schema change there and must not
+    // move its hash: they used to, and the boot after such an edit paid for a
+    // full live-schema read and a `__schemata_meta` rewrite over a line the
+    // server could never hold.
+    const auto hash = [](bool strict, bool sqlite_mapping, Dialect dialect) {
+        shaped_variant = strict ? 8 : 0;
+        Model m;
+        m.add<Shaped>();
+        m.collation("ci", Dialect::mysql, "utf8mb4_bin");
+        if (sqlite_mapping) {
+            m.collation("ci", Dialect::sqlite, "NOCASE");
+        }
+        const auto fp  = m.fingerprint(dialect);
+        shaped_variant = 0;
+        return fp;
+    };
+
+    // STRICT is SQLite's; a SQLite collation mapping is SQLite's. Neither
+    // reaches a MySQL or MariaDB table, so neither moves their fingerprint.
+    for (const Dialect dialect : {Dialect::mysql, Dialect::mariadb}) {
+        CHECK_EQ(hash(false, false, dialect), hash(true, false, dialect));
+        CHECK_EQ(hash(false, false, dialect), hash(false, true, dialect));
+    }
+
+    // On SQLite both do reach the database, so there both are a change.
+    CHECK(hash(true, false, Dialect::sqlite) != hash(false, false, Dialect::sqlite));
+    CHECK(hash(false, true, Dialect::sqlite) != hash(false, false, Dialect::sqlite));
+
+    // And a change MySQL does emit still moves MySQL's own. Without this the
+    // gate could be a blanket one -- a fingerprint that never moves skips
+    // every migration there is, which is the failure worth being afraid of.
+    const auto column = [](Dialect dialect) {
+        shaped_variant = 9;
+        Model m;
+        m.add<Shaped>();
+        m.collation("ci", Dialect::mysql, "utf8mb4_bin");
+        const auto fp  = m.fingerprint(dialect);
+        shaped_variant = 0;
+        return fp;
+    };
+    CHECK(column(Dialect::mysql) != hash(false, false, Dialect::mysql));
+    CHECK(column(Dialect::mariadb) != hash(false, false, Dialect::mariadb));
+    CHECK(column(Dialect::sqlite) != hash(false, false, Dialect::sqlite));
 }
 
 TEST(core, a_model_that_asks_for_nothing_new_hashes_as_it_did) {
@@ -383,11 +449,15 @@ TEST(core, a_model_that_asks_for_nothing_new_hashes_as_it_did) {
     // schema it references, so a database rc.6 found in line is read once
     // more. A key into another schema is hashed only where one is declared,
     // so that feature itself moved nothing.
+    //
+    // v0.1.0-rc.14's hash per dialect left it alone, as it had to: this model
+    // marks nothing STRICT and maps its alias for MySQL alone, so on MySQL
+    // nothing it gates is here to gate.
     shaped_variant = 0;
     Model m;
     m.add<Shaped>();
     m.collation("ci", Dialect::mysql, "utf8mb4_bin");
-    const auto fingerprint = m.fingerprint();
+    const auto fingerprint = m.fingerprint(Dialect::mysql);
     if (fingerprint != "6586a89704d4664b") {
         sch_test::fail(__FILE__, __LINE__,
                        "the fingerprint is " + fingerprint +
@@ -405,7 +475,7 @@ TEST(core, fingerprint_covers_what_an_alias_maps_to) {
         m.add<Shaped>();
         m.collation("ci", Dialect::mysql, name);
         m.collation("ci", Dialect::sqlite, "NOCASE");
-        const auto fp  = m.fingerprint();
+        const auto fp  = m.fingerprint(Dialect::mysql);
         shaped_variant = 0;
         return fp;
     };
@@ -414,7 +484,7 @@ TEST(core, fingerprint_covers_what_an_alias_maps_to) {
 }
 
 TEST(core, fingerprint_is_sixteen_hex_digits) {
-    const auto fp = sample_model().fingerprint();
+    const auto fp = sample_model().fingerprint(Dialect::mysql);
     CHECK_EQ(fp.size(), std::size_t{16});
     CHECK(fp.find_first_not_of("0123456789abcdef") == std::string::npos);
 }
@@ -526,7 +596,8 @@ TEST(core, navigations_do_not_reach_the_fingerprint) {
     Model navigated;
     navigated.add<Navigated>();
 
-    CHECK_EQ(plain.fingerprint(), navigated.fingerprint());
+    CHECK_EQ(plain.fingerprint(Dialect::mysql), navigated.fingerprint(Dialect::mysql));
+    CHECK_EQ(plain.fingerprint(Dialect::sqlite), navigated.fingerprint(Dialect::sqlite));
 }
 
 TEST(core, a_model_that_maps_only_one_side_of_a_relationship_validates_clean) {
@@ -547,18 +618,19 @@ TEST(core, a_model_that_maps_only_one_side_of_a_relationship_validates_clean) {
 TEST(core, a_retired_table_is_validated_and_fingerprinted) {
     schemata::Model plain;
     plain.add<sample::User>().add<sample::Post>();
-    const auto before = plain.fingerprint();
+    const auto before = plain.fingerprint(schemata::Dialect::mysql);
 
     schemata::Model retiring = plain;
     retiring.retire_table("old_notes").retire_table("old_tags");
-    CHECK(retiring.fingerprint() != before);
+    CHECK(retiring.fingerprint(schemata::Dialect::mysql) != before);
     CHECK(retiring.validate(schemata::Dialect::mysql).empty());
     CHECK_EQ(retiring.retired_tables().size(), std::size_t{2});
 
     schemata::Model reordered = plain;
     reordered.retire_table("old_tags").retire_table("old_notes");
-    CHECK_EQ(reordered.fingerprint(), retiring.fingerprint());
-    CHECK_EQ(plain.fingerprint(), before);
+    CHECK_EQ(reordered.fingerprint(schemata::Dialect::mysql),
+             retiring.fingerprint(schemata::Dialect::mysql));
+    CHECK_EQ(plain.fingerprint(schemata::Dialect::mysql), before);
 
     const auto problems_of = [](const schemata::Model& m) {
         std::string all;

@@ -1,0 +1,26 @@
+{
+  "id": "SCH-0006",
+  "summary": "SQLite fingerprint still hashes column shapes SQLite never emits (timestamp precision, blob length/fixed, integer widths, real32)",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "model",
+  "target_patch": "0.1.0-rc.14",
+  "tags": [
+    "bug",
+    "performance"
+  ],
+  "author": "reviewer",
+  "created": "2026-09-30T17:46:58Z",
+  "updated": "2026-09-30T17:49:24Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "src/model/model.cpp",
+      "src/sql/ddl.cpp"
+    ],
+    "tickets": [
+      "SCH-0002"
+    ]
+  },
+  "body": "Found by the SCH-0002 review, 2026-09-30. SCH-0002 (Helbreath R44) gated `Table::strict`, other engines' collation mappings and the table default collation out of `Model::fingerprint(Dialect)` where they emit nothing. The same class of false positive remains on **SQLite**, on the harmless side (an extra full schema read, never a skipped migration):\n\n| hashed input (`src/model/model.cpp`, as of 2026-09-30) | what SQLite emits | evidence (reviewer, from source; unverified by a run) |\n|---|---|---|\n| `precision` of a timestamp | `TEXT`, no precision | `src/sql/ddl.cpp:359`; the differ deliberately does not compare it (`src/schema/differ.cpp:374-381`: comparing \"would report drift that no DDL could ever fix\") |\n| `max_length`, `fixed_length` of a blob | bare `BLOB` | `src/sql/ddl.cpp:354-358` |\n| `to_string(c.type)` for signed integer widths | all `INTEGER`, no CHECK | `src/sql/ddl.cpp:329-342`, `:540-542` |\n| `to_string(c.type)` for `real32` vs `real` | both `REAL` | `src/sql/ddl.cpp` |\n\nOn MySQL/MariaDB the reviewer found nothing hashed that the family does not emit.\n\n**Not known:** whether the SQLite on-update trigger text depends on any of these (check before gating timestamp precision), and whether a type change among the integer widths reaches a rebuild or copy path on SQLite.\n\n`tests/test_model.cpp` `fingerprint_covers_every_shape_a_column_can_have` currently asserts that variant 4 (`at.precision(3)`) moves the SQLite hash; SCH-0002 leaves it with a comment calling it a known false positive, which this ticket removes.\n\n**Done when:** on `Dialect::sqlite`, models differing only in each input above fingerprint identically, with the emitting-code evidence for each, and a test per input; anything shown to reach SQLite DDL, a rebuild or a copy stays hashed.\n\n**Scheduled, 2026-09-30 (PM):** the user asked to finish it with SCH-0002; target 0.1.0-rc.14. It starts once SCH-0002 is reviewed and committed, because both edit `Model::fingerprint()` and its tests, so the two land as separate commits.\n"
+}

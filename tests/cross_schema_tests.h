@@ -394,7 +394,7 @@ inline void one_model_bound_to_two_environments_fingerprints_alike(std::string_v
     const auto fingerprint = schemata::recorded_fingerprint(player_a.db());
     CHECK(!fingerprint.empty());
     CHECK_EQ(schemata::recorded_fingerprint(player_b.db()), fingerprint);
-    CHECK_EQ(player_model().fingerprint(), fingerprint);
+    CHECK_EQ(player_model().fingerprint(player_a.db().dialect()), fingerprint);
 
     CHECK(schemata::verify_schema(player_a.db(), player_model(),
                                   binding("world", world_a).schema_bindings)

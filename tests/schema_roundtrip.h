@@ -93,7 +93,8 @@ inline void ensure_is_idempotent(const OpenFn& open) {
 inline void fingerprint_is_recorded(const OpenFn& open) {
     auto db = open();
     schemata::ensure_schema(*db, two_table_model());
-    CHECK_EQ(schemata::recorded_fingerprint(*db), two_table_model().fingerprint());
+    CHECK_EQ(schemata::recorded_fingerprint(*db),
+             two_table_model().fingerprint(db->dialect()));
 }
 
 inline void columns_round_trip_with_their_properties(const OpenFn& open) {
@@ -1836,7 +1837,7 @@ inline void a_retired_check_is_dropped_and_the_rows_kept(const OpenFn& open) {
     // Retired, it is reported before it goes, and not as destructive.
     Model after;
     after.add<RetiredAfter>();
-    CHECK(after.fingerprint() != silent.fingerprint());
+    CHECK(after.fingerprint(db->dialect()) != silent.fingerprint(db->dialect()));
     const auto drift = schemata::verify_schema(*db, after);
     CHECK(!drift.empty());
     CHECK(!drift.has_destructive());
@@ -1971,9 +1972,9 @@ inline void a_retired_table_is_dropped_where_it_is_there(const OpenFn& open) {
 
     Model after;
     after.add<User>().add<Post>().add<RtNote>();
-    const auto kept_fingerprint = after.fingerprint();
+    const auto kept_fingerprint = after.fingerprint(db->dialect());
     after.retire_table("rt_labels");
-    CHECK(after.fingerprint() != kept_fingerprint);
+    CHECK(after.fingerprint(db->dialect()) != kept_fingerprint);
     CHECK(after.validate(db->dialect()).empty());
 
     // Reported while it is there, as destructive.

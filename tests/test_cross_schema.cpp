@@ -275,11 +275,13 @@ TEST(core, a_foreign_key_name_is_unique_across_a_server_schema) {
 }
 
 TEST(core, the_fingerprint_carries_the_alias_and_never_a_binding) {
+    // On MySQL, which is the only family a key into another schema is
+    // declared for.
     Model a;
     a.add<XsPlayerItem>();
     Model b;
     b.add<XsPlayerItem>();
-    CHECK_EQ(a.fingerprint(), b.fingerprint());
+    CHECK_EQ(a.fingerprint(Dialect::mysql), b.fingerprint(Dialect::mysql));
 
     // The same key into this schema's own `items` is a different model.
     Table local        = *a.find<XsPlayerItem>();
@@ -287,7 +289,7 @@ TEST(core, the_fingerprint_carries_the_alias_and_never_a_binding) {
     local.foreign_keys.at(0).referenced_schema.clear();
     Model here;
     here.add_table(local);
-    CHECK(here.fingerprint() != a.fingerprint());
+    CHECK(here.fingerprint(Dialect::mysql) != a.fingerprint(Dialect::mysql));
 
     // And so is one into a schema known by another alias.
     Table other                                 = *a.find<XsPlayerItem>();
@@ -295,7 +297,7 @@ TEST(core, the_fingerprint_carries_the_alias_and_never_a_binding) {
     other.foreign_keys.at(0).referenced_schema = "catalogue";
     Model elsewhere;
     elsewhere.add_table(other);
-    CHECK(elsewhere.fingerprint() != a.fingerprint());
+    CHECK(elsewhere.fingerprint(Dialect::mysql) != a.fingerprint(Dialect::mysql));
 }
 
 

@@ -176,8 +176,8 @@ any will do, and a process that creates every schema it uses can connect with
 `information_schema`.
 
 The fingerprint hashes the alias and never the schema it is bound to, so one
-model fingerprints the same in every environment. An alias with no binding is
-refused by name rather than read as this schema.
+model fingerprints the same in every environment of an engine. An alias with
+no binding is refused by name rather than read as this schema.
 
 The referenced table has to exist before the key can, so ensure the schemas in
 the order their keys run -- here world, then player, then gamedata -- and drop

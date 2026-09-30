@@ -311,7 +311,9 @@ struct Table {
     /// Without it SQLite takes 'abc' in an INTEGER column and keeps it as
     /// text, from any writer that is not this library. Needs SQLite 3.37;
     /// `ensure_schema()` refuses the model on anything older. Nothing on the
-    /// MySQL family, whose columns are typed already.
+    /// MySQL family, whose columns are typed already -- and nothing in
+    /// `Model::fingerprint()` there either, so adding it costs a MySQL
+    /// database no read of its live schema.
     bool strict = false;
 
     /// Related entities reachable from this one. Not part of the schema.
@@ -459,6 +461,10 @@ public:
     ///
     /// Chainable, and declared on the model rather than on a column because
     /// one claim covers every column that makes it.
+    ///
+    /// One claim about one engine: `Model::fingerprint()` hashes a mapping
+    /// only on the dialect it names, so adding or changing the SQLite mapping
+    /// of an alias leaves a MySQL database's fingerprint where it was.
     Model& collation(std::string_view alias, Dialect dialect, std::string_view name);
 
     [[nodiscard]] const Collations& collations() const noexcept { return collations_; }
@@ -497,7 +503,8 @@ public:
     /// library, and no collation changes an answer they give.
     ///
     /// Must be a `utf8mb4_` collation, mapped for each server the model runs
-    /// on; `validate()` says so. SQLite has no table default and ignores it.
+    /// on; `validate()` says so. SQLite has no table default and ignores it,
+    /// `Model::fingerprint()` included: on SQLite, setting one moves nothing.
     ///
     ///     m.collation("bin", Dialect::mysql,   "utf8mb4_0900_bin")
     ///      .collation("bin", Dialect::mariadb, "utf8mb4_bin")
@@ -546,7 +553,7 @@ public:
         return retired_tables_;
     }
 
-    /// A stable hash of everything the schema depends on.
+    /// A stable hash of everything the schema depends on, on one engine.
     ///
     /// Recorded in `__schemata_meta` so startup can skip reading the live
     /// schema when the model has not changed (D4). Covers table and column
@@ -554,10 +561,26 @@ public:
     /// anything that does not reach the database, such as which C++ member a
     /// column maps to.
     ///
+    /// "Reaches the database" is a question about one database, which is what
+    /// `dialect` answers, for three properties: `Table::strict` is hashed on
+    /// SQLite alone, `default_collation()` on the MySQL family alone, and a
+    /// `collation()` mapping on the one dialect it names alone. So declaring a
+    /// SQLite collation, or marking a table STRICT, leaves a MySQL database's
+    /// fingerprint exactly where it was -- and `ensure_schema()` keeps its
+    /// fast path rather than reading a live schema that could not have
+    /// changed. Every other property is hashed on every engine, including a
+    /// few that one engine does not emit (a timestamp's precision on SQLite,
+    /// for one): changing such a property costs that engine a read, never a
+    /// missed migration.
+    ///
+    /// One model therefore hashes differently on two engines, which costs
+    /// nothing: a fingerprint is recorded in the database it was computed for
+    /// and only ever compared with that database's own record.
+    ///
     /// A key into another schema is hashed by its alias, never by the schema
     /// the alias is bound to, so this is what `recorded_fingerprint()` reads
     /// back after `ensure_schema()` in every environment.
-    [[nodiscard]] std::string fingerprint() const;
+    [[nodiscard]] std::string fingerprint(Dialect dialect) const;
 
     /// Check the model for problems that would otherwise surface as a failed
     /// migration: illegal identifiers, duplicate columns, tables with no

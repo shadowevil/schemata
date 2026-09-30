@@ -3,6 +3,67 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## v0.1.0-rc.14 -- unreleased
+
+What the pilot asked for after rc.13, beginning with R44: three model
+properties that only some engines emit -- a STRICT table, a collation mapping
+and the tables' default collation -- are hashed into the fingerprint only on
+those engines, so declaring one no longer costs the others a read of their
+live schema.
+
+### Upgrading from rc.13
+
+- **A recorded fingerprint moves where the model uses what is now left out.**
+  That is a database whose model marks a table `strict()` (on the MySQL
+  family), maps a collation alias for another engine than its own, or (on
+  SQLite) sets a `default_collation()`. A MariaDB mapping is another engine's
+  on MySQL and a MySQL one is on MariaDB, so a model that maps an alias for
+  both servers -- as one that runs on both has to, and as every model that
+  sets a `default_collation()` does -- moves on both. Such a database takes one
+  full live-schema read and one `__schemata_meta` rewrite on the first rc.14
+  run -- about 0.3 s per schema on the pilot's server -- and the fast path
+  every run after. Every other database keeps its fingerprint and its fast
+  path from the first run. The rules the schema is read and compared by did
+  not change, so the rules number stays at 3.
+- **That one read is a full one.** It runs the differ like any other read:
+  a database still in line with the model has nothing applied, but one
+  changed out of band since its last read is found and handled as it would be
+  on any read -- healed where `ensure_schema()` heals, and refused where the
+  change it needs is destructive and `allow_destructive` is not set.
+- **`Model::fingerprint()` takes a `Dialect`,** and the no-argument form is
+  gone: `model.fingerprint(connection.dialect())`, or an explicit
+  `Dialect::mysql` where there is no connection to ask. The three properties
+  can be left out where they are not emitted only if the hash is told which
+  engine it is for, and the one call inside `ensure_schema()` already had it.
+  The two spellings are not carried side by side, because before 1.0 the one
+  right spelling is cheaper than the second one forever.
+- **One model can now hash differently on two engines.** That costs nothing:
+  a fingerprint is recorded in the database it was computed for and only ever
+  compared with that database's own record. A model bound into two
+  environments of the same engine still hashes alike in both.
+
+### Three properties hashed only where they are emitted (R44)
+
+- **`Table::strict` is hashed on SQLite alone.** `) STRICT` is emitted nowhere
+  else, the rebuild that makes a table STRICT is SQLite's, and the guard that
+  refuses one returns at once on the MySQL family. Marking a table `strict()`
+  therefore leaves a MySQL database's fingerprint where it was.
+- **A `collation()` mapping is hashed on the dialect it names alone.**
+  `Collations::find` matches the dialect as well as the alias, so an entry for
+  another engine can never become a `COLLATE` clause here. Declaring what "ci"
+  means on SQLite is not a change a MySQL database has any way of seeing.
+- **`default_collation()` is hashed on the MySQL family alone.** SQLite has no
+  table default and ignores it, so naming one moves nothing there.
+- **Everything else stays hashed on every engine,** including the ones that
+  look dialect-specific and are not: `on_update_now()` reaches MySQL as `ON
+  UPDATE CURRENT_TIMESTAMP` and SQLite as a trigger, `one_of()` as an `ENUM`
+  and as a `CHECK ... IN`, `fixed_length()` as `CHAR(n)` on both, and
+  `precision`/`scale` as `DECIMAL(p,s)` on both. A few properties SQLite does
+  not emit are still hashed there -- a timestamp's precision, for one -- and
+  cost a SQLite database a needless read when changed; those are taken up on
+  their own. A gate that is wrong in the other direction silently skips a
+  migration, which is a worse bargain than the read this change is about.
+
 ## v0.1.0-rc.13 -- 2026-09-30
 
 What the pilot asked for after rc.12: R32 and its addendum, R33 and R34 --

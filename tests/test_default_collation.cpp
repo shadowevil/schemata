@@ -114,10 +114,75 @@ TEST(core, a_default_collation_is_part_of_the_fingerprint_only_when_set) {
     mapped.collation("bin", Dialect::mysql, "utf8mb4_0900_bin")
         .collation("bin", Dialect::mariadb, "utf8mb4_bin");
 
-    // The mapping alone moves it, as it always has; the default moves it again.
-    CHECK(plain.fingerprint() != mapped.fingerprint());
-    CHECK(mapped.fingerprint() != binary_model().fingerprint());
-    CHECK(binary_model().fingerprint() == binary_model().fingerprint());
+    // The mapping alone moves it, as it always has; the default moves it
+    // again. On both servers, where both of them reach a table: a gate
+    // narrowed to MySQL alone would leave MariaDB skipping the migration.
+    for (const Dialect dialect : {Dialect::mysql, Dialect::mariadb}) {
+        CHECK(plain.fingerprint(dialect) != mapped.fingerprint(dialect));
+        CHECK(mapped.fingerprint(dialect) != binary_model().fingerprint(dialect));
+        CHECK(binary_model().fingerprint(dialect) == binary_model().fingerprint(dialect));
+    }
+}
+
+TEST(core, neither_the_mapping_nor_the_default_moves_the_fingerprint_on_sqlite) {
+    // The other half of the same claim. SQLite is given neither: a mapping
+    // for another engine can never be the COLLATE clause here, and SQLite has
+    // no table default at all. So the three models above, which differ only
+    // in what they say about the MySQL family, are one schema to SQLite and
+    // hash as one -- and a SQLite database is not read over an edit made for
+    // a server it has never met.
+    Model plain;
+    plain.add<DcAccount>();
+    Model mapped;
+    mapped.add<DcAccount>();
+    mapped.collation("bin", Dialect::mysql, "utf8mb4_0900_bin")
+        .collation("bin", Dialect::mariadb, "utf8mb4_bin");
+
+    CHECK_EQ(plain.fingerprint(Dialect::sqlite), mapped.fingerprint(Dialect::sqlite));
+    CHECK_EQ(plain.fingerprint(Dialect::sqlite), binary_model().fingerprint(Dialect::sqlite));
+
+    // And a mapping SQLite does get is hashed there, so remapping it is still
+    // a change: the gate is the dialect, not the alias table.
+    Model here;
+    here.add<DcAccount>();
+    here.collation("bin", Dialect::sqlite, "BINARY");
+    CHECK(here.fingerprint(Dialect::sqlite) != plain.fingerprint(Dialect::sqlite));
+    CHECK_EQ(here.fingerprint(Dialect::mysql), plain.fingerprint(Dialect::mysql));
+}
+
+TEST(core, a_mapping_for_another_engine_leaves_a_mysql_fingerprint_alone) {
+    // Helbreath's R44, the collation half: from a model already mapped for
+    // MySQL, adding or dropping the SQLite spelling of the same alias emits
+    // no MySQL DDL, so it must leave the MySQL fingerprint exactly where it
+    // was. It used to move it, and the next boot paid for a full schema read
+    // and a `__schemata_meta` rewrite over a line MySQL never saw.
+    Model without;
+    without.add<DcNote>();
+    without.collation("ci", Dialect::mysql, "utf8mb4_0900_ai_ci")
+        .collation("ci", Dialect::mariadb, "utf8mb4_uca1400_ai_ci");
+
+    Model with = without;
+    with.collation("ci", Dialect::sqlite, "NOCASE");
+
+    CHECK_EQ(without.fingerprint(Dialect::mysql), with.fingerprint(Dialect::mysql));
+    CHECK_EQ(without.fingerprint(Dialect::mariadb), with.fingerprint(Dialect::mariadb));
+
+    // SQLite does see it, so there it is a change like any other.
+    CHECK(without.fingerprint(Dialect::sqlite) != with.fingerprint(Dialect::sqlite));
+
+    // And what MySQL is told "ci" means still moves MySQL's own, and what
+    // MariaDB is told moves MariaDB's -- each server's mapping reaches it.
+    Model remapped = without;
+    remapped.collation("ci", Dialect::mysql, "utf8mb4_bin");
+    CHECK(remapped.fingerprint(Dialect::mysql) != without.fingerprint(Dialect::mysql));
+    CHECK_EQ(remapped.fingerprint(Dialect::mariadb), without.fingerprint(Dialect::mariadb));
+
+    Model remapped_mariadb = without;
+    remapped_mariadb.collation("ci", Dialect::mariadb, "utf8mb4_bin");
+    CHECK(remapped_mariadb.fingerprint(Dialect::mariadb) !=
+          without.fingerprint(Dialect::mariadb));
+    CHECK_EQ(remapped_mariadb.fingerprint(Dialect::mysql),
+             without.fingerprint(Dialect::mysql));
 }
 
 TEST(core, a_default_collation_the_servers_cannot_take_is_refused) {

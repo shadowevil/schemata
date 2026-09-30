@@ -2120,7 +2120,7 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
     // drift.
     guard_folded_table_names(connection, model);
 
-    const Alignment wanted{model.fingerprint(),
+    const Alignment wanted{model.fingerprint(dialect),
                            reaches_other_schemas(model)
                                ? detail::binding_record(model, options.schema_bindings,
                                                         server_folds_names(connection))
