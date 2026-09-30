@@ -4924,6 +4924,7 @@ SQLITE_ROWS_TEST(a_write_refuses_an_empty_filter)
 SQLITE_ROWS_TEST(a_name_no_identifier_can_be_is_refused)
 SQLITE_ROWS_TEST(for_each_row_reads_in_place_and_stops_when_told)
 SQLITE_ROWS_TEST(a_text_view_is_the_rows_own_text)
+SQLITE_ROWS_TEST(a_view_outlives_a_second_read_of_its_column)
 SQLITE_ROWS_TEST(a_context_reads_and_writes_by_name)
 
 // SQLite's generated key is a rowid alias: a table's one primary-key column

@@ -9,8 +9,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
+#include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <schemata/core/error.h>
@@ -27,6 +31,88 @@ std::string filter(const RowFilter& f, Dialect dialect = Dialect::mysql) {
 
 std::size_t params(const RowFilter& f) {
     return detail::filter_sql(f, Dialect::mysql).params.size();
+}
+
+/// Rows of text, two columns wide, read through the default views: nothing
+/// here says `get_text_view()` or `get_blob_view()` for itself.
+class TextRows final : public driver::Statement {
+public:
+    explicit TextRows(std::vector<std::vector<std::string>> rows) : rows_(std::move(rows)) {}
+
+    void               bind_null(int) override {}
+    void               bind(int, bool) override {}
+    void               bind(int, std::int64_t) override {}
+    void               bind(int, std::uint64_t) override {}
+    void               bind(int, double) override {}
+    void               bind(int, std::string_view) override {}
+    void               bind(int, std::span<const std::byte>) override {}
+    [[nodiscard]] int  parameter_count() const override { return 0; }
+    [[nodiscard]] bool step() override { return ++at_ < rows_.size(); }
+    void               reset() override { at_ = npos; }
+
+    [[nodiscard]] int column_count() const override { return 2; }
+    [[nodiscard]] std::string column_name(int index) const override {
+        return index == 0 ? "a" : "b";
+    }
+    [[nodiscard]] bool         is_null(int) const override { return false; }
+    [[nodiscard]] bool         get_bool(int) const override { return false; }
+    [[nodiscard]] std::int64_t get_int64(int) const override { return 0; }
+    [[nodiscard]] double       get_double(int) const override { return 0; }
+    [[nodiscard]] std::string  get_string(int index) const override {
+        return rows_.at(at_).at(static_cast<std::size_t>(index));
+    }
+    [[nodiscard]] std::vector<std::byte> get_blob(int index) const override {
+        const auto text = get_string(index);
+        const auto* data = reinterpret_cast<const std::byte*>(text.data());
+        return {data, data + text.size()};
+    }
+
+private:
+    static constexpr std::size_t npos = static_cast<std::size_t>(-1);
+
+    std::vector<std::vector<std::string>> rows_;
+    std::size_t                           at_ = npos;
+};
+
+/// A connection with no engine behind it, whose every statement is `TextRows`
+/// over `rows`: enough for a read by name to run end to end.
+class TextConnection final : public driver::Connection {
+public:
+    [[nodiscard]] Dialect     dialect() const noexcept override { return Dialect::sqlite; }
+    [[nodiscard]] std::string server_version() const override { return "fake"; }
+    [[nodiscard]] std::unique_ptr<driver::Statement> prepare(std::string_view sql) override {
+        prepared.emplace_back(sql);
+        return std::make_unique<TextRows>(rows);
+    }
+    void                       execute(std::string_view) override {}
+    [[nodiscard]] std::int64_t affected_rows() const override { return 0; }
+    [[nodiscard]] std::int64_t last_insert_id() const override { return 0; }
+    void                       savepoint(std::string_view) override {}
+    void                       release_savepoint(std::string_view) override {}
+    void                       rollback_to(std::string_view) override {}
+    [[nodiscard]] bool         is_alive() override { return true; }
+
+    std::vector<std::vector<std::string>> rows;
+    std::vector<std::string>              prepared;
+
+protected:
+    void do_begin() override {}
+    void do_commit() override {}
+    void do_rollback() override {}
+};
+
+std::vector<std::string> read_by_free_function;
+
+/// A free function, passed to `for_each_row()` by its name.
+bool note_first_column(const RowView& row) {
+    read_by_free_function.emplace_back(row.get_text(0));
+    return true;
+}
+
+void note_every_column(const RowView& row) {
+    for (std::size_t i = 0; i < row.size(); ++i) {
+        read_by_free_function.emplace_back(row.get_text(i));
+    }
 }
 
 } // namespace
@@ -240,4 +326,134 @@ TEST(core, a_row_set_finds_a_column_by_name) {
     CHECK(rows.column_index("name") == std::optional<std::size_t>(1));
     CHECK(rows.column_index("ID") == std::optional<std::size_t>(0));
     CHECK(!rows.column_index("nam").has_value());
+}
+
+// The default views, for a driver that has none of its own: each lives as long
+// as the row, a view of a later column does not move one of an earlier -- the
+// slots are sized to the columns at once -- and reading a column again leaves
+// its view as it was. Strings past the small-string buffer, so a move or a
+// reassignment would free what a view points at.
+TEST(core, a_default_view_lives_as_long_as_its_row) {
+    const std::string first(64, 'a');
+    const std::string second(80, 'b');
+    const std::string third(96, 'c');
+    TextRows          rows({{first, second}, {third, first}});
+
+    CHECK(rows.step());
+    const auto b = rows.get_text_view(1);
+    const auto a = rows.get_text_view(0);
+    CHECK_EQ(b, std::string_view(second));
+    CHECK_EQ(a, std::string_view(first));
+    // Read again, as a view and as a copy, the views are as they were.
+    CHECK_EQ(rows.get_text_view(1), std::string_view(second));
+    CHECK_EQ(rows.get_string(0), first);
+    CHECK_EQ(b, std::string_view(second));
+    CHECK_EQ(a, std::string_view(first));
+    CHECK_EQ(a.data(), rows.get_text_view(0).data());
+
+    const auto bytes_b = rows.get_blob_view(1);
+    const auto bytes_a = rows.get_blob_view(0);
+    CHECK_EQ(rows.get_blob_view(1).data(), bytes_b.data());
+    CHECK_EQ(bytes_a.size(), first.size());
+    CHECK_EQ(bytes_b.size(), second.size());
+    CHECK(bytes_b[0] == std::byte{'b'});
+
+    // The next row's own.
+    CHECK(rows.step());
+    CHECK_EQ(rows.get_text_view(0), std::string_view(third));
+    CHECK_EQ(rows.get_text_view(1), std::string_view(first));
+
+    // An index outside the columns is refused, not read past the end.
+    CHECK_THROWS_AS((void)rows.get_text_view(-1), std::out_of_range);
+    CHECK_THROWS_AS((void)rows.get_text_view(2), std::out_of_range);
+    CHECK_THROWS_AS((void)rows.get_blob_view(-1), std::out_of_range);
+}
+
+// A function named as itself -- a function type, which has no object to point
+// at -- reads rows as a lambda does, returning bool or nothing.
+TEST(core, for_each_row_takes_a_function_by_its_name) {
+    TextConnection db;
+    db.rows = {{"x1", "y1"}, {"x2", "y2"}, {"x3", "y3"}};
+
+    read_by_free_function.clear();
+    CHECK_EQ(for_each_row(db, "t", {"a", "b"}, {}, {}, note_first_column), std::int64_t{3});
+    CHECK_EQ(read_by_free_function.size(), std::size_t{3});
+    CHECK_EQ(read_by_free_function[2], std::string("x3"));
+
+    read_by_free_function.clear();
+    CHECK_EQ(for_each_row(db, "t", {"a", "b"}, {}, {}, &note_every_column), std::int64_t{3});
+    CHECK_EQ(read_by_free_function.size(), std::size_t{6});
+    CHECK_EQ(read_by_free_function[5], std::string("y3"));
+}
+
+// A filter built up in a loop is one node of N operands, not a tree N deep:
+// written as SQL, walked for its columns and freed without recursing N deep.
+TEST(core, a_filter_built_in_a_loop_is_one_node) {
+    constexpr int terms = 200000;
+    {
+        RowFilter any;
+        for (int i = 0; i < terms; ++i) {
+            any = any || where::eq("id", i);
+        }
+        CHECK(any.node()->op == detail::RowFilterOp::or_);
+        CHECK_EQ(any.node()->operand_count, static_cast<std::size_t>(terms));
+        const auto sql = detail::filter_sql(any, Dialect::mysql);
+        CHECK_EQ(sql.params.size(), static_cast<std::size_t>(terms));
+        CHECK(sql.text.starts_with("`id` = ? OR `id` = ? OR "));
+        CHECK(sql.params.back() == Value(std::int64_t{terms - 1}));
+
+        RowFilter every;
+        for (int i = 0; i < terms; ++i) {
+            every = every && where::ne("id", i);
+        }
+        CHECK_EQ(every.node()->operand_count, static_cast<std::size_t>(terms));
+        CHECK_EQ(detail::filter_sql(every, Dialect::sqlite).params.size(),
+                 static_cast<std::size_t>(terms));
+    }
+
+    // Two filters built from one share nothing they can see: each is its own.
+    const auto a    = where::eq("a", 1);
+    const auto ab   = a || where::eq("b", 2);
+    const auto abc  = ab || where::eq("c", 3);
+    const auto abd  = ab || where::eq("d", 4);
+    const auto abcd = abc || abd;
+    CHECK_EQ(filter(ab), std::string("`a` = ? OR `b` = ?"));
+    CHECK_EQ(filter(abc), std::string("`a` = ? OR `b` = ? OR `c` = ?"));
+    CHECK_EQ(filter(abd), std::string("`a` = ? OR `b` = ? OR `d` = ?"));
+    CHECK_EQ(filter(abcd), std::string("`a` = ? OR `b` = ? OR `c` = ? OR `a` = ? OR `b` = ? "
+                                       "OR `d` = ?"));
+    CHECK_EQ(filter(abc || abc), std::string("`a` = ? OR `b` = ? OR `c` = ? OR `a` = ? OR "
+                                             "`b` = ? OR `c` = ?"));
+    CHECK_EQ(filter(abc), std::string("`a` = ? OR `b` = ? OR `c` = ?"));
+    // Merged on the right as well, and an operator between them still nests.
+    CHECK_EQ(filter(a || (ab && abc)), std::string("`a` = ? OR (`a` = ? OR `b` = ?) AND "
+                                                   "(`a` = ? OR `b` = ? OR `c` = ?)"));
+    CHECK_EQ(filter(!abc && a),
+             std::string("NOT (`a` = ? OR `b` = ? OR `c` = ?) AND `a` = ?"));
+}
+
+// A statement binding more than the connection takes is refused as it is
+// built, naming both numbers, and nothing is prepared.
+TEST(core, a_read_binding_past_the_parameter_limit_is_refused) {
+    TextConnection db;
+    std::vector<std::int64_t> ids(1000);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        ids[i] = static_cast<std::int64_t>(i);
+    }
+    try {
+        (void)select_rows(db, "t", {"a"}, where::in("a", ids));
+        CHECK(false);
+    } catch (const query_build_error& e) {
+        const std::string what = e.what();
+        CHECK(what.find("1000") != std::string::npos);
+        CHECK(what.find("999") != std::string::npos);
+    }
+    CHECK_THROWS_AS((void)count_rows(db, "t", where::in("a", ids)), query_build_error);
+    CHECK_THROWS_AS((void)delete_rows(db, "t", where::in("a", ids)), query_build_error);
+    CHECK(db.prepared.empty());
+
+    // At the limit it goes.
+    ids.resize(999);
+    (void)select_rows(db, "t", {"a"}, where::in("a", ids));
+    CHECK_EQ(db.prepared.size(), std::size_t{1});
 }

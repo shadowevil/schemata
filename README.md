@@ -354,7 +354,11 @@ An empty `in` matches no row; a comparison with NULL is refused as it is built.
 `starts_with` binds its prefix as `LIKE ? ESCAPE '!'` with `%`, `_` and `!`
 escaped, so it is taken literally, and a prefix on an indexed column is a range
 of the index on MySQL; it compares as each engine's `LIKE` does -- under the
-column's collation on the servers, ASCII-case-insensitively on SQLite.
+column's collation on the servers, ASCII-case-insensitively on SQLite. Each
+value in an `in` list is a bound parameter, and a statement binding more than
+the connection takes (32766 on SQLite, 65,535 on the servers) is refused as it
+is built. A filter built in a loop, `f = f || where::eq(...)`, is one node of
+many operands rather than a tree as deep as the loop.
 
 - `update_rows()` returns the rows **matched**, on every engine, a row already
   holding the values included: SQLite counts that way, and on MySQL and MariaDB

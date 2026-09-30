@@ -234,6 +234,7 @@ public:
 
         const int rc = sqlite3_step(stmt_);
         if (rc == SQLITE_ROW) {
+            ++row_;
             set_failed(false);
             return true;
         }
@@ -273,7 +274,7 @@ public:
     }
 
     [[nodiscard]] bool is_null(int index) const override {
-        return sqlite3_column_type(stmt_, index) == SQLITE_NULL;
+        return storage_class(index) == SQLITE_NULL;
     }
 
     [[nodiscard]] bool get_bool(int index) const override {
@@ -289,6 +290,7 @@ public:
     }
 
     [[nodiscard]] std::string get_string(int index) const override {
+        (void)storage_class(index);
         const auto* text = sqlite3_column_text(stmt_, index);
         if (text == nullptr) {
             return {};
@@ -301,6 +303,7 @@ public:
     }
 
     [[nodiscard]] std::vector<std::byte> get_blob(int index) const override {
+        (void)storage_class(index);
         const void* data = sqlite3_column_blob(stmt_, index);
         const int   size = sqlite3_column_bytes(stmt_, index);
         if (data == nullptr || size <= 0) {
@@ -316,6 +319,7 @@ public:
     /// SQLite also moves a column's text on a conversion to or from UTF-16,
     /// which nothing here asks for.
     [[nodiscard]] std::string_view get_text_view(int index) const override {
+        (void)storage_class(index);
         const auto* text = sqlite3_column_text(stmt_, index);
         if (text == nullptr) {
             return {};
@@ -326,7 +330,21 @@ public:
         return {reinterpret_cast<const char*>(text), static_cast<std::size_t>(size)};
     }
 
+    /// The engine's own bytes, as `get_text_view()` lives.
+    ///
+    /// A BLOB value's text is asked for first. Read as text, SQLite gives a
+    /// BLOB a terminating NUL, which can move it -- so a text view taken after
+    /// a view of the bytes, or a `get_string()`, left the bytes' view pointing
+    /// at freed memory. Terminated now, it is not moved again: the text and
+    /// the bytes of one BLOB are then the one buffer, and either view can be
+    /// taken in either order and held beside the other. The cost is the copy
+    /// SQLite may make of a BLOB to terminate it, which a text read of it would
+    /// have made anyway. Text and numbers need nothing: their bytes are their
+    /// text, which `sqlite3_column_blob()` leaves where it is.
     [[nodiscard]] std::span<const std::byte> get_blob_view(int index) const override {
+        if (storage_class(index) == SQLITE_BLOB) {
+            (void)sqlite3_column_text(stmt_, index);
+        }
         const void* data = sqlite3_column_blob(stmt_, index);
         const int   size = sqlite3_column_bytes(stmt_, index);
         if (data == nullptr || size <= 0) {
@@ -336,9 +354,9 @@ public:
     }
 
     /// By the value itself: a column's affinity leaves each row free to hold
-    /// its own storage class.
+    /// its own storage class -- as the row held it, before a read converted it.
     [[nodiscard]] driver::CellKind cell_kind(int index) const override {
-        switch (sqlite3_column_type(stmt_, index)) {
+        switch (storage_class(index)) {
             case SQLITE_INTEGER: return driver::CellKind::integer;
             case SQLITE_FLOAT:   return driver::CellKind::real;
             case SQLITE_TEXT:    return driver::CellKind::text;
@@ -348,6 +366,30 @@ public:
     }
 
 private:
+    /// The column's storage class as the row brought it, taken before
+    /// anything here converts it.
+    ///
+    /// `sqlite3_column_type()` answers for the value as it is now, and SQLite
+    /// converts a value in place when it is read as something else: a BLOB
+    /// read as text reports TEXT afterwards. So each converting read notes the
+    /// class first, once a row, and `is_null()` and `cell_kind()` answer from
+    /// the note.
+    [[nodiscard]] int storage_class(int index) const {
+        const int columns = sqlite3_column_count(stmt_);
+        if (index < 0 || index >= columns) {
+            return sqlite3_column_type(stmt_, index);
+        }
+        if (classes_.size() != static_cast<std::size_t>(columns)) {
+            classes_.assign(static_cast<std::size_t>(columns), StorageClass{});
+        }
+        auto& noted = classes_[static_cast<std::size_t>(index)];
+        if (noted.row != row_) {
+            noted.type = sqlite3_column_type(stmt_, index);
+            noted.row  = row_;
+        }
+        return noted.type;
+    }
+
     void check(int rc, std::string_view context) const {
         if (rc == SQLITE_OK) {
             return;
@@ -372,6 +414,18 @@ private:
     /// The connection this was prepared on, whose transaction it runs in.
     /// Outlives the statement.
     driver::Connection* owner_;
+
+    /// A column's storage class, and the row it was noted for.
+    struct StorageClass {
+        std::uint64_t row  = 0;
+        int           type = SQLITE_NULL;
+    };
+
+    /// One per column, for `storage_class()`.
+    mutable std::vector<StorageClass> classes_;
+
+    /// Counts the rows stepped to, from 1; 0 is none.
+    std::uint64_t row_ = 0;
 };
 
 // ---------------------------------------------------------------------------

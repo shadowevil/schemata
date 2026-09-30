@@ -729,6 +729,7 @@ MARIADB_ROWS_TEST(a_write_refuses_an_empty_filter)
 MARIADB_ROWS_TEST(a_name_no_identifier_can_be_is_refused)
 MARIADB_ROWS_TEST(for_each_row_reads_in_place_and_stops_when_told)
 MARIADB_ROWS_TEST(a_text_view_is_the_rows_own_text)
+MARIADB_ROWS_TEST(a_view_outlives_a_second_read_of_its_column)
 MARIADB_ROWS_TEST(a_context_reads_and_writes_by_name)
 
 // What the MySQL family alone does with them.

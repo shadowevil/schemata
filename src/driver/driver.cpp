@@ -4,6 +4,7 @@
 #include <exception>
 #include <format>
 #include <list>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 
@@ -119,22 +120,45 @@ Connection::~Connection() {
 }
 Statement::~Statement() = default;
 
-std::string_view Statement::get_text_view(int index) const {
-    const auto i = static_cast<std::size_t>(index);
-    if (text_views_.size() <= i) {
-        text_views_.resize(i + 1);
+namespace {
+
+/// The slot the default views keep column `index` in: the index checked
+/// against the columns -- after the driver's own read, so a driver that
+/// refuses a bad index raises what it raises -- and the slots sized to every
+/// column at once, so no view already lent out is moved by one taken later.
+template <typename Slot>
+[[nodiscard]] Slot& view_slot(std::vector<Slot>& slots, int index, int columns) {
+    if (index < 0 || index >= columns) {
+        throw std::out_of_range(std::format(
+            "schemata: column {} of a statement with {} column(s)", index, columns));
     }
-    text_views_[i] = get_string(index);
-    return text_views_[i];
+    if (slots.size() != static_cast<std::size_t>(columns)) {
+        slots.assign(static_cast<std::size_t>(columns), Slot{});
+    }
+    return slots[static_cast<std::size_t>(index)];
+}
+
+} // namespace
+
+std::string_view Statement::get_text_view(int index) const {
+    auto  text = get_string(index);
+    auto& slot = view_slot(text_views_, index, column_count());
+    // Kept where it reads the same, which within one row it always does: a
+    // view taken earlier of this column goes on pointing at it. The default
+    // cannot see a row change, so a new row's value replaces it.
+    if (slot != text) {
+        slot = std::move(text);
+    }
+    return slot;
 }
 
 std::span<const std::byte> Statement::get_blob_view(int index) const {
-    const auto i = static_cast<std::size_t>(index);
-    if (blob_views_.size() <= i) {
-        blob_views_.resize(i + 1);
+    auto  bytes = get_blob(index);
+    auto& slot  = view_slot(blob_views_, index, column_count());
+    if (slot != bytes) {
+        slot = std::move(bytes);
     }
-    blob_views_[i] = get_blob(index);
-    return blob_views_[i];
+    return slot;
 }
 
 CellKind Statement::cell_kind(int index) const {

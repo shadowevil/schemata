@@ -78,6 +78,10 @@ enum class RowFilterOp : unsigned char {
 struct RowFilterNode;
 using RowFilterPtr = std::shared_ptr<const RowFilterNode>;
 
+/// Where an `and_`, `or_` or `not_` node keeps its operands; see
+/// `RowFilterNode::operands`. Defined with the filters.
+struct RowFilterOperands;
+
 /// Immutable once built, and shared between the filters combined from it.
 struct RowFilterNode {
     RowFilterOp op = RowFilterOp::all;
@@ -89,9 +93,18 @@ struct RowFilterNode {
     /// unescaped -- for `starts_with`.
     std::vector<Value> values;
 
-    /// The operands of `and_` and `or_`; `lhs` alone for `not_`.
-    RowFilterPtr lhs;
-    RowFilterPtr rhs;
+    /// The operands of `and_` and `or_`, two or more, and of `not_`, one: the
+    /// first `operand_count` of a list this node may share with the nodes it
+    /// was built from and into.
+    ///
+    /// N-ary, so a filter built up in a loop -- `f = f || where::eq(...)` -- is
+    /// one node of N operands rather than a tree N deep: combining two filters
+    /// of one operator merges their operands, and appending to a node that
+    /// nothing has appended to since shares its list rather than copying it.
+    /// Nothing that walks a filter, frees one or writes one as SQL recurses
+    /// deeper than its operators alternate.
+    std::shared_ptr<RowFilterOperands> operands;
+    std::size_t                        operand_count = 0;
 };
 
 [[nodiscard]] RowFilter compare_filter(RowFilterOp op, std::string_view column, Value value);
@@ -211,6 +224,15 @@ template <typename T>
 /// since `IN ()` is a syntax error on every engine -- and a NULL among them is
 /// refused, as it is in a comparison: `NOT IN` a list holding one matches no
 /// row at all.
+///
+/// Each value is a parameter of its own. A statement binding more than the
+/// connection's `max_parameters()` -- 32766 on SQLite from 3.32, 65,535 on the
+/// MySQL family, counting every other value the statement binds -- is refused
+/// with `query_build_error` naming both numbers, before anything is sent. And
+/// each length of list is a statement text of its own, `IN (?, ?)` and `IN (?,
+/// ?, ?)` alike, so a caller whose lists vary in length fills the statement
+/// cache with one statement per length: pad a list to a few fixed lengths (a
+/// value repeated matches nothing more), or split it into lists of one length.
 [[nodiscard]] RowFilter in(std::string_view column, std::vector<Value> values);
 
 template <std::ranges::input_range R>
@@ -258,6 +280,14 @@ template <typename T>
 /// - SQLite: without regard to case for the 26 ASCII letters, and exactly for
 ///   every other character, whatever the column's collation -- unless
 ///   `PRAGMA case_sensitive_like` is on, which makes it exact.
+///
+/// The prefix is escaped byte by byte, which is exact in UTF-8 -- SQLite's
+/// text, and the MySQL family's `utf8mb4`, the connection character set unless
+/// `MySqlOptions::charset` names another -- where no byte of a multi-byte
+/// character is `!`, `%` or `_`, and in any single-byte set. A connection set to
+/// sjis, cp932, gbk or big5 is another matter: there a character's second byte
+/// can be 0x5F, `_`, and the escape put before it splits the character, so a
+/// prefix holding such a character is not one to pass here on that connection.
 [[nodiscard]] RowFilter starts_with(std::string_view column, std::string_view prefix);
 
 } // namespace where
@@ -431,9 +461,11 @@ struct RowVisitor {
                                         const RowFilter& filter, const ReadOptions& options,
                                         RowVisitor visit);
 
-/// `F` is the callable's type, not a reference; it may be const.
+/// `F` is the callable's type, not a reference; it may be const. Not a
+/// function type: `for_each_rows()` decays one to a pointer first.
 template <typename F>
 [[nodiscard]] RowVisitor visitor(F& fn) {
+    static_assert(!std::is_function_v<F>, "decay a function to a pointer first");
     RowVisitor out;
     out.callable = const_cast<void*>(static_cast<const void*>(std::addressof(fn)));
     out.call     = [](void* callable, const RowView& row) -> bool {
@@ -446,6 +478,23 @@ template <typename F>
         }
     };
     return out;
+}
+
+/// `for_each_row()` with any callable: a function named as itself -- whose
+/// type is a function type, which has no object to point at -- through a
+/// pointer to it that lives for the call.
+template <typename F>
+std::int64_t for_each_rows(driver::Connection& connection, const Model* model,
+                           std::string_view table, const std::vector<std::string>& columns,
+                           const RowFilter& filter, const ReadOptions& options, F& fn) {
+    if constexpr (std::is_function_v<F>) {
+        F* pointer = &fn;
+        return for_each_row(connection, model, table, columns, filter, options,
+                            visitor<F*>(pointer));
+    } else {
+        return for_each_row(connection, model, table, columns, filter, options,
+                            visitor<F>(fn));
+    }
 }
 
 } // namespace detail
@@ -517,8 +566,7 @@ template <typename F>
 std::int64_t for_each_row(driver::Connection& connection, std::string_view table,
                           const std::vector<std::string>& columns, const RowFilter& filter,
                           const ReadOptions& options, F&& fn) {
-    return detail::for_each_row(connection, nullptr, table, columns, filter, options,
-                                detail::visitor<std::remove_reference_t<F>>(fn));
+    return detail::for_each_rows(connection, nullptr, table, columns, filter, options, fn);
 }
 
 template <typename F>
@@ -526,8 +574,7 @@ template <typename F>
 std::int64_t for_each_row(driver::Connection& connection, const Model& model,
                           std::string_view table, const std::vector<std::string>& columns,
                           const RowFilter& filter, const ReadOptions& options, F&& fn) {
-    return detail::for_each_row(connection, &model, table, columns, filter, options,
-                                detail::visitor<std::remove_reference_t<F>>(fn));
+    return detail::for_each_rows(connection, &model, table, columns, filter, options, fn);
 }
 
 /// How many rows of `table` `filter` matches: `SELECT COUNT(*)`. An empty

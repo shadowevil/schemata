@@ -4,6 +4,7 @@
 #include <cmath>
 #include <format>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <variant>
@@ -17,11 +18,49 @@
 #include "schema/target_schema.h"
 
 namespace schemata {
+
+namespace detail {
+
+/// An n-ary node's operands, shared between the nodes built one from another.
+///
+/// Each node reads the first `RowFilterNode::operand_count` of `items`, so
+/// appending past a node's count changes nothing it can see: a node stays as
+/// immutable as it was when it held its operands itself. Appending in place
+/// is what makes a filter built in a loop linear rather than quadratic, and
+/// is only done where the list ends where the node does -- a second filter
+/// built from the same node copies its part instead. The lock is for two
+/// threads combining filters that share a list; a node's own operands, once
+/// counted, are never written again.
+struct RowFilterOperands {
+    std::mutex                lock;
+    std::vector<RowFilterPtr> items;
+};
+
+} // namespace detail
+
 namespace {
 
 using detail::RowFilterNode;
 using detail::RowFilterOp;
+using detail::RowFilterOperands;
 using detail::RowFilterPtr;
+
+/// A node's operands, in order. Each is kept alive by the node's list, which
+/// only ever grows past what the node counts, so the pointers last as long as
+/// the node does.
+[[nodiscard]] std::vector<const RowFilterNode*> operands_of(const RowFilterNode& node) {
+    std::vector<const RowFilterNode*> out;
+    if (!node.operands) {
+        return out;
+    }
+    const std::lock_guard guard(node.operands->lock);
+    const auto&           items = node.operands->items;
+    out.reserve(node.operand_count);
+    for (std::size_t i = 0; i < node.operand_count && i < items.size(); ++i) {
+        out.push_back(items[i].get());
+    }
+    return out;
+}
 
 [[nodiscard]] RowFilter make_filter(RowFilterNode node) {
     return RowFilter(std::make_shared<const RowFilterNode>(std::move(node)));
@@ -89,8 +128,8 @@ struct FilterEmitter {
         return quote_identifier(name, dialect);
     }
 
-    void child(const RowFilterPtr& node, int context) {
-        if (!node) {
+    void child(const RowFilterNode* node, int context) {
+        if (node == nullptr) {
             throw query_build_error("schemata: a filter node is missing an operand");
         }
         const bool wrap = precedence(*node) < context;
@@ -151,41 +190,47 @@ struct FilterEmitter {
                 return;
 
             case RowFilterOp::and_:
-                child(node.lhs, prec_and);
-                out.text += " AND ";
-                child(node.rhs, prec_and);
+            case RowFilterOp::or_: {
+                const bool conjunction = node.op == RowFilterOp::and_;
+                const auto items       = operands_of(node);
+                if (items.size() < 2) {
+                    throw query_build_error("schemata: a filter node is missing an operand");
+                }
+                for (std::size_t i = 0; i < items.size(); ++i) {
+                    if (i != 0) {
+                        out.text += conjunction ? " AND " : " OR ";
+                    }
+                    child(items[i], conjunction ? prec_and : prec_or);
+                }
                 return;
-            case RowFilterOp::or_:
-                child(node.lhs, prec_or);
-                out.text += " OR ";
-                child(node.rhs, prec_or);
-                return;
+            }
 
-            case RowFilterOp::not_:
+            case RowFilterOp::not_: {
                 // Always parenthesised: under MySQL's HIGH_NOT_PRECEDENCE,
                 // `NOT a = ?` reads as `(NOT a) = ?`.
+                const auto items = operands_of(node);
                 out.text += "NOT (";
-                child(node.lhs, 0);
+                child(items.empty() ? nullptr : items.front(), 0);
                 out.text += ')';
                 return;
+            }
         }
         throw query_build_error("schemata: a filter node has an unknown operator");
     }
 };
 
 /// Every column a filter names, in order, repeats included.
-void filter_columns(const RowFilterPtr& node, std::vector<const std::string*>& out) {
-    if (!node) {
+void filter_columns(const RowFilterNode* node, std::vector<const std::string*>& out) {
+    if (node == nullptr) {
         return;
     }
     switch (node->op) {
         case RowFilterOp::and_:
         case RowFilterOp::or_:
-            filter_columns(node->lhs, out);
-            filter_columns(node->rhs, out);
-            return;
         case RowFilterOp::not_:
-            filter_columns(node->lhs, out);
+            for (const RowFilterNode* operand : operands_of(*node)) {
+                filter_columns(operand, out);
+            }
             return;
         case RowFilterOp::all:
         case RowFilterOp::none:
@@ -257,7 +302,7 @@ const Column* check_column(const Access& access, std::string_view name,
 
 void check_filter(const Access& access, const RowFilter& filter) {
     std::vector<const std::string*> names;
-    filter_columns(filter.node(), names);
+    filter_columns(filter.node().get(), names);
     for (const std::string* name : names) {
         (void)check_column(access, *name, "a filter's column name");
     }
@@ -284,6 +329,21 @@ void require_storable_value(const Access& access, const Value& value, const Colu
     if (std::holds_alternative<double>(value.storage()) && !std::isfinite(value.as_real())) {
         detail::require_storable(value, std::format("'{}.{}'", access.shown, name));
     }
+}
+
+/// Refuse a statement binding more parameters than the connection's engine
+/// takes in one: named now, rather than by the server's own error once sent.
+void require_parameter_room(const driver::Connection& connection, const Access& access,
+                            const SqlFragment& sql) {
+    const std::size_t limit = connection.max_parameters();
+    if (limit == 0 || sql.params.size() <= limit) {
+        return;
+    }
+    throw query_build_error(std::format(
+        "schemata: {} binds {} parameters, and one statement on this connection binds at "
+        "most {}. Every value an in() list holds is a parameter of its own: split a long "
+        "list into several calls, or read the rows in pages.",
+        access.call, sql.params.size(), limit));
 }
 
 /// Run `body` against the table's target schema: found on the server first,
@@ -398,6 +458,7 @@ struct Read {
     read.sql = detail::select_rows_sql(connection.dialect(), access.target.name, access.table,
                                        read.columns, filter, order, options.limit,
                                        options.offset);
+    require_parameter_room(connection, access, read.sql);
     return read;
 }
 
@@ -430,6 +491,14 @@ RowFilter in_filter(std::string_view column, std::vector<Value> values) {
 }
 
 std::string like_prefix(std::string_view prefix) {
+    // Byte by byte, which is safe wherever no byte of a multi-byte character
+    // can be one of the three: in UTF-8 every byte of one is 0x80 or above,
+    // and '!', '%' and '_' are 0x21, 0x25 and 0x5F. The MySQL family's
+    // connections speak utf8mb4 unless `MySqlOptions::charset` names another
+    // set, and SQLite's text is UTF-8. Under a set whose second bytes reach
+    // down into ASCII -- sjis, cp932, gbk, big5 take 0x5F as one -- a
+    // character ending in 0x5F would be split by the escape; see
+    // `where::starts_with()`.
     std::string out;
     out.reserve(prefix.size() + 2);
     for (const char c : prefix) {
@@ -606,6 +675,51 @@ RowFilter starts_with(std::string_view column, std::string_view prefix) {
 
 } // namespace where
 
+namespace {
+
+/// `lhs` and `rhs` under one n-ary `op`: the operands of either that is
+/// already one, merged, rather than a node over the two.
+[[nodiscard]] RowFilter combine(RowFilterOp op, const RowFilter& lhs, const RowFilter& rhs) {
+    // Taken first, and under its own lock: `rhs` may share a list with `lhs`,
+    // or be it.
+    std::vector<RowFilterPtr> added;
+    if (is(rhs, op)) {
+        const auto&           right = *rhs.node();
+        const std::lock_guard guard(right.operands->lock);
+        const auto&           items = right.operands->items;
+        added.assign(items.begin(),
+                     items.begin() + static_cast<std::ptrdiff_t>(right.operand_count));
+    } else {
+        added.push_back(rhs.node());
+    }
+
+    RowFilterNode node;
+    node.op = op;
+    if (is(lhs, op)) {
+        const auto&           left = *lhs.node();
+        const std::lock_guard guard(left.operands->lock);
+        auto&                 items = left.operands->items;
+        if (items.size() == left.operand_count) {
+            // Nothing has been appended past `lhs`: append here, and share.
+            items.insert(items.end(), added.begin(), added.end());
+            node.operands      = left.operands;
+            node.operand_count = items.size();
+            return make_filter(std::move(node));
+        }
+        node.operands = std::make_shared<RowFilterOperands>();
+        node.operands->items.assign(
+            items.begin(), items.begin() + static_cast<std::ptrdiff_t>(left.operand_count));
+    } else {
+        node.operands = std::make_shared<RowFilterOperands>();
+        node.operands->items.push_back(lhs.node());
+    }
+    node.operands->items.insert(node.operands->items.end(), added.begin(), added.end());
+    node.operand_count = node.operands->items.size();
+    return make_filter(std::move(node));
+}
+
+} // namespace
+
 RowFilter operator&&(const RowFilter& lhs, const RowFilter& rhs) {
     // Empty and all are both the identity; kept apart only so that a write
     // can tell a filter that says "every row" from one that says nothing.
@@ -615,11 +729,7 @@ RowFilter operator&&(const RowFilter& lhs, const RowFilter& rhs) {
     if (rhs.empty() || is(rhs, RowFilterOp::all)) {
         return lhs;
     }
-    RowFilterNode node;
-    node.op  = RowFilterOp::and_;
-    node.lhs = lhs.node();
-    node.rhs = rhs.node();
-    return make_filter(std::move(node));
+    return combine(RowFilterOp::and_, lhs, rhs);
 }
 
 RowFilter operator||(const RowFilter& lhs, const RowFilter& rhs) {
@@ -635,11 +745,7 @@ RowFilter operator||(const RowFilter& lhs, const RowFilter& rhs) {
     if (is(rhs, RowFilterOp::all)) {
         return rhs;
     }
-    RowFilterNode node;
-    node.op  = RowFilterOp::or_;
-    node.lhs = lhs.node();
-    node.rhs = rhs.node();
-    return make_filter(std::move(node));
+    return combine(RowFilterOp::or_, lhs, rhs);
 }
 
 RowFilter operator!(const RowFilter& operand) {
@@ -651,8 +757,10 @@ RowFilter operator!(const RowFilter& operand) {
         case RowFilterOp::all:  node.op = RowFilterOp::none; break;
         case RowFilterOp::none: node.op = RowFilterOp::all; break;
         default:
-            node.op  = RowFilterOp::not_;
-            node.lhs = operand.node();
+            node.op       = RowFilterOp::not_;
+            node.operands = std::make_shared<RowFilterOperands>();
+            node.operands->items.push_back(operand.node());
+            node.operand_count = 1;
             break;
     }
     return make_filter(std::move(node));
@@ -760,6 +868,7 @@ namespace {
     check_filter(access, filter);
     const auto sql = detail::count_rows_sql(connection.dialect(), access.target.name,
                                             access.table, filter);
+    require_parameter_room(connection, access, sql);
     return on_target(connection, access, [&] {
         auto stmt = connection.prepare_cached(sql.text);
         bind_params(*stmt, sql.params);
@@ -779,6 +888,7 @@ namespace {
     check_filter(access, filter);
     const auto sql = detail::max_of_sql(connection.dialect(), access.target.name, access.table,
                                         column, filter);
+    require_parameter_room(connection, access, sql);
     return on_target(connection, access, [&] {
         auto stmt = connection.prepare_cached(sql.text);
         bind_params(*stmt, sql.params);
@@ -927,6 +1037,7 @@ void send(driver::Connection& connection, const SqlFragment& sql) {
     sql.text   = detail::insert_row_sql(connection.dialect(), access.target.name, access.table,
                                         columns);
     sql.params = values;
+    require_parameter_room(connection, access, sql);
 
     return on_target(connection, access, [&]() -> std::optional<std::int64_t> {
         // Asked before the INSERT, whose generated key nothing may come
@@ -960,6 +1071,7 @@ void send(driver::Connection& connection, const SqlFragment& sql) {
 
     const auto sql = detail::update_rows_sql(connection.dialect(), access.target.name,
                                              access.table, set, filter);
+    require_parameter_room(connection, access, sql);
     return on_target(connection, access, [&] {
         send(connection, sql);
         return connection.matched_rows();
@@ -974,6 +1086,7 @@ void send(driver::Connection& connection, const SqlFragment& sql) {
     require_condition(access, filter);
     const auto sql = detail::delete_rows_sql(connection.dialect(), access.target.name,
                                              access.table, filter);
+    require_parameter_room(connection, access, sql);
     return on_target(connection, access, [&] {
         send(connection, sql);
         return connection.affected_rows();

@@ -17,10 +17,13 @@ in `<schemata/query/rows.h>`, included by `<schemata/schemata.h>`.
   moved into the new base `TableTarget` (`<schemata/query/table_target.h>`),
   which `ReadOptions` and the writes by name share. `options.schema = ...`
   compiles and means what it did. A brace initializer of `BulkOptions` that
-  gave its members by position now starts with the base; one designating them
+  gave its members by position now starts with the base. One designating them
   (`{.max_rows_per_statement = 4}`) still compiles, and GCC's
-  `-Wmissing-field-initializers` warns of the base it leaves out. Assign the
-  members by name instead.
+  `-Wmissing-field-initializers` warns of the base it leaves out -- but **one
+  naming `.schema` or `.schema_bindings` no longer compiles**: a designator
+  names a member of the class itself, and those two are the base's now. Assign
+  them after construction (`BulkOptions o; o.schema = "world";`), as every
+  example in the README and the documentation already does.
 - **A driver or caller built outside this tree needs a rebuild** (no ABI
   promise before 1.0). `driver::Statement` gains three virtuals with defaults
   -- `get_text_view()`, `get_blob_view()` and `cell_kind()` -- and two private
@@ -58,7 +61,26 @@ in `<schemata/query/rows.h>`, included by `<schemata/schemata.h>`.
   On MySQL a prefix on an indexed column is read as a range of the index
   (checked with `EXPLAIN`, on both servers). It compares as each engine's
   `LIKE` does: under the column's collation on the servers, and on SQLite
-  ASCII letters without regard to case, every other character exactly.
+  ASCII letters without regard to case, every other character exactly. The
+  escaping is byte by byte, exact in UTF-8 -- the library connects in
+  `utf8mb4` unless `MySqlOptions::charset` names another set -- and in any
+  single-byte set; under sjis, cp932, gbk or big5, where a character's second
+  byte can be `_`, a prefix holding such a character is split by its escape.
+- **A filter built in a loop is one node.** `&&` over two filters that are
+  already `&&` -- and `||` over two `||` -- merges their operands into one
+  n-ary node, appending in place where nothing has appended to the left one
+  since, so `f = f || where::eq(...)` two hundred thousand times is one node of
+  two hundred thousand operands, built in linear time; writing it as SQL,
+  checking its columns and freeing it recurse no deeper than the operators
+  alternate. A binary tree, as first written, overflowed the stack on all
+  three. `RowFilterNode`'s `lhs` and `rhs` are replaced by `operands` and
+  `operand_count` (it is in `detail`).
+- **A read or write binding more parameters than the connection takes is
+  refused as it is built** -- `query_build_error` naming the count and the
+  connection's `max_parameters()` (32766 on SQLite from 3.32, 65,535 on the
+  servers) -- rather than by the engine once sent. Each value of an `in()` list
+  is a parameter, and each length of list is a statement text of its own in
+  the statement cache.
 - **`count_rows()`** counts the rows a filter matches; **`max_of()`** returns
   the largest value of a column among them, typed as `select_rows()` types it,
   and a null `Value` where no row matched or every one held NULL.
@@ -75,13 +97,25 @@ in `<schemata/query/rows.h>`, included by `<schemata/schemata.h>`.
   that is not asked for. On MySQL 8.4, 6,600 cells (275 rows, 12 integer and
   12 short text columns) read in about 0.90 ms with `select_rows()` and 0.55
   ms with `for_each_row()` reading views, in a Release build; 9.1 ms and
-  0.95 ms in a Debug build.
+  0.95 ms in a Debug build. `fn` may be a function named as itself --
+  `for_each_row(db, "t", cols, {}, {}, on_row)` -- which is decayed to a
+  pointer first; a function type has no object to take the address of, and
+  GCC refused it.
 - **`driver::Statement::get_text_view(i)`** and **`get_blob_view(i)`** return a
   column's text and bytes without a copy, valid until the next `step()`,
   `reset()` or the statement's destruction -- for a statement lent by the
   cache, until it is given back. SQLite's is the engine's own text;
   the MySQL family's the buffer the row was fetched into, and for a number
-  column a buffer of the statement's own it is formatted into.
+  column a buffer of the statement's own it is formatted into -- once per row,
+  so a second read of the column leaves the first view as it was (formatted
+  again, a 20-digit BIGINT or `0.30000000000000004` freed the buffer the first
+  view pointed into). On SQLite a BLOB's view is terminated before it is lent,
+  so a text view or `get_string()` of the same column after it no longer moves
+  the bytes from under it; and `is_null()` and `cell_kind()` answer for the
+  value as the row held it, where a BLOB read as text had reported TEXT. The
+  defaults, for a driver without its own, are sized to every column at once,
+  keep a column's copy while it reads the same, and refuse an index outside
+  the columns with `std::out_of_range` rather than reading past the end.
   **`Statement::cell_kind(i)`** says what the current row holds in a column.
 - **`Value::take() &&`, `take_text() &&` and `take_blob() &&`** move what a
   value holds out -- a string's or a blob's buffer as it is -- and leave it

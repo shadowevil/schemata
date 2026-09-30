@@ -234,8 +234,12 @@ public:
     /// of the statement's own that it is formatted into.
     ///
     /// The default, for a driver that does not say, reads `get_string()` into
-    /// a buffer the statement keeps per column, and lives until the same
-    /// column is next read through it.
+    /// a buffer the statement keeps per column, sized to every column at once,
+    /// and keeps it while a read of the column gives the same text -- which
+    /// within one row it always does -- so it lives as long as the row. It
+    /// copies, which a driver's own does not have to. An index outside the
+    /// columns throws what the driver's `get_string()` throws for it, or
+    /// `std::out_of_range`.
     [[nodiscard]] virtual std::string_view get_text_view(int index) const;
 
     /// The column's bytes, as `get_blob()` reads them, without a copy. Lives

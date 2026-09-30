@@ -1565,6 +1565,35 @@ case_sensitive_like` is on. The library does not paper over that: a case- and
 accent-folding prefix match on SQLite would need a function of its own, and on
 the servers the collation is the schema's decision, as it is for `=`.
 
+The escaping is byte by byte, and that is exact wherever no byte of a
+multi-byte character can be `!` (0x21), `%` (0x25) or `_` (0x5F): in UTF-8,
+whose every byte of such a character is 0x80 or above, and in any single-byte
+set. SQLite's text is UTF-8, and the MySQL family's connections speak `utf8mb4`
+unless `MySqlOptions::charset` names another set. Under sjis, cp932, gbk or big5
+the second byte of a character can be 0x5F, and an escape put before it splits
+the character; the library does not decode the connection's character set to
+avoid that, and says so rather than pretend.
+
+### A filter is n-ary, and a statement is held to the parameters it may bind
+
+`f = f || where::eq(...)` in a loop is the natural way to build a filter over a
+list the caller has, and as a binary tree it was a tree as deep as the list:
+writing it as SQL, walking it for its columns and freeing it all recursed that
+deep, and two hundred thousand terms overflowed the stack. Combining two
+filters under one operator therefore merges their operands into one node. The
+nodes are immutable and shared, so the merge cannot append to the left node's
+list in general -- another filter may have been built from it -- but it can
+where the list ends where that node does: each node reads the first
+`operand_count` of a list it may share, and appending past that count is
+invisible to it. A second filter built from the same node copies its part. So
+the loop is linear, and nothing recurses deeper than the operators alternate.
+
+A statement binding more parameters than the engine takes is refused as it is
+built, with the number and the limit, rather than by the server's error once
+sent: an `in()` list is where that happens, and its length is the caller's to
+split. Each length of list is also its own statement text, so lists of many
+lengths fill the statement cache with one statement per length.
+
 ## Settled, for now
 
 ### Licence -- none, all rights reserved

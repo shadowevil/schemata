@@ -11,6 +11,7 @@
 
 #include "harness.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -607,6 +608,60 @@ inline void a_text_view_is_the_rows_own_text(const OpenFn& open) {
         CHECK(stmt->is_null(2));
         CHECK(stmt->cell_kind(2) == schemata::driver::CellKind::null);
         CHECK(stmt->get_blob_view(4).empty());
+        CHECK(!stmt->step());
+    }
+}
+
+/// A view is as good after the column is read again as before: a number whose
+/// text is longer than a small string's -- a 20-digit BIGINT, a DOUBLE of 19
+/// digits -- read as a view twice in one row, and a BLOB read as bytes and
+/// then as text, which SQLite terminates, in either order.
+inline void a_view_outlives_a_second_read_of_its_column(const OpenFn& open) {
+    auto db = open();
+    db->execute("CREATE TABLE long_views (id BIGINT PRIMARY KEY, n BIGINT, x DOUBLE, "
+                "bin BLOB)");
+    const schemata::Blob bytes(40, std::byte{'q'});
+    (void)schemata::insert_row(*db, "long_views", {"id", "n", "x", "bin"},
+                               {Value(std::int64_t{1}),
+                                Value(std::numeric_limits<std::int64_t>::min()),
+                                Value(0.1 + 0.2), Value(bytes)});
+
+    const std::string n_text = std::to_string(std::numeric_limits<std::int64_t>::min());
+    for (const bool cached : {false, true}) {
+        schemata::driver::StatementCacheOptions cache;
+        cache.max_statements = cached ? 4 : 0;
+        db->set_statement_cache(cache);
+
+        auto stmt = db->prepare_cached("SELECT n, x, bin FROM long_views");
+        CHECK(stmt->step());
+        const auto n = stmt->get_text_view(0);
+        const auto x = stmt->get_text_view(1);
+        CHECK_EQ(n, std::string_view(n_text));
+        // SQLite writes a REAL as text in fewer digits.
+        CHECK(db->dialect() == schemata::Dialect::sqlite ||
+              x == std::string_view("0.30000000000000004"));
+        const std::string x_text(x);
+        const auto        n_again = stmt->get_text_view(0);
+        const auto        x_again = stmt->get_text_view(1);
+        CHECK_EQ(n_again, n);
+        CHECK_EQ(x_again, x);
+        // The first views, as they were: not left pointing at a freed buffer.
+        CHECK_EQ(n, std::string_view(n_text));
+        CHECK_EQ(x, std::string_view(x_text));
+        CHECK_EQ(stmt->get_string(0), n_text);
+        CHECK_EQ(n, std::string_view(n_text));
+
+        const auto blob = stmt->get_blob_view(2);
+        const auto text = stmt->get_text_view(2);
+        CHECK_EQ(blob.size(), bytes.size());
+        CHECK_EQ(text, std::string_view(std::string(40, 'q')));
+        CHECK(std::equal(blob.begin(), blob.end(), bytes.begin(), bytes.end()));
+        CHECK_EQ(stmt->get_string(2), std::string(40, 'q'));
+        CHECK(std::equal(blob.begin(), blob.end(), bytes.begin(), bytes.end()));
+        // Read as text, it is still bytes: what the row held, not what the
+        // read made of it.
+        CHECK(stmt->cell_kind(2) == schemata::driver::CellKind::blob);
+        CHECK(!stmt->is_null(2));
         CHECK(!stmt->step());
     }
 }

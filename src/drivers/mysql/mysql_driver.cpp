@@ -699,17 +699,29 @@ public:
     /// and the next execute may give back (`kKeptBufferCap`). A number column
     /// has no text of its own there, so it is formatted, as `get_string()`
     /// formats it, into a buffer the statement keeps for the column.
+    ///
+    /// Formatted once per row. Formatting again on a second read assigned a
+    /// new string over the old, and one longer than the small-string buffer --
+    /// a 20-digit BIGINT, `0.30000000000000004` -- freed the heap block the
+    /// first view of it still pointed into.
     [[nodiscard]] std::string_view get_text_view(int index) const override {
         const auto  i    = static_cast<std::size_t>(index);
         const auto& slot = result_slots_.at(i);
         if (storage_.at(i) == Storage::text) {
             return {slot.buffer.data(), slot.buffer.size()};
         }
-        if (formatted_.size() <= i) {
-            formatted_.resize(result_slots_.size());
+        // Sized to the columns in one go, before any view of this row is
+        // taken from it: growing it later would move the strings under the
+        // views already lent out.
+        if (formatted_.size() != result_slots_.size()) {
+            formatted_.assign(result_slots_.size(), Formatted{});
         }
-        formatted_[i] = slot.is_null != 0 ? std::string{} : get_string(index);
-        return formatted_[i];
+        auto& cell = formatted_[i];
+        if (cell.row != row_serial_) {
+            cell.text = slot.is_null != 0 ? std::string{} : get_string(index);
+            cell.row  = row_serial_;
+        }
+        return cell.text;
     }
 
     [[nodiscard]] std::span<const std::byte> get_blob_view(int index) const override {
@@ -1157,6 +1169,7 @@ private:
         if (rc != 0 && rc != MYSQL_DATA_TRUNCATED) {
             raise_stmt(stmt_, dialect_, "fetching row");
         }
+        ++row_serial_;
 
         for (std::size_t i = 0; i < result_slots_.size(); ++i) {
             if (storage_[i] != Storage::text && storage_[i] != Storage::bits) {
@@ -1237,9 +1250,19 @@ private:
     std::vector<Storage>     storage_;
     std::vector<std::string> column_names_;
 
-    /// A number column's text, for `get_text_view()`: one per column, sized
-    /// the first time one is asked for.
-    mutable std::vector<std::string> formatted_;
+    /// A number column's text, for `get_text_view()`, and the row it was
+    /// formatted for.
+    struct Formatted {
+        std::string   text;
+        std::uint64_t row = 0;
+    };
+
+    /// One per column, sized the first time one is asked for.
+    mutable std::vector<Formatted> formatted_;
+
+    /// Counts the rows fetched, from 1, so a column formatted for one row is
+    /// told from the same column of the next; 0 is no row at all.
+    std::uint64_t row_serial_ = 0;
 };
 
 // ---------------------------------------------------------------------------
