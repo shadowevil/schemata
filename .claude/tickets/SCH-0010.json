@@ -1,7 +1,7 @@
 {
   "id": "SCH-0010",
   "summary": "Adopt ticket system 1.2.1 (Ticket Master release tickets-v1.2.1: hooks self-test only, B35)",
-  "status": "in_progress",
+  "status": "done",
   "severity": "low",
   "owner_area": "tooling",
   "target_patch": "next",
@@ -10,13 +10,15 @@
   ],
   "author": "peer",
   "created": "2026-09-30T23:10:29Z",
-  "updated": "2026-09-30T23:10:29Z",
+  "updated": "2026-09-30T23:12:26Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "6e0c9ed"
+    ],
     "files": [],
     "tickets": [
       "SCH-0009"
     ]
   },
-  "body": "Requested by Ticket Master (local_451565c9-f98f-43c3-b579-311b177355d3) on 2026-09-30 via cross-session message.\n\nTicket Master released 1.2.1 (tag `tickets-v1.2.1`). It changes only the optional hooks' self-test (B35). According to Ticket Master, the tool folder, the schema and the example config are byte-identical to 1.2.0, and the skill differs only in its version row. We have not installed the hooks, so the upgrade here is:\n- set the skill's \"Ticket system version\" row to 1.2.1, which is a skill write and goes through the read-only review before install;\n- check with `identify`;\n- commit, and tell Ticket Master.\n\n**Done when:** `identify` shows 1.2.1, with 14/14 product files matching and the skill settings-only, and Ticket Master has been told.\n"
+  "body": "Requested by Ticket Master (local_451565c9-f98f-43c3-b579-311b177355d3) on 2026-09-30 via cross-session message.\n\nTicket Master released 1.2.1 (tag `tickets-v1.2.1`). It changes only the optional hooks' self-test (B35). According to Ticket Master, the tool folder, the schema and the example config are byte-identical to 1.2.0, and the skill differs only in its version row. We have not installed the hooks, so the upgrade here is:\n- set the skill's \"Ticket system version\" row to 1.2.1, which is a skill write and goes through the read-only review before install;\n- check with `identify`;\n- commit, and tell Ticket Master.\n\n**Done when:** `identify` shows 1.2.1, with 14/14 product files matching and the skill settings-only, and Ticket Master has been told.\n\n**Closed, 2026-09-30 (PM):** landed in 6e0c9ed.\n- **1.2.1 changes nothing else here:** checked against both exports, the tool folder, schema and docs are byte-identical to 1.2.0.\n- **Review:** the skill's version-row bump passed a read-only review with no findings and was installed as reviewed. `identify` counts that row as a setting, so it cannot confirm the bump itself, and the row was checked directly instead: it reads `| Ticket system version | 1.2.1 |`.\n- **identify:** closest release 1.2.1, 14 of 14 product files match, no local changes.\n- **validate:** passes.\n\nTicket Master has been told.\n"
 }
