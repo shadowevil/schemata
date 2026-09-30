@@ -20,6 +20,22 @@ namespace schemata {
 
 namespace {
 
+/// Whether the MySQL family reads this number-like run as a `0x` hex or `0b`
+/// bit literal: the prefix in lower case, then at least one digit of its base
+/// and nothing else. `0X61`, `0B1` and `0xg` are identifiers there, as a
+/// server reads them. The quoted forms are another matter: `x'61'`, `b'1'` and
+/// `N'a'` take their letter in either case.
+[[nodiscard]] bool prefixed_literal(std::string_view run) {
+    if (run.size() < 3 || run[0] != '0' || (run[1] != 'x' && run[1] != 'b')) {
+        return false;
+    }
+    const bool hex = run[1] == 'x';
+    return std::all_of(run.begin() + 2, run.end(), [&](char c) {
+        return hex ? (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+                   : c == '0' || c == '1';
+    });
+}
+
 /// What is wrong with a CHECK expression, if anything.
 ///
 /// Deliberately thin. A CHECK is raw SQL that reaches the server as syntax,
@@ -57,11 +73,9 @@ namespace {
             std::size_t      end = token.end;
             if (token.kind == detail::SqlToken::Kind::blob) {
                 kind = "hex";
-            } else if (token.kind == detail::SqlToken::Kind::number && token.text.size() > 1 &&
-                       token.text[0] == '0' &&
-                       (token.text[1] == 'x' || token.text[1] == 'X' || token.text[1] == 'b' ||
-                        token.text[1] == 'B')) {
-                kind = token.text[1] == 'x' || token.text[1] == 'X' ? "hex" : "bit";
+            } else if (token.kind == detail::SqlToken::Kind::number &&
+                       prefixed_literal(token.text)) {
+                kind = token.text[1] == 'x' ? "hex" : "bit";
             } else if (token.kind == detail::SqlToken::Kind::word && token.text.size() == 1 &&
                        i + 1 < tokens.size() &&
                        tokens[i + 1].kind == detail::SqlToken::Kind::string &&
@@ -1126,8 +1140,11 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
                     : "a CHECK is retired by its name, and two of one name in a table cannot "
                       "be told apart"));
         };
+        // A column's own CHECK is named only on the MySQL family; SQLite's
+        // CREATE TABLE writes it unnamed beside its column, where no name can
+        // collide with anything.
         for (const auto& c : table.columns) {
-            if (c.check) {
+            if (c.check && is_mysql_family(dialect)) {
                 claim_check(column_check_name(table.name, c.name),
                             std::format("the CHECK on {}.{}", table.name, c.name));
             }

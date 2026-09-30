@@ -1363,8 +1363,8 @@ TEST(core, two_checks_of_one_name_are_refused_where_the_server_would) {
     CHECK(generated.validate(Dialect::sqlite).empty());
 
     // A table's CHECK given the name its column's own CHECK has: one table,
-    // so every engine refuses it -- the servers at CREATE TABLE, and SQLite
-    // because retire_check() goes by the name.
+    // so both servers refuse it at CREATE TABLE. SQLite writes a column's own
+    // CHECK unnamed beside it, so there the name is the table CHECK's alone.
     auto items = checked_table("items", "qty");
     TableCheck named;
     named.name       = "CK_items_qty";
@@ -1372,12 +1372,27 @@ TEST(core, two_checks_of_one_name_are_refused_where_the_server_would) {
     items.checks.push_back(named);
     Model explicit_name;
     explicit_name.add_table(items);
-    for (const auto dialect : {Dialect::mysql, Dialect::mariadb, Dialect::sqlite}) {
+    for (const auto dialect : {Dialect::mysql, Dialect::mariadb}) {
         const auto problems = explicit_name.validate(dialect);
         CHECK(reports(problems, "the CHECK on items.qty and CHECK 'CK_items_qty' on 'items' "
                                 "are both named 'CK_items_qty'"));
     }
     CHECK(reports(explicit_name.validate(Dialect::mariadb), "1826"));
+    CHECK(explicit_name.validate(Dialect::sqlite).empty());
+
+    // Two table CHECKs of one name are refused there all the same.
+    TableCheck twin;
+    twin.name       = "CK_items_ceiling";
+    twin.expression = "qty < 100";
+    TableCheck other = twin;
+    other.expression = "qty <> 42";
+    auto twins       = checked_table("items", "qty");
+    twins.checks     = {twin, other};
+    Model twice;
+    twice.add_table(twins);
+    CHECK(reports(twice.validate(Dialect::sqlite),
+                  "CHECK 'CK_items_ceiling' on 'items' and CHECK 'CK_items_ceiling' on "
+                  "'items' are both named 'CK_items_ceiling'"));
 
     // Named apart, nothing to say.
     items.checks.front().name = "CK_items_qty_ceiling";
@@ -1416,6 +1431,7 @@ TEST(core, a_literal_the_server_respells_in_a_check_is_refused_on_the_mysql_fami
         {"code <> X'61'", "X'61' is a hex literal"},
         {"code <> 0x61", "0x61 is a hex literal"},
         {"code <> b'1100001'", "b'1100001' is a bit literal"},
+        {"code <> B'1100001'", "B'1100001' is a bit literal"},
         {"code <> 0b1100001", "0b1100001 is a bit literal"},
         {"code <> N'a'", "N'a' is a national literal"},
         {"code IN ('b', n'a')", "n'a' is a national literal"},
@@ -1437,5 +1453,17 @@ TEST(core, a_literal_the_server_respells_in_a_check_is_refused_on_the_mysql_fami
         CHECK(with_rule("code <> _binary'a'").validate(dialect).empty());
         CHECK(with_rule("code <> 'x''61'''").validate(dialect).empty());
         CHECK(with_rule("code <> 'N' AND code <> '0x61'").validate(dialect).empty());
+    }
+
+    // `0x` and `0b` are literals only in lower case and followed by a digit of
+    // their base alone; `0X61`, `0B1` and `0xg` are identifiers to the server,
+    // which it reads as columns, and nothing it respells.
+    for (const auto dialect : {Dialect::mysql, Dialect::mariadb}) {
+        for (const std::string rule : {"code <> 0X61", "code <> 0B1", "code <> 0xg",
+                                       "code <> 0b12"}) {
+            const auto problems = with_rule(rule).validate(dialect);
+            CHECK(!reports(problems, "is a hex literal"));
+            CHECK(!reports(problems, "is a bit literal"));
+        }
     }
 }

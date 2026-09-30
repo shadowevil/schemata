@@ -178,11 +178,20 @@ its description, so `verify_schema()` reports what a run would do. The
 questions are:
 
 - a CHECK: `SELECT COUNT(*) FROM t WHERE NOT (<expr>)`. A row where the rule
-  is unknown passes, as it does at the server. A CHECK naming a column the
-  same run adds cannot be put to the rows before the column is there -- the
-  servers refuse the name, and SQLite reads a double-quoted name it has no
-  column for as a string and answers for another rule -- so the question is
-  whether the table has rows at all: none, and it breaks nothing.
+  is unknown passes, as it does at the server. It is added after the run's
+  columns have moved to their new collations, so every reference to a moving
+  column is read `(<column> COLLATE <new>)`, as for a collation move below:
+  asked as the column stood, `'A'` met `code IN ('a', 'b')` case-insensitively
+  and the ADD failed once `code` was `utf8mb4_bin`, the MODIFY committed. A
+  CHECK naming a column the same run adds cannot be put to the rows as they
+  stand -- the servers refuse the name, and SQLite reads a double-quoted name
+  it has no column for as a string and answers for another rule -- but every
+  row takes one value in it, so each reference is read as that value: NULL
+  for a nullable column with no default, or a default that is a plain integer,
+  TRUE, FALSE or NULL on a column holding numbers. Where the value is anything
+  else -- an expression, a time, a string the column's collation or affinity
+  would read otherwise -- the question is whether the table has rows at all:
+  none, and it breaks nothing.
 - a foreign key: the child rows whose key columns are all non-NULL and that
   match no parent row (MATCH SIMPLE). On MariaDB, `(<child columns>) NOT IN
   (SELECT <parent columns> FROM p WHERE <each> IS NOT NULL)`, which the server
@@ -197,8 +206,10 @@ questions are:
   moves either end of to another collation is compared under the collation
   it moves to, for a key the run adds as for one it lifts. A key on a column
   the same run adds nullable, without a default, is not asked about: it holds
-  NULL in every row. A key into a table the same run creates finds no parent,
-  so every row with a value in the key breaks it.
+  NULL in every row. A key on one the run adds otherwise cannot be put to the
+  rows, which do not have the column yet, so the question is whether the table
+  has any, as for such a CHECK. A key into a table the same run creates finds
+  no parent, so every row with a value in the key breaks it.
 - a collation move: for each primary key and unique index over the column, the
   rows in groups of more than one under `GROUP BY <columns> COLLATE <new>`,
   NULLs left out; for each key lifted around it, the orphan question with both
@@ -208,7 +219,12 @@ questions are:
   leaves the row breaking the rule. A unique index over part of a column,
   which no model can declare, is not asked about and keeps the move
   destructive, and so does a CHECK naming the column other than as a quoted
-  identifier, the way both servers print one.
+  identifier, the way both servers print one. So does a CHECK naming, beside
+  it, a text column under another collation once the run is done: the
+  question's explicit `COLLATE` wins the comparison, but after the MODIFY the
+  two columns' collations are both their own, and the server refuses to
+  compare them (1267) unless one is a `_bin` collation -- refusing the MODIFY
+  itself, on an empty table too, where the question said nothing broke.
 
 The question and the statement it clears are not one step. A row written
 between them that breaks the rule fails the statement instead; both servers
@@ -220,9 +236,10 @@ question, paid only by a run that has such a change to make, and for a key
 one scan of each table: the parent's key is materialized once and each child
 row looked up in it, so the question grows with the two tables' rows added,
 not multiplied. The answers are shared between operations that ask the same
-thing. A question the server will not answer -- past `max_execution_time`, or
-on a table the user may not SELECT from -- leaves the operation at its worst,
-its description ending `(the table could not be asked: <why>)`, so
+thing. A question the server will not answer -- past MySQL's
+`max_execution_time` or MariaDB's `max_statement_time` (1969), or on a table
+the user may not SELECT from -- leaves the operation at its worst, its
+description ending `(the table could not be asked: <why>)`, so
 `verify_schema()` still reports it. On SQLite the questions settle the rebuild
 that adds a CHECK or a key, and are asked inside the run's `BEGIN IMMEDIATE`,
 so no row can slip in between.
@@ -511,7 +528,10 @@ another spelling cannot be compared at all: MySQL stores a hex or bit literal
 (`x'61'`, `0x61`, `b'1100001'`, `0b1100001`) as `0x61` and a national one
 (`N'a'`) as `_utf8mb3'a'`, and MariaDB all five as `'a'`. `validate()`
 refuses them on the MySQL family and asks for a plain string or number,
-rather than let the rule read as drift on every run.
+rather than let the rule read as drift on every run. It reads them as the
+servers do: the letter of a quoted form in either case, and `0x` and `0b` in
+lower case only, followed by digits of their base alone -- `0X61` is a column
+name there.
 
 An expression the parser does not know -- `CASE`, a subquery, a cast -- falls
 back to its flat token stream. That direction costs a rebuild nothing needed
@@ -549,7 +569,8 @@ it without a word where it had another. The name is for people; a table under
 the server's names matches all the same. Two CHECKs of one name are refused by
 `validate()` where the server would refuse the second: across the schema on
 MySQL, within a table on MariaDB -- and on SQLite, whose `retire_check()` goes
-by the name.
+by the name, where only a table's CHECKs are named: SQLite keeps a column's
+own beside it, unnamed.
 
 Adding one is a question for the table, because rows already there may break
 it; see "Asking the rows" under D4. A CHECK the model does not declare is

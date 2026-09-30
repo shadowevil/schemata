@@ -148,9 +148,10 @@ struct SchemaOperation {
     /// count is zero the operation is applied, and reported, at
     /// `severity_when_clean`; otherwise it keeps `severity`, and its
     /// description says how many rows break it and names the first. A probe
-    /// the server will not answer -- one past `max_execution_time`, or on a
-    /// table the user may not SELECT from -- leaves the operation as it was,
-    /// its description ending `(the table could not be asked: <why>)`.
+    /// the server will not answer -- one past MySQL's `max_execution_time` or
+    /// MariaDB's `max_statement_time` (1969), or on a table the user may not
+    /// SELECT from -- leaves the operation as it was, its description ending
+    /// `(the table could not be asked: <why>)`.
     ///
     /// `diff_schema()` alone asks nothing, so an operation carrying probes is
     /// reported at `severity` there: what it can cost before the rows are

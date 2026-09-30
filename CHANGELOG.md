@@ -41,8 +41,9 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   `diff_schema()` alone, which reads no rows, still reports them destructive.
   A run that was allowed `allow_destructive` for these alone no longer needs
   it. A question the server will not answer -- a table the user may not
-  SELECT from, `max_execution_time` -- leaves the operation destructive, its
-  description ending `(the table could not be asked: <why>)`, and
+  SELECT from, MySQL's `max_execution_time` or MariaDB's `max_statement_time`
+  (1969) -- leaves the operation destructive, its description ending
+  `(the table could not be asked: <why>)`, and
   `verify_schema()` reports it rather than throwing.
 - **`CREATE TABLE` names a column's CHECK on MySQL and MariaDB** (M4), as
   `CK_<table>_<column>`, the name the differ already gave one it added to a
@@ -54,16 +55,21 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   `CK_<table>_<column>`.
 - **`Model::validate()` refuses two CHECKs of one name** where the server
   would: across the schema on MySQL (3822), within a table on MariaDB (1826)
-  and SQLite. A column's own CHECK is named `CK_<table>_<column>`, so
-  `a_b.c` and `a.b_c` collide on MySQL, and so does a table's `check()` given
-  that name. The server refused the second partway through a run; rename a
-  table, a column or the table's CHECK.
+  and SQLite. A column's own CHECK is named `CK_<table>_<column>` on MySQL
+  and MariaDB, so `a_b.c` and `a.b_c` collide on MySQL, and so does a
+  table's `check()` given that name on both; SQLite keeps a column's own
+  CHECK unnamed, so there only two of a table's `check()`s can collide. The
+  server refused the second partway through a run; rename a table, a column
+  or the table's CHECK.
 - **`Model::validate()` refuses a hex, bit or national literal in a CHECK on
   MySQL and MariaDB** -- `x'61'`, `0x61`, `b'1100001'`, `0b1100001`, `N'a'`.
   MySQL stores them as `0x61` or `_utf8mb3'a'` and MariaDB as `'a'`, so the
   CHECK read back never matched the model's and was proposed again on every
   run, to be refused as a duplicate name. Write the value as a plain string or
-  number. SQLite, which keeps the text it is given, is unchanged.
+  number. Read as the servers read them: `x'..'`, `b'..'` and `N'..'` in
+  either case, `0x` and `0b` in lower case only and followed by digits of
+  their base alone -- `0X61`, `0B1` and `0xg` are column names there, and not
+  refused. SQLite, which keeps the text it is given, is unchanged.
 - **A statement refused a privilege is a `query_error`, not a
   `connection_error`** (R31). MySQL and MariaDB errors 1044, 1045 and 1049
   raised by a statement -- a prepare, an execute, a fetch, `execute()` -- now
@@ -141,13 +147,30 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   break CHECK 'CK_cm_codes_known' (...) under utf8mb4_bin` and refused as any
   destructive change is. A unique index over part of a column is not asked
   about and keeps the move destructive, as does a CHECK naming the column
-  other than as a quoted identifier. A move to another character set stays
-  destructive. Pinned on both servers: `'a'`/`'A'` under a unique index is
-  refused moving from `utf8mb4_bin` to a case-insensitive collation, table
-  untouched, and moves once the duplicate is gone; the other way it is
-  additive and made; `'A'` under `code IN ('a', 'b')` is refused moving to
-  `utf8mb4_bin` and moves once it is `'a'`; the rc.11 heal of R30 runs with a
-  default `ensure_schema()`.
+  other than as a quoted identifier, and one naming it beside a text column
+  under another collation once the run is done -- `CHECK (a <> b)`, `a`
+  moving to `utf8mb4_unicode_ci` and `b` staying `utf8mb4_general_ci`: the
+  question's explicit `COLLATE` won the comparison and found nothing, while
+  after the `MODIFY` both collations are the columns' own and the server
+  refuses to compare them (1267, unless one is a `_bin` collation), refusing
+  the `MODIFY` itself, on an empty table too. The description says so:
+  `... -- CHECK 'CK_cp_pairs_apart' (...) compares 'a' with 'b', which is
+  under utf8mb4_general_ci once the run is done: ...`. A CHECK the model adds
+  in the same run is asked under the new collation as well, since it is
+  added after the `MODIFY`: asked as the column stood, `'A'` met `code IN
+  ('a', 'b')` case-insensitively, the rule was additive, and its `ADD` failed
+  (MySQL 3819, MariaDB 4025) once `code` was `utf8mb4_bin`, the `MODIFY`
+  committed. It is now refused before anything is sent, `-- 1 row(s) break
+  CHECK (code IN ('a', 'b')) with 'code' under utf8mb4_bin`, on MariaDB
+  beside a CHECK the column holds as its own as well. A move to another
+  character set stays destructive. Pinned on both servers: `'a'`/`'A'` under
+  a unique index is refused moving from `utf8mb4_bin` to a case-insensitive
+  collation, table untouched, and moves once the duplicate is gone; the other
+  way it is additive and made; `'A'` under `code IN ('a', 'b')` is refused
+  moving to `utf8mb4_bin`, whether the table holds the CHECK or the run adds
+  it, and moves once it is `'a'`; `CHECK (a <> b)` keeps a move of `a` alone
+  destructive and sends nothing, and the server refuses it when allowed; the
+  rc.11 heal of R30 runs with a default `ensure_schema()`.
 - **A new CHECK or foreign key the rows already meet is additive** (the
   pilot's R35). Both were destructive, as rows already there might break
   them, which refused them on a TEST or PROD world for ever. Each is now
@@ -170,7 +193,13 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   1), the first keyed (id) = ('3')`, `... 2 row(s) reference no row of
   'pc_parent' (foreign key 'FK_pc_child_parent'), the first (parent_id) =
   ('98')`. A key on a column the same run adds nullable, with no default,
-  breaks no row and is additive without asking. `verify_schema()` asks the
+  breaks no row and is additive without asking; one on a column it adds
+  otherwise is asked whether the table has rows, saying why -- `add foreign
+  key 'FK_pc_child_owner' on 'pc_child', on column 'owner_id' this run adds,
+  which the rows already there take a value in that cannot be asked about
+  beforehand -- 2 row(s) are already there to take one` -- where the key
+  question was sent and failed on the server's own "Unknown column".
+  `verify_schema()` asks the
   same questions, so it reports what `ensure_schema()` would do, and settles
   a change that needs an empty table the same way. The question and the
   `ALTER` are not one step: a row written between them that breaks the rule
@@ -180,11 +209,18 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   table, and a key's one scan of each table, the parent's key materialized
   once and each child row looked up in it, once per run that has something
   to add. A CHECK naming a column the same run adds cannot be put to the
-  rows before the column is there, so the question is whether the table has
-  any: on an empty one the CHECK is additive, and with rows destructive,
-  saying how many -- where it was destructive always, and on SQLite, asked
-  anyway, a double-quoted name of the new column read as a string and the
-  rebuild failed copying the rows. On SQLite the same questions settle the
+  rows as they stand, but every row takes one value in it, so the CHECK is
+  asked with that value in the column's place: NULL for a nullable column
+  with no default, which `extra > 0` lets through on every row, or a default
+  that is a plain integer, `TRUE`, `FALSE` or `NULL` on a column holding
+  numbers -- `lvl NOT NULL DEFAULT 0` with `lvl > 0` reads `-- 2 row(s) break
+  CHECK (lvl > 0) with 'lvl' = 0`. For any other default -- an expression, a
+  time, a string the column's collation or affinity would read otherwise --
+  the question is whether the table has any rows: on an empty one the CHECK
+  is additive, and with rows destructive, saying how many. It was
+  destructive always, and on SQLite, asked anyway, a double-quoted name of
+  the new column read as a string and the rebuild failed copying the rows.
+  On SQLite the same questions settle the
   rebuild that adds a CHECK or a key, asked inside the run's
   `BEGIN IMMEDIATE`; a changed key stays destructive everywhere.
 - **A foreign key differing from the model's only by name is renamed in
@@ -227,14 +263,16 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   asked of the rows as any new CHECK is; a live CHECK the model retires goes
   with a `MODIFY` carrying none, the model's own added the same way. A table
   built under the server's names verifies clean and is not renamed.
-  An added column's CHECK cannot be asked of the rows before the column
-  exists, so the table is asked whether it has any (see the entry on R35).
+  An added column's CHECK is asked of the rows with the value the column
+  gives them in its place, or the table whether it has any (see the entry on
+  R35).
   SQLite is unchanged. Pinned on both servers, and on MariaDB a column's own
   CHECK kept through a widening `MODIFY`, with and without a model rule of
   its own. `Model::validate()` refuses two CHECKs of one name -- a table's
   `check()` named `CK_items_qty` beside `qty`'s own, or the `CK_a_b_c` both
   `a_b.c` and `a.b_c` generate -- across the schema on MySQL, which refuses the
-  second (3822), within a table on MariaDB (1826) and SQLite, naming both.
+  second (3822), within a table on MariaDB (1826) and SQLite, naming both; on
+  SQLite, which keeps a column's own CHECK unnamed, only a table's `check()`s.
 - **How a live foreign key is matched is documented** (M3), on
   `ForeignKey::name`: by name, failing that by exact shape as a rename.
 - **The two ends of a text key are held to one collation.**

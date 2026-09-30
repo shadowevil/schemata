@@ -206,9 +206,10 @@ void settle_alignment(driver::Connection& c, const Alignment& wanted) {
 /// Rows that break a probe leave the operation destructive, and its
 /// description says how many and names the first, for the guard's refusal and
 /// for a drift report alike. A question the server will not answer -- one
-/// that runs past `max_execution_time`, or a table this user may not SELECT
-/// from -- leaves the operation as it was, destructive, its description
-/// saying why: `(the table could not be asked: <the server's message>)`.
+/// that runs past MySQL's `max_execution_time` or MariaDB's
+/// `max_statement_time` (1969), or a table this user may not SELECT from --
+/// leaves the operation as it was, destructive, its description saying why:
+/// `(the table could not be asked: <the server's message>)`.
 void settle_rows(driver::Connection& connection, SchemaDiff& diff, const DiffOptions& options,
                  bool refuse) {
     const auto  dialect = connection.dialect();

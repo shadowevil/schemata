@@ -435,9 +435,9 @@ struct SchemaSnapshot {
     /// family only; empty on SQLite and in a snapshot built by hand.
     ///
     /// A binding that names this very schema is a key into it, and is compared
-    /// as one: the reader reports such a key with no `referenced_schema`. Last
-    /// among the members, so an initialiser written before it existed still
-    /// means what it meant.
+    /// as one: the reader reports such a key with no `referenced_schema`.
+    /// After every member an initialiser written before it existed spells, so
+    /// such an initialiser still means what it meant.
     std::string schema{};
 
     /// Whether the session that read this reads a backslash in a string
@@ -446,7 +446,8 @@ struct SchemaSnapshot {
     /// the model's CHECKs are read under, since the run sends them to the
     /// same session; the servers print a stored CHECK with the escapes either
     /// way. True in a snapshot built by hand, and on SQLite, where nothing
-    /// asks: SQLite reads no escapes at all.
+    /// asks: SQLite reads no escapes at all. Last among the members, so an
+    /// initialiser written before it existed still means what it meant.
     bool backslash_escapes = true;
 
     /// Find a table, under whatever name-folding this server does.

@@ -3667,15 +3667,15 @@ TEST(sqlite, a_new_foreign_key_every_row_meets_is_an_additive_rebuild) {
                     schemata::constraint_violation);
 }
 
-TEST(sqlite, a_check_naming_a_column_the_run_adds_is_asked_whether_the_table_has_rows) {
+TEST(sqlite, a_check_naming_a_column_the_run_adds_is_asked_with_the_value_the_rows_take) {
     // A CHECK over the row naming a column this run adds cannot be put to the
-    // rows: the column is not there to read. Asked anyway, SQLite read the
-    // double-quoted name it had no column for as a string, `'extra' < 3`, and
-    // answered for that -- no row broke it, the rebuild was additive, and it
-    // failed copying a row whose `extra` took the default 5. Every row takes
-    // a value the rule cannot be asked about, so the table is asked whether
-    // it has any: with one, the rebuild is destructive, saying so; empty, it
-    // costs nothing and is made.
+    // rows as it stands: the column is not there to read. Asked anyway, SQLite
+    // read the double-quoted name it had no column for as a string,
+    // `'extra' < 3`, and answered for that -- no row broke it, the rebuild was
+    // additive, and it failed copying a row whose `extra` took the default 5.
+    // Every row takes that default, so the rule is asked with it in the
+    // column's place: the row breaks it, and the rebuild is destructive,
+    // saying how many; empty, it costs nothing and is made.
     auto db = memory_db();
     db->execute("CREATE TABLE ck_items (id INTEGER PRIMARY KEY, qty INTEGER)");
     db->execute("INSERT INTO ck_items (id, qty) VALUES (1, 5)");
@@ -3705,7 +3705,8 @@ TEST(sqlite, a_check_naming_a_column_the_run_adds_is_asked_whether_the_table_has
     const auto drift = schemata::verify_schema(*db, model);
     CHECK(drift.has_destructive());
     CHECK(drift.report().find("on column 'extra' this run adds") != std::string::npos);
-    CHECK(drift.report().find("1 row(s) are already there to take one") != std::string::npos);
+    CHECK(drift.report().find("1 row(s) break CHECK (\"extra\" < 3) with 'extra' = 5, the "
+                              "first keyed (id) = ('1')") != std::string::npos);
     CHECK_THROWS_AS(schemata::ensure_schema(*db, model), schemata::schema_error);
     CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM ck_items"), std::int64_t{1});
 
@@ -3714,6 +3715,29 @@ TEST(sqlite, a_check_naming_a_column_the_run_adds_is_asked_whether_the_table_has
     CHECK_NOTHROW(schemata::ensure_schema(*db, model));
     CHECK(schemata::verify_schema(*db, model).empty());
     CHECK_THROWS_AS(db->execute("INSERT INTO ck_items (id, qty, extra) VALUES (2, 1, 7)"),
+                    schemata::check_violation);
+
+    // A nullable column with no default holds NULL in every row, which the
+    // rule lets through: the rebuild adding it is additive, rows and all.
+    db->execute("INSERT INTO ck_items (id, qty, extra) VALUES (3, 1, 2)");
+    Column note;
+    note.name     = "note";
+    note.type     = ColumnType::int64;
+    note.nullable = true;
+    note.check    = "note > 0";
+    table.columns.push_back(note);
+    Model noted;
+    noted.add_table(table);
+    const auto nullable = schemata::verify_schema(*db, noted);
+    if (nullable.has_destructive()) {
+        sch_test::fail(__FILE__, __LINE__, nullable.report());
+    }
+    CHECK_NOTHROW(schemata::ensure_schema(*db, noted));
+    CHECK(schemata::verify_schema(*db, noted).empty());
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM ck_items WHERE note IS NULL"),
+             std::int64_t{1});
+    CHECK_THROWS_AS(db->execute("INSERT INTO ck_items (id, qty, extra, note) VALUES (4, 1, 2, "
+                                "0)"),
                     schemata::check_violation);
 }
 
