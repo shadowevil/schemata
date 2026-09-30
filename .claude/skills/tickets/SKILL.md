@@ -16,7 +16,7 @@ project owns its board: its tickets, `config.json`, tags and running viewer.
 
 | setting | this project |
 |---|---|
-| Ticket system version | 1.2.0 |
+| Ticket system version | 1.2.1 |
 | CLI | `python tools/tickets/tickets.py` |
 | Store | `.claude/tickets/` (`config.json` for the id prefix `SCH-`, first number 1, name and viewer port 18510; `tags.json` for tags; `ticket.schema.json` for fields and enums) |
 | Store, absolute (for replies to a peer) | `C:\Users\ShadowEvil\source\entityframeworkcpp\.claude\tickets\` |

@@ -3,7 +3,7 @@
 Tickets are Schemata's queue of findings and asks. The system was adopted from the Helbreath project on
 2026-09-30 at the user's request (Helbreath's `src/tools/tickets/` and `.claude/tickets/`, adapted), so the
 two boards work the same way and can hand issues to each other (sect. 5a). Since then the ticket system's
-source belongs to the `Ticket Master` session (sect. 6); we run its release 1.2.0. **Chat is still where a
+source belongs to the `Ticket Master` session (sect. 6); we run its release 1.2.1. **Chat is still where a
 finding is reported; the ticket is where it is kept.** The `tickets` project skill
 (`.claude/skills/tickets/SKILL.md`) is the procedure for reading, filing, updating and closing; this doc holds
 the rules it follows. Where they differ, this doc wins.
@@ -274,12 +274,12 @@ running viewer. Nobody else edits them.
   matches a release outside its Settings rows is what lets `release.py identify` tell which version we run.
   (Our 1.0.0 copy carried local changes, queued upstream as B6, B7 and B9; 1.1.0 ships all three, so none
   remain.)
-- **Releases.** We run its release 1.2.0. When Ticket Master announces one, the PM files it as a request
+- **Releases.** We run its release 1.2.1. When Ticket Master announces one, the PM files it as a request
   (sect. 5a, the provenance line naming `Ticket Master`), sets that ticket `in_progress` for the upgrade, and
   follows Ticket Master's `docs/UPGRADING.md`: take the release whole, keep our configuration, have a skill or
   hook change reviewed by a separate read-only agent before install, record the version in the skill's
   Settings, commit, and tell Ticket Master the version we now run. 1.1.0 was adopted under SCH-0008, 1.2.0
-  under SCH-0009.
+  under SCH-0009, 1.2.1 under SCH-0010.
 - **Hooks** (optional). Where installed, the ticket-system hooks live in `.claude/hooks/tickets/`, write their
   logs to `build/hooks/tickets/`, and only log; they never block. One of them (T2) looks for an `in_progress`
   or `in_review` ticket requested by Ticket Master before a write into the tool's source. Installing them in a
