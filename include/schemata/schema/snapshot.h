@@ -436,8 +436,8 @@ struct SchemaSnapshot {
     ///
     /// A binding that names this very schema is a key into it, and is compared
     /// as one: the reader reports such a key with no `referenced_schema`.
-    /// After every member an initialiser written before it existed spells, so
-    /// such an initialiser still means what it meant.
+    /// It follows every member that was there before it, so a brace
+    /// initialiser written then still means what it meant.
     std::string schema{};
 
     /// Whether the session that read this reads a backslash in a string

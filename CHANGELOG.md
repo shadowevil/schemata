@@ -155,22 +155,36 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   refuses to compare them (1267, unless one is a `_bin` collation), refusing
   the `MODIFY` itself, on an empty table too. The description says so:
   `... -- CHECK 'CK_cp_pairs_apart' (...) compares 'a' with 'b', which is
-  under utf8mb4_general_ci once the run is done: ...`. A CHECK the model adds
+  under utf8mb4_general_ci once the run is done: ...`. Each move is a
+  `MODIFY` of its own, so the other column is held to the collation it has
+  as the table stands as well: `a` and `b` both moving to
+  `utf8mb4_unicode_ci` settle under one collation, but the `MODIFY` of `a`
+  finds `b` still under `utf8mb4_general_ci` and is refused (1267), the run
+  half made -- `... which is under utf8mb4_general_ci until its own move:
+  ...`. A CHECK the model adds
   in the same run is asked under the new collation as well, since it is
   added after the `MODIFY`: asked as the column stood, `'A'` met `code IN
   ('a', 'b')` case-insensitively, the rule was additive, and its `ADD` failed
   (MySQL 3819, MariaDB 4025) once `code` was `utf8mb4_bin`, the `MODIFY`
   committed. It is now refused before anything is sent, `-- 1 row(s) break
   CHECK (code IN ('a', 'b')) with 'code' under utf8mb4_bin`, on MariaDB
-  beside a CHECK the column holds as its own as well. A move to another
-  character set stays destructive. Pinned on both servers: `'a'`/`'A'` under
+  beside a CHECK the column holds as its own as well, and where the table
+  already holds the rule in a compound CHECK the run retires -- held under
+  the old collation, it was additive without being asked. A move to another
+  character set stays destructive, and so does a CHECK the model adds on
+  such a column, which the server cannot be asked under the new collation
+  while the column holds the old set (1253): `-- it names 'code', which this
+  run moves to another character set (utf8mb3 -> utf8mb4), ...`, where it
+  read `(the table could not be asked: ...)`. Pinned on both servers:
+  `'a'`/`'A'` under
   a unique index is refused moving from `utf8mb4_bin` to a case-insensitive
   collation, table untouched, and moves once the duplicate is gone; the other
   way it is additive and made; `'A'` under `code IN ('a', 'b')` is refused
   moving to `utf8mb4_bin`, whether the table holds the CHECK or the run adds
-  it, and moves once it is `'a'`; `CHECK (a <> b)` keeps a move of `a` alone
-  destructive and sends nothing, and the server refuses it when allowed; the
-  rc.11 heal of R30 runs with a default `ensure_schema()`.
+  it, and moves once it is `'a'`, the retired compound case included;
+  `CHECK (a <> b)` keeps a move of `a` alone, and of both, destructive and
+  sends nothing, and the server refuses it when allowed; the rc.11 heal of
+  R30 runs with a default `ensure_schema()`.
 - **A new CHECK or foreign key the rows already meet is additive** (the
   pilot's R35). Both were destructive, as rows already there might break
   them, which refused them on a TEST or PROD world for ever. Each is now
@@ -192,8 +206,9 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   `add CHECK (level >= 1) to 'pc_child' -- 1 row(s) break CHECK (level >=
   1), the first keyed (id) = ('3')`, `... 2 row(s) reference no row of
   'pc_parent' (foreign key 'FK_pc_child_parent'), the first (parent_id) =
-  ('98')`. A key on a column the same run adds nullable, with no default,
-  breaks no row and is additive without asking; one on a column it adds
+  ('98')`. A key on a column the same run adds nullable, with no default or
+  `DEFAULT NULL`, breaks no row and is additive without asking; one on a
+  column it adds
   otherwise is asked whether the table has rows, saying why -- `add foreign
   key 'FK_pc_child_owner' on 'pc_child', on column 'owner_id' this run adds,
   which the rows already there take a value in that cannot be asked about
@@ -211,10 +226,14 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
   to add. A CHECK naming a column the same run adds cannot be put to the
   rows as they stand, but every row takes one value in it, so the CHECK is
   asked with that value in the column's place: NULL for a nullable column
-  with no default, which `extra > 0` lets through on every row, or a default
-  that is a plain integer, `TRUE`, `FALSE` or `NULL` on a column holding
-  numbers -- `lvl NOT NULL DEFAULT 0` with `lvl > 0` reads `-- 2 row(s) break
-  CHECK (lvl > 0) with 'lvl' = 0`. For any other default -- an expression, a
+  with no default or `DEFAULT NULL`, which `extra > 0` lets through on every
+  row, or a default that is a plain integer, `TRUE` or `FALSE` on a column
+  holding numbers -- `lvl NOT NULL DEFAULT 0` with `lvl > 0` reads `-- 2
+  row(s) break CHECK (lvl > 0) with 'lvl' = 0`. The servers read such a
+  number in the rule as they read the column; SQLite gives a bare number no
+  affinity, so `(0) <> '0'` held where `lvl <> '0'` does not, and there the
+  value is read `CAST(0 AS INTEGER)`, as the column's declared type has it.
+  For any other default -- an expression, a
   time, a string the column's collation or affinity would read otherwise --
   the question is whether the table has any rows: on an empty one the CHECK
   is additive, and with rows destructive, saying how many. It was

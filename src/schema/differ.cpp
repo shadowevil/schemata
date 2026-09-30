@@ -937,14 +937,14 @@ struct RebuildReason {
     return out;
 }
 
-/// The value a column this run adds gives every row already there, as SQL to
-/// read in its place in a rule asked of them: NULL for a nullable column with
-/// no default, or its default where that is a plain integer, TRUE or FALSE,
-/// or NULL, on a column holding numbers -- a value both engines read in the
-/// rule as the column holds it. Nothing for any other: a default that is an
-/// expression, a time, a string, which the column's collation or affinity
-/// would read otherwise than the rule does, a NOT NULL column with none, or
-/// an identity column, which the engine numbers.
+/// The value a column this run adds gives every row already there: NULL for a
+/// nullable column with no default or a default of NULL, or its default where
+/// that is a plain integer, TRUE or FALSE on a column holding numbers. Nothing
+/// for any other: a default that is an expression, a time, a string, which
+/// the column's collation or affinity would read otherwise than the rule
+/// does, a NOT NULL column with none, or an identity column, which the engine
+/// numbers. As the default is written; `arriving_sql` gives it as the rule is
+/// to read it.
 [[nodiscard]] std::optional<std::string> arriving_value(const Column& column) {
     if (column.identity) {
         return std::nullopt;
@@ -978,6 +978,22 @@ struct RebuildReason {
     return signed_literal ? tokens[0].text + number.text : number.text;
 }
 
+/// `arriving_value`'s answer for `column` as SQL to read in the column's place
+/// in a rule asked of the rows, so the rule compares it as it compares what
+/// the column holds. The servers read a number literal as they read an
+/// integer column, `lvl <> '0'` and `(0) <> '0'` alike. SQLite gives a
+/// literal no affinity, and an INTEGER column's: `lvl <> '0'` turns the
+/// string into the number 0 and is false, where `(0) <> '0'` compares a
+/// number with a string and is true. There the value is cast to the column's
+/// declared type, whose affinity the cast carries. NULL is NULL everywhere.
+[[nodiscard]] std::string arriving_sql(const Column& column, const std::string& value,
+                                       Dialect dialect) {
+    if (is_mysql_family(dialect) || value == "NULL") {
+        return value;
+    }
+    return std::format("CAST({} AS {})", value, column_type_sql(column, dialect, false));
+}
+
 /// A rule on columns this run adds, said of the operation adding it when the
 /// rows already there cannot be asked about beforehand.
 [[nodiscard]] std::string arriving_words(const std::vector<std::string>& arriving) {
@@ -1002,14 +1018,15 @@ struct RebuildReason {
 
 /// Whether every row will hold NULL in one of the key's columns once the run
 /// adds it: a column the table does not have yet, nullable and with no
-/// default. Such a key breaks no row, however many there are -- a key with a
-/// NULL in it is not checked -- and there is nothing to ask the table.
+/// default or a default of NULL (`arriving_value`). Such a key breaks no row,
+/// however many there are -- a key with a NULL in it is not checked -- and
+/// there is nothing to ask the table.
 [[nodiscard]] bool arrives_null(const Table& wanted, const SnapshotTable& actual,
                                 const ForeignKey& fk) {
     return std::any_of(fk.columns.begin(), fk.columns.end(), [&](const std::string& name) {
         const Column* column = model_column(wanted, name);
-        return actual.find_column(name) == nullptr && column != nullptr && column->nullable &&
-               !column->default_sql;
+        return actual.find_column(name) == nullptr && column != nullptr &&
+               arriving_value(*column) == std::optional<std::string>("NULL");
     });
 }
 
@@ -1353,6 +1370,11 @@ struct CheckRewrite {
     /// `settled_collations`.
     const std::map<std::string, std::string>* settled = nullptr;
 
+    /// Every text column's collation as the table stands, where the CHECK is
+    /// judged while the run's MODIFYs are made rather than after them: see
+    /// `ask_about_collation_moves`.
+    const std::map<std::string, std::string>* live = nullptr;
+
     /// The value, as SQL, each column the run adds gives the rows already
     /// there: see `arriving_value`. The model's CHECKs only.
     const std::map<std::string, std::string>* arriving = nullptr;
@@ -1373,12 +1395,17 @@ struct Recollated {
     std::vector<std::pair<std::string, std::string>> moved{};
 
     /// A text column it names beside a moving one, that is under another
-    /// collation once the run is done; `sql` is then empty. See
+    /// collation once the run is done, or as the table stands where
+    /// `CheckRewrite::live` is given; `sql` is then empty. See
     /// `recollated_check`.
     std::string apart{};
 
     /// And the collation it is under then.
     std::string apart_collation{};
+
+    /// Whether that is the one it has until its own move, rather than the one
+    /// it has once the run is done.
+    bool apart_until_moved = false;
 
     /// And the moving column, in `moved`, it is named beside.
     std::size_t apart_of = 0;
@@ -1406,7 +1433,10 @@ struct Recollated {
 /// the column's own, as the other's is, and the server refuses to compare two
 /// columns under different collations (1267) unless one is a `_bin` one --
 /// refusing the MODIFY itself, on an empty table as well, while the question
-/// asked found no row breaking the rule.
+/// asked found no row breaking the rule. Where `rewrite.live` is given the
+/// other column is held to the collation it has as the table stands as well:
+/// each move is a MODIFY of its own, and when the first is made a column
+/// that moves later still has its old one.
 ///
 /// The servers print each string literal with a backslash's escapes, whatever
 /// the session reads (see `SchemaSnapshot::backslash_escapes`); a session
@@ -1469,7 +1499,8 @@ struct Recollated {
                 continue;
             }
         }
-        if (rewrite.settled != nullptr && rewrite.settled->contains(folded)) {
+        if ((rewrite.settled != nullptr && rewrite.settled->contains(folded)) ||
+            (rewrite.live != nullptr && rewrite.live->contains(folded))) {
             texts.emplace(folded, token.text);
         }
         if (rewrite.recollated == nullptr) {
@@ -1495,17 +1526,36 @@ struct Recollated {
     }
     out += expression.substr(at);
 
+    // The collation `other` is under in `under`, where that is not the one
+    // given: empty where it is, or where `under` does not have it.
+    const auto differs = [&](const std::map<std::string, std::string>* under,
+                             const std::string& other,
+                             const std::string& collation) -> std::string {
+        if (under == nullptr) {
+            return {};
+        }
+        const auto it = under->find(other);
+        return it != under->end() && comparable_collation(it->second, dialect) !=
+                                         comparable_collation(collation, dialect)
+                   ? it->second
+                   : std::string{};
+    };
     for (std::size_t m = 0; m < result.moved.size() && result.apart.empty(); ++m) {
         const auto& [name, collation] = result.moved[m];
         for (const auto& [other, spelled] : texts) {
-            if (other != ascii_lower(name) &&
-                comparable_collation(rewrite.settled->at(other), dialect) !=
-                    comparable_collation(collation, dialect)) {
-                result.apart           = spelled;
-                result.apart_collation = rewrite.settled->at(other);
-                result.apart_of        = m;
-                break;
+            if (other == ascii_lower(name)) {
+                continue;
             }
+            auto after = differs(rewrite.settled, other, collation);
+            auto now = after.empty() ? differs(rewrite.live, other, collation) : std::string{};
+            if (after.empty() && now.empty()) {
+                continue;
+            }
+            result.apart             = spelled;
+            result.apart_until_moved = after.empty();
+            result.apart_collation   = after.empty() ? std::move(now) : std::move(after);
+            result.apart_of          = m;
+            break;
         }
     }
     if (safe && result.apart.empty()) {
@@ -1520,11 +1570,12 @@ struct Recollated {
                                       Dialect dialect) {
     const auto& [moving, collation] = rewritten.moved[rewritten.apart_of];
     return std::format(
-        "{} compares '{}' with '{}', which is under {} once the run is done: {} refuses to "
-        "compare two columns under different collations (1267) unless one is a _bin "
-        "collation, the change itself included, and the rule cannot be asked beforehand "
-        "whether a row breaks it under {}",
+        "{} compares '{}' with '{}', which is under {} {}: {} refuses to compare two "
+        "columns under different collations (1267) unless one is a _bin collation, the "
+        "change itself included, and the rule cannot be asked beforehand whether a row "
+        "breaks it under {}",
         said, moving, rewritten.apart, rewritten.apart_collation,
+        rewritten.apart_until_moved ? "until its own move" : "once the run is done",
         dialect == Dialect::mariadb ? "MariaDB" : "MySQL", collation);
 }
 
@@ -1549,6 +1600,14 @@ struct Recollated {
 /// cannot be rewritten so keeps the move destructive, saying why. A CHECK the
 /// run retires is gone before the column moves, and is not asked about.
 /// `settled` is `settled_collations`' answer for the table.
+///
+/// Each move is a MODIFY of its own, so a CHECK is held to the collation
+/// every other text column it names has as the table stands as well as to
+/// the one it has once the run is done: `a <> b`, both moving from
+/// `utf8mb4_general_ci` to `utf8mb4_unicode_ci`, settles under one
+/// collation, but the MODIFY of `a` finds `b` still under the old one and is
+/// refused (1267), the run half made. A new CHECK is added after every
+/// MODIFY, and `diff_checks` holds it to the settled collations alone.
 void ask_about_collation_moves(SchemaDiff& diff, const std::vector<CollationMove>& moves,
                                const SnapshotTable&                      actual,
                                const std::vector<const SnapshotCheck*>&  retired,
@@ -1566,6 +1625,12 @@ void ask_about_collation_moves(SchemaDiff& diff, const std::vector<CollationMove
     std::map<std::string, std::string> recollated;
     for (const auto& move : moves) {
         recollated.emplace(ascii_lower(move.column), move.collation);
+    }
+    std::map<std::string, std::string> standing;
+    for (const auto& column : actual.columns) {
+        if (!column.collation.empty()) {
+            standing.emplace(ascii_lower(column.name), column.collation);
+        }
     }
     std::vector<std::string> keys;
     for (const auto& column : actual.columns) {
@@ -1631,6 +1696,7 @@ void ask_about_collation_moves(SchemaDiff& diff, const std::vector<CollationMove
             CheckRewrite rewrite;
             rewrite.recollated   = &recollated;
             rewrite.settled      = &settled;
+            rewrite.live         = &standing;
             const auto rewritten = recollated_check(check.expression, rewrite, move.column,
                                                     session_escapes, dialect);
             if (!rewritten.names_it) {
@@ -2097,16 +2163,14 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
         // with the table unchanged. So the table is asked: a rule no row
         // breaks costs nothing, and one some row breaks is a decision, not a
         // detail, and says how many.
-        const bool     held_already = already_checked(held, check);
-        const Severity severity = held_already ? Severity::additive : Severity::destructive;
-        auto           description =
+        auto description =
             std::format("add CHECK ({}) to '{}'", check.expression, wanted.name);
 
         // A column the same run adds is not there to be asked about, but
         // every row already there takes one value in it: NULL, or its
         // default. Where that is a value the rule reads as the column holds
         // it (`arriving_value`), the rule is asked with it in the column's
-        // place. Where it is not, the table is asked whether it has rows at
+        // place (`arriving_sql`). Where it is not, the table is asked whether it has rows at
         // all: on an empty one the rule breaks nothing, as a NOT NULL column
         // with no default costs nothing there.
         auto arriving = arriving_columns(check.expression, wanted, actual, escapes);
@@ -2122,7 +2186,7 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
                 break;
             }
             given.push_back(std::format("'{}' = {}", column, *value));
-            values.emplace(ascii_lower(column), *value);
+            values.emplace(ascii_lower(column), arriving_sql(*declared, *value, dialect));
         }
         // A column's own CHECK that does not name its column is not asked
         // about the column at all.
@@ -2137,18 +2201,50 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
         // row `'A'` met `code IN ('a', 'b')` case-insensitively, the rule was
         // additive, and its ADD failed (3819, 4025) once `code` had moved
         // to `utf8mb4_bin`, the run half made. See `recollated_check`.
+        std::optional<Recollated> asked;
+        if (valued) {
+            CheckRewrite rewrite;
+            rewrite.recollated = &moving;
+            rewrite.settled    = &settled;
+            rewrite.arriving   = &values;
+            asked = recollated_check(check.expression, rewrite, {}, session_escapes, dialect,
+                                     CheckSource::model);
+        }
+
+        // A rule the table already holds every row to cannot fail on one --
+        // unless a column it names moves, and the rule is judged under the
+        // new collation: a compound live CHECK retired and the model
+        // declaring part of it, `code` moving to `utf8mb4_bin` and a row
+        // `'A'` breaking the ADD once the MODIFY had committed.
+        const bool held_already =
+            already_checked(held, check) && (!asked || asked->moved.empty());
+        const Severity severity = held_already ? Severity::additive : Severity::destructive;
+
+        // A column moving to another character set cannot be asked under its
+        // new collation as it stands: the server refuses the collation for
+        // the column's character set (1253).
+        std::string recharset;
+        if (asked) {
+            for (const auto& [name, collation] : asked->moved) {
+                const SnapshotColumn* now = actual.find_column(name);
+                if (now != nullptr && !same_name(character_set_of(now->collation),
+                                                 character_set_of(collation))) {
+                    recharset = std::format("'{}', which this run moves to another character "
+                                            "set ({} -> {})",
+                                            name, character_set_of(now->collation),
+                                            character_set_of(collation));
+                    break;
+                }
+            }
+        }
+
         std::vector<RowProbe> probes;
         if (!held_already) {
-            std::optional<Recollated> asked;
-            if (valued) {
-                CheckRewrite rewrite;
-                rewrite.recollated = &moving;
-                rewrite.settled    = &settled;
-                rewrite.arriving   = &values;
-                asked = recollated_check(check.expression, rewrite, {}, session_escapes,
-                                         dialect, CheckSource::model);
-            }
-            if (asked && asked->sql) {
+            if (!recharset.empty()) {
+                description += std::format(" -- it names {}, and cannot be asked beforehand "
+                                           "whether a row breaks it once the column has moved",
+                                           recharset);
+            } else if (asked && asked->sql) {
                 for (const auto& [name, collation] : asked->moved) {
                     given.push_back(std::format("'{}' under {}", name, collation));
                 }

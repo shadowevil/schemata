@@ -187,8 +187,13 @@ questions are:
   stand -- the servers refuse the name, and SQLite reads a double-quoted name
   it has no column for as a string and answers for another rule -- but every
   row takes one value in it, so each reference is read as that value: NULL
-  for a nullable column with no default, or a default that is a plain integer,
-  TRUE, FALSE or NULL on a column holding numbers. Where the value is anything
+  for a nullable column with no default or a default of NULL, or a default
+  that is a plain integer, TRUE or FALSE on a column holding numbers. The
+  servers read such a number in the rule as they read the column; SQLite
+  gives a bare number no affinity and an INTEGER column its own, so
+  `(0) <> '0'` holds where `lvl <> '0'` does not, and there the value is read
+  `CAST(<value> AS <the column's declared type>)`, which carries the column's
+  affinity. Where the value is anything
   else -- an expression, a time, a string the column's collation or affinity
   would read otherwise -- the question is whether the table has rows at all:
   none, and it breaks nothing.
@@ -224,7 +229,15 @@ questions are:
   question's explicit `COLLATE` wins the comparison, but after the MODIFY the
   two columns' collations are both their own, and the server refuses to
   compare them (1267) unless one is a `_bin` collation -- refusing the MODIFY
-  itself, on an empty table too, where the question said nothing broke.
+  itself, on an empty table too, where the question said nothing broke. Each
+  move is a MODIFY of its own, so the other column is held to the collation
+  it has as the table stands as well: two columns both moving to one
+  collation settle under it, but the first MODIFY finds the other still under
+  its old one. A CHECK the model adds comes after every MODIFY and is held to
+  the settled collations alone; one naming a column that moves to another
+  character set is not asked at all, since the server will not read the
+  column under a collation of a set it does not hold yet (1253), and stays
+  destructive.
 
 The question and the statement it clears are not one step. A row written
 between them that breaks the rule fails the statement instead; both servers

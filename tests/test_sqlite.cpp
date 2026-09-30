@@ -3741,6 +3741,75 @@ TEST(sqlite, a_check_naming_a_column_the_run_adds_is_asked_with_the_value_the_ro
                     schemata::check_violation);
 }
 
+TEST(sqlite, the_value_an_added_column_gives_is_read_as_the_column_holds_it) {
+    // SQLite gives a bare number no affinity and an INTEGER column its own, so
+    // `lvl <> '0'` turns the string into 0 for a column holding 0 and is
+    // false, where `(0) <> '0'` compares a number with a string and is true.
+    // Asked with the bare default, no row broke the rule, the rebuild was
+    // additive, and it failed copying the rows. The default is read as the
+    // column holds it, and the rebuild is destructive, saying how many.
+    auto db = memory_db();
+    db->execute("CREATE TABLE ck_levels (id INTEGER PRIMARY KEY)");
+    db->execute("INSERT INTO ck_levels (id) VALUES (1), (2)");
+
+    Column id;
+    id.name        = "id";
+    id.type        = ColumnType::int64;
+    id.primary_key = true;
+    const auto grown = [&](ColumnType type, bool nullable, std::string default_sql,
+                           std::string check) {
+        Column lvl;
+        lvl.name        = "lvl";
+        lvl.type        = type;
+        lvl.nullable    = nullable;
+        lvl.default_sql = std::move(default_sql);
+        lvl.check       = std::move(check);
+        Table table;
+        table.name    = "ck_levels";
+        table.columns = {id, lvl};
+        Model model;
+        model.add_table(table);
+        return model;
+    };
+
+    for (const std::string rule : {"lvl <> '0'", "lvl NOT IN ('0')"}) {
+        const auto drift = schemata::verify_schema(*db, grown(ColumnType::int64, false, "0",
+                                                              rule));
+        CHECK(drift.has_destructive());
+        CHECK(drift.report().find(std::format("2 row(s) break CHECK ({}) with 'lvl' = 0, the "
+                                              "first keyed (id) = ('1')",
+                                              rule)) != std::string::npos);
+        CHECK_THROWS_AS(
+            schemata::ensure_schema(*db, grown(ColumnType::int64, false, "0", rule)),
+            schemata::schema_error);
+    }
+
+    // TRUE, FALSE and a negative number are read the same way, and so is an
+    // explicit DEFAULT NULL on a nullable column: NULL, which the rule lets
+    // through.
+    const auto clean = [&](const Model& model, int line) {
+        const auto drift = schemata::verify_schema(*db, model);
+        if (drift.has_destructive()) {
+            sch_test::fail(__FILE__, line, drift.report());
+        }
+    };
+    clean(grown(ColumnType::boolean, false, "TRUE", "lvl = '1'"), __LINE__);
+    const auto falsy = grown(ColumnType::boolean, false, "FALSE", "lvl = '1'");
+    CHECK(schemata::verify_schema(*db, falsy).report().find(
+              "2 row(s) break CHECK (lvl = '1') with 'lvl' = FALSE") != std::string::npos);
+    clean(grown(ColumnType::int64, false, "-5", "lvl = '-5'"), __LINE__);
+    const auto negative = grown(ColumnType::int64, false, "-5", "lvl >= 0");
+    CHECK(schemata::verify_schema(*db, negative).report().find(
+              "2 row(s) break CHECK (lvl >= 0) with 'lvl' = -5") != std::string::npos);
+    const auto nulled = grown(ColumnType::int64, true, "NULL", "lvl <> '0'");
+    clean(nulled, __LINE__);
+    CHECK_NOTHROW(schemata::ensure_schema(*db, nulled));
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM ck_levels WHERE lvl IS NULL"),
+             std::int64_t{2});
+    CHECK_THROWS_AS(db->execute("INSERT INTO ck_levels (id, lvl) VALUES (3, 0)"),
+                    schemata::check_violation);
+}
+
 TEST(sqlite, a_check_the_model_does_not_declare_is_left_alone) {
     // The other direction, and the stance this library takes everywhere else:
     // a database may enforce more than the model says. Proposing to drop what

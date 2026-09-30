@@ -4351,9 +4351,9 @@ inline void a_check_added_as_its_column_moves_is_asked_under_the_new_collation(
 }
 
 /// `cp_pairs (id, a, b)`, `a` under the collation `a_alias` names and `b`
-/// under `gen`, the table holding `a <> b`. `gen` is utf8mb4_general_ci and
-/// `uni` utf8mb4_unicode_ci on both servers.
-inline schemata::Model pair_model(std::string_view a_alias) {
+/// under `b_alias`, the table holding `a <> b`. `gen` is utf8mb4_general_ci
+/// and `uni` utf8mb4_unicode_ci on both servers.
+inline schemata::Model pair_model(std::string_view a_alias, std::string_view b_alias = "gen") {
     schemata::Column id;
     id.name        = "id";
     id.type        = schemata::ColumnType::int64;
@@ -4369,7 +4369,7 @@ inline schemata::Model pair_model(std::string_view a_alias) {
     };
     schemata::Table table;
     table.name    = "cp_pairs";
-    table.columns = {id, text("a", a_alias), text("b", "gen")};
+    table.columns = {id, text("a", a_alias), text("b", b_alias)};
     schemata::TableCheck apart;
     apart.name       = "CK_cp_pairs_apart";
     apart.expression = "a <> b";
@@ -4417,6 +4417,138 @@ inline void a_move_under_a_check_comparing_it_with_another_collation_is_not_aske
     CHECK_THROWS_AS((void)schemata::ensure_schema(db, pair_model("uni"), anyway),
                     schemata::database_error);
     CHECK_EQ(column_collation(db, "cp_pairs", "a"), std::string("utf8mb4_general_ci"));
+}
+
+/// Each collation move is a MODIFY of its own, so a CHECK naming two columns
+/// that both move to one collation compares them under two while the first is
+/// made: `a <> b`, both leaving utf8mb4_general_ci for utf8mb4_unicode_ci,
+/// settles under one, but the MODIFY of `a` finds `b` still where it was and
+/// is refused (1267), on an empty table too. Judged against the settled
+/// collations alone, the moves were additive and the run failed on its first
+/// statement. Both are destructive, saying why, and a default run sends
+/// nothing.
+inline void a_check_over_two_columns_that_both_move_is_not_asked(std::string_view p,
+                                                                 std::uint16_t    port,
+                                                                 const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    (void)schemata::ensure_schema(db, pair_model("gen"));
+    const auto both = pair_model("uni", "uni");
+
+    const auto drift = schemata::verify_schema(db, both);
+    CHECK(drift.has_destructive());
+    const auto report = drift.report();
+    CHECK(report.find("compares 'a' with 'b', which is under utf8mb4_general_ci until its own "
+                      "move") != std::string::npos);
+    CHECK(report.find("(1267)") != std::string::npos);
+
+    const auto altered = session_status(db, "Com_alter_table");
+    CHECK_THROWS_AS((void)schemata::ensure_schema(db, both, again), schemata::schema_error);
+    CHECK_EQ(session_status(db, "Com_alter_table"), altered);
+    CHECK_EQ(column_collation(db, "cp_pairs", "a"), std::string("utf8mb4_general_ci"));
+    CHECK_EQ(column_collation(db, "cp_pairs", "b"), std::string("utf8mb4_general_ci"));
+
+    // Told to, the server refuses the first MODIFY, the columns where they were.
+    schemata::DiffOptions anyway = again;
+    anyway.allow_destructive     = true;
+    CHECK_THROWS_AS((void)schemata::ensure_schema(db, both, anyway), schemata::database_error);
+    CHECK_EQ(column_collation(db, "cp_pairs", "a"), std::string("utf8mb4_general_ci"));
+    CHECK_EQ(column_collation(db, "cp_pairs", "b"), std::string("utf8mb4_general_ci"));
+}
+
+/// `cm_codes` built by hand under the case-insensitive collation, `n` beside
+/// `code` and the table holding `code IN ('a', 'b') AND n > 0` as
+/// `CK_cm_codes_both`; the model moves `code` to utf8mb4_bin, retires that
+/// CHECK and declares `code IN ('a', 'b')` alone.
+inline schemata::Model retired_codes(schemata::driver::Connection& db) {
+    const std::string ci = db.dialect() == schemata::Dialect::mysql ? "utf8mb4_0900_ai_ci"
+                                                                    : "utf8mb4_general_ci";
+    db.execute(std::format("CREATE TABLE cm_codes (id BIGINT NOT NULL PRIMARY KEY, code "
+                           "VARCHAR(16) COLLATE {} NOT NULL, n BIGINT NOT NULL, UNIQUE KEY "
+                           "UX_cm_codes_code (code), CONSTRAINT CK_cm_codes_both CHECK (code "
+                           "IN ('a', 'b') AND n > 0))",
+                           ci));
+    auto table = code_model("bin", true).tables().front();
+    schemata::Column n;
+    n.name = "n";
+    n.type = schemata::ColumnType::int64;
+    table.columns.push_back(n);
+    table.retired_checks.push_back("CK_cm_codes_both");
+    schemata::Model model;
+    model.add_table(std::move(table));
+    model.collation("bin", schemata::Dialect::mysql, "utf8mb4_bin")
+        .collation("bin", schemata::Dialect::mariadb, "utf8mb4_bin");
+    return model;
+}
+
+/// A rule the table already holds every row to cannot fail on one -- unless a
+/// column it names moves, and the rule is added after the MODIFY. A compound
+/// live CHECK retired, the model declaring part of it: `'A'` met `code IN
+/// ('a', 'b')` under the old collation, the part was additive without being
+/// asked, and its ADD failed once `code` was utf8mb4_bin, the run half made.
+/// It is asked under the new collation, and refused before anything is sent.
+inline void a_held_rule_re_added_as_its_column_moves_is_asked_under_the_new_collation(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    const auto model         = retired_codes(db);
+    db.execute("INSERT INTO cm_codes (id, code, n) VALUES (1, 'A', 1), (2, 'b', 1)");
+    const std::string ci    = column_collation(db, "cm_codes", "code");
+    const std::string named = "1 row(s) break CHECK (code IN ('a', 'b')) with 'code' under "
+                              "utf8mb4_bin, the first keyed (id) = ('1')";
+
+    const auto drift = schemata::verify_schema(db, model);
+    CHECK(drift.has_destructive());
+    CHECK(drift.report().find(named) != std::string::npos);
+
+    const auto  altered = session_status(db, "Com_alter_table");
+    std::string said;
+    try {
+        (void)schemata::ensure_schema(db, model, again);
+    } catch (const schemata::schema_error& e) {
+        said = e.what();
+    }
+    CHECK(said.find(named) != std::string::npos);
+    CHECK_EQ(session_status(db, "Com_alter_table"), altered);
+    CHECK_EQ(column_collation(db, "cm_codes", "code"), ci);
+    CHECK(codes_constraint(db, "CK_cm_codes_both"));
+
+    db.execute("UPDATE cm_codes SET code = 'a' WHERE id = 1");
+    const auto clean = schemata::verify_schema(db, model);
+    if (clean.has_destructive()) {
+        ::sch_test::fail(__FILE__, __LINE__, clean.report());
+    }
+    CHECK_NOTHROW(schemata::ensure_schema(db, model, again));
+    CHECK_EQ(column_collation(db, "cm_codes", "code"), std::string("utf8mb4_bin"));
+    CHECK(!codes_constraint(db, "CK_cm_codes_both"));
+    CHECK(codes_constraint(db, "CK_cm_codes_known"));
+    CHECK(schemata::verify_schema(db, model).empty());
+}
+
+/// A CHECK the model adds on a column the run moves to another character set
+/// is not asked under the new collation: the column still holds the old set,
+/// and the server refuses the collation for it (1253), which left the CHECK
+/// "could not be asked". It stays destructive, saying why, as the move does.
+inline void a_check_added_as_its_column_changes_character_set_is_not_asked(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE cm_codes (id BIGINT NOT NULL PRIMARY KEY, code VARCHAR(16) "
+               "CHARACTER SET utf8mb3 COLLATE utf8mb3_general_ci NOT NULL, UNIQUE KEY "
+               "UX_cm_codes_code (code))");
+    db.execute("INSERT INTO cm_codes (id, code) VALUES (1, 'a')");
+
+    const auto drift = schemata::verify_schema(db, code_model("bin", true));
+    CHECK(drift.has_destructive());
+    const auto report = drift.report();
+    CHECK(report.find("add CHECK (code IN ('a', 'b')) to 'cm_codes' -- it names 'code', which "
+                      "this run moves to another character set (utf8mb3 -> utf8mb4)") !=
+          std::string::npos);
+    CHECK(report.find("could not be asked") == std::string::npos);
 }
 
 /// A rule on a column the run adds cannot be asked of the rows before the
@@ -4527,6 +4659,125 @@ inline void a_rule_on_a_column_the_run_adds_is_asked_with_the_value_the_rows_tak
     CHECK(has_constraint(db, "CK_pc_child_lvl"));
     CHECK(has_constraint(db, "FK_pc_child_owner"));
     CHECK(schemata::verify_schema(db, grown(true, true, true)).empty());
+}
+
+/// The value an added column gives the rows is read whatever form its default
+/// takes: TRUE or FALSE on a boolean column, a negative integer, and an
+/// explicit DEFAULT NULL on a nullable column, which holds NULL in every row
+/// as a column with no default does -- so a key on one breaks nothing and is
+/// not asked about. A CHECK naming a column the run adds and one it moves is
+/// asked with the value in the one and the new collation on the other.
+inline void a_rule_on_an_added_column_is_asked_whatever_its_default(std::string_view p,
+                                                                    std::uint16_t    port,
+                                                                    const ConnectFn& c) {
+    const auto grown = [](schemata::Column column, bool keyed) {
+        const auto      base = rule_model(true);
+        schemata::Model model;
+        for (auto table : base.tables()) {
+            if (table.name == "pc_child") {
+                table.columns.push_back(column);
+                if (keyed) {
+                    schemata::ForeignKey fk;
+                    fk.name               = "FK_pc_child_added";
+                    fk.columns            = {column.name};
+                    fk.referenced_table   = "pc_parent";
+                    fk.referenced_columns = {"id"};
+                    table.foreign_keys.push_back(fk);
+                }
+            }
+            model.add_table(std::move(table));
+        }
+        return model;
+    };
+    const auto added = [](std::string name, schemata::ColumnType type, bool nullable,
+                          std::string default_sql, std::string check) {
+        schemata::Column column;
+        column.name        = std::move(name);
+        column.type        = type;
+        column.nullable    = nullable;
+        column.default_sql = std::move(default_sql);
+        if (!check.empty()) {
+            column.check = std::move(check);
+        }
+        return column;
+    };
+    const auto clean = [](const schemata::SchemaDiff& drift, int line) {
+        if (drift.has_destructive()) {
+            ::sch_test::fail(__FILE__, line, drift.report());
+        }
+    };
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    {
+        auto  s  = scratch(p, port, c);
+        auto& db = s.db();
+        (void)schemata::ensure_schema(db, rule_model(true));
+        db.execute("INSERT INTO pc_parent (id) VALUES (1)");
+        db.execute("INSERT INTO pc_child (id, parent_id, level) VALUES (1, 1, 5), (2, 1, 7)");
+
+        using schemata::ColumnType;
+        clean(schemata::verify_schema(
+                  db, grown(added("flag", ColumnType::boolean, false, "TRUE", "flag = 1"),
+                            false)),
+              __LINE__);
+        const auto falsy = schemata::verify_schema(
+            db, grown(added("flag", ColumnType::boolean, false, "FALSE", "flag = 1"), false));
+        CHECK(falsy.has_destructive());
+        CHECK(falsy.report().find("2 row(s) break CHECK (flag = 1) with 'flag' = FALSE, the "
+                                  "first keyed (id) = ('1')") != std::string::npos);
+
+        const auto delta = [&](std::string check) {
+            return grown(added("delta", ColumnType::int64, false, "-5", std::move(check)),
+                         false);
+        };
+        clean(schemata::verify_schema(db, delta("delta < 0")), __LINE__);
+        const auto negative = schemata::verify_schema(db, delta("delta >= 0"));
+        CHECK(negative.has_destructive());
+        CHECK(negative.report().find("2 row(s) break CHECK (delta >= 0) with 'delta' = -5, "
+                                     "the first keyed (id) = ('1')") != std::string::npos);
+
+        // DEFAULT NULL: NULL in every row, which the rule and the key let through.
+        const auto nulled =
+            grown(added("note", ColumnType::int64, true, "NULL", "note > 0"), true);
+        const auto drift = schemata::verify_schema(db, nulled);
+        clean(drift, __LINE__);
+        CHECK(drift.report().find("already there to take one") == std::string::npos);
+        CHECK_NOTHROW(schemata::ensure_schema(db, nulled, again));
+        CHECK(has_constraint(db, "CK_pc_child_note"));
+        CHECK(has_constraint(db, "FK_pc_child_added"));
+    }
+
+    // An added column and a moving one in one CHECK.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    (void)schemata::ensure_schema(db, code_model("ci"));
+    db.execute("INSERT INTO cm_codes (id, code) VALUES (1, 'A'), (2, 'b')");
+    auto table = code_model("bin").tables().front();
+    table.columns.push_back(added("lvl", schemata::ColumnType::int64, false, "0", ""));
+    schemata::TableCheck mixed;
+    mixed.name       = "CK_cm_codes_mixed";
+    mixed.expression = "code IN ('a', 'b') OR lvl > 0";
+    table.checks.push_back(mixed);
+    schemata::Model model;
+    model.add_table(std::move(table));
+    model.collation("bin", schemata::Dialect::mysql, "utf8mb4_bin")
+        .collation("bin", schemata::Dialect::mariadb, "utf8mb4_bin");
+
+    const std::string named = "1 row(s) break CHECK (code IN ('a', 'b') OR lvl > 0) with "
+                              "'lvl' = 0, 'code' under utf8mb4_bin, the first keyed (id) = "
+                              "('1')";
+    const auto        drift = schemata::verify_schema(db, model);
+    CHECK(drift.has_destructive());
+    CHECK(drift.report().find(named) != std::string::npos);
+    const auto altered = session_status(db, "Com_alter_table");
+    CHECK_THROWS_AS((void)schemata::ensure_schema(db, model, again), schemata::schema_error);
+    CHECK_EQ(session_status(db, "Com_alter_table"), altered);
+
+    db.execute("UPDATE cm_codes SET code = 'a' WHERE id = 1");
+    clean(schemata::verify_schema(db, model), __LINE__);
+    CHECK_NOTHROW(schemata::ensure_schema(db, model, again));
+    CHECK(codes_constraint(db, "CK_cm_codes_mixed"));
+    CHECK(schemata::verify_schema(db, model).empty());
 }
 
 /// A table that cannot be asked whether it is empty -- here held by another
