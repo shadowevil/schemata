@@ -3,7 +3,7 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## Unreleased
+## v0.1.0-rc.13 -- 2026-09-30
 
 What the pilot asked for after rc.12: R32 and its addendum, R33 and R34 --
 Schemata owning the reads and writes the pilot's facade built as text, by
@@ -14,7 +14,8 @@ copy of the schema before a destructive change, made inside `ensure_schema()`'s
 lock; R40, a deadlock's own type; R41, two validation rules to opt into; R39,
 migrations loaded from a directory of `.sql` files; R42, a table the model
 retires; M1 and M2, from review, the hash Schemata records named for what it
-is, and what of Schemata's own tables a reader outside it may rely on.
+is, and what of Schemata's own tables a reader outside it may rely on. rc.12
+joins the upgrade baselines.
 
 ### Upgrading from rc.12
 
@@ -49,7 +50,33 @@ is, and what of Schemata's own tables a reader outside it may rely on.
   taking `ValidateOptions`. A call written before means what it did.
 - **No recorded fingerprint or content hash moves.** `Model` gains
   `retire_table()` and a member to hold it, hashed only where a model retires
-  something; `detail::Fnv1a` is unchanged (M1).
+  something: the first retirement a model adds has the next run read the
+  database once, and the drop it makes is destructive, taken under
+  `allow_destructive`. `detail::Fnv1a` is unchanged (M1), and is not the
+  standard FNV-1a 64: a project moving from a loader of its own to
+  `migrations_from_directory()` keeps the content hashes it recorded only by
+  hashing as that loader did -- `DirectoryOptions::hash = FileHash::fnv1a64`
+  for the standard FNV-1a 64, or `DirectoryOptions::hash_function` -- and
+  otherwise has every migration it ran refused as edited.
+- **`<schemata/schemata.h>` declares more names in `schemata`**, and now
+  includes `<filesystem>`: the reads and writes by name (`select_rows()`,
+  `for_each_row()`, `count_rows()`, `max_of()`, `insert_row()`,
+  `update_rows()`, `delete_rows()`), `RowFilter` and the namespace `where`,
+  `RowSet`, `RowView`, `ReadOptions`, `OrderBy`, `ColumnValues` and
+  `TableTarget`; `migrations_from_directory()`, `DirectoryOptions` and
+  `FileHash`; `copy_schema()` and `CopySchemaResult`; `ValidateOptions`;
+  `deadlock`. Code that says `using namespace schemata;` beside a name of its
+  own among them -- a `where` of its own, say -- names it qualified now.
+- **A backup is strict, and some schemas cannot have one.**
+  `DiffOptions::backup_schema` and `backup`, and `copy_schema()`, refuse before
+  creating anything a table of an engine outside InnoDB, MyISAM, Aria, MEMORY
+  and ARCHIVE, and a MariaDB system-versioned table; and write under
+  `STRICT_ALL_TABLES`, so a value the copy cannot hold as it was fails it
+  rather than be truncated. A row holding an ENUM's error value is copied only
+  through a driver that counts its warnings: one of one's own that keeps
+  `Connection::warning_count()`'s default fails the copy of such a schema,
+  saying so -- give it one. A backup that fails stops the run with nothing
+  applied.
 - **A deadlock is a `deadlock`** (R40), where it was a plain `query_error`.
   It derives from `query_error`, so code catching that still catches it;
   `native_code()` is still 1213 and `sqlstate()` 40001, so code testing those
