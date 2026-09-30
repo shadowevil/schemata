@@ -463,6 +463,15 @@ std::string Model::fingerprint() const {
         h.add(collations_.table_default());
     }
 
+    // Only when there are any, like a retired CHECK: a model that retires
+    // nothing hashes as it always did. In name order, as tables are.
+    std::vector<std::string> retired = retired_tables_;
+    std::sort(retired.begin(), retired.end());
+    for (const auto& name : retired) {
+        h.add("RT");
+        h.add(name);
+    }
+
     return h.hex();
 }
 
@@ -504,6 +513,11 @@ Model& Model::collation(std::string_view alias, Dialect dialect, std::string_vie
 
 Model& Model::default_collation(std::string_view alias) {
     collations_.set_table_default(alias);
+    return *this;
+}
+
+Model& Model::retire_table(std::string_view name) {
+    retired_tables_.emplace_back(name);
     return *this;
 }
 
@@ -1576,6 +1590,39 @@ std::vector<std::string> Model::validate(Dialect                dialect,
             "Schemata will not guess one, because whether two engines' collations agree "
             "depends on what is in the column rather than on the engines",
             alias, gap.second, gap.first, to_string(dialect), alias, to_string(dialect)));
+    }
+
+    // Retired tables: each a name a table could have, retired once, and not
+    // one the model still declares -- which would have it both built and
+    // dropped. Folded, as table names are compared.
+    std::map<std::string, std::string> retired;
+    for (const auto& name : retired_tables_) {
+        if (const auto bad = identifier_problem(name, dialect)) {
+            problems.push_back(std::format("retired table '{}': {}", name, *bad));
+            continue;
+        }
+        if (const auto lowered = folded(name);
+            lowered.starts_with("sqlite_") || lowered.starts_with("__schemata_")) {
+            problems.push_back(std::format(
+                "retired table '{}': the prefixes 'sqlite_' and '__schemata_' are SQLite's "
+                "and Schemata's own, and no table of theirs is a model's to drop",
+                name));
+            continue;
+        }
+        if (const auto [claimed, fresh] = retired.emplace(folded(name), name); !fresh) {
+            const auto also = claimed->second == name
+                                  ? std::string{}
+                                  : std::format(" (as '{}' too)", claimed->second);
+            problems.push_back(std::format("table '{}' is retired more than once{}", name, also));
+            continue;
+        }
+        if (const auto declared = seen_tables.find(folded(name));
+            declared != seen_tables.end()) {
+            problems.push_back(std::format(
+                "table '{}' is retired and declared both: a retired table is dropped, and a "
+                "declared one built. Remove one of the two",
+                declared->second));
+        }
     }
 
     validate_opted(tables_, options, problems);

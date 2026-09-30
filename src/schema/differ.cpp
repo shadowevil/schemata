@@ -3761,6 +3761,65 @@ struct ExtraTables {
     return false;
 }
 
+/// Whether the model retires this live table (`Model::retire_table`),
+/// compared as the server compares table names.
+[[nodiscard]] bool model_retires(const Model& desired, const SchemaSnapshot& actual,
+                                 std::string_view live) {
+    const auto& retired = desired.retired_tables();
+    return std::any_of(retired.begin(), retired.end(), [&](const std::string& name) {
+        return actual.same_table_name(name, live);
+    });
+}
+
+/// Whether a run drops this live table: one the model does not declare, and
+/// either retires or -- on a `drop_extra_tables` run -- leaves out. Never a
+/// SQLite shadow table, which goes with the virtual table owning it, nor a
+/// virtual table the model has not retired by name.
+[[nodiscard]] bool run_drops(const Model& desired, const SchemaSnapshot& actual,
+                             const SnapshotTable& live, bool extras) {
+    if (model_declares(desired, actual, live.name) || !live.shadow_of.empty()) {
+        return false;
+    }
+    if (model_retires(desired, actual, live.name)) {
+        return true;
+    }
+    return extras && !live.virtual_table;
+}
+
+/// Refuse a run that would drop a retired table while a table it leaves
+/// standing, and does not declare, holds a key onto it: the DROP would fail
+/// partway through the plan -- MySQL refuses it (3730), SQLite refuses the
+/// rows the key protects -- and the key is not the model's to drop. A key
+/// from a table the model keeps is the model's, and comes off first.
+void refuse_keys_into_retired(const Model& desired, const SchemaSnapshot& actual,
+                              bool extras) {
+    std::string held;
+    for (const auto& live : actual.tables) {
+        if (model_declares(desired, actual, live.name) ||
+            run_drops(desired, actual, live, extras)) {
+            continue;
+        }
+        for (const auto& fk : live.foreign_keys) {
+            if (!fk.referenced_schema.empty() ||
+                actual.same_table_name(fk.referenced_table, live.name) ||
+                !model_retires(desired, actual, fk.referenced_table) ||
+                actual.find(fk.referenced_table) == nullptr) {
+                continue;
+            }
+            held += std::format("  - foreign key '{}' on '{}', onto '{}'\n", fk.name,
+                                live.name, fk.referenced_table);
+        }
+    }
+    if (!held.empty()) {
+        throw schema_error(std::format(
+            "schemata: the model retires a table that a table it does not declare still "
+            "references, and dropping it would fail partway through the run:\n{}"
+            "Those keys are not the model's to drop. Drop them first, or declare or retire "
+            "the tables holding them.",
+            held));
+    }
+}
+
 /// The order extra tables can actually be dropped in.
 ///
 /// A parent cannot go while a child still references it, so this is the
@@ -3780,23 +3839,24 @@ struct ExtraTables {
 /// reported, and the caller breaks it: the MySQL family drops those keys
 /// first, and SQLite, which cannot drop a constraint, drops the tables with
 /// enforcement off.
-[[nodiscard]] ExtraTables drop_order(const SchemaSnapshot& actual, const Model& desired) {
+[[nodiscard]] ExtraTables drop_order(const SchemaSnapshot& actual, const Model& desired,
+                                     bool extras) {
     std::vector<const SnapshotTable*> remaining;
     for (const auto& live : actual.tables) {
-        if (model_declares(desired, actual, live.name)) {
-            continue;
-        }
         // A virtual table is not something a model can declare, so it is not
-        // the model's to drop -- and neither are the ordinary tables its
-        // module keeps its data in. Every model of such a database read as
-        // having dropped all six of an FTS5 table's tables, and dropping a
-        // shadow table leaves the virtual table that owns it with its index
-        // gone and its own definition still in place: the next query against
-        // it fails inside the module, on a database nothing else had touched.
+        // the model's to drop unless it retires it by name -- and neither are
+        // the ordinary tables its module keeps its data in. Every model of
+        // such a database read as having dropped all six of an FTS5 table's
+        // tables, and dropping a shadow table leaves the virtual table that
+        // owns it with its index gone and its own definition still in place:
+        // the next query against it fails inside the module, on a database
+        // nothing else had touched.
         //
         // Left out of the diff like an index no model could express, rather
-        // than reported as drift nobody can heal.
-        if (live.virtual_table || !live.shadow_of.empty()) {
+        // than reported as drift nobody can heal. `run_drops()` says which
+        // tables go: those the model retires, and on a `drop_extra_tables`
+        // run every other it leaves out.
+        if (!run_drops(desired, actual, live, extras)) {
             continue;
         }
         remaining.push_back(&live);
@@ -4504,6 +4564,9 @@ namespace {
     if (const auto& alias = desired.collations().table_default(); !alias.empty()) {
         bound.default_collation(alias);
     }
+    for (const auto& name : desired.retired_tables()) {
+        bound.retire_table(name);
+    }
     return bound;
 }
 
@@ -4689,9 +4752,13 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
     // its own table's diff is not lifted a second time.
     lift_foreign_keys_around_retyped_columns(diff, ranks, desired, actual, dialect, retyped);
 
-    // Tables the database has and the model does not.
-    if (options.drop_extra_tables) {
-        const auto extras = drop_order(actual, desired);
+    // Tables the database has and the model does not: those it retires, and
+    // on a `drop_extra_tables` run every other. With the extra tables, so a
+    // key a kept table holds onto one comes off first (rank 11), and so does
+    // a cycle's among them.
+    if (options.drop_extra_tables || !desired.retired_tables().empty()) {
+        refuse_keys_into_retired(desired, actual, options.drop_extra_tables);
+        const auto extras = drop_order(actual, desired, options.drop_extra_tables);
 
         if (is_mysql_family(dialect)) {
             for (const auto& [holder, fk] : extras.cycle_keys) {
@@ -4702,21 +4769,48 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
                 op.object   = fk->name;
                 op.statements.push_back(drop_foreign_key_sql(holder->name, fk->name, dialect));
                 op.description = std::format(
-                    "drop foreign key '{}' on '{}' (not in the model), which ties it into a "
-                    "reference cycle with another table being dropped",
-                    fk->name, holder->name);
+                    "drop foreign key '{}' on '{}' ({}), which ties it into a reference cycle "
+                    "with another table being dropped",
+                    fk->name, holder->name,
+                    model_retires(desired, actual, holder->name) ? "retired by the model"
+                                                                 : "not in the model");
                 diff.operations.push_back(std::move(op));
             }
             rank_new(extra_key_rank);
         }
 
+        // On SQLite a kept table's key onto a retired one comes off by
+        // rebuilding the kept table, which ranks after the drops. The rebuild
+        // runs with enforcement off, so either order would go through; the
+        // retired table goes after it all the same, as it does after the key
+        // is dropped on the servers.
+        const auto held_by_kept = [&](const SnapshotTable& gone) {
+            if (is_mysql_family(dialect) || !model_retires(desired, actual, gone.name)) {
+                return false;
+            }
+            return std::any_of(
+                desired.tables().begin(), desired.tables().end(), [&](const Table& table) {
+                    const SnapshotTable* kept = actual.find(table.name);
+                    return kept != nullptr && kept != &gone &&
+                           std::any_of(kept->foreign_keys.begin(), kept->foreign_keys.end(),
+                                       [&](const SnapshotForeignKey& fk) {
+                                           return fk.referenced_schema.empty() &&
+                                                  actual.same_table_name(fk.referenced_table,
+                                                                         gone.name);
+                                       });
+                });
+        };
+        rank_new(extra_key_rank);
         for (const SnapshotTable* live : extras.tables) {
             SchemaOperation op;
             op.kind     = OperationKind::drop_table;
             op.severity = Severity::destructive;
             op.table    = live->name;
             op.statements.push_back(drop_table_sql(live->name, dialect));
-            op.description = std::format("drop table '{}' (not in the model)", live->name);
+            op.description = std::format("drop table '{}' ({})", live->name,
+                                         model_retires(desired, actual, live->name)
+                                             ? "retired by the model"
+                                             : "not in the model");
 
             if (!is_mysql_family(dialect) && extras.cyclic.contains(live)) {
                 op.suspends_foreign_keys = true;
@@ -4725,8 +4819,10 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
                                   "drop the constraint on its own";
             }
             diff.operations.push_back(std::move(op));
+            ranks.push_back(held_by_kept(*live)
+                                ? diff_rank_for_existing(OperationKind::rebuild_table)
+                                : extra_table_rank);
         }
-        rank_new(extra_table_rank);
     }
 
     std::vector<std::size_t> order(diff.operations.size());

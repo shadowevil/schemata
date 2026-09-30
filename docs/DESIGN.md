@@ -673,6 +673,38 @@ a shadow table leaves the virtual table that owns it corrupt. Like an index no
 model can express, they are left out of the diff rather than reported as drift
 nobody can heal.
 
+### A retired table goes with the tables no model declares, after the keys onto it
+
+`Model::retire_table()` answers the other half of `drop_extra_tables`. That
+option drops every table the model leaves out, which on a shared database is
+far too much, so it is off; a table the application stopped using then stays
+wherever it was ever created. A retirement names the one table, and a run
+drops it wherever it is present: an ordinary `drop_table`, destructive as
+every drop of a table is, and not proposed where the table is absent, so a
+model that retires a table it never had costs one read and changes nothing.
+The names are hashed into the fingerprint only when there are any, sorted,
+as a retired CHECK's are: a model retiring nothing hashes as it always did,
+and adding a retirement moves the fingerprint so the next run reads the
+database instead of trusting the record.
+
+The drop takes its place among the extra tables' drops, and in their order --
+children first among the tables going, a cycle's keys broken first -- which
+already comes after the kept tables' teardown: a key a kept table holds onto
+the retired one is not in the model, so the kept table's own diff drops it,
+at an earlier rank on the servers. On SQLite that key comes off by rebuilding
+the kept table, which ranks after the drops; the rebuild runs with
+enforcement off, so either order would go through, but a retired table a
+kept table references is ranked after the rebuilds all the same, so the plan
+reads as it runs on the servers. A key from a table the model does not
+declare, and the run leaves standing, is the one case no order can mend: the
+key is not the model's to drop, and the DROP would fail partway through a plan
+the MySQL family has already committed part of. It is refused before anything
+runs, naming each such key. One from another schema is refused as for any
+table dropped (`guard_inbound_keys`).
+
+Only the model's own schema: tables live in one schema, and aliases name the
+schemas keys reach into, which are other models' to retire.
+
 ### D8 -- Identifiers are the injection surface
 
 SQL cannot parameterise a table or column name. Identifiers are therefore
@@ -697,6 +729,10 @@ public APIs take one from the caller instead, and each goes through the same
   `rollback_to()`, and the `Context` calls of the same names that reach them:
   the savepoint name.
 - `ensure_database()`: the database name.
+- `copy_schema()`: both schema names; `DiffOptions::backup_schema`, and the
+  name `DiffOptions::backup` builds from the target's: the copy's schema name.
+- `Model::retire_table()`: the table name, in the `DROP TABLE` that retires
+  it, held to `identifier_problem()` by `validate()`.
 - The target schema of `DiffOptions::schema` (`ensure_schema()`) and
   `MigrateOptions::schema` (`migrate()`), and the `schema` argument of
   `verify_schema()` (free and on `Context`), `read_schema()`,

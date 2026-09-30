@@ -10,7 +10,7 @@ window.SCHEMATA_DOCS.push({
   title: 'Ensuring and verifying',
   summary: 'ensure_schema() builds and heals; verify_schema() attests. What each costs, what each refuses, and where to put them.',
   keywords: ['ensure_schema', 'verify_schema', 'EnsureResult', 'DiffOptions', 'fingerprint',
-             'skipped_by_fingerprint', 'allow_destructive', 'drop_extra_tables',
+             'skipped_by_fingerprint', 'allow_destructive', 'drop_extra_tables', 'retire_table',
              'ignore_fingerprint', 'self-healing', 'drift', 'startup', 'meta_table',
              'recorded_fingerprint', 'atomicity'],
   body: String.raw`
@@ -125,7 +125,10 @@ rather than something to reason about disabling.</p>
           other tools, migration leftovers. Tables caught in a reference cycle with each other
           have no order to drop in, so the cycle is broken first: the MySQL family drops the
           foreign keys between them, and SQLite drops them with foreign key enforcement
-          suspended.</li>
+          suspended. To drop one table and no other, retire it on the model instead:
+          <code>model.retire_table("legacy_notes")</code> has a run drop it wherever it is
+          still there, under <code>allow_destructive</code>, after any key a kept table holds
+          onto it; a key from a table the model does not declare refuses the run first.</li>
       <li><strong><code>ignore_fingerprint</code></strong> &mdash; read the live schema even
           when the recorded fingerprint matches.</li>
       <li><strong><code>backup_schema</code></strong>, <strong><code>backup</code></strong>

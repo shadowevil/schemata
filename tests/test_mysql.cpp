@@ -219,6 +219,7 @@ MYSQL_SCHEMA_TEST(a_not_null_column_goes_into_an_empty_table)
 MYSQL_SCHEMA_TEST(a_not_null_column_is_refused_on_a_table_with_rows)
 MYSQL_SCHEMA_TEST(a_retired_check_is_dropped_and_the_rows_kept)
 MYSQL_SCHEMA_TEST(a_retired_compound_check_keeps_the_declared_rule)
+MYSQL_SCHEMA_TEST(a_retired_table_is_dropped_where_it_is_there)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine

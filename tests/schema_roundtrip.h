@@ -1911,4 +1911,151 @@ inline void a_retired_compound_check_keeps_the_declared_rule(const OpenFn& open)
     }
 }
 
+
+struct RtLabel {
+    std::int32_t id = 0;
+    std::string  name;
+};
+struct RtNoteKeyed {
+    std::int32_t id       = 0;
+    std::int32_t label_id = 0;
+};
+struct RtNote {
+    std::int32_t id       = 0;
+    std::int32_t label_id = 0;
+};
+
+} // namespace sch_test::schema_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RtLabel> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RtLabel>& e) {
+        e.table("rt_labels");
+        SCH_KEY(e, id);
+        SCH_PROP(e, name).max_length(40);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RtNoteKeyed> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RtNoteKeyed>& e) {
+        e.table("rt_notes");
+        SCH_KEY(e, id);
+        SCH_PROP(e, label_id).indexed();
+        e.belongs_to<sch_test::schema_roundtrip::RtLabel>(
+            &sch_test::schema_roundtrip::RtNoteKeyed::label_id);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RtNote> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RtNote>& e) {
+        e.table("rt_notes");
+        SCH_KEY(e, id);
+        SCH_PROP(e, label_id).indexed();
+    }
+};
+
+namespace sch_test::schema_roundtrip {
+
+/// A table the model retires is reported while it is there, dropped only
+/// under allow_destructive, and never proposed once gone; a model that never
+/// had it is untouched. A key a kept table holds onto it comes off first, and
+/// one a table outside the model holds refuses the run before it starts.
+inline void a_retired_table_is_dropped_where_it_is_there(const OpenFn& open) {
+    auto db = open();
+
+    // The model before: the table and a key onto it from a table it keeps.
+    Model before;
+    before.add<User>().add<Post>().add<RtLabel>().add<RtNoteKeyed>();
+    (void)schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO rt_labels (id, name) VALUES (1, 'old'), (2, 'older')");
+    db->execute("INSERT INTO rt_notes (id, label_id) VALUES (10, 1), (11, 2)");
+
+    Model after;
+    after.add<User>().add<Post>().add<RtNote>();
+    const auto kept_fingerprint = after.fingerprint();
+    after.retire_table("rt_labels");
+    CHECK(after.fingerprint() != kept_fingerprint);
+    CHECK(after.validate(db->dialect()).empty());
+
+    // Reported while it is there, as destructive.
+    const auto drift = schemata::verify_schema(*db, after);
+    CHECK(drift.has_destructive());
+    CHECK(drift.report().find("drop table 'rt_labels' (retired by the model)") !=
+          std::string::npos);
+
+    // A key from a table the model does not declare, which the run leaves
+    // standing, refuses it before anything changes.
+    db->execute("CREATE TABLE rt_outside (id INTEGER NOT NULL PRIMARY KEY, label_id INTEGER, "
+                "CONSTRAINT fk_rt_outside FOREIGN KEY (label_id) REFERENCES rt_labels (id))");
+    db->execute("INSERT INTO rt_outside (id, label_id) VALUES (1, 1)");
+    schemata::DiffOptions destroy;
+    destroy.allow_destructive = true;
+    std::string outside;
+    try {
+        (void)schemata::ensure_schema(*db, after, destroy);
+    } catch (const schemata::schema_error& e) {
+        outside = e.what();
+    }
+    CHECK(outside.find("on 'rt_outside', onto 'rt_labels'") != std::string::npos);
+    CHECK(schemata::read_schema(*db).find("rt_labels") != nullptr);
+    db->execute("DROP TABLE rt_outside");
+
+    // Refused without allow_destructive, and left where it is.
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, after), schemata::schema_error);
+    CHECK(schemata::read_schema(*db).find("rt_labels") != nullptr);
+
+    // Dropped under it, after the key onto it, and the kept rows kept.
+    const auto dropped = schemata::ensure_schema(*db, after, destroy);
+    std::size_t drops = 0;
+    bool        key_first = false;
+    for (const auto& op : dropped.diff.operations) {
+        if (op.kind == schemata::OperationKind::drop_table) {
+            ++drops;
+            CHECK_EQ(op.table, std::string("rt_labels"));
+            CHECK(op.severity == schemata::Severity::destructive);
+        } else if (drops == 0 && op.table == "rt_notes") {
+            key_first = true;  // the key's drop, or SQLite's rebuild without it
+        }
+    }
+    CHECK_EQ(drops, std::size_t{1});
+    CHECK(key_first);
+    const auto gone = schemata::read_schema(*db);
+    CHECK(gone.find("rt_labels") == nullptr);
+    CHECK(gone.find("rt_notes")->foreign_keys.empty());
+    auto count = db->prepare("SELECT COUNT(*) FROM rt_notes");
+    CHECK(count->step());
+    CHECK_EQ(count->get_int64(0), std::int64_t{2});
+    count.reset();
+
+    // Gone, it is never proposed again.
+    CHECK(schemata::verify_schema(*db, after).empty());
+    CHECK(schemata::ensure_schema(*db, after).skipped_by_fingerprint);
+    schemata::DiffOptions read;
+    read.ignore_fingerprint = true;
+    CHECK(schemata::ensure_schema(*db, after, read).diff.empty());
+
+    // A model that never had it: the retirement is read once, and proposes
+    // nothing.
+    auto  other = open();
+    Model plain = two_table_model();
+    (void)schemata::ensure_schema(*other, plain);
+    CHECK(schemata::ensure_schema(*other, plain).skipped_by_fingerprint);
+    plain.retire_table("rt_labels");
+    const auto once = schemata::ensure_schema(*other, plain);
+    CHECK(!once.skipped_by_fingerprint);
+    CHECK(once.diff.empty());
+    CHECK(schemata::ensure_schema(*other, plain).skipped_by_fingerprint);
+
+    // Made again behind its back, and nothing holding a key onto it: the drop
+    // is the whole of the run.
+    other->execute("CREATE TABLE rt_labels (id INTEGER NOT NULL PRIMARY KEY)");
+    schemata::DiffOptions heal;
+    heal.allow_destructive  = true;
+    heal.ignore_fingerprint = true;
+    const auto alone = schemata::ensure_schema(*other, plain, heal);
+    CHECK_EQ(alone.diff.operations.size(), std::size_t{1});
+    CHECK(alone.diff.operations.front().kind == schemata::OperationKind::drop_table);
+    CHECK(schemata::read_schema(*other).find("rt_labels") == nullptr);
+}
+
 } // namespace sch_test::schema_roundtrip

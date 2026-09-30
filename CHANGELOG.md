@@ -43,6 +43,9 @@ is, and what of Schemata's own tables a reader outside it may rely on.
   `Context::verify_schema()` with it, defaulted; `DiffOptions` gains
   `validation`, last and initialised; `Model::validate()` gains an overload
   taking `ValidateOptions`. A call written before means what it did.
+- **No recorded fingerprint or content hash moves.** `Model` gains
+  `retire_table()` and a member to hold it, hashed only where a model retires
+  something; `detail::Fnv1a` is unchanged (M1).
 - **A deadlock is a `deadlock`** (R40), where it was a plain `query_error`.
   It derives from `query_error`, so code catching that still catches it;
   `native_code()` is still 1213 and `sqlstate()` 40001, so code testing those
@@ -363,6 +366,30 @@ is, and what of Schemata's own tables a reader outside it may rely on.
   when it has to run, refuses it with `migration_error` if its bytes no longer
   hash to what they did when listed ("changed on disk since it was listed"),
   and splits it with `split_script()`, a byte order mark left out.
+
+### Retiring a table (R42)
+
+- **`Model::retire_table(name)`** declares a table the model no longer has:
+  `ensure_schema()` drops it wherever it is still there, and never proposes it
+  where it is not. The drop is `destructive`, as every drop of a table is, so
+  a run takes it under `allow_destructive` -- after the backup, where one is
+  asked -- and refuses it otherwise; `verify_schema()` reports it while the
+  table is there ("drop table 'x' (retired by the model)").
+  `Model::retired_tables()` lists them.
+- **In order.** A key a kept table holds onto the retired one is not in the
+  model, and the kept table's own diff drops it first -- on SQLite by a
+  rebuild, which the drop is ranked after. A key from a table the model does
+  not declare, which the run would leave standing, refuses the run before
+  anything changes, naming the key; one from another schema is refused as for
+  any table dropped. Retired tables among themselves and with extra tables
+  drop children first, as extra tables do.
+- **Fingerprinted** when there are any, sorted: a model retiring nothing
+  hashes as before, and adding a retirement has the next run read the
+  database once. `validate()` refuses retiring a table the model declares,
+  one table twice (compared as table names are), a name that cannot be a
+  table's, and one of the reserved prefixes `sqlite_` and `__schemata_`.
+- The table name is on the D8 list of caller-supplied identifiers, and so, now
+  written there, are `copy_schema()`'s and the backup's schema names.
 
 ### The hash Schemata records, named (M1)
 

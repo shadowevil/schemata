@@ -581,6 +581,23 @@ since it may be a rule the database keeps for its own reasons. To take one
 away, say so on the entity -- `e.retire_check("level >= 1")`, or by the
 constraint's name -- and `ensure_schema()` drops it, keeping every row.
 
+A table the model stops declaring is left alone too, for the same reason. To
+take one away, retire it on the model:
+
+```cpp
+model.retire_table("legacy_notes");   // dropped wherever it is still there
+schemata::DiffOptions options;
+options.allow_destructive = true;     // a drop is destructive, as ever
+schemata::ensure_schema(*db, model, options);
+```
+
+`verify_schema()` reports it while it is there, and nothing is proposed where
+it is not. A key a kept table holds onto it is not in the model, so it comes
+off first -- on SQLite by rebuilding the table holding it -- and the table
+goes after. A key from a table the model does not declare would make the drop
+fail, so the run is refused before it starts, naming the key. The retirement
+is part of the fingerprint: adding it has the next run read the database once.
+
 To ask before moving anything, `schemata::schema_exists(conn, "hb_world")` and
 `schemata::table_exists(conn, "spawns", "hb_world")` answer in one catalog
 query each. `table_exists` counts base tables only -- not views, not the

@@ -507,6 +507,39 @@ public:
     [[nodiscard]] const std::vector<Table>& tables() const noexcept { return tables_; }
     [[nodiscard]] bool                      empty() const noexcept { return tables_.empty(); }
 
+    /// Retire a table the model no longer declares: `ensure_schema()` drops it
+    /// where it is still there.
+    ///
+    /// A table the model leaves out is otherwise none of its business -- see
+    /// `DiffOptions::drop_extra_tables` -- so a table the application has
+    /// stopped using stays on every database it was ever created in. Retired,
+    /// it is proposed for dropping wherever it is present, and never where it
+    /// is not. The drop is `destructive`, as every drop of a table is: a run
+    /// takes it under `allow_destructive` (with the backup that asks for, where
+    /// one is asked), and `verify_schema()` reports the table while it is there.
+    ///
+    /// A table of the model's own schema, by name, compared as the server
+    /// compares table names. The retirement is part of the fingerprint, so
+    /// adding one has the next run read the database once and drop the table;
+    /// a model that retires nothing hashes as it did.
+    ///
+    /// A key on a table the model keeps that references the retired one is not
+    /// in the model, and is dropped by the same run before the table -- on
+    /// SQLite by rebuilding the table that holds it. A key from a table the
+    /// model does not declare, which the run would leave standing, would make
+    /// the drop fail: the run is refused before anything is changed, naming
+    /// the key. So is one from another schema on MySQL and MariaDB, as for
+    /// any table dropped.
+    ///
+    /// `validate()` refuses retiring a table the model declares, the same
+    /// table twice, and a name that cannot be a table's.
+    Model& retire_table(std::string_view name);
+
+    /// The tables `retire_table()` retired, in the order they were.
+    [[nodiscard]] const std::vector<std::string>& retired_tables() const noexcept {
+        return retired_tables_;
+    }
+
     /// A stable hash of everything the schema depends on.
     ///
     /// Recorded in `__schemata_meta` so startup can skip reading the live
@@ -556,8 +589,9 @@ private:
     /// Fill in any foreign key whose target entity is now registered.
     void resolve_references();
 
-    std::vector<Table> tables_;
-    Collations         collations_;
+    std::vector<Table>       tables_;
+    Collations               collations_;
+    std::vector<std::string> retired_tables_;
 };
 
 } // namespace schemata

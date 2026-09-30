@@ -526,6 +526,7 @@ SQLITE_SCHEMA_TEST(a_not_null_column_goes_into_an_empty_table)
 SQLITE_SCHEMA_TEST(a_not_null_column_is_refused_on_a_table_with_rows)
 SQLITE_SCHEMA_TEST(a_retired_check_is_dropped_and_the_rows_kept)
 SQLITE_SCHEMA_TEST(a_retired_compound_check_keeps_the_declared_rule)
+SQLITE_SCHEMA_TEST(a_retired_table_is_dropped_where_it_is_there)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine

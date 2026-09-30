@@ -4,6 +4,7 @@
 #include <schemata/model/entity.h>
 #include <schemata/model/model.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -538,4 +539,48 @@ TEST(core, a_model_that_maps_only_one_side_of_a_relationship_validates_clean) {
 
     CHECK(narrow.validate(Dialect::sqlite).empty());
     CHECK(narrow.validate(Dialect::mysql).empty());
+}
+
+// A retired table is a name the model does not declare, retired once; it
+// moves the fingerprint, in whatever order the retirements were made, and a
+// model retiring nothing hashes as it did.
+TEST(core, a_retired_table_is_validated_and_fingerprinted) {
+    schemata::Model plain;
+    plain.add<sample::User>().add<sample::Post>();
+    const auto before = plain.fingerprint();
+
+    schemata::Model retiring = plain;
+    retiring.retire_table("old_notes").retire_table("old_tags");
+    CHECK(retiring.fingerprint() != before);
+    CHECK(retiring.validate(schemata::Dialect::mysql).empty());
+    CHECK_EQ(retiring.retired_tables().size(), std::size_t{2});
+
+    schemata::Model reordered = plain;
+    reordered.retire_table("old_tags").retire_table("old_notes");
+    CHECK_EQ(reordered.fingerprint(), retiring.fingerprint());
+    CHECK_EQ(plain.fingerprint(), before);
+
+    const auto problems_of = [](const schemata::Model& m) {
+        std::string all;
+        for (const auto& p : m.validate(schemata::Dialect::sqlite)) {
+            all += p + "\n";
+        }
+        return all;
+    };
+    schemata::Model declared = plain;
+    declared.retire_table("Posts");
+    CHECK(problems_of(declared).find("table 'posts' is retired and declared both") !=
+          std::string::npos);
+
+    schemata::Model twice = plain;
+    twice.retire_table("old_notes").retire_table("OLD_NOTES");
+    CHECK(problems_of(twice).find("retired more than once (as 'old_notes' too)") !=
+          std::string::npos);
+
+    schemata::Model reserved = plain;
+    reserved.retire_table("sqlite_sequence").retire_table("__schemata_meta").retire_table("");
+    const auto refused = problems_of(reserved);
+    CHECK(refused.find("retired table 'sqlite_sequence'") != std::string::npos);
+    CHECK(refused.find("retired table '__schemata_meta'") != std::string::npos);
+    CHECK(refused.find("retired table '': identifier is empty") != std::string::npos);
 }
