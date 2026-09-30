@@ -57,6 +57,7 @@ struct KeyColumn {
 /// takes as it is.
 struct EnumColumn {
     std::string name;
+    std::size_t at = 0;  ///< Its place among the columns written.
 };
 
 /// One table to copy, as the catalog describes it.
@@ -199,7 +200,7 @@ struct TablePlan {
         for (const auto& column : columns) {
             if (!column.generated) {
                 if (column.type == "enum") {
-                    plan.enums.push_back(EnumColumn{column.name});
+                    plan.enums.push_back(EnumColumn{column.name, plan.written.size()});
                 }
                 plan.written.push_back(column.name);
             }
@@ -331,10 +332,12 @@ struct TablePlan {
 /// Write one row holding an ENUM's error value in each of `columns`: one
 /// statement, non-strict for itself alone -- MySQL's SET_VAR hint, MariaDB's
 /// SET STATEMENT -- and then the number of warnings it drew. Each of those
-/// columns draws one, 1265, for the '' no member of it matches; one more is a
-/// value the strict copy would have refused, and fails the copy as the strict
-/// insert would have. The count is `Connection::warning_count()`, whole past
-/// `max_error_count`, which bounds only what SHOW WARNINGS lists.
+/// columns is bound as the integer 0, the error value's index, and draws one
+/// warning, 1265: as '' it would be a member where the ENUM lists one --
+/// `ENUM('', 'q')` stores '' as index 1, with no warning. One warning more is
+/// a value the strict copy would have refused, and fails the copy as the
+/// strict insert would have. The count is `Connection::warning_count()`,
+/// whole past `max_error_count`, which bounds only what SHOW WARNINGS lists.
 void write_error_values(driver::Connection& connection, const TablePlan& plan,
                         std::string_view from, std::string_view to,
                         const std::vector<Value>&             row,
@@ -355,12 +358,24 @@ void write_error_values(driver::Connection& connection, const TablePlan& plan,
     }
     insert += ")";
 
+    std::vector<Value> values(row.begin(),
+                              row.begin() + static_cast<std::ptrdiff_t>(plan.written.size()));
+    for (const auto* column : columns) {
+        values.at(column->at) = Value(std::int64_t{0});
+    }
     auto stmt = connection.prepare_cached(insert);
-    bind_params(*stmt, std::vector<Value>(row.begin(),
-                                          row.begin() + static_cast<std::ptrdiff_t>(
-                                                            plan.written.size())));
+    bind_params(*stmt, values);
     (void)stmt->step();
-    const auto drew     = connection.warning_count().value_or(-1);
+    const auto warnings = connection.warning_count();
+    if (!warnings) {
+        throw schema_error(std::format(
+            "schemata: a row of '{}.{}' holds an ENUM's error value, which only a statement "
+            "without strict mode writes, and the copy counts that statement's warnings to "
+            "know nothing else in the row was changed -- but the driver reports no warning "
+            "count (Connection::warning_count()). Nothing was kept.",
+            from, plan.name));
+    }
+    const auto drew     = *warnings;
     const auto expected = static_cast<std::int64_t>(columns.size());
     if (drew != expected) {
         throw schema_error(std::format(

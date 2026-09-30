@@ -35,7 +35,11 @@ is, and what of Schemata's own tables a reader outside it may rely on.
   members the defaults keep their copies in; `driver::Connection` gains the
   virtual `matched_rows()`, `affected_rows()` by default, and the virtual
   `warning_count()`, nothing by default. A driver of one's own compiles as it
-  is, and is best given its own `get_text_view()`: the default copies.
+  is, and is best given its own `get_text_view()`: the default copies. **A
+  driver built as a binary against the rc.12 headers must be rebuilt**, not
+  only relinked: the virtuals added to `Statement` and `Connection` change
+  their vtables, and a driver compiled before them would be called through
+  the wrong slots.
 - **`DiffOptions` gains `backup_schema` and `backup`, and `EnsureResult`
   `backup_schema`**, each last and initialised, so an initializer written
   before them means what it did. Both default to no copy.
@@ -95,10 +99,10 @@ is, and what of Schemata's own tables a reader outside it may rely on.
   checking its columns and freeing it recurse no deeper than the operators
   alternate. A binary tree, as first written, overflowed the stack on all
   three. `RowFilterNode`'s `lhs` and `rhs` are replaced by `operands` and
-  `operand_count` (it is in `detail`). Only leaves are appended in place: an
-  operator node built from the left filter -- `a || !a`, `a || (a && z)` --
-  would make the list it joins hold itself, a `shared_ptr` cycle never freed,
-  so adding one copies. A node keeps alive what later builds appended past its
+  `operand_count` (it is in `detail`). An operator node from which the left
+  filter's list is reached -- `a || !a`, `a || (a && z)` -- would make the list
+  it joins hold itself, a `shared_ptr` cycle never freed, so adding one copies.
+  A node keeps alive what later builds appended past its
   count; one built over a node whose list is more than twice its count holds a
   copy of that node with only its own operands.
 - **A read or write binding more parameters than the connection takes is
@@ -339,15 +343,19 @@ is, and what of Schemata's own tables a reader outside it may rely on.
   schema failed with 1265. A row holding one, known by reading each ENUM
   column again as `e + 0 = 0`, is now written on its own with strict mode off
   for that statement alone (MySQL's `SET_VAR` hint, MariaDB's `SET STATEMENT`),
+  with the integer 0 bound for each error value -- as '' it would be a member
+  where the ENUM lists one, `ENUM('', 'q')` storing index 1 without a warning --
   and the copy fails unless it drew exactly one warning for each error value in
   it; the rows around it are written strictly, in order. The warnings are
   counted with the new **`Connection::warning_count()`**, the C API's
   `mysql_warning_count()`: MySQL prepares neither `SHOW WARNINGS` nor `SELECT
-  @@warning_count`, and the count is whole past `max_error_count`. A SET's ''
-  is its empty set, and copies strictly. Pinned on both servers, rows past a
-  page with the error value in one column and in several, a column whose name
-  holds a quote, checksums and index counts equal; and a row drawing a warning
-  besides fails the copy, which leaves nothing.
+  @@warning_count`, and the count is whole past `max_error_count`; a driver
+  that reports no count fails the copy, saying so. A SET's '' is its empty
+  set, and copies strictly. Pinned on both servers, rows past a page with the
+  error value in one column and in several -- an `ENUM('', 'q')` among them,
+  other rows holding its member '' -- a column whose name holds a quote,
+  checksums and each column's index equal row by row; and a row drawing a
+  warning besides fails the copy, which leaves nothing.
 - **The copy's engine refusal** says "an unknown engine" where the catalog
   names none, and the documentation says every engine outside the five is
   refused -- RocksDB, TokuDB, S3 and ColumnStore included -- not only the
@@ -356,10 +364,17 @@ is, and what of Schemata's own tables a reader outside it may rely on.
 - **A filter loop adding an operator node** -- `f = f || (eq(a) && eq(b))`,
   `f = f && !eq(x)` -- appends in place again, and is linear: copying for every
   operator node made it quadratic. What is appended is searched, before the
-  lock is taken, for a node over the list it would join, to a bound of 64
-  nodes past which it copies; `a || !a` and its kind are still copied, and
-  freed. Pinned structurally: 50,000 turns of each loop build one node over the
-  list the first turn began.
+  list's lock is taken, for a path to the list it would join, to a bound of 64
+  lists and 512 items past which it copies; `a || !a` and its kind are still
+  copied, and freed. The search walks each list it reaches whole, tail
+  included -- a list owns what was appended past its node's count, and
+  `r = n1 || p` then `q = p && !n1` (or the reverse) leaked every node of both
+  when it followed only the counts -- and a search and the append it allows
+  hold one process-wide mutex, so two appends in two threads cannot each miss
+  the edge the other adds; appending leaves alone takes only the list's lock.
+  Pinned structurally: 50,000 turns of each loop build one node over the list
+  the first turn began, and free it; both orders of the two appends are freed,
+  and so are 2,000 rounds of them raced from two threads.
 
 ### Migrations from a directory (R39)
 
@@ -400,16 +415,23 @@ is, and what of Schemata's own tables a reader outside it may rely on.
   were the ANSI code page's: a directory holding a character outside it (`Ł`)
   threw `std::system_error`, and `0001_café.sql` had an id in cp1252 bytes,
   unlike a Linux listing of the same directory, and one a `utf8mb4` history
-  refused. A name with no UTF-8, and any other filesystem failure, is a
-  `migration_error` naming the path. Pinned on every engine: a directory named
+  refused. A name with no UTF-8 -- half a surrogate pair on Windows, bytes that
+  are none on POSIX, shown escaped as `\xHH` -- and any other filesystem
+  failure, a `.sql` entry whose kind cannot be read among them, is a
+  `migration_error` naming the path; a failure of the caller's
+  `hash_function` reaches the caller as it was thrown. A name is its bytes,
+  not normalized: NFD and NFC spellings are two ids. Pinned on every engine: a directory named
   `Łódź` and a file `0001_café.sql` run, recorded as `0001_café`.
 - **A header's `--` is followed by a space**, a tab or the end of the line, on
   every dialect: MySQL and MariaDB read no other `--` as a comment, and
   `--phase: any` stayed in the first statement for the server to refuse with
   1064. A header line spelling a directive with no space (`--phase`,
-  `--baseline`, `--release`) is refused on every dialect, naming the file;
-  any other (`-------`, `--note`) is a comment on SQLite and refused on the
-  MySQL family.
+  `--baseline`, `--release`) is refused on every dialect, naming the file and
+  quoting the line; any other (`-------`, `--note`) is a comment on SQLite and
+  refused on the MySQL family. Both refuse only a file from the newest
+  baseline onward, one that is handed over and could run: a file a baseline
+  replaced is not refused for a line it never sends. Pinned: a header in CRLF
+  lines is read on every dialect.
 - **A baseline is a new file**, numbered after every file any database has
   run -- now said in the header, the README, DESIGN and the documentation
   site: one numbered lower is refused as out of order, the recorded ids
@@ -435,8 +457,7 @@ is, and what of Schemata's own tables a reader outside it may rely on.
   not declare, which the run would leave standing, refuses the run before
   anything changes, naming the key -- on SQLite, which reports no key's name,
   by its columns (`the foreign key (label_id)`) rather than the name its
-  snapshot makes up, and "an unnamed foreign key" where a key has none; one
-  from another schema is refused as for any table dropped. Retired tables
+  snapshot makes up; one from another schema is refused as for any table dropped. Retired tables
   among themselves and with extra tables drop children first, as extra tables
   do -- but on SQLite a retired table a kept table references is dropped after
   the rebuild that removes the key, and so after the other drops. On SQLite a

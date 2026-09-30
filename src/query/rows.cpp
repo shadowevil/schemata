@@ -29,12 +29,16 @@ namespace detail {
 /// is what makes a filter built in a loop linear rather than quadratic, and
 /// is only done where the list ends where the node does and nothing appended
 /// reads the list -- a second filter built from the same node copies its part
-/// instead, and so does one adding an operator node that holds, however deep,
-/// a node over this list (`a || !a`): appended to the list, it would make the
+/// instead, and so does one adding an operator node from which, however deep,
+/// this list is reached (`a || !a`): appended to the list, it would make the
 /// list hold itself, never to be freed. That is searched for, to a bound, and
-/// a search that reaches the bound copies. The lock is for two threads
-/// combining filters that share a list; a node's own operands, once counted,
-/// are never written again.
+/// a search that reaches the bound copies. The search walks every list it
+/// reaches whole, since a list owns what was appended past any node's count,
+/// and a search and the append it allows hold one process-wide lock, since
+/// two appends each searched before the other could close a cycle between
+/// them. Appending leaves alone adds no path to any list, and takes only the
+/// list's own lock, which is for two threads combining filters that share a
+/// list; a node's own operands, once counted, are never written again.
 ///
 /// The cost of sharing: a node keeps alive what later filters appended past
 /// its count, for as long as it lives, whether or not they still do. A filter
@@ -102,43 +106,50 @@ using detail::RowFilterPtr;
     return std::make_shared<const RowFilterNode>(std::move(copy));
 }
 
+/// Held from the search for `list` among what an append adds to the append it
+/// allows, wherever what is added holds a list: lists grow, and two appends
+/// each searched before the other's could each add the edge that closes the
+/// other's cycle. Taken before any list's lock.
+[[nodiscard]] std::mutex& append_lock() {
+    static std::mutex lock;
+    return lock;
+}
+
 /// Whether appending `added` to `list` could make the list hold itself:
-/// whether a node among them, or among their operands however deep, reads
-/// `list`. A leaf among them reads nothing; past them the search looks at 64
-/// nodes at most, and past that answers yes -- a copy costs time, a cycle the
-/// memory of every node in it. Nodes are immutable, so the answer stays true;
-/// each node's own lock is taken in turn, and never `list`'s, which the
-/// caller takes after.
+/// whether `list` is reached from a node among them, through every list met
+/// on the way, however deep. A list owns every node in it, past what any one
+/// node counts, so each list met is walked whole. The search expands 64
+/// lists and looks at 512 of their items at most, and past that answers yes
+/// -- a copy costs time, a cycle the memory of every node in it. The answer
+/// stays true only while no other append adds a path, so the caller holds
+/// `append_lock()` across the search and the append. Each list's lock is
+/// held only while its items are copied out, one at a time, and never
+/// `list`'s, which the caller takes after.
 [[nodiscard]] bool may_hold(const std::vector<RowFilterPtr>& added,
                             const RowFilterOperands*         list) {
-    constexpr std::size_t             bound = 64;
-    std::size_t                       seen  = 0;
-    std::vector<const RowFilterNode*> pending;
-    for (const auto& operand : added) {
-        if (operand->operands) {
-            if (++seen > bound) {
-                return true;
-            }
-            pending.push_back(operand.get());
-        }
-    }
+    constexpr std::size_t                 list_bound = 64;
+    constexpr std::size_t                 item_bound = 512;
+    std::size_t                           items_seen = 0;
+    std::vector<const RowFilterOperands*> expanded;
+    std::vector<RowFilterPtr>             pending(added.begin(), added.end());
     while (!pending.empty()) {
-        const RowFilterNode* node = pending.back();
+        const RowFilterPtr node = std::move(pending.back());
         pending.pop_back();
-        if (!node->operands) {
+        RowFilterOperands* operands = node->operands.get();
+        if (operands == nullptr || std::ranges::find(expanded, operands) != expanded.end()) {
             continue;
         }
-        if (node->operands.get() == list) {
+        if (operands == list || expanded.size() == list_bound) {
             return true;
         }
-        const std::lock_guard guard(node->operands->lock);
-        const auto&           items = node->operands->items;
-        for (std::size_t i = 0; i < node->operand_count && i < items.size(); ++i) {
-            if (++seen > bound) {
-                return true;
-            }
-            pending.push_back(items[i].get());
+        expanded.push_back(operands);
+        const std::lock_guard guard(operands->lock);
+        const auto&           items = operands->items;
+        if (items.size() > item_bound - items_seen) {
+            return true;
         }
+        items_seen += items.size();
+        pending.insert(pending.end(), items.begin(), items.end());
     }
     return false;
 }
@@ -777,10 +788,18 @@ namespace {
     node.op = op;
     if (is(lhs, op)) {
         const auto& left = *lhs.node();
-        // An operator node may hold `lhs`, and appended to the list `lhs`
-        // holds it would make that list hold itself: `a || !a`,
-        // `a || (a && z)`. Asked before the lock is taken.
-        const bool            appendable = !may_hold(added, left.operands.get());
+        // An operator node may reach the list `lhs` holds, and appended to it
+        // would make that list hold itself: `a || !a`, `a || (a && z)`. Asked
+        // before the list's lock is taken, and under `append_lock()` until the
+        // append is made. A leaf reaches no list, and leaves alone are
+        // appended under the list's lock only.
+        const bool leaves = std::ranges::none_of(
+            added, [](const RowFilterPtr& operand) { return operand->operands != nullptr; });
+        std::unique_lock<std::mutex> serial;
+        if (!leaves) {
+            serial = std::unique_lock(append_lock());
+        }
+        const bool            appendable = leaves || !may_hold(added, left.operands.get());
         const std::lock_guard guard(left.operands->lock);
         auto&                 items = left.operands->items;
         if (appendable && items.size() == left.operand_count) {

@@ -6,6 +6,8 @@
 
 #include "harness.h"
 
+#include <algorithm>
+#include <barrier>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -15,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <schemata/core/error.h>
@@ -480,6 +483,74 @@ TEST(core, a_filter_built_from_itself_is_freed) {
     }
     CHECK(appended.expired());
     CHECK_EQ(filter(negated), std::string("NOT (`id` = ? OR `id` = ?)"));
+
+    // A list owns what was appended past its node's count, and the search
+    // walks it: two filters each appended into the other's list, in either
+    // order, make no cycle.
+    for (const bool or_first : {true, false}) {
+        std::vector<std::weak_ptr<const detail::RowFilterNode>> nodes;
+        {
+            const RowFilter n1 = where::eq("a", 1) || where::eq("b", 2);
+            const RowFilter p  = where::eq("x", 1) && where::eq("y", 2);
+            RowFilter       r;
+            RowFilter       q;
+            if (or_first) {
+                r = n1 || p;
+                q = p && !n1;
+            } else {
+                q = p && !n1;
+                r = n1 || p;
+            }
+            nodes = {n1.node(), p.node(), r.node(), q.node()};
+            CHECK_EQ(filter(r), std::string("`a` = ? OR `b` = ? OR `x` = ? AND `y` = ?"));
+            CHECK_EQ(filter(q),
+                     std::string("`x` = ? AND `y` = ? AND NOT (`a` = ? OR `b` = ?)"));
+        }
+        CHECK(std::ranges::all_of(nodes, [](const auto& node) { return node.expired(); }));
+    }
+}
+
+// The same two appends, raced from two threads: each search and the append it
+// allows are one step, so neither can miss the edge the other adds.
+TEST(core, filters_appended_into_each_other_across_threads_are_freed) {
+    constexpr std::size_t  rounds = 2000;
+    std::vector<RowFilter> n1(rounds);
+    std::vector<RowFilter> p(rounds);
+    std::vector<RowFilter> r(rounds);
+    std::vector<RowFilter> q(rounds);
+
+    std::vector<std::weak_ptr<const detail::RowFilterNode>> nodes;
+    for (std::size_t i = 0; i < rounds; ++i) {
+        const auto n = static_cast<std::int64_t>(i);
+        n1[i]        = where::eq("a", n) || where::eq("b", n);
+        p[i]         = where::eq("x", n) && where::eq("y", n);
+        nodes.push_back(n1[i].node());
+        nodes.push_back(p[i].node());
+    }
+    std::barrier sync(2);
+    std::thread  other([&] {
+        for (std::size_t i = 0; i < rounds; ++i) {
+            sync.arrive_and_wait();
+            q[i] = p[i] && !n1[i];
+        }
+    });
+    for (std::size_t i = 0; i < rounds; ++i) {
+        sync.arrive_and_wait();
+        r[i] = n1[i] || p[i];
+    }
+    other.join();
+    for (std::size_t i = 0; i < rounds; ++i) {
+        nodes.push_back(r[i].node());
+        nodes.push_back(q[i].node());
+    }
+    CHECK_EQ(filter(r.back()), std::string("`a` = ? OR `b` = ? OR `x` = ? AND `y` = ?"));
+    CHECK_EQ(filter(q.back()),
+             std::string("`x` = ? AND `y` = ? AND NOT (`a` = ? OR `b` = ?)"));
+    n1.clear();
+    p.clear();
+    r.clear();
+    q.clear();
+    CHECK(std::ranges::all_of(nodes, [](const auto& node) { return node.expired(); }));
 }
 
 // A loop adding an operator node each time -- an AND of two, a NOT -- appends
@@ -488,25 +559,41 @@ TEST(core, a_filter_built_from_itself_is_freed) {
 // the filter is the same.
 TEST(core, a_loop_adding_operator_nodes_appends_in_place) {
     constexpr int terms = 50000;
-    RowFilter     any   = where::eq("a", -1) || where::eq("b", -1);
-    const auto*   list  = any.node()->operands.get();
-    for (int i = 0; i < terms; ++i) {
-        any = any || (where::eq("a", i) && where::eq("b", i));
-    }
-    CHECK(any.node()->op == detail::RowFilterOp::or_);
-    CHECK_EQ(any.node()->operand_count, static_cast<std::size_t>(terms + 2));
-    CHECK(any.node()->operands.get() == list);
-    CHECK_EQ(params(any), static_cast<std::size_t>(2 * terms + 2));
+    // What each loop builds is freed with it: the first filter, the last,
+    // and an operator node the loop added.
+    std::vector<std::weak_ptr<const detail::RowFilterNode>> built;
+    {
+        const RowFilter first = where::eq("a", -1) || where::eq("b", -1);
+        RowFilter       any   = first;
+        const auto*     list  = any.node()->operands.get();
+        for (int i = 0; i < terms; ++i) {
+            const RowFilter both = where::eq("a", i) && where::eq("b", i);
+            built.push_back(both.node());
+            any = any || both;
+        }
+        CHECK(any.node()->op == detail::RowFilterOp::or_);
+        CHECK_EQ(any.node()->operand_count, static_cast<std::size_t>(terms + 2));
+        CHECK(any.node()->operands.get() == list);
+        CHECK_EQ(params(any), static_cast<std::size_t>(2 * terms + 2));
+        built.push_back(first.node());
+        built.push_back(any.node());
 
-    RowFilter every = where::ne("id", -1) && where::ne("id", -2);
-    list            = every.node()->operands.get();
-    for (int i = 0; i < terms; ++i) {
-        every = every && !where::eq("id", i);
+        const RowFilter start = where::ne("id", -1) && where::ne("id", -2);
+        RowFilter       every = start;
+        list                  = every.node()->operands.get();
+        for (int i = 0; i < terms; ++i) {
+            const RowFilter negated = !where::eq("id", i);
+            built.push_back(negated.node());
+            every = every && negated;
+        }
+        CHECK(every.node()->op == detail::RowFilterOp::and_);
+        CHECK_EQ(every.node()->operand_count, static_cast<std::size_t>(terms + 2));
+        CHECK(every.node()->operands.get() == list);
+        CHECK(filter(every).ends_with(" AND NOT (`id` = ?)"));
+        built.push_back(start.node());
+        built.push_back(every.node());
     }
-    CHECK(every.node()->op == detail::RowFilterOp::and_);
-    CHECK_EQ(every.node()->operand_count, static_cast<std::size_t>(terms + 2));
-    CHECK(every.node()->operands.get() == list);
-    CHECK(filter(every).ends_with(" AND NOT (`id` = ?)"));
+    CHECK(std::ranges::all_of(built, [](const auto& node) { return node.expired(); }));
 
     // Seventy NOTs deep: more than the search looks at, so copied.
     RowFilter deep = where::eq("d", 1);

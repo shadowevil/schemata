@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <exception>
 #include <format>
 #include <fstream>
 #include <optional>
@@ -14,6 +15,8 @@
 #include <schemata/core/error.h>
 #include <schemata/core/hash.h>
 #include <schemata/sql/script.h>
+
+#include "bookkeeping.h"
 
 namespace schemata {
 namespace {
@@ -60,6 +63,11 @@ struct MigrationFile {
     std::optional<MigrationPhase> phase;
     std::optional<std::string>    note;
     bool                          baseline = false;
+
+    /// Why a header line with no space after its `--` refuses the file: kept
+    /// until the newest baseline is known, since only a file from it onward
+    /// is handed over to run.
+    std::optional<std::string> unspaced;
 };
 
 /// The path's name as UTF-8, on every platform: `path::string()` is the
@@ -80,6 +88,29 @@ struct MigrationFile {
         return "(a path that is not valid Unicode)";
     }
 }
+
+/// `text` with each byte outside printable ASCII as `\xHH`: a name that is
+/// no UTF-8, shown as the bytes it is.
+[[nodiscard]] std::string escaped(std::string_view text) {
+    std::string out;
+    for (const char c : text) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (byte < 0x20 || byte > 0x7E) {
+            out += std::format("\\x{:02X}", byte);
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+/// Thrown past `migrations_from_directory()`'s own handlers, which turn a
+/// filesystem failure into a `migration_error`: a failure of the caller's
+/// `DirectoryOptions::hash_function` is the caller's, and reaches it as it
+/// was thrown.
+struct HashFailure {
+    std::exception_ptr error;
+};
 
 [[nodiscard]] migration_history_error refusal(const std::string& what, MigrationRefusal kind,
                                               std::string id) {
@@ -119,9 +150,10 @@ struct MigrationFile {
 /// A directive's `--` is followed by a space, a tab or the end of the line,
 /// on every dialect: MySQL and MariaDB read `--` as a comment only so, and
 /// `--phase: any` would reach the server as the start of the first
-/// statement. Such a line spelling a directive is refused; any other is a
-/// comment on SQLite, and refused on the MySQL family, whose server would
-/// refuse the statement it begins.
+/// statement. Such a line spelling a directive refuses the file; any other is
+/// a comment on SQLite, and refuses it on the MySQL family, whose server
+/// would refuse the statement it begins. The refusal is kept in
+/// `file.unspaced`, not thrown: it holds only for a file handed over to run.
 void read_header(MigrationFile& file, std::string_view note_key, Dialect dialect) {
     std::ifstream in(file.path, std::ios::binary);
     if (!in) {
@@ -149,6 +181,7 @@ void read_header(MigrationFile& file, std::string_view note_key, Dialect dialect
         if (!line.starts_with("--")) {
             break;
         }
+        const std::string_view written = line;
         line.remove_prefix(2);
         const auto colon     = line.find(':');
         const bool has_value = colon != std::string_view::npos;
@@ -158,25 +191,26 @@ void read_header(MigrationFile& file, std::string_view note_key, Dialect dialect
         const bool spaced = line.empty() || static_cast<unsigned char>(line.front()) <= ' ';
         const bool spells_directive =
             key == "phase" || key == "baseline" || (!note_key.empty() && key == note_key);
-        if (!spaced && spells_directive) {
-            throw refusal(
-                std::format("migration file {} gives '--{}' with no space after '--'. Put a "
-                            "space after '--': MySQL and MariaDB do not read '--{}' as a "
-                            "comment, and the line would begin the first statement.",
-                            shown(file.path), key, key),
-                MigrationRefusal::malformed, file.id);
-        }
-        if (!spaced && is_mysql_family(dialect)) {
-            throw refusal(
-                std::format("migration file {} has the line '--{}' in its header, with no "
-                            "space after '--'. MySQL and MariaDB read '--' as a comment only "
-                            "before a space, a tab or the end of the line, so the server "
-                            "would take this one as the start of the first statement and "
-                            "refuse it. Put a space after '--'.",
-                            shown(file.path), line),
-                MigrationRefusal::malformed, file.id);
-        }
         if (!spaced) {
+            // Refused only once the file is known to be one handed over:
+            // `list_directory()` does, for the newest baseline onward.
+            if (file.unspaced) {
+                continue;
+            }
+            if (spells_directive) {
+                file.unspaced = std::format(
+                    "migration file {} gives '{}' with no space after '--'. Put a space after "
+                    "'--': MySQL and MariaDB do not read it as a comment, and the line would "
+                    "begin the first statement.",
+                    shown(file.path), written);
+            } else if (is_mysql_family(dialect)) {
+                file.unspaced = std::format(
+                    "migration file {} has the line '{}' in its header, with no space after "
+                    "'--'. MySQL and MariaDB read '--' as a comment only before a space, a "
+                    "tab or the end of the line, so the server would take this one as the "
+                    "start of the first statement and refuse it. Put a space after '--'.",
+                    shown(file.path), written);
+            }
             continue;  // SQLite's comment: `--` alone begins one
         }
 
@@ -235,10 +269,19 @@ void read_header(MigrationFile& file, std::string_view note_key, Dialect dialect
 
 /// The file named by `name`, if it is one: `^[0-9]+_[^.]+\.sql$`, the
 /// extension in any case. Refuses a `.sql` file named otherwise. The id and
-/// description are the name's UTF-8, on every platform.
+/// description are the name's UTF-8, on every platform, and a path that is
+/// none -- a POSIX name is whatever bytes it was given -- is refused.
 [[nodiscard]] std::optional<MigrationFile> listed(const std::filesystem::path& path) {
     if (!is_sql(path)) {
         return std::nullopt;
+    }
+    if (const auto whole = utf8(path); !detail::valid_utf8(whole)) {
+        throw migration_error(
+            std::format("schemata: migrations_from_directory(): migration file {} is not "
+                        "named in UTF-8 (each byte outside printable ASCII shown as \\xHH). "
+                        "Its id, description and origin are recorded and reported as UTF-8 "
+                        "text: rename it, or its directory, in UTF-8.",
+                        escaped(whole)));
     }
     const auto extension = utf8(path.extension());
     const auto name      = utf8(path.filename());
@@ -291,8 +334,8 @@ void read_header(MigrationFile& file, std::string_view note_key, Dialect dialect
 
 /// `migrations_from_directory()`, but for turning a filesystem failure into a
 /// `migration_error` naming the path.
-std::vector<Migration> list_directory(const std::filesystem::path& directory,
-                                      Dialect dialect, const DirectoryOptions& options) {
+std::vector<Migration> list_directory(const std::filesystem::path& directory, Dialect dialect,
+                                      const DirectoryOptions& options) {
     const auto note_key = lowered(trimmed(options.note_directive));
     if (note_key == "phase" || note_key == "baseline") {
         throw migration_error(std::format(
@@ -314,15 +357,27 @@ std::vector<Migration> list_directory(const std::filesystem::path& directory,
          it.increment(ec)) {
         std::error_code kind;
         if (!it->is_regular_file(kind)) {
+            if (!is_sql(it->path())) {
+                continue;
+            }
             // A link to nothing is no file to skip: whatever it pointed at is
             // missing, and running the rest without it would say otherwise.
             std::error_code link;
-            if (is_sql(it->path()) && it->is_symlink(link) &&
-                !std::filesystem::exists(it->path(), link)) {
+            std::error_code target;
+            const bool missing = !std::filesystem::exists(it->path(), target) &&
+                                 (!target || target == std::errc::no_such_file_or_directory);
+            if (it->is_symlink(link) && missing) {
                 throw migration_error(std::format(
                     "schemata: migrations_from_directory(): migration file {} is a symbolic "
                     "link to nothing: its target is not there.",
                     shown(it->path())));
+            }
+            // Nor is one whose kind cannot be had: it may be a migration.
+            if (kind) {
+                throw migration_error(std::format(
+                    "schemata: migrations_from_directory(): cannot tell whether migration "
+                    "file {} is a file: {}",
+                    shown(it->path()), kind.message()));
             }
             continue;
         }
@@ -368,6 +423,11 @@ std::vector<Migration> list_directory(const std::filesystem::path& directory,
             from = i;
         }
     }
+    for (std::size_t i = from; i < files.size(); ++i) {
+        if (files[i].unspaced) {
+            throw refusal(*files[i].unspaced, MigrationRefusal::malformed, files[i].id);
+        }
+    }
 
     std::vector<Migration> out;
     out.reserve(files.size() - from);
@@ -381,7 +441,11 @@ std::vector<Migration> list_directory(const std::filesystem::path& directory,
         migration.origin          = shown(file.path);
         migration.phase           = file.phase.value_or(options.default_phase);
         migration.note            = file.note.value_or(std::string{});
-        migration.content_hash    = hash_of(bytes, options);
+        try {
+            migration.content_hash = hash_of(bytes, options);
+        } catch (...) {
+            throw HashFailure{std::current_exception()};
+        }
         migration.load_statements = [path = file.path, expected = migration.content_hash,
                                      options, dialect] {
             const auto content = read_bytes(path);
@@ -410,10 +474,12 @@ std::vector<Migration> migrations_from_directory(const std::filesystem::path& di
                                                  const DirectoryOptions&      options) {
     try {
         return list_directory(directory, dialect, options);
+    } catch (const HashFailure& failure) {
+        std::rethrow_exception(failure.error);
     } catch (const std::filesystem::filesystem_error& e) {
-        throw migration_error(std::format(
-            "schemata: migrations_from_directory(): cannot read {}: {}",
-            shown(e.path1().empty() ? directory : e.path1()), e.code().message()));
+        throw migration_error(
+            std::format("schemata: migrations_from_directory(): cannot read {}: {}",
+                        shown(e.path1().empty() ? directory : e.path1()), e.code().message()));
     } catch (const std::system_error& e) {
         // A name the platform cannot convert: a Windows one holding half a
         // surrogate pair, which has no UTF-8.

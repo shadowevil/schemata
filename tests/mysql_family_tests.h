@@ -7175,26 +7175,33 @@ inline void copy_schema_copies_every_table_and_row(std::string_view p, std::uint
     // value the ENUM does not list, and no strict insert takes; beside it a ''
     // the ENUM lists, a SET's empty set, a NULL, and a column whose name has a
     // quote in it. Past a page, some rows holding the error value in one
-    // column, some in several.
+    // column, some in several -- `f` among them, where '' is also a member,
+    // index 1, which other rows hold.
     db.execute("CREATE TABLE bk_legacy (id INT NOT NULL PRIMARY KEY, "
                "e ENUM('x', 'y') NOT NULL, f ENUM('', 'q') NOT NULL, "
                "s SET('p', 'r') NOT NULL, n ENUM('x') NULL, `o'k` ENUM('u', 'v') NOT NULL)");
     std::vector<std::vector<Value>> legacy;
     for (std::int64_t id = 1; id <= 2500; ++id) {
         legacy.push_back({Value(id), Value(std::string(id % 3 == 0 ? "bogus" : "y")),
-                          Value(std::string(id % 2 == 0 ? "" : "q")),
+                          Value(std::string(id % 13 == 0  ? "bogus"
+                                            : id % 2 == 0 ? ""
+                                                          : "q")),
                           Value(std::string(id % 5 == 0 ? "" : "p,r")),
                           id % 7 == 1 ? Value{} : Value(std::string(id % 7 == 0 ? "z" : "x")),
                           Value(std::string(id % 11 == 0 ? "w" : "v"))});
     }
     (void)schemata::insert_rows(db, "bk_legacy", {"id", "e", "f", "s", "n", "o'k"}, legacy);
     const auto errors = [&](const std::string& schema) {
-        return session_int(db, std::format("SELECT SUM(e + 0 = 0) * 1000000 + "
+        return session_int(db, std::format("SELECT SUM(f + 0 = 0) * 1000000000 + "
+                                           "SUM(e + 0 = 0) * 1000000 + "
                                            "SUM(n + 0 = 0) * 1000 + SUM(`o'k` + 0 = 0) "
                                            "FROM {}.bk_legacy",
                                            schema));
     };
-    CHECK_EQ(errors(s.name()), std::int64_t{833 * 1000000 + 357 * 1000 + 227});
+    CHECK_EQ(errors(s.name()),
+             std::int64_t{192} * 1000000000 + 833 * 1000000 + 357 * 1000 + 227);
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM bk_legacy WHERE f + 0 = 1"),
+             std::int64_t{1154});
     db.execute("CREATE VIEW bk_view AS SELECT id FROM bk_items");
 
     const auto admin = scratch_options(p, port, s);

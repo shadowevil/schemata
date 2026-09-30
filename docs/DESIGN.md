@@ -1645,10 +1645,18 @@ Two limits keep the sharing honest. Nothing that reads the list is appended
 to it: an operator node may hold the node whose list it would join --
 `a || !a`, `a || (a && z)` -- and a list holding a node that holds the list is
 a cycle of `shared_ptr`s that is never freed, so adding one copies instead.
-Which operator nodes do is searched for before the append, through their
-operands however deep, to a bound of 64 nodes past which the append copies
-too: a loop adding `(a && b)` or `!a` each time appends in place and stays
-linear, where copying every operator node made it quadratic. And a
+Which operator nodes do is searched for before the append, through every list
+they reach however deep, to a bound of 64 lists and 512 of their items past
+which the append copies too: a loop adding `(a && b)` or `!a` each time appends
+in place and stays linear, where copying every operator node made it
+quadratic. The search walks each list whole, not only the part some node
+counts: the list owns its tail, and a tail can lead back (`r = n1 || p` appends
+`p` to `n1`'s list, and `q = p && !n1` then appends `!n1` to `p`'s). And since
+lists grow, two appends each searched before the other could each close the
+other's cycle, so the search and the append it allows hold one process-wide
+mutex; appending leaves alone adds no path to any list, and takes only the
+list's own lock. The search starts from what is added, so a loop's search
+stays as small as one turn's operands. And a
 node keeps alive whatever later builds appended past its count, for as long
 as it lives; that is the price of sharing, and it is bounded where it can be:
 a node built over one whose list is more than twice its count takes a copy of
@@ -1712,14 +1720,20 @@ comment only so and `split_script()` agrees: `--phase: any` would stay in the
 first statement, and the server would answer 1064. Such a line spelling a
 directive is refused on every dialect, since a header that works on SQLite and
 fails on the servers is the one to catch early; any other such line is a
-comment on SQLite and refused on the servers, where it is not one.
+comment on SQLite and refused on the servers, where it is not one. Both are
+refused only in a file from the newest baseline onward: those are the files
+handed over, and a file a baseline replaced sends nothing, so a line in it
+that no server will read is no reason to refuse the directory.
 
 The names are UTF-8 on every platform. `path::string()` on Windows is the ANSI
 code page's: it throws for a character outside the page, and for one inside it
 gives the page's bytes -- an id that differs from the one a Linux deployment of
 the same directory records, and that a `utf8mb4` history column refuses. So the
 id, the description, `origin` and every path a message names are taken from
-`u8string()`.
+`u8string()`. On POSIX that is the name's bytes, which need be no UTF-8 at
+all, so a path that is none is refused, its bytes shown escaped. Nothing is
+normalized: the id is the name's bytes, and a name spelled in NFD records
+another id than the same name in NFC.
 
 ### A schema copy reads one snapshot through the client, and exists only on the servers
 
@@ -1781,14 +1795,18 @@ on both servers.
 One value strict mode refuses has no spelling it takes: an ENUM's error value,
 the '' with index 0 that a non-strict insert stores for a value the ENUM does
 not list. Old data holds it, and a strict copy failed every backup of a schema
-that did. Tried on MySQL 8.4 and MariaDB 12.3 under the copy's mode: '' fails
-with 1265, and so do the integer 0, `CAST(0 AS UNSIGNED)` and each of those
-bound as a parameter; the text '0' is taken by MySQL alone, and is a member
-where the ENUM lists one. So a row holding the error value -- known by reading
-each ENUM column a second time as `e + 0 = 0`, an integer on both servers where
-MySQL answers `e + 0` as a double -- is written on its own, strict mode off for
-that one statement (MySQL's `SET_VAR` hint, MariaDB's `SET STATEMENT ... FOR`),
-and the warnings it drew are counted: one 1265 for each error value, and any
+that did. Tried on MySQL 8.4 and MariaDB 12.3 under the copy's strict mode: ''
+fails with 1265, and so do the integer 0, `CAST(0 AS UNSIGNED)` and each of
+those bound as a parameter; the text '0' is taken by MySQL alone, and is a
+member where the ENUM lists one. So a row holding the error value -- known by
+reading each ENUM column a second time as `e + 0 = 0`, an integer on both
+servers where MySQL answers `e + 0` as a double -- is written on its own,
+strict mode off for that one statement (MySQL's `SET_VAR` hint, MariaDB's
+`SET STATEMENT ... FOR`), with the integer 0 bound for each error value: without
+strict mode 0 stores index 0 with one 1265 on both servers, where '' is a
+member of `ENUM('', 'q')` -- index 1, stored with no warning, so the copy would
+have changed the value or, with one other warning in the row, hidden it. The
+warnings the statement drew are counted: one 1265 for each error value, and any
 more fail the copy, as the value behind them would have strictly. The count is
 the C API's `mysql_warning_count()`, as `Connection::warning_count()`, because
 MySQL prepares neither `SHOW WARNINGS` nor `SELECT @@warning_count` (1295), and

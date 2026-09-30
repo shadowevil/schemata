@@ -7,6 +7,7 @@
 
 #include "harness.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
@@ -120,7 +121,7 @@ TEST(core, a_directory_lists_one_migration_per_file) {
     CHECK_EQ(listed[0].description, std::string("create"));
     CHECK(listed[0].phase == MigrationPhase::after_schema);
     CHECK(listed[0].note.empty());
-    CHECK_EQ(listed[0].origin, (dir.path() / "0001_create.sql").string());
+    CHECK_EQ(listed[0].origin, utf8(dir.path() / "0001_create.sql"));
     CHECK(listed[0].statements.empty());
     CHECK(static_cast<bool>(listed[0].load_statements));
 
@@ -164,6 +165,22 @@ TEST(core, a_directory_hashes_each_file_as_asked) {
     const auto custom = migrations_from_directory(dir.path(), Dialect::sqlite, own);
     CHECK_EQ(custom.front().content_hash, std::format("len{}", bytes.size()));
     CHECK_EQ(custom.front().load_statements().size(), std::size_t{1});
+
+    // A hash of one's own that fails fails as it did: its std::system_error
+    // is not taken for the filesystem's.
+    DirectoryOptions failing;
+    failing.hash_function = [](std::string_view) -> std::string {
+        throw std::system_error(std::make_error_code(std::errc::io_error), "own hash");
+    };
+    try {
+        (void)migrations_from_directory(dir.path(), Dialect::sqlite, failing);
+        CHECK(false);
+    } catch (const migration_error&) {
+        CHECK(false);
+    } catch (const std::system_error& e) {
+        CHECK(e.code() == std::errc::io_error);
+        CHECK(std::string(e.what()).find("own hash") != std::string::npos);
+    }
 }
 
 // Only the newest baseline and what follows it are handed over; an older
@@ -277,7 +294,7 @@ TEST(core, a_directory_names_its_migrations_in_utf8) {
     CHECK_EQ(listed[0].id, std::string("0001_caf\xC3\xA9"));
     CHECK_EQ(listed[0].description, std::string("caf\xC3\xA9"));
     CHECK_EQ(listed[0].origin, utf8(file));
-    CHECK(listed[0].origin.find("\xC5\x81\xC3\xB3" "d\xC5\xBA") != std::string::npos);
+    CHECK(listed[0].origin.find("\xC5\x81\xC3\xB3\x64\xC5\xBA") != std::string::npos);
     CHECK(listed[0].origin.ends_with("0001_caf\xC3\xA9.sql"));
     CHECK_EQ(listed[0].load_statements().size(), std::size_t{1});
 
@@ -303,8 +320,13 @@ TEST(core, a_header_line_needs_a_space_after_its_dashes) {
     const auto list        = [&](Dialect dialect) {
         return migrations_from_directory(dir.path(), dialect, options);
     };
-    // What the servers make of it: the line stays in the statement.
+    // What the servers make of it: the line stays in the statement. SQLite
+    // reads it as a comment, the ';' in it too.
     CHECK(split_script("--phase: any\nSELECT 1;\n", Dialect::mysql).front().starts_with("--"));
+    CHECK_EQ(split_script("--phase: any;\nSELECT 1;\n", Dialect::mysql).size(),
+             std::size_t{2});
+    CHECK_EQ(split_script("--phase: any;\nSELECT 1;\n", Dialect::sqlite).size(),
+             std::size_t{1});
 
     for (const auto* header : {"--phase: any\n", "--baseline\n", "--Release: 1.0\n",
                                "-- a comment\n--phase: after_schema\n"}) {
@@ -316,6 +338,11 @@ TEST(core, a_header_line_needs_a_space_after_its_dashes) {
             CHECK(message.find("Put a space after '--'") != std::string::npos);
         }
     }
+    // The line quoted as written.
+    dir.write("0001_a.sql", "  --Release: 1.0\nSELECT 1;\n");
+    CHECK(refused<migration_history_error>([&] {
+              (void)list(Dialect::sqlite);
+          }).find("gives '--Release: 1.0' with no space") != std::string::npos);
 
     for (const auto* header :
          {"--------\n", "--note to self\n", "--x\n-- phase: before_schema\n"}) {
@@ -332,13 +359,36 @@ TEST(core, a_header_line_needs_a_space_after_its_dashes) {
     // A comment on SQLite, so the header goes on past it.
     CHECK(list(Dialect::sqlite).front().phase == MigrationPhase::before_schema);
 
-    // A space, a tab or nothing after '--': read on every dialect.
-    dir.write("0001_a.sql", "--\n--\tphase: after_schema\n-- release: 2.0\nSELECT 1;\n");
-    for (const auto dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
-        const auto listed = list(dialect);
-        CHECK(listed.front().phase == MigrationPhase::after_schema);
-        CHECK_EQ(listed.front().note, std::string("2.0"));
+    // A space, a tab or nothing after '--': read on every dialect, and so is
+    // a header whose lines end in CRLF.
+    for (const auto* header : {"--\n--\tphase: after_schema\n-- release: 2.0\n",
+                               "--\r\n-- phase: after_schema\r\n-- release: 2.0\r\n"}) {
+        dir.write("0001_a.sql", std::string(header) + "SELECT 1;\r\n");
+        for (const auto dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+            const auto listed = list(dialect);
+            CHECK(listed.front().phase == MigrationPhase::after_schema);
+            CHECK_EQ(listed.front().note, std::string("2.0"));
+        }
     }
+
+    // Only a file handed over is refused for it: one a newer baseline
+    // replaced never runs.
+    dir.write("0001_a.sql", "--phase: any\n--note\nSELECT 1;\n");
+    dir.write("0002_b.sql", "-- baseline\nSELECT 1;\n");
+    for (const auto dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        CHECK(ids_of(list(dialect)) == std::vector<std::string>{"0002_b"});
+    }
+    dir.write("0003_c.sql", "--note\nSELECT 1;\n");
+    CHECK_EQ(list(Dialect::sqlite).size(), std::size_t{2});
+    for (const auto dialect : {Dialect::mysql, Dialect::mariadb}) {
+        CHECK(refused<migration_history_error>([&] {
+                  (void)list(dialect);
+              }).find("0003_c.sql") != std::string::npos);
+    }
+    dir.write("0003_c.sql", "--baseline\nSELECT 1;\n");
+    CHECK(refused<migration_history_error>([&] {
+              (void)list(Dialect::sqlite);
+          }).find("gives '--baseline' with no space") != std::string::npos);
 }
 
 // What cannot be read as a migration file is refused, naming it: a note
@@ -376,8 +426,43 @@ TEST(core, a_directory_refuses_what_is_no_migration_file) {
             [&] { (void)migrations_from_directory(dir.path(), Dialect::sqlite); });
         CHECK(dangling.find("0002_link.sql") != std::string::npos);
         CHECK(dangling.find("link to nothing") != std::string::npos);
+        dir.remove("0002_link.sql");
+    }
+
+    // A link to itself: there is no telling what it is, and that is said,
+    // not taken for a link to nothing.
+    std::error_code looped;
+    std::filesystem::create_symlink(dir.path() / "0002_loop.sql", dir.path() / "0002_loop.sql",
+                                    looped);
+    if (!looped) {
+        const auto loop = refused<migration_error>(
+            [&] { (void)migrations_from_directory(dir.path(), Dialect::sqlite); });
+        CHECK(loop.find("0002_loop.sql") != std::string::npos);
+        CHECK(loop.find("cannot tell whether") != std::string::npos);
+        dir.remove("0002_loop.sql");
     }
 }
+
+#ifndef _WIN32
+// A POSIX name is whatever bytes it was given: one that is no UTF-8 is
+// refused, its bytes shown escaped, rather than recorded as an id no history
+// stores as text.
+TEST(core, a_migration_file_not_named_in_utf8_is_refused) {
+    const TempDirectory dir;
+    dir.write("0001_a.sql", "SELECT 1;\n");
+    dir.write("0002_caf\xE9.sql", "SELECT 2;\n");
+    if (!std::filesystem::exists(dir.path() / "0002_caf\xE9.sql")) {
+        return;  // a filesystem that takes only UTF-8 names
+    }
+    const auto message = refused<migration_error>(
+        [&] { (void)migrations_from_directory(dir.path(), Dialect::sqlite); });
+    CHECK(message.find("0002_caf\\xE9.sql") != std::string::npos);
+    CHECK(message.find("not named in UTF-8") != std::string::npos);
+    CHECK(std::ranges::all_of(message, [](char c) {
+        return static_cast<unsigned char>(c) >= 0x20 && static_cast<unsigned char>(c) < 0x7F;
+    }));
+}
+#endif
 
 // A file changed after the directory was listed is refused when it comes to
 // be loaded, rather than run as something its hash does not describe.

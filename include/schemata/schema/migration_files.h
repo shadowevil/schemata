@@ -63,7 +63,11 @@ struct DirectoryOptions {
 /// named. The id is the name without `.sql` (`0004_seed_world_content`), the
 /// description what follows the first underscore. Both are the name's UTF-8
 /// on every platform -- on Windows too, where a path's `string()` is the ANSI
-/// code page's -- and so is `origin`, and every path a message names. Two
+/// code page's -- and so is `origin`, and every path a message names; a path
+/// that is no UTF-8 -- a POSIX name is whatever bytes it was given -- is
+/// refused, its bytes shown escaped. An id is the name's bytes, not
+/// Unicode-normalized: a name spelled in NFD records another id than the
+/// same name in NFC. Two
 /// files whose leading numbers are one number -- `0004_a.sql` and `4_b.sql`
 /// too -- are refused, both named.
 ///
@@ -97,7 +101,9 @@ struct DirectoryOptions {
 /// no space after `--` is refused, naming the file. Any other such line --
 /// `--note`, `-------` -- is a comment on SQLite, which reads `--` alone as
 /// one, and is refused on the MySQL family, naming the file, for the reason
-/// above.
+/// above. Both refusals hold only for a file from the newest baseline onward
+/// -- the files returned, which could run; an older file sends nothing, and
+/// is not refused for a line no server will read.
 ///
 /// **Baselines.** A project may squash its history into a baseline: a file
 /// that states in full what the files before it built up, marked `--
@@ -135,13 +141,16 @@ struct DirectoryOptions {
 /// Nothing is sent to a database.
 ///
 /// \throws migration_error when `directory` is not a directory, a file in it
-///         cannot be read, a `.sql` entry is a symbolic link to nothing, a
-///         name has no UTF-8 (half a surrogate pair, on Windows), or
-///         `note_directive` is `phase` or `baseline`.
+///         cannot be read, a `.sql` entry is a symbolic link to nothing or
+///         one whose kind cannot be read, a name has no UTF-8 (half a
+///         surrogate pair on Windows, bytes that are none on POSIX), or
+///         `note_directive` is `phase` or `baseline`. What
+///         `DirectoryOptions::hash_function` throws is thrown as it is.
 /// \throws migration_history_error (a `schema_error`) for a `.sql` file named
 ///         outside the pattern, an unknown phase, a directive given twice or a
 ///         `baseline` given a value, a header line with no space after its
-///         `--` (on SQLite only where it spells a directive), and a file that
+///         `--` (on SQLite only where it spells a directive; in a file from
+///         the newest baseline onward), and a file that
 ///         begins with a UTF-16 byte order mark (`MigrationRefusal::malformed`);
 ///         two files sharing a number (`MigrationRefusal::duplicate`); and
 ///         numbers that order the files otherwise than their ids (`malformed`);

@@ -712,10 +712,13 @@ are already there (`INSERT OR REPLACE`, `ON DUPLICATE KEY UPDATE`). A baseline
 is a **new** file, numbered after every file any database has run: one numbered
 lower is refused as out of order, since the ids a database recorded anchor the
 order, and an existing file turned into a baseline is refused as changed. Two
-files of one number, a `.sql` file named otherwise, an unknown phase and a
-header line with no space after its `--` (`--phase: any`, which MySQL and
-MariaDB would not read as a comment) are each refused, naming the file. Ids,
-descriptions and origins are the file names' UTF-8 on every platform. The
+files of one number, a `.sql` file named otherwise and an unknown phase are
+each refused, naming the file; so is a header line with no space after its
+`--` (`--phase: any`, which MySQL and MariaDB would not read as a comment) in
+a file from the newest baseline onward -- on SQLite only a line spelling a
+directive, any other being a comment there. Ids, descriptions and origins are
+the file names' UTF-8 on every platform, byte for byte: a name is not
+normalized, so one spelled in NFD records another id than in NFC. The
 hash is Schemata's own; `options.hash = FileHash::fnv1a64` takes the standard
 FNV-1a 64 of the bytes instead, for a history another loader recorded that
 way, and `options.hash_function` any other.

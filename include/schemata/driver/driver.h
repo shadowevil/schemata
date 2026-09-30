@@ -572,9 +572,9 @@ public:
     /// server counts them: on MySQL and MariaDB the C API's
     /// `mysql_warning_count()`, read as soon as the statement has run. The
     /// whole count, where `SHOW WARNINGS` lists at most `max_error_count` of
-    /// them -- and on MySQL is not a statement that can be prepared, nor
-    /// `SELECT @@warning_count`. Nothing for SQLite, which has no warnings,
-    /// and for a driver that does not say.
+    /// them. `SHOW WARNINGS` and `SELECT @@warning_count` cannot be prepared
+    /// on MySQL (1295). Nothing for SQLite, which has no warnings, and for a
+    /// driver that does not say.
     [[nodiscard]] virtual std::optional<std::int64_t> warning_count() const {
         return std::nullopt;
     }

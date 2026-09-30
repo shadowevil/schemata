@@ -20,6 +20,8 @@
 namespace schemata {
 namespace {
 
+using detail::valid_utf8;
+
 /// The history key's column type on the MySQL family.
 ///
 /// Four bytes for every character the key used to hold, so a table made by an
@@ -587,49 +589,6 @@ void record_inert(driver::Connection& c, const Migration& migration) {
         records.emplace(record.id, std::move(record));
     }
     return records;
-}
-
-/// Whether `text` is well-formed UTF-8: no stray continuation byte, no
-/// truncated or overlong sequence, no surrogate, nothing past U+10FFFF.
-[[nodiscard]] bool valid_utf8(std::string_view text) {
-    std::size_t i = 0;
-    while (i < text.size()) {
-        const auto lead = static_cast<unsigned char>(text[i]);
-        std::size_t   length = 0;
-        std::uint32_t point  = 0;
-        if (lead < 0x80) {
-            ++i;
-            continue;
-        }
-        if ((lead & 0xE0) == 0xC0) {
-            length = 2;
-            point  = lead & 0x1F;
-        } else if ((lead & 0xF0) == 0xE0) {
-            length = 3;
-            point  = lead & 0x0F;
-        } else if ((lead & 0xF8) == 0xF0) {
-            length = 4;
-            point  = lead & 0x07;
-        } else {
-            return false;
-        }
-        if (i + length > text.size()) {
-            return false;
-        }
-        for (std::size_t k = 1; k < length; ++k) {
-            const auto next = static_cast<unsigned char>(text[i + k]);
-            if ((next & 0xC0) != 0x80) {
-                return false;
-            }
-            point = (point << 6) | (next & 0x3F);
-        }
-        const std::uint32_t least = length == 2 ? 0x80 : length == 3 ? 0x800 : 0x10000;
-        if (point < least || point > 0x10FFFF || (point >= 0xD800 && point <= 0xDFFF)) {
-            return false;
-        }
-        i += length;
-    }
-    return true;
 }
 
 /// Refuse a statement string holding more than one statement.

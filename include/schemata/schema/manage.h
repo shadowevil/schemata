@@ -181,7 +181,8 @@ struct CopySchemaResult {
 /// non-strict insert stores for a value the ENUM does not list, and which
 /// neither server takes back strictly as '', as 0 or otherwise. A row holding
 /// one is written on its own, without strict mode for that statement alone
-/// (MySQL's `SET_VAR` hint, MariaDB's `SET STATEMENT`), and the copy fails
+/// (MySQL's `SET_VAR` hint, MariaDB's `SET STATEMENT`) and with the integer 0
+/// -- the error value's index, where '' may be a member -- and the copy fails
 /// unless the statement drew exactly one warning for each error value in it
 /// (`Connection::warning_count()`). A SET's '' is its empty set, which copies
 /// strictly.
