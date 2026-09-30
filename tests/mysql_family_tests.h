@@ -33,6 +33,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <functional>
 #include <limits>
 #include <map>
 #include <span>
@@ -3156,6 +3157,135 @@ inline void schema_and_table_exists_look_in_a_named_schema(std::string_view p,
     auto bare = c(options);
     CHECK(schemata::table_exists(*bare, "te_remote", y.name()));
     CHECK_THROWS_AS((void)schemata::table_exists(*bare, "te_remote"), schemata::schema_error);
+}
+
+/// The statements a call sends, as the server counts them: `Questions`,
+/// which counts each Execute and leaves out a Prepare and a Close. The read
+/// that reports the count is counted too, once for each measurement.
+inline std::int64_t statements_sent(schemata::driver::Connection& db,
+                                    const std::function<void()>&  call) {
+    const auto questions = [&] { return std::stoll(session_status(db, "Questions")); };
+    const auto before    = questions();
+    call();
+    return questions() - before - 1;
+}
+
+/// read_schema() reads each catalog once for the whole schema, so what it
+/// sends does not grow with the tables: 28 tables read a table at a time cost
+/// the pilot 117 statements and 90 ms (R43). Nine on MySQL, the CHECKs read
+/// from two catalogs, and eight on MariaDB, for three tables and for fifteen,
+/// each with a unique index, a CHECK and all but the first a foreign key.
+inline void read_schema_sends_as_many_statements_for_fifteen_tables_as_for_three(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    const auto sent = [&](int count) {
+        auto  s  = scratch(p, port, c);
+        auto& db = s.db();
+        for (int n = 0; n < count; ++n) {
+            db.execute(std::format(
+                "CREATE TABLE rs_t{0} (id BIGINT NOT NULL PRIMARY KEY, code VARCHAR(16) NOT "
+                "NULL, parent_id BIGINT NULL, UNIQUE KEY UX_rs_t{0}_code (code), CONSTRAINT "
+                "CK_rs_t{0}_code CHECK (code <> ''){1})",
+                n,
+                n == 0 ? std::string{}
+                       : std::format(", CONSTRAINT FK_rs_t{} FOREIGN KEY (parent_id) "
+                                     "REFERENCES rs_t{} (id)",
+                                     n, n - 1)));
+        }
+        schemata::SchemaSnapshot snapshot;
+        const auto statements =
+            statements_sent(db, [&] { snapshot = schemata::read_schema(db); });
+        CHECK_EQ(snapshot.tables.size(), static_cast<std::size_t>(count));
+        for (const auto& table : snapshot.tables) {
+            CHECK_EQ(table.checks.size(), std::size_t{1});
+            CHECK_EQ(table.foreign_keys.size(), std::size_t{table.name == "rs_t0" ? 0u : 1u});
+            CHECK(table.find_index(std::format("UX_{}_code", table.name)) != nullptr);
+            CHECK(table.find_column("id") != nullptr && table.find_column("id")->primary_key);
+        }
+        return statements;
+    };
+    const auto three   = sent(3);
+    const auto fifteen = sent(15);
+    CHECK_EQ(three, fifteen);
+    CHECK_EQ(three, std::int64_t{p == "MYSQL" ? 9 : 8});
+}
+
+/// list_tables() is the names read_schema() reads, in its order, in one
+/// statement: base tables, a system-versioned one on MariaDB, and never a
+/// view, a sequence or the library's bookkeeping. A named schema is bound,
+/// the session stays where it is, and one the server has no schema by is
+/// refused as read_schema() refuses it.
+inline void list_tables_names_what_read_schema_reads_in_one_statement(std::string_view p,
+                                                                     std::uint16_t    port,
+                                                                     const ConnectFn& c) {
+    auto        s       = scratch(p, port, c);
+    auto&       db      = s.db();
+    auto        options = scratch_options(p, port, s);
+    const ExtraDatabase y(options, c, make_scratch_name() + "_y");
+    (void)schemata::ensure_database(db, y.name());
+
+    const auto names = [](const schemata::SchemaSnapshot& snapshot) {
+        std::vector<std::string> out;
+        for (const auto& table : snapshot.tables) {
+            out.push_back(table.name);
+        }
+        return out;
+    };
+    const auto listed = [&](std::string_view schema) {
+        std::vector<std::string> out;
+        CHECK_EQ(statements_sent(db, [&] { out = schemata::list_tables(db, schema); }),
+                 std::int64_t{1});
+        return out;
+    };
+
+    // An empty schema has no tables, and is there.
+    CHECK(listed(y.name()).empty());
+
+    for (const auto& schema : {s.name(), y.name()}) {
+        db.execute(std::format("CREATE TABLE {}.lt_b (id INT PRIMARY KEY)", schema));
+        db.execute(std::format("CREATE TABLE {0}.lt_a (id INT PRIMARY KEY, b INT, CONSTRAINT "
+                               "FK_lt_a_b_{1} FOREIGN KEY (b) REFERENCES {0}.lt_b (id))",
+                               schema, schema == s.name() ? "s" : "y"));
+        db.execute(std::format("CREATE TABLE {}.__schemata_lt (id INT PRIMARY KEY)", schema));
+        db.execute(std::format("CREATE VIEW {}.lt_view AS SELECT id FROM {}.lt_a", schema,
+                               schema));
+        if (db.dialect() == schemata::Dialect::mariadb) {
+            db.execute(std::format(
+                "CREATE TABLE {}.lt_versioned (id INT PRIMARY KEY) WITH SYSTEM VERSIONING",
+                schema));
+            db.execute(std::format("CREATE SEQUENCE {}.lt_sequence", schema));
+        }
+    }
+    (void)schemata::ensure_schema(db, schemata::Model{});  // the bookkeeping tables
+
+    const std::vector<std::string> expected =
+        db.dialect() == schemata::Dialect::mariadb
+            ? std::vector<std::string>{"lt_a", "lt_b", "lt_versioned"}
+            : std::vector<std::string>{"lt_a", "lt_b"};
+    const auto own = listed({});
+    CHECK(own == expected);
+    CHECK(own == names(schemata::read_schema(db)));
+    const auto other = listed(y.name());
+    CHECK(other == expected);
+    CHECK(other == names(schemata::read_schema(db, y.name())));
+    CHECK(listed(s.name()) == own);
+    CHECK_EQ(current_schema(db), s.name());
+
+    std::string said;
+    try {
+        (void)schemata::list_tables(db, "schemata_test_no_such_schema");
+    } catch (const schemata::schema_error& e) {
+        said = e.what();
+    }
+    CHECK(said.find("there is no schema 'schemata_test_no_such_schema'") != std::string::npos);
+    CHECK_THROWS_AS((void)schemata::list_tables(db, std::string_view("a\0b", 3)),
+                    schemata::schema_error);
+
+    // Nothing is switched, so a connection with no default schema may name one,
+    // and has no tables of its own.
+    options.database.clear();
+    auto bare = c(options);
+    CHECK(schemata::list_tables(*bare, y.name()) == expected);
+    CHECK(schemata::list_tables(*bare).empty());
 }
 
 /// A reused statement is one Execute per run: reset() asks nothing of the

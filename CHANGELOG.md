@@ -5,8 +5,8 @@ versioning, with the caveat that everything before 1.0 may change.
 
 ## Unreleased
 
-What the pilot reported from rc.11: R29, R30, R31, R35, R36 and R37, and from
-its friction list K1, K2, K4 and K5; and M3 and M4, from review.
+What the pilot reported from rc.11: R29, R30, R31, R35, R36, R37 and R43, and
+from its friction list K1, K2, K4 and K5; and M3 and M4, from review.
 
 ### Upgrading from rc.11
 
@@ -107,6 +107,35 @@ its friction list K1, K2, K4 and K5; and M3 and M4, from review.
 
 ### Schemas
 
+- **`read_schema()` costs a fixed number of statements on MySQL and MariaDB**
+  (the pilot's R43). It read each table's columns, indexes, foreign keys and
+  CHECKs with statements of their own: 117 statements for a 28-table schema
+  with 114 CHECKs, 85 to 91 ms in a Release build on MySQL 8.4 where the
+  catalogs answer in about 13, and 1.3 s on MariaDB 12.3. Each catalog is now
+  read once for the whole schema and its rows grouped by table in the
+  client -- nine statements on MySQL and eight on MariaDB, whatever the
+  number of tables, measured by the server's own count -- and the same schema
+  reads in 10 to 11 ms on MySQL and about 45 ms on MariaDB, most of it
+  MariaDB's scan of every schema for the keys others hold onto this one. No
+  two catalogs are joined on the server: MySQL's CHECKs are read from
+  `TABLE_CONSTRAINTS` and `CHECK_CONSTRAINTS` apart and matched by name, as
+  their join took 90 to 120 ms at a schema's scope, and a foreign key's
+  columns and rules apart likewise, as MariaDB took 40 to 80 ms to join
+  those. The snapshot is the same, field for field, compared against the
+  old reader on rich fixtures on both servers and on seven real MariaDB
+  schemas, with one exception, a fix: on MySQL a table with a unique index
+  named as another table's CHECK was read as holding that CHECK too, which
+  the old join matched by name alone.
+- **`list_tables(connection, schema = {})`** names the tables `read_schema()`
+  would read, in its order and nothing else about them, in one statement:
+  base tables, a MariaDB system-versioned one included, and never a view, a
+  sequence or the library's `__schemata_*` bookkeeping; on SQLite, out of
+  `sqlite_master`, a virtual table and its shadow tables as `read_schema()`
+  lists them. A named schema is MySQL and MariaDB only, bound as a value
+  rather than spliced into the statement, and refused as `read_schema()`
+  refuses it when it cannot be an identifier or the server has no schema by
+  it; the session stays where it is, so a connection with no default schema
+  may name one.
 - **A column that names no collation follows the model's default** (the
   pilot's R30). After rc.11 healed rc.10-built MySQL 8.4 schemas with
   `alter_table_collation`, 13 text columns stayed `utf8mb4_0900_ai_ci` under

@@ -891,6 +891,7 @@ window.SCHEMATA_DOCS.push({
 <tr><td><code>is_mysql_family</code></td><td>function</td><td><a href="#/dialects">Dialects</a></td></tr>
 <tr><td><code>is_null</code> / <code>is_not_null</code></td><td>function</td><td><a href="#/predicates">Predicates</a></td></tr>
 <tr><td><code>like</code></td><td>function</td><td><a href="#/predicates">Predicates</a></td></tr>
+<tr><td><code>list_tables</code></td><td>function</td><td><a href="#/snapshot">Reading a live schema</a></td></tr>
 <tr><td><code>mariadb</code> / <code>mysql</code> / <code>sqlite</code></td><td>factory</td><td><a href="#/connecting">Connecting</a></td></tr>
 <tr><td><code>materialise</code></td><td>function</td><td><a href="#/dml">DML generation</a></td></tr>
 <tr><td><code>max_varchar_length</code> and friends</td><td>constant</td><td><a href="#/types">Column types</a></td></tr>

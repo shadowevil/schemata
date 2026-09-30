@@ -1,5 +1,6 @@
 #include "harness.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 
@@ -741,6 +742,30 @@ TEST(sqlite, a_virtual_table_and_its_shadow_tables_are_marked_and_not_scaffolded
     CHECK_EQ(files.size(), std::size_t{3});
     CHECK_EQ(fts_files, 0);
     CHECK_EQ(schemata::scaffold::omissions(snapshot).size(), std::size_t{6});
+}
+
+TEST(sqlite, list_tables_names_what_read_schema_reads) {
+    // The names alone, out of sqlite_master: a virtual table and its shadow
+    // tables as read_schema() reads them, and neither a view, the library's
+    // bookkeeping nor SQLite's own tables.
+    auto db = memory_db();
+    db->execute("CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT)");
+    db->execute("CREATE VIRTUAL TABLE notes_fts USING fts5(title, body)");
+    db->execute("CREATE VIEW notes_view AS SELECT id FROM notes");
+    db->execute("INSERT INTO notes (body) VALUES ('x')");  // sqlite_sequence
+    (void)ensure_schema(*db, Model{});                     // __schemata_meta
+
+    std::vector<std::string> read;
+    for (const auto& table : read_schema(*db).tables) {
+        read.push_back(table.name);
+    }
+    const auto listed = list_tables(*db);
+    CHECK(listed == read);
+    CHECK_EQ(listed.size(), std::size_t{7});  // notes, notes_fts and five shadows
+    CHECK(std::find(listed.begin(), listed.end(), "notes_fts_data") != listed.end());
+
+    // A connection is one database, `main` included.
+    CHECK_THROWS_AS((void)list_tables(*db, "main"), schema_error);
 }
 
 // ---------------------------------------------------------------------------

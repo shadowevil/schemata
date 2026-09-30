@@ -5,6 +5,9 @@
 #include <utility>
 #include <cctype>
 #include <format>
+#include <map>
+#include <string>
+#include <vector>
 
 #include <schemata/core/error.h>
 #include <schemata/core/identifier.h>
@@ -1636,18 +1639,58 @@ struct TextShape {
            type != ColumnType::real32 && type != ColumnType::decimal;
 }
 
-void read_mysql_columns(driver::Connection& c, SnapshotTable& table, Dialect dialect) {
+/// The tables `read_mysql` reads, by their names as the catalog prints them.
+///
+/// Each catalog is read once for the whole schema, never once a table, and
+/// every row names the table it belongs to. A row naming none of these -- a
+/// view's, a MariaDB sequence's, a bookkeeping table's -- is passed over.
+/// Matched byte for byte: every catalog prints a table's name as `TABLES` does.
+class TablesByName {
+public:
+    explicit TablesByName(std::vector<SnapshotTable>& tables) {
+        for (auto& table : tables) {
+            by_name_.emplace(table.name, &table);
+        }
+    }
+
+    /// The table named in column `column` of the current row, or null.
+    [[nodiscard]] SnapshotTable* find(driver::Statement& stmt, int column) {
+        if (stmt.is_null(column)) {
+            return nullptr;
+        }
+        // The rows come ordered by table, so the one before is usually it.
+        auto name = stmt.get_string(column);
+        if (!looked_ || name != last_name_) {
+            const auto it = by_name_.find(name);
+            last_         = it == by_name_.end() ? nullptr : it->second;
+            last_name_    = std::move(name);
+            looked_       = true;
+        }
+        return last_;
+    }
+
+private:
+    std::map<std::string, SnapshotTable*, std::less<>> by_name_;
+    std::string                                        last_name_;
+    SnapshotTable*                                     last_   = nullptr;
+    bool                                               looked_ = false;
+};
+
+void read_mysql_columns(driver::Connection& c, TablesByName& tables, Dialect dialect) {
     auto stmt = c.prepare(
         "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, "
         "       EXTRA, CHARACTER_MAXIMUM_LENGTH, COLUMN_KEY, "
         "       NUMERIC_PRECISION, NUMERIC_SCALE, DATETIME_PRECISION, "
-        "       COLLATION_NAME, GENERATION_EXPRESSION "
+        "       COLLATION_NAME, GENERATION_EXPRESSION, TABLE_NAME "
         "FROM information_schema.COLUMNS "
-        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? "
-        "ORDER BY ORDINAL_POSITION");
-    stmt->bind(0, std::string_view{table.name});
+        "WHERE TABLE_SCHEMA = DATABASE() "
+        "ORDER BY TABLE_NAME, ORDINAL_POSITION");
 
     while (stmt->step()) {
+        SnapshotTable* table = tables.find(*stmt, 13);
+        if (table == nullptr) {
+            continue;
+        }
         // The two columns a MariaDB system-versioned table keeps its period in.
         // Declared implicitly they are invisible and never listed here at all;
         // declared by name (`GENERATED ALWAYS AS ROW START`) they are listed
@@ -1759,7 +1802,7 @@ void read_mysql_columns(driver::Connection& c, SnapshotTable& table, Dialect dia
             column.collation = stmt->get_string(11);
         }
 
-        table.columns.push_back(std::move(column));
+        table->columns.push_back(std::move(column));
     }
 }
 
@@ -1785,26 +1828,31 @@ void mark_constraint_backed_indexes(SnapshotTable& table) {
     }
 }
 
-void read_mysql_indexes(driver::Connection& c, SnapshotTable& table) {
+void read_mysql_indexes(driver::Connection& c, TablesByName& tables,
+                        std::vector<SnapshotTable>& read) {
     // SUB_PART is the prefix length, and COLUMN_NAME is NULL for a functional
     // index -- MySQL's `((lower(email)))`. A model can declare neither, and
     // reporting one as an ordinary index had the differ propose dropping it on
     // every run, which took every other change to the table down with it.
     auto stmt = c.prepare(
-        "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, SUB_PART "
+        "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, SUB_PART, TABLE_NAME "
         "FROM information_schema.STATISTICS "
-        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? "
-        "ORDER BY INDEX_NAME, SEQ_IN_INDEX");
-    stmt->bind(0, std::string_view{table.name});
+        "WHERE TABLE_SCHEMA = DATABASE() "
+        "ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX");
 
     // STATISTICS reports one row per index *column*, so a composite index
     // arrives spread across several rows in SEQ_IN_INDEX order.
     while (stmt->step()) {
-        const auto name       = stmt->get_string(0);
-        const bool unique     = stmt->get_int64(1) == 0;
-        const bool expression = stmt->is_null(2);
-        const bool prefix     = !stmt->is_null(3);
-        const auto column     = expression ? std::string{} : stmt->get_string(2);
+        SnapshotTable* found = tables.find(*stmt, 4);
+        if (found == nullptr) {
+            continue;
+        }
+        SnapshotTable& table      = *found;
+        const auto     name       = stmt->get_string(0);
+        const bool     unique     = stmt->get_int64(1) == 0;
+        const bool     expression = stmt->is_null(2);
+        const bool     prefix     = !stmt->is_null(3);
+        const auto     column     = expression ? std::string{} : stmt->get_string(2);
 
         auto it = std::find_if(table.indexes.begin(), table.indexes.end(),
                                [&](const SnapshotIndex& i) { return i.name == name; });
@@ -1823,50 +1871,73 @@ void read_mysql_indexes(driver::Connection& c, SnapshotTable& table) {
 
     // The primary key is reported as an index named PRIMARY; mark the columns
     // rather than treating it as a separate object.
-    if (const auto* primary = table.find_index("PRIMARY")) {
-        for (const auto& name : primary->columns) {
-            for (auto& column : table.columns) {
-                if (column.name == name) {
-                    column.primary_key = true;
+    for (auto& table : read) {
+        if (const auto* primary = table.find_index("PRIMARY")) {
+            for (const auto& name : primary->columns) {
+                for (auto& column : table.columns) {
+                    if (column.name == name) {
+                        column.primary_key = true;
+                    }
                 }
             }
         }
     }
 }
 
-void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
+void read_mysql_foreign_keys(driver::Connection& c, TablesByName& tables) {
+    // REFERENTIAL_CONSTRAINTS is what carries ON DELETE and ON UPDATE;
+    // KEY_COLUMN_USAGE alone would silently report a cascade as no action.
+    // The two are read apart and matched here by table and name, as a key's
+    // name is unique in its schema: joined on the server at a schema's scope,
+    // MariaDB took 40 to 80 ms where reading each costs one or two.
+    struct Rules {
+        std::string on_delete;
+        std::string on_update;
+    };
+    std::map<std::pair<std::string, std::string>, Rules> rules;
+    {
+        auto stmt = c.prepare("SELECT TABLE_NAME, CONSTRAINT_NAME, DELETE_RULE, UPDATE_RULE "
+                              "FROM information_schema.REFERENTIAL_CONSTRAINTS "
+                              "WHERE CONSTRAINT_SCHEMA = DATABASE()");
+        while (stmt->step()) {
+            rules.emplace(std::pair{stmt->get_string(0), stmt->get_string(1)},
+                          Rules{stmt->get_string(2), stmt->get_string(3)});
+        }
+    }
+
     // The referenced schema as well as the table. Scoped to DATABASE() on the
     // holding side only, so a key into another schema is read like any other
     // -- and read as one: without the schema, `world.items` came back as a key
     // onto this schema's `items`, whether or not there was one.
     auto stmt = c.prepare(
-        "SELECT k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, "
-        "       k.REFERENCED_COLUMN_NAME, r.DELETE_RULE, r.UPDATE_RULE, "
-        "       CASE WHEN k.REFERENCED_TABLE_SCHEMA = k.TABLE_SCHEMA THEN '' "
-        "            ELSE k.REFERENCED_TABLE_SCHEMA END "
-        "FROM information_schema.KEY_COLUMN_USAGE k "
-        "JOIN information_schema.REFERENTIAL_CONSTRAINTS r "
-        "  ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA "
-        " AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME "
-        "WHERE k.TABLE_SCHEMA = DATABASE() AND k.TABLE_NAME = ? "
-        "  AND k.REFERENCED_TABLE_NAME IS NOT NULL "
-        "ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION");
-    stmt->bind(0, std::string_view{table.name});
-
-    // REFERENTIAL_CONSTRAINTS is what carries ON DELETE and ON UPDATE;
-    // KEY_COLUMN_USAGE alone would silently report a cascade as no action.
+        "SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, "
+        "       REFERENCED_COLUMN_NAME, TABLE_NAME, "
+        "       CASE WHEN REFERENCED_TABLE_SCHEMA = TABLE_SCHEMA THEN '' "
+        "            ELSE REFERENCED_TABLE_SCHEMA END "
+        "FROM information_schema.KEY_COLUMN_USAGE "
+        "WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL "
+        "ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION");
     while (stmt->step()) {
-        const auto name = stmt->get_string(0);
+        SnapshotTable* found = tables.find(*stmt, 4);
+        if (found == nullptr) {
+            continue;
+        }
+        SnapshotTable& table = *found;
+        const auto     name  = stmt->get_string(0);
 
         auto it = std::find_if(table.foreign_keys.begin(), table.foreign_keys.end(),
                                [&](const SnapshotForeignKey& f) { return f.name == name; });
         if (it == table.foreign_keys.end()) {
+            const auto rule = rules.find(std::pair{table.name, name});
+            if (rule == rules.end()) {
+                continue;  // gone between the two reads
+            }
             SnapshotForeignKey fk;
             fk.name              = name;
-            fk.referenced_schema = stmt->is_null(6) ? std::string{} : stmt->get_string(6);
+            fk.referenced_schema = stmt->is_null(5) ? std::string{} : stmt->get_string(5);
             fk.referenced_table  = stmt->get_string(2);
-            fk.on_delete        = parse_action(stmt->get_string(4));
-            fk.on_update        = parse_action(stmt->get_string(5));
+            fk.on_delete         = parse_action(rule->second.on_delete);
+            fk.on_update         = parse_action(rule->second.on_update);
             table.foreign_keys.push_back(std::move(fk));
             it = std::prev(table.foreign_keys.end());
         }
@@ -1894,62 +1965,87 @@ void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
 /// the server's own escapes, `'it\'s'`, which the differ reads as the server
 /// would.
 ///
-/// The two spell the query differently. MariaDB's `CHECK_CONSTRAINTS` carries
-/// `TABLE_NAME`; MySQL's does not, and has to be joined back through
-/// `TABLE_CONSTRAINTS` to find out which table a constraint is on.
-void read_mysql_checks(driver::Connection& c, SnapshotTable& table, Dialect dialect) {
+/// The two spell it differently. MariaDB's `CHECK_CONSTRAINTS` carries
+/// `TABLE_NAME`, and is read alone. MySQL's does not: which table a CHECK is
+/// on is in `TABLE_CONSTRAINTS`, and the two are read separately and matched
+/// by name here, a CHECK's name being unique in its schema on MySQL. Never
+/// joined on the server: at a schema's scope MySQL 8.4 took 90 to 120 ms to
+/// join the two, in every form of the join tried, where reading both costs 2
+/// to 4.
+/// Only `TABLE_CONSTRAINTS` rows of type CHECK are matched, so a unique index
+/// that shares a CHECK's name on another table does not take it too.
+void read_mysql_checks(driver::Connection& c, TablesByName& tables, Dialect dialect) {
     if (dialect == Dialect::mariadb) {
         // LEVEL says whether a CHECK was written beside a column, which
         // decides how it can be dropped. MariaDB before 10.5.10 has no such
         // column, and every CHECK is read as a table's there.
-        try {
-            auto stmt = c.prepare("SELECT CONSTRAINT_NAME, CHECK_CLAUSE, LEVEL "
-                                  "FROM information_schema.CHECK_CONSTRAINTS "
-                                  "WHERE CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME = ? "
-                                  "ORDER BY CONSTRAINT_NAME");
-            stmt->bind(0, std::string_view{table.name});
-            std::vector<SnapshotCheck> read;
-            while (stmt->step()) {
-                SnapshotCheck check{stmt->get_string(0), {}, stmt->get_string(1)};
-                check.column_level = !stmt->is_null(2) && stmt->get_string(2) == "Column";
-                read.push_back(std::move(check));
+        for (const bool levelled : {true, false}) {
+            try {
+                auto stmt = c.prepare(
+                    levelled ? "SELECT CONSTRAINT_NAME, CHECK_CLAUSE, TABLE_NAME, LEVEL "
+                               "FROM information_schema.CHECK_CONSTRAINTS "
+                               "WHERE CONSTRAINT_SCHEMA = DATABASE() "
+                               "ORDER BY TABLE_NAME, CONSTRAINT_NAME"
+                             : "SELECT CONSTRAINT_NAME, CHECK_CLAUSE, TABLE_NAME "
+                               "FROM information_schema.CHECK_CONSTRAINTS "
+                               "WHERE CONSTRAINT_SCHEMA = DATABASE() "
+                               "ORDER BY TABLE_NAME, CONSTRAINT_NAME");
+                std::vector<std::pair<SnapshotTable*, SnapshotCheck>> read;
+                while (stmt->step()) {
+                    SnapshotTable* table = tables.find(*stmt, 2);
+                    if (table == nullptr) {
+                        continue;
+                    }
+                    SnapshotCheck check{stmt->get_string(0), {}, stmt->get_string(1)};
+                    check.column_level =
+                        levelled && !stmt->is_null(3) && stmt->get_string(3) == "Column";
+                    read.emplace_back(table, std::move(check));
+                }
+                for (auto& [table, check] : read) {
+                    table->checks.push_back(std::move(check));
+                }
+                return;
+            } catch (const database_error&) {
+                // No LEVEL (1054), and the query without it says whether
+                // there is a catalog to read at all.
             }
-            table.checks.insert(table.checks.end(), read.begin(), read.end());
-            return;
-        } catch (const database_error&) {
-            // No LEVEL (1054), or no catalog the query below can read either;
-            // that one says which.
         }
+        return;
     }
+
+    // MySQL's clause by the constraint's name. A MySQL before 8.0.16 has no
+    // CHECK_CONSTRAINTS, because it has no CHECK: it parses one and throws it
+    // away. Reading no constraints is the truth there. `guard_server` refuses
+    // to write one in the first place, so nothing is silently unenforced.
+    std::map<std::string, std::string, std::less<>> clauses;
     try {
-        auto stmt = c.prepare(
-            dialect == Dialect::mariadb
-                ? "SELECT CONSTRAINT_NAME, CHECK_CLAUSE "
-                  "FROM information_schema.CHECK_CONSTRAINTS "
-                  "WHERE CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME = ? "
-                  "ORDER BY CONSTRAINT_NAME"
-                : "SELECT c.CONSTRAINT_NAME, c.CHECK_CLAUSE "
-                  "FROM information_schema.CHECK_CONSTRAINTS c "
-                  "JOIN information_schema.TABLE_CONSTRAINTS t "
-                  "  ON t.CONSTRAINT_SCHEMA = c.CONSTRAINT_SCHEMA "
-                  " AND t.CONSTRAINT_NAME = c.CONSTRAINT_NAME "
-                  "WHERE t.TABLE_SCHEMA = DATABASE() AND t.TABLE_NAME = ? "
-                  "ORDER BY c.CONSTRAINT_NAME");
-        stmt->bind(0, std::string_view{table.name});
+        auto stmt = c.prepare("SELECT CONSTRAINT_NAME, CHECK_CLAUSE "
+                              "FROM information_schema.CHECK_CONSTRAINTS "
+                              "WHERE CONSTRAINT_SCHEMA = DATABASE()");
         while (stmt->step()) {
             // MySQL escapes the printed clause once more for the catalog, and
             // MariaDB does not; see `detail::mysql_check_clause`.
-            auto clause = stmt->get_string(1);
-            if (dialect == Dialect::mysql) {
-                clause = detail::mysql_check_clause(clause);
-            }
-            table.checks.push_back(SnapshotCheck{stmt->get_string(0), {}, std::move(clause)});
+            clauses.emplace(stmt->get_string(0),
+                            detail::mysql_check_clause(stmt->get_string(1)));
         }
     } catch (const database_error&) {
-        // A MySQL before 8.0.16 has no CHECK_CONSTRAINTS, because it has no
-        // CHECK: it parses one and throws it away. Reading no constraints is
-        // the truth there. `guard_server` refuses to write one in the first
-        // place, so nothing is silently unenforced.
+        return;
+    }
+
+    auto stmt = c.prepare("SELECT TABLE_NAME, CONSTRAINT_NAME "
+                          "FROM information_schema.TABLE_CONSTRAINTS "
+                          "WHERE CONSTRAINT_SCHEMA = DATABASE() AND CONSTRAINT_TYPE = 'CHECK' "
+                          "ORDER BY TABLE_NAME, CONSTRAINT_NAME");
+    while (stmt->step()) {
+        SnapshotTable* table = tables.find(*stmt, 0);
+        if (table == nullptr) {
+            continue;
+        }
+        auto       name   = stmt->get_string(1);
+        const auto clause = clauses.find(name);
+        if (clause != clauses.end()) {
+            table->checks.push_back(SnapshotCheck{std::move(name), {}, clause->second});
+        }
     }
 }
 
@@ -2015,35 +2111,39 @@ void read_mysql_inbound_keys(driver::Connection& c, SchemaSnapshot& snapshot) {
     return false;
 }
 
+/// The schema through the MySQL family's `information_schema`, in a fixed
+/// number of statements whatever the number of tables: the session's
+/// settings, the tables, and then each catalog once for the whole schema --
+/// columns, indexes, foreign keys, CHECKs, and the keys other schemas hold
+/// onto this one -- its rows grouped by table here. Read a table at a time, a
+/// 28-table schema cost 117 statements and 90 ms on MySQL 8.4, and 1.3 s on
+/// MariaDB 12.3. No two catalogs are joined on the server: see
+/// `read_mysql_foreign_keys` and `read_mysql_checks`.
 [[nodiscard]] SchemaSnapshot read_mysql(driver::Connection& c) {
     SchemaSnapshot snapshot;
     snapshot.dialect = c.dialect();
 
+    // The schema read. Then whether table names are folded: asked rather than
+    // assumed, as the default is 1 on Windows and macOS and 0 on Linux, so
+    // whether `OrderLine` and `orderline` are one table is a property of the
+    // host, not of the engine. And how this session reads a backslash in a
+    // string literal, which is how the model's CHECKs are read when the run
+    // sends them -- the session's mode, as a pool or the caller may have set
+    // it, rather than the server's.
     {
-        auto stmt = c.prepare("SELECT DATABASE()");
-        if (stmt->step() && !stmt->is_null(0)) {
-            snapshot.schema = stmt->get_string(0);
-        }
-    }
-
-    // Asked rather than assumed: the default is 1 on Windows and macOS and 0
-    // on Linux, so whether `OrderLine` and `orderline` are one table is a
-    // property of the host, not of the engine.
-    {
-        auto stmt = c.prepare("SELECT @@lower_case_table_names");
-        if (stmt->step() && !stmt->is_null(0)) {
-            snapshot.folds_table_names = stmt->get_int64(0) != 0;
-        }
-    }
-
-    // How this session reads a backslash in a string literal, which is how the
-    // model's CHECKs are read when the run sends them. The session's mode, as
-    // a pool or the caller may have set it, rather than the server's.
-    {
-        auto stmt = c.prepare("SELECT @@SESSION.sql_mode");
-        if (stmt->step() && !stmt->is_null(0)) {
-            snapshot.backslash_escapes =
-                !sql_mode_says(stmt->get_string(0), "NO_BACKSLASH_ESCAPES");
+        auto stmt = c.prepare(
+            "SELECT DATABASE(), @@lower_case_table_names, @@SESSION.sql_mode");
+        if (stmt->step()) {
+            if (!stmt->is_null(0)) {
+                snapshot.schema = stmt->get_string(0);
+            }
+            if (!stmt->is_null(1)) {
+                snapshot.folds_table_names = stmt->get_int64(1) != 0;
+            }
+            if (!stmt->is_null(2)) {
+                snapshot.backslash_escapes =
+                    !sql_mode_says(stmt->get_string(2), "NO_BACKSLASH_ESCAPES");
+            }
         }
     }
 
@@ -2083,18 +2183,26 @@ void read_mysql_inbound_keys(driver::Connection& c, SchemaSnapshot& snapshot) {
         }
     }
 
+    snapshot.tables.reserve(listed.size());
     for (auto& entry : listed) {
         SnapshotTable table;
         table.name             = std::move(entry.name);
         table.collation        = std::move(entry.collation);
         table.engine           = std::move(entry.engine);
         table.system_versioned = upper(entry.type) == "SYSTEM VERSIONED";
-        read_mysql_columns(c, table, snapshot.dialect);
-        read_mysql_indexes(c, table);
-        read_mysql_foreign_keys(c, table);
-        read_mysql_checks(c, table, snapshot.dialect);
-        mark_constraint_backed_indexes(table);
         snapshot.tables.push_back(std::move(table));
+    }
+    if (snapshot.tables.empty()) {
+        return snapshot;
+    }
+
+    TablesByName tables(snapshot.tables);
+    read_mysql_columns(c, tables, snapshot.dialect);
+    read_mysql_indexes(c, tables, snapshot.tables);
+    read_mysql_foreign_keys(c, tables);
+    read_mysql_checks(c, tables, snapshot.dialect);
+    for (auto& table : snapshot.tables) {
+        mark_constraint_backed_indexes(table);
     }
     read_mysql_inbound_keys(c, snapshot);
     return snapshot;
@@ -2288,6 +2396,72 @@ SchemaSnapshot read_schema(driver::Connection& connection, std::string_view sche
     const detail::TargetSchema target(connection, schema);
     return is_mysql_family(connection.dialect()) ? read_mysql(connection)
                                                  : read_sqlite(connection);
+}
+
+std::vector<std::string> list_tables(driver::Connection& connection, std::string_view schema) {
+    const auto dialect = connection.dialect();
+    if (!schema.empty()) {
+        // Refused as `read_schema()` refuses it: on SQLite, or a name that
+        // cannot be an identifier. Nothing is sent before.
+        (void)detail::resolve_schema(dialect, schema, nullptr);
+    }
+    if (!is_mysql_family(dialect)) {
+        return sqlite_table_names(connection);
+    }
+
+    std::vector<std::string> names;
+    if (schema.empty()) {
+        // The statement `read_mysql` lists the tables with, less what it
+        // reads beside each name.
+        auto stmt = connection.prepare("SELECT TABLE_NAME FROM information_schema.TABLES "
+                                       "WHERE TABLE_SCHEMA = DATABASE() "
+                                       "AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') "
+                                       "ORDER BY TABLE_NAME");
+        while (stmt->step()) {
+            auto name = stmt->get_string(0);
+            if (!is_internal(name, dialect)) {
+                names.push_back(std::move(name));
+            }
+        }
+        return names;
+    }
+
+    // Bound, never spliced, and the session is left where it is. The first
+    // row, with no table, says the schema is there at all, so a schema with
+    // no tables and one the server has no schema by are told apart in the
+    // one statement. information_schema compares names without regard to
+    // case on MariaDB whatever `lower_case_table_names` says, so each row's
+    // schema is held to the name as the server compares database names.
+    auto stmt = connection.prepare(
+        "SELECT NULL, SCHEMA_NAME, @@lower_case_table_names "
+        "FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ? "
+        "UNION ALL "
+        "SELECT TABLE_NAME, TABLE_SCHEMA, @@lower_case_table_names "
+        "FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? "
+        "AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') "
+        "ORDER BY 1");
+    stmt->bind(0, schema);
+    stmt->bind(1, schema);
+    bool found = false;
+    while (stmt->step()) {
+        const auto held  = stmt->get_string(1);
+        const bool folds = stmt->is_null(2) || stmt->get_int64(2) != 0;
+        if (folds ? !same_identifier(held, schema) : held != schema) {
+            continue;
+        }
+        if (stmt->is_null(0)) {
+            found = true;
+            continue;
+        }
+        auto name = stmt->get_string(0);
+        if (!is_internal(name, dialect)) {
+            names.push_back(std::move(name));
+        }
+    }
+    if (!found) {
+        detail::refuse_missing_schema(detail::NamedSchema{std::string(schema), {}});
+    }
+    return names;
 }
 
 } // namespace schemata

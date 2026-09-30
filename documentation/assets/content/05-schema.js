@@ -693,7 +693,7 @@ window.SCHEMATA_DOCS.push({
   category: 'Schema management',
   title: 'Reading a live schema',
   summary: 'SchemaSnapshot and read_schema(): what Schemata can see of a database, and what it deliberately keeps that it does not model.',
-  keywords: ['SchemaSnapshot', 'read_schema', 'SnapshotTable', 'SnapshotColumn',
+  keywords: ['SchemaSnapshot', 'read_schema', 'list_tables', 'SnapshotTable', 'SnapshotColumn',
              'SnapshotIndex', 'SnapshotForeignKey', 'declared_type', 'identity_sequence',
              'triggers', 'information_schema', 'pragma', 'constraint_backed',
              'internal_table_prefix'],
@@ -709,6 +709,20 @@ window.SCHEMATA_DOCS.push({
     rather than in an engine archive, and needs no vendor header.</p>
     <p>Schemata's own bookkeeping tables and the engines' internal tables are excluded, so the
     differ never proposes dropping them.</p>
+    <p>On MySQL and MariaDB it costs a fixed number of statements whatever the number of
+    tables &mdash; nine on MySQL, eight on MariaDB &mdash; as each catalog is read once for the
+    whole schema. On SQLite it is several statements a table.</p>
+  </div>
+</div>
+
+<div class="api">
+  <div class="api-sig">[[nodiscard]] std::vector&lt;std::string&gt; list_tables(driver::Connection&amp; connection,
+                                                   std::string_view schema = {});</div>
+  <div class="api-body">
+    <p>The names of the tables <code>read_schema()</code> would read, in its order, and nothing
+    else about them, in one statement: base tables, never a view, a sequence or the
+    bookkeeping tables. <code>schema</code> names another schema on MySQL and MariaDB; it is
+    bound as a value, and the session stays where it is.</p>
   </div>
 </div>
 
