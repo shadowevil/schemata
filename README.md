@@ -554,6 +554,23 @@ options.init_statements         = {"SET SESSION lock_wait_timeout = 5"};
 schemata::ConnectionPool pool([options] { return schemata::mysql(options); });
 ```
 
+A connection can keep its prepared statements between uses, for one Execute
+per run rather than a Prepare, an Execute and a Close. The options are the
+driver's, in `schemata::driver`:
+
+```cpp
+schemata::driver::StatementCacheOptions cache;
+cache.max_statements = 64;
+db->set_statement_cache(cache);          // one connection
+
+schemata::PoolOptions pool_options;
+pool_options.statement_cache = cache;    // every connection a pool opens
+schemata::ConnectionPool cached([options] { return schemata::mysql(options); }, pool_options);
+```
+
+A statement from `prepare_cached()` is lent: hold it for the call that uses
+it, never past the connection (or the pool lease) it came from.
+
 Session statements run on every new session and again after each reset the
 pool does on return. There is no automatic reconnect: a lost connection is a
 `connection_error`, and the pool's ping on checkout replaces a dead one through

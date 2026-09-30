@@ -6,7 +6,7 @@ versioning, with the caveat that everything before 1.0 may change.
 ## Unreleased
 
 What the pilot reported from rc.11: R29 and R31, and from its friction list
-K1 and K4.
+K1, K2, K4 and K5.
 
 ### Upgrading from rc.11
 
@@ -79,6 +79,30 @@ K1 and K4.
   for ever. `CR_SERVER_LOST_EXTENDED` (2055) joins 2002, 2003, 2006 and 2013
   as a lost connection. SQLite's open-time codes are split the same way.
   `connection_error`'s documentation says which is which.
+
+### Documentation
+
+- **`StatementCacheOptions` is `schemata::driver::StatementCacheOptions`**
+  (K2), said where it is introduced -- `<schemata/driver/driver.h>`,
+  `PoolOptions::statement_cache`, the README's connecting section -- with
+  examples that spell the namespace:
+
+  ```cpp
+  schemata::driver::StatementCacheOptions cache;
+  cache.max_statements = 64;
+  connection->set_statement_cache(cache);
+  pool_options.statement_cache = cache;
+  ```
+
+- **How long a `CachedStatement` may be held** (K5), on it and on
+  `prepare_cached()`: for the call that uses it. Destroyed after the
+  connection that lent it is undefined behaviour, as for any statement --
+  giving it back reaches into the connection; from a pool it must not outlive
+  the lease either. While lent the cache does not have it, and it is kept only
+  if given back before the cache is next emptied; held across
+  `reset_session()` on the MySQL family it is dead. One whose `step()` threw,
+  even if the caller caught that, or given back while an exception unwinds,
+  is closed rather than returned to the cache.
 
 ## v0.1.0-rc.11 -- 2026-09-29
 

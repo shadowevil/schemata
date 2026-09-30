@@ -101,7 +101,13 @@ struct PoolOptions {
     bool reset_session_on_return = true;
 
     /// The statement cache each connection the pool opens gets. Off by
-    /// default. See `driver::Connection::prepare_cached()`, which says why a
+    /// default. The type is the driver's, in `schemata::driver`:
+    ///
+    ///     schemata::driver::StatementCacheOptions cache;
+    ///     cache.max_statements = 64;
+    ///     options.statement_cache = cache;  // or options.statement_cache.max_statements = 64
+    ///
+    /// See `driver::Connection::prepare_cached()`, which says why a
     /// switch of schema or DDL the library cannot see must be followed by
     /// `clear_statement_cache()` -- for a pool, by
     /// `ConnectionPool::clear_statement_caches()` -- and, above, what a pool

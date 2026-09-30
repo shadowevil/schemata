@@ -207,6 +207,16 @@ private:
 /// How a connection keeps statements prepared between uses.
 ///
 /// Off unless `max_statements` is set. See `Connection::prepare_cached()`.
+/// It lives in `schemata::driver`, beside `Connection`, and is spelled so from
+/// outside it -- on a connection, or for every connection of a pool through
+/// `PoolOptions::statement_cache`:
+///
+///     schemata::driver::StatementCacheOptions cache;
+///     cache.max_statements = 64;
+///     connection->set_statement_cache(cache);
+///
+///     schemata::PoolOptions pool_options;
+///     pool_options.statement_cache = cache;
 struct StatementCacheOptions {
     /// Most statements kept prepared at once; the least recently used goes
     /// first. Zero turns the cache off and closes what it holds.
@@ -234,9 +244,26 @@ class Connection;
 /// caller of the same SQL; where that fills the cache, the least recently
 /// used goes instead. It is closed rather than kept where the cache is off
 /// or gone, was emptied while this was lent, or already holds the same SQL;
-/// where its last `step()` threw; and where it is given back while an
-/// exception unwinds past it. It must not outlive the connection that lent
-/// it, as no statement may.
+/// where its last `step()` threw -- even if the caller caught that and went
+/// on; and where it is given back while an exception unwinds past it, whose
+/// caller stopped somewhere nobody can say.
+///
+/// **Hold it for the call that uses it, and no longer.** Three things follow
+/// from holding it past that:
+///
+/// - It must not outlive the connection that lent it. Giving it back reaches
+///   into that connection, and closing it needs the connection's handle, so
+///   one destroyed after the connection is undefined behaviour -- as for any
+///   statement from `prepare()`. Nor, from a pool, may it outlive the lease:
+///   the connection is then another thread's, and a connection is not
+///   thread-safe.
+/// - While it is lent the cache does not have it: the same SQL asked for
+///   meanwhile prepares a second statement.
+/// - It is kept only if it comes back before the cache is next emptied --
+///   `clear_statement_cache()`, a `USE` or DDL through the connection,
+///   `reset_session()`. One given back after that is closed. Held across
+///   `reset_session()` on the MySQL family it is also dead: the server has
+///   dropped it, and its next run fails.
 class CachedStatement {
 public:
     CachedStatement() = default;
@@ -328,6 +355,12 @@ public:
     /// -- a query run inside the loop over another's rows -- is not shared;
     /// the second caller gets one of its own. With the cache off this is
     /// `prepare()`.
+    ///
+    /// The statement is lent, not given: hold it for the call that uses it.
+    /// It must not outlive this connection (undefined behaviour) or, from a
+    /// pool, the lease; and one whose `step()` threw, or that is given back
+    /// while an exception unwinds, is closed rather than returned to the
+    /// cache. See `CachedStatement`.
     ///
     /// Every statement Schemata runs for a query, a save or `execute_sql()`
     /// comes through here, so turning the cache on is all it takes.
