@@ -190,6 +190,8 @@ Model notes_model(bool with_default) {
 // default: one created under the old default is drift, moved by the MODIFY a
 // declared collation change is moved by, and reported as re-collating it. A
 // column that names its own keeps it; one that carries none is not compared.
+// A move within the character set changes no value, so where no unique index
+// covers the column it is additive.
 TEST(core, a_column_under_an_old_default_is_moved_onto_the_models) {
     const auto m = notes_model(true);
     const auto diff =
@@ -200,7 +202,8 @@ TEST(core, a_column_under_an_old_default_is_moved_onto_the_models) {
     std::vector<std::string> moved;
     for (const auto& op : diff.operations) {
         CHECK(op.kind == OperationKind::alter_column);
-        CHECK(op.severity == Severity::destructive);
+        CHECK(op.severity == Severity::additive);
+        CHECK(op.probes.empty());
         CHECK(op.description.find("collation utf8mb4_0900_ai_ci -> utf8mb4_0900_bin, "
                                   "rebuilding every index over it") != std::string::npos);
         CHECK_EQ(op.statements.size(), std::size_t{1});
@@ -297,5 +300,59 @@ TEST(core, a_collation_move_out_of_another_character_set_says_so) {
         Dialect::mysql);
     for (const auto& op : within.operations) {
         CHECK(op.description.find("character set") == std::string::npos);
+    }
+}
+
+TEST(core, a_collation_move_under_a_unique_index_asks_the_table_first) {
+    // Two values the old collation kept apart can be one under the new, and
+    // a unique index then refuses the MODIFY. So a move under one is
+    // destructive until the table says no two rows collide: one question per
+    // index, grouping its columns as they will compare.
+    auto snapshot =
+        healed_table_only(Dialect::mysql, "utf8mb4_0900_bin", "utf8mb4_0900_ai_ci");
+    auto& live = snapshot.tables.front();
+    live.indexes.push_back(SnapshotIndex{"UX_title_level", {"title", "level"}, true});
+    live.indexes.push_back(SnapshotIndex{"IX_kind", {"kind"}, false});
+
+    // The model declares neither index, so both are proposed for dropping as
+    // well; only the moves are looked at here.
+    const auto  diff  = diff_schema(notes_model(true), snapshot, Dialect::mysql);
+    std::size_t moves = 0;
+    for (const auto& op : diff.operations) {
+        if (op.kind != OperationKind::alter_column) {
+            continue;
+        }
+        ++moves;
+        if (op.object == "title") {
+            CHECK(op.severity == Severity::destructive);
+            CHECK(op.severity_when_clean == Severity::additive);
+            CHECK_EQ(op.probes.size(), std::size_t{1});
+            if (!op.probes.empty()) {
+                const auto& sql = op.probes.front().count_sql;
+                CHECK(sql.find("GROUP BY `title` COLLATE utf8mb4_0900_bin, `level` HAVING "
+                               "COUNT(*) > 1") != std::string::npos);
+                CHECK(sql.find("`title` IS NOT NULL AND `level` IS NOT NULL") !=
+                      std::string::npos);
+                CHECK(op.probes.front().breaks.find("unique index 'UX_title_level'") !=
+                      std::string::npos);
+            }
+        } else {
+            // An ordinary index is rebuilt and refuses nothing.
+            CHECK_EQ(op.object, std::string("kind"));
+            CHECK(op.severity == Severity::additive);
+            CHECK(op.probes.empty());
+        }
+    }
+    CHECK_EQ(moves, std::size_t{2});
+
+    // A move out of another character set converts every value, and is
+    // destructive whatever covers it, with nothing to ask.
+    const auto converted = diff_schema(
+        notes_model(true),
+        healed_table_only(Dialect::mysql, "utf8mb4_0900_bin", "latin1_swedish_ci"),
+        Dialect::mysql);
+    for (const auto& op : converted.operations) {
+        CHECK(op.severity == Severity::destructive);
+        CHECK(op.probes.empty());
     }
 }

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <format>
 #include <map>
+#include <optional>
 #include <set>
 #include <utility>
 #include <vector>
@@ -162,37 +163,130 @@ void settle_alignment(driver::Connection& c, const Alignment& wanted) {
     return stmt->step() && !stmt->is_null(0) && stmt->get_int64(0) != 0;
 }
 
-/// Settle each operation that needs an empty table, by asking the table.
+/// A value a probe read back, as a description quotes it: in quotes, cut
+/// short, and a byte that is not printable ASCII written as `\xNN`. It is the
+/// table's data, shown as data and never sent anywhere.
+[[nodiscard]] std::string shown_value(driver::Statement& stmt, int index) {
+    if (stmt.is_null(index)) {
+        return "NULL";
+    }
+    constexpr std::size_t shown_bytes = 64;
+    const auto            value       = stmt.get_string(index);
+    std::string           out         = "'";
+    for (std::size_t i = 0; i < value.size() && i < shown_bytes; ++i) {
+        const auto byte = static_cast<unsigned char>(value[i]);
+        if (byte == '\'') {
+            out += "''";
+        } else if (byte < 0x20 || byte >= 0x7F) {
+            out += std::format("\\x{:02X}", byte);
+        } else {
+            out += value[i];
+        }
+    }
+    out += value.size() > shown_bytes ? "'..." : "'";
+    return out;
+}
+
+/// Put each operation's questions about its rows to the table: the empty
+/// table a new NOT NULL column with no default needs, and the probes of a
+/// CHECK, a foreign key or a collation move that only rows already there
+/// could break. Read-only; one scan a question, however many operations ask
+/// it -- a key lifted around a column is dropped and added back, and both ask.
 ///
 /// Before the destructive guard, since the answer decides the severity: on an
 /// empty table a new NOT NULL column costs nothing, and the MySQL family's
-/// ADD COLUMN is additive there. On a table with rows it is refused here,
-/// naming the ways through -- unless the MySQL family was told
-/// `allow_destructive`, where the server's zero-filling is what was asked for.
-/// SQLite has no such fallback: its rebuild would copy the rows into a column
-/// that refuses them, so it is refused with rows whatever the options.
-void settle_empty_tables(driver::Connection& connection, SchemaDiff& diff,
-                         const DiffOptions& options) {
+/// ADD COLUMN is additive there; with no row breaking it, an operation costs
+/// what `severity_when_clean` says. When `refuse`, a NOT NULL column for a
+/// table with rows is refused here, naming the ways through -- unless the
+/// MySQL family was told `allow_destructive`, where the server's zero-filling
+/// is what was asked for. SQLite has no such fallback: its rebuild would copy
+/// the rows into a column that refuses them, so it is refused with rows
+/// whatever the options. `verify_schema()` asks the same and refuses nothing.
+///
+/// Rows that break a probe leave the operation destructive, and its
+/// description says how many and names the first, for the guard's refusal and
+/// for a drift report alike. A probe the server cannot answer -- one over a
+/// column this run has yet to add -- leaves the operation as it was.
+void settle_rows(driver::Connection& connection, SchemaDiff& diff, const DiffOptions& options,
+                 bool refuse) {
     const auto  dialect = connection.dialect();
     std::string refused;
+    std::map<std::string, std::int64_t> asked;
+
+    const auto count = [&](const std::string& sql) -> std::optional<std::int64_t> {
+        if (const auto it = asked.find(sql); it != asked.end()) {
+            return it->second;
+        }
+        try {
+            auto               stmt = connection.prepare(sql);
+            const std::int64_t n    = stmt->step() ? stmt->get_int64(0) : 0;
+            asked.emplace(sql, n);
+            return n;
+        } catch (const query_error&) {
+            return std::nullopt;
+        }
+    };
+
     for (auto& op : diff.operations) {
-        if (!op.needs_empty_table) {
+        if (op.needs_empty_table) {
+            bool rows = false;
+            {
+                auto stmt = connection.prepare(std::format(
+                    "SELECT 1 FROM {} LIMIT 1", quote_identifier(op.table, dialect)));
+                rows = stmt->step();
+            }
+            if (!rows) {
+                op.severity = op.severity_when_empty;
+                continue;
+            }
+            if (!refuse || (is_mysql_family(dialect) && options.allow_destructive)) {
+                continue;
+            }
+            refused += std::format("  - {}\n", op.description);
             continue;
         }
-        bool rows = false;
-        {
-            auto stmt = connection.prepare(
-                std::format("SELECT 1 FROM {} LIMIT 1", quote_identifier(op.table, dialect)));
-            rows = stmt->step();
-        }
-        if (!rows) {
-            op.severity = op.severity_when_empty;
+
+        if (op.probes.empty() || op.severity != Severity::destructive ||
+            op.severity_when_clean == Severity::destructive) {
             continue;
         }
-        if (is_mysql_family(dialect) && options.allow_destructive) {
+        bool        answered = true;
+        std::string breaking;
+        for (const auto& probe : op.probes) {
+            const auto n = count(probe.count_sql);
+            if (!n) {
+                answered = false;
+                break;
+            }
+            if (*n == 0) {
+                continue;
+            }
+            breaking += std::format(" -- {} row(s) {}", *n, probe.breaks);
+            if (probe.example_sql.empty()) {
+                continue;
+            }
+            try {
+                auto stmt = connection.prepare(probe.example_sql);
+                if (stmt->step()) {
+                    std::string values;
+                    for (int i = 0; i < stmt->column_count(); ++i) {
+                        values += values.empty() ? "" : ", ";
+                        values += shown_value(*stmt, i);
+                    }
+                    breaking += std::format(", {} = ({})", probe.example_is, values);
+                }
+            } catch (const query_error&) {
+                // The count is what matters; the example only helps.
+            }
+        }
+        if (!answered) {
             continue;
         }
-        refused += std::format("  - {}\n", op.description);
+        if (breaking.empty()) {
+            op.severity = op.severity_when_clean;
+        } else {
+            op.description += breaking;
+        }
     }
     if (refused.empty()) {
         return;
@@ -1640,7 +1734,7 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
     guard_inbound_keys(connection, snapshot, model, options.schema_bindings, result.diff);
     guard_referenced_tables(connection, snapshot, model, options.schema_bindings, result.diff);
 
-    settle_empty_tables(connection, result.diff, options);
+    settle_rows(connection, result.diff, options, true);
     guard_destructive(result.diff, options);
 
     // DDL causes an implicit commit here, so a transaction would be a lie.
@@ -1727,7 +1821,7 @@ EnsureResult ensure_sqlite(driver::Connection& connection, const Model& model,
                 // Before the destructive guard, because this one is not about
                 // losing rows and no option lifts it.
                 guard_views(snapshot, model, result.diff);
-                settle_empty_tables(connection, result.diff, options);
+                settle_rows(connection, result.diff, options, true);
                 guard_destructive(result.diff, options);
 
                 if (!suspended && suspends_foreign_keys(result.diff)) {
@@ -1830,7 +1924,7 @@ SchemaDiff verify_schema(driver::Connection& connection, const Model& model,
 
     DiffOptions options;
     options.schema_bindings = bindings;
-    const auto diff         = diff_schema(model, snapshot, connection.dialect(), options);
+    auto       diff         = diff_schema(model, snapshot, connection.dialect(), options);
 
     // After the diff, because both refuse what a run would *do* rather than
     // what the database is: a system-versioned table nothing would touch, and a
@@ -1841,6 +1935,11 @@ SchemaDiff verify_schema(driver::Connection& connection, const Model& model,
     guard_views(snapshot, model, diff);
     guard_inbound_keys(connection, snapshot, model, bindings, diff);
     guard_referenced_tables(connection, snapshot, model, bindings, diff);
+
+    // What each operation costs given the rows the table holds, asked as
+    // ensure_schema() asks it and refusing nothing: a new CHECK every row
+    // meets is reported additive, as ensure_schema() would apply it.
+    settle_rows(connection, diff, options, false);
     return diff;
 }
 

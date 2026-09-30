@@ -645,8 +645,9 @@ inline void a_text_key_across_schemas_is_refused_a_collation_move_on_one_end(
     schemata::Model users_moved;
     users_moved.add<XlCodeUse>();
     mysql_family::with_default_collation(users_moved);
+    // Without allow_destructive, as a TEST or PROD world runs it: nothing in
+    // the order below needs it.
     auto everything               = binding("world", world);
-    everything.allow_destructive  = true;
     everything.ignore_fingerprint = true;
     const auto altered = mysql_family::session_status(uses.db(), "Com_alter_table");
     auto said =
@@ -669,7 +670,6 @@ inline void a_text_key_across_schemas_is_refused_a_collation_move_on_one_end(
     codes_moved.add<XlCode>();
     mysql_family::with_default_collation(codes_moved);
     schemata::DiffOptions heal;
-    heal.allow_destructive  = true;
     heal.ignore_fingerprint = true;
     said = refusal([&] { return schemata::ensure_schema(world.db(), codes_moved, heal); });
     CHECK(said.find(key) != std::string::npos);

@@ -97,7 +97,10 @@ MYSQL_TEST(a_table_under_another_default_collation_is_healed)
 MYSQL_TEST(a_default_collation_recorded_by_rc10_is_healed)
 MYSQL_TEST(a_column_left_on_an_old_default_is_moved_onto_the_models)
 MYSQL_TEST(a_default_collation_recorded_by_rc11_is_read_again)
+MYSQL_TEST(a_key_lifted_around_a_collation_move_is_asked_for_orphans)
 MYSQL_TEST(without_a_default_a_columns_collation_is_its_own)
+MYSQL_TEST(a_new_rule_every_row_meets_is_additive)
+MYSQL_TEST(a_collation_move_under_a_unique_index_is_refused_where_rows_collide)
 // MariaDB refuses a key into another schema, so this one is MySQL's alone.
 MYSQL_TEST(a_default_collation_survives_schema_bindings)
 
@@ -458,7 +461,7 @@ MYSQL_COLLATION_TEST(a_column_that_declares_nothing_gets_the_default)
 MYSQL_COLLATION_TEST(the_collated_schema_does_not_drift)
 MYSQL_COLLATION_TEST(a_collation_this_model_does_not_map_is_refused)
 MYSQL_COLLATION_TEST(an_unrelated_change_keeps_a_collation_the_model_never_knew)
-MYSQL_COLLATION_TEST(changing_a_declared_collation_is_destructive)
+MYSQL_COLLATION_TEST(changing_a_declared_collation_moves_the_column)
 
 // ---------------------------------------------------------------------------
 // Multi-row inserts and upserts, run identically against every engine

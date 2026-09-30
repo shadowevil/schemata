@@ -63,6 +63,24 @@ enum class Severity {
 
 [[nodiscard]] std::string_view to_string(Severity severity) noexcept;
 
+/// A read-only question about the rows already in a table, which decides
+/// whether an operation can cost anything. See `SchemaOperation::probes`.
+struct RowProbe {
+    /// `SELECT COUNT(*) ...`, counting the rows the operation would break.
+    std::string count_sql;
+
+    /// `SELECT ... LIMIT 1`, one such row's key values as text, to name in the
+    /// description. Asked only when the count is not zero; may be empty.
+    std::string example_sql;
+
+    /// What those rows break, completing "N row(s) ...": "break the CHECK",
+    /// "reference no row of 'parent'", and so on.
+    std::string breaks;
+
+    /// How the example's values are introduced, as "the first keyed (id)".
+    std::string example_is;
+};
+
 struct SchemaOperation {
     OperationKind kind     = OperationKind::create_table;
     Severity      severity = Severity::additive;
@@ -112,6 +130,35 @@ struct SchemaOperation {
     /// question and the `ALTER` is filled with the zero value.
     bool     needs_empty_table   = false;
     Severity severity_when_empty = Severity::additive;
+
+    /// Questions to put to the table when the operation is destructive only
+    /// because rows already there might break it: a new CHECK, a new foreign
+    /// key, a collation move under a unique index.
+    ///
+    /// The same mechanism as `needs_empty_table`, asking about the rows that
+    /// matter rather than about any row. `ensure_schema()` and
+    /// `verify_schema()` ask each before anything runs, read-only. When every
+    /// count is zero the operation is applied, and reported, at
+    /// `severity_when_clean`; otherwise it keeps `severity`, and its
+    /// description says how many rows break it and names the first. A probe
+    /// the server cannot answer -- over a column this run has yet to add, say
+    /// -- leaves the operation as it was.
+    ///
+    /// `diff_schema()` alone asks nothing, so an operation carrying probes is
+    /// reported at `severity` there: what it can cost before the rows are
+    /// known.
+    ///
+    /// Each is a scan of the table, or an anti-join to the referenced one for
+    /// a foreign key, so it costs about what the `ALTER` would spend checking
+    /// the same rows; they are attached only where the answer can change the
+    /// severity, and skipped where the table is known empty. Between the probe
+    /// and the `ALTER` a row can arrive that breaks it: MySQL and MariaDB both
+    /// check the rows again as the `ALTER` runs -- `ADD CONSTRAINT ... CHECK`
+    /// and `ADD FOREIGN KEY` under `foreign_key_checks` alike -- and refuse it
+    /// with the table unchanged. SQLite probes and applies inside one
+    /// transaction.
+    std::vector<RowProbe> probes{};
+    Severity              severity_when_clean = Severity::additive;
 };
 
 struct SchemaDiff {

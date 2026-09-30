@@ -3183,7 +3183,7 @@ SQLITE_COLLATION_TEST(a_column_that_declares_nothing_gets_the_default)
 SQLITE_COLLATION_TEST(the_collated_schema_does_not_drift)
 SQLITE_COLLATION_TEST(a_collation_this_model_does_not_map_is_refused)
 SQLITE_COLLATION_TEST(an_unrelated_change_keeps_a_collation_the_model_never_knew)
-SQLITE_COLLATION_TEST(changing_a_declared_collation_is_destructive)
+SQLITE_COLLATION_TEST(changing_a_declared_collation_moves_the_column)
 
 // ---------------------------------------------------------------------------
 // A virtual table is nobody's to drop
@@ -3584,25 +3584,87 @@ TEST(sqlite, a_check_the_table_does_not_have_is_drift_and_takes_a_rebuild) {
     Model model;
     model.add<ddl_reader::Character>();
 
+    db->execute("INSERT INTO hb_characters (id, level, gender) VALUES (1, 0, 0)");
+    db->execute("INSERT INTO hb_characters (id, level, gender) VALUES (2, 20, 1)");
+
     const auto drift = schemata::verify_schema(*db, model);
     CHECK(!drift.empty());
     CHECK_EQ(drift.operations.size(), std::size_t{1});
     CHECK_EQ(to_string(drift.operations.front().kind), std::string_view("rebuild_table"));
 
-    // Destructive, and rightly: the rows already there may break the rule, and
-    // on SQLite the whole table is copied to find out.
+    // Destructive, and rightly: a row already there breaks the rule, and the
+    // report says how many and which.
     CHECK_EQ(to_string(drift.operations.front().severity), std::string_view("destructive"));
     CHECK(drift.report().find("level >= 1") != std::string::npos);
+    CHECK(drift.report().find("1 row(s) break CHECK (level >= 1), the first keyed (id) = "
+                              "('1')") != std::string::npos);
 
     // So it is refused until somebody says otherwise.
     CHECK_THROWS_AS(schemata::ensure_schema(*db, model), schemata::schema_error);
 
-    schemata::DiffOptions options;
-    options.allow_destructive = true;
-    CHECK_NOTHROW(schemata::ensure_schema(*db, model, options));
+    // With no row breaking it, the rebuild copies every row into the new
+    // table as it stands: additive, and made without being asked.
+    db->execute("UPDATE hb_characters SET level = 1 WHERE id = 1");
+    const auto clean = schemata::verify_schema(*db, model);
+    CHECK_EQ(clean.operations.size(), std::size_t{1});
+    CHECK(!clean.has_destructive());
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model));
     CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM hb_characters"), std::int64_t{2});
     CHECK_THROWS_AS(db->execute("INSERT INTO hb_characters (level, gender) VALUES (0, 0)"),
                     schemata::check_violation);
+}
+
+TEST(sqlite, a_new_foreign_key_every_row_meets_is_an_additive_rebuild) {
+    // The pilot's R35 on SQLite. A new key means a rebuild, which copies every
+    // row and then checks the keys; an orphan rolls it back. So the table is
+    // asked first: with none, the rebuild costs nothing and is made without
+    // being asked; with one, it is refused naming the rows. A row holding
+    // NULL in the key passes.
+    auto db = memory_db();
+    db->execute("CREATE TABLE fk_parent (id INTEGER PRIMARY KEY)");
+    db->execute("CREATE TABLE fk_child (id INTEGER PRIMARY KEY, parent_id INTEGER)");
+    db->execute("INSERT INTO fk_parent (id) VALUES (1)");
+    db->execute("INSERT INTO fk_child (id, parent_id) VALUES (1, 1), (2, NULL), (3, 99)");
+
+    const auto integer = [](std::string name, bool key, bool nullable) {
+        Column c;
+        c.name        = std::move(name);
+        c.type        = ColumnType::int64;
+        c.primary_key = key;
+        c.nullable    = nullable;
+        return c;
+    };
+    Table parent;
+    parent.name    = "fk_parent";
+    parent.columns = {integer("id", true, false)};
+    Table child;
+    child.name    = "fk_child";
+    child.columns = {integer("id", true, false), integer("parent_id", false, true)};
+    ForeignKey fk;
+    fk.name               = "FK_fk_child_parent";
+    fk.columns            = {"parent_id"};
+    fk.referenced_table   = "fk_parent";
+    fk.referenced_columns = {"id"};
+    child.foreign_keys.push_back(fk);
+    Model model;
+    model.add_table(parent);
+    model.add_table(child);
+
+    const auto drift = schemata::verify_schema(*db, model);
+    CHECK(drift.has_destructive());
+    CHECK(drift.report().find("1 row(s) reference no row of 'fk_parent' (foreign key "
+                              "'FK_fk_child_parent'), the first (parent_id) = ('99')") !=
+          std::string::npos);
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, model), schemata::schema_error);
+
+    db->execute("DELETE FROM fk_child WHERE id = 3");
+    CHECK(!schemata::verify_schema(*db, model).has_destructive());
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model));
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM fk_child"), std::int64_t{2});
+    CHECK_THROWS_AS(db->execute("INSERT INTO fk_child (id, parent_id) VALUES (4, 42)"),
+                    schemata::constraint_violation);
 }
 
 TEST(sqlite, a_check_the_model_does_not_declare_is_left_alone) {

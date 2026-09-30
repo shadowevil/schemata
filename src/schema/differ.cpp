@@ -532,11 +532,21 @@ namespace {
     }
 
     if (collation_differs(resolved_collation, actual, dialect)) {
-        // Re-collating changes what equality and ordering mean: every index
-        // over the column is rebuilt, and a unique one can start rejecting
-        // rows it accepted yesterday. Not something to do on a run that was
-        // not asked to be destructive.
-        return Severity::destructive;
+        // A move to another collation of the same character set, and nothing
+        // else, keeps every value as it is: the MODIFY rewrites the column
+        // and rebuilds every index over it, and no row changes. Additive --
+        // except under a primary key or unique index, where two values the
+        // old collation kept apart can be equal under the new, and the MODIFY
+        // is refused. `diff_columns` asks the table about those. A move to
+        // another character set converts every value, and anything else
+        // changing with it is its own risk, so either is destructive.
+        SnapshotColumn moved = actual;
+        moved.collation      = std::string(resolved_collation);
+        const bool alone     = column_matches(wanted, moved, dialect, resolved_collation);
+        const bool same_set  = same_name(character_set_of(actual.collation),
+                                         character_set_of(resolved_collation));
+        return is_mysql_family(dialect) && alone && same_set ? Severity::additive
+                                                             : Severity::destructive;
     }
 
     // Adding the unsigned CHECK can fail on rows already there; taking it
@@ -750,6 +760,11 @@ struct RebuildReason {
 
     /// See `SchemaOperation::needs_empty_table`.
     bool needs_empty_table = false;
+
+    /// What to ask the table, where `severity` is destructive only because
+    /// rows already there might break the change: with no such row, it costs
+    /// nothing. See `SchemaOperation::probes`.
+    std::vector<RowProbe> probes{};
 };
 
 /// Whether SQLite would accept this default in an `ADD COLUMN`.
@@ -816,6 +831,140 @@ struct RebuildReason {
 
 [[nodiscard]] Severity worst(Severity a, Severity b) noexcept {
     return static_cast<int>(a) >= static_cast<int>(b) ? a : b;
+}
+
+/// A comma-separated list, for a description a person has to read.
+[[nodiscard]] std::string comma_list(const std::vector<std::string>& items) {
+    std::string out;
+    for (const auto& item : items) {
+        out += out.empty() ? "" : ", ";
+        out += item;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Row probes: the questions `ensure_schema()` puts to a table before an
+// operation that only rows already there could break. See
+// `SchemaOperation::probes`.
+// ---------------------------------------------------------------------------
+
+/// An expression's value as text, to name in a description.
+[[nodiscard]] std::string as_text_sql(std::string_view expression, Dialect dialect) {
+    return std::format("CAST({} AS {})", expression,
+                       is_mysql_family(dialect) ? "CHAR" : "TEXT");
+}
+
+/// Each of `columns` of the table aliased `alias`, quoted and joined by `, `,
+/// each read as text.
+[[nodiscard]] std::string texts_sql(std::string_view                alias,
+                                    const std::vector<std::string>& columns, Dialect dialect) {
+    std::string out;
+    for (const auto& column : columns) {
+        out += out.empty() ? "" : ", ";
+        out += as_text_sql(std::format("{}.{}", alias, quote_identifier(column, dialect)),
+                           dialect);
+    }
+    return out;
+}
+
+/// The rows a new CHECK would refuse: those for which it is false. A row for
+/// which it is NULL passes a CHECK, and `NOT (NULL)` is NULL, so `WHERE NOT`
+/// counts exactly the rows the `ALTER` would stop at.
+[[nodiscard]] RowProbe check_probe(const Table& wanted, std::string_view expression,
+                                   Dialect dialect) {
+    const auto table = quote_identifier(wanted.name, dialect);
+    const auto where = std::format("WHERE NOT ({})", expression);
+
+    RowProbe probe;
+    probe.count_sql = std::format("SELECT COUNT(*) FROM {} {}", table, where);
+    probe.breaks    = std::format("break CHECK ({})", expression);
+
+    std::vector<std::string> keys;
+    for (const Column* key : wanted.key_columns()) {
+        keys.push_back(key->name);
+    }
+    if (!keys.empty()) {
+        probe.example_sql = std::format("SELECT {} FROM {} {} LIMIT 1",
+                                        texts_sql(table, keys, dialect), table, where);
+        probe.example_is  = std::format("the first keyed ({})", comma_list(keys));
+    }
+    return probe;
+}
+
+/// Whether every row will hold NULL in one of the key's columns once the run
+/// adds it: a column the table does not have yet, nullable and with no
+/// default. Such a key breaks no row, however many there are -- a key with a
+/// NULL in it is not checked -- and there is nothing to ask the table.
+[[nodiscard]] bool arrives_null(const Table& wanted, const SnapshotTable& actual,
+                                const ForeignKey& fk) {
+    return std::any_of(fk.columns.begin(), fk.columns.end(), [&](const std::string& name) {
+        const Column* column = model_column(wanted, name);
+        return actual.find_column(name) == nullptr && column != nullptr && column->nullable &&
+               !column->default_sql;
+    });
+}
+
+/// The rows a new foreign key would refuse: every one whose key columns all
+/// hold a value -- a NULL in any of them passes, as MATCH SIMPLE has it -- and
+/// that no row of the referenced table matches. A referenced table this run
+/// creates has no rows, so every such row is one.
+///
+/// `collations`, where given, holds the collation each pair of text columns
+/// will compare under once the run is done, by the referencing column's
+/// folded name: both sides are compared under it, so a key re-added around a
+/// collation move is judged as the server will judge it.
+[[nodiscard]] RowProbe foreign_key_probe(const Table& wanted, const ForeignKey& fk,
+                                         bool referenced_exists, Dialect dialect,
+                                         const std::map<std::string, std::string>* collations =
+                                             nullptr) {
+    const auto child  = quote_identifier("schemata_child", dialect);
+    const auto parent = quote_identifier("schemata_parent", dialect);
+
+    std::string filled;
+    std::string joined;
+    for (std::size_t i = 0; i < fk.columns.size() && i < fk.referenced_columns.size(); ++i) {
+        const auto mine =
+            std::format("{}.{}", child, quote_identifier(fk.columns[i], dialect));
+        auto       theirs =
+            std::format("{}.{}", parent, quote_identifier(fk.referenced_columns[i], dialect));
+        filled += std::format("{}{} IS NOT NULL", filled.empty() ? "" : " AND ", mine);
+
+        std::string under;
+        if (collations != nullptr) {
+            if (const auto it = collations->find(ascii_lower(fk.columns[i]));
+                it != collations->end()) {
+                under = std::format(" COLLATE {}", it->second);
+            }
+        }
+        joined += std::format("{}{}{} = {}{}", joined.empty() ? "" : " AND ", theirs, under,
+                              mine, under);
+    }
+
+    const auto referenced =
+        fk.referenced_schema.empty()
+            ? quote_identifier(fk.referenced_table, dialect)
+            : std::format("{}.{}", quote_identifier(fk.referenced_schema, dialect),
+                          quote_identifier(fk.referenced_table, dialect));
+    const auto from  = std::format("{} AS {}", quote_identifier(wanted.name, dialect), child);
+    const auto where = referenced_exists
+                           ? std::format("WHERE {} AND NOT EXISTS (SELECT 1 FROM {} AS {} "
+                                         "WHERE {})",
+                                         filled, referenced, parent, joined)
+                           : std::format("WHERE {}", filled);
+
+    RowProbe probe;
+    probe.count_sql   = std::format("SELECT COUNT(*) FROM {} {}", from, where);
+    probe.example_sql = std::format("SELECT {} FROM {} {} LIMIT 1",
+                                    texts_sql(child, fk.columns, dialect), from, where);
+    probe.breaks      = std::format("reference no row of '{}' (foreign key '{}')",
+                                    fk.referenced_schema.empty()
+                                        ? fk.referenced_table
+                                        : std::format("{}.{}", fk.referenced_schema,
+                                                      fk.referenced_table),
+                                    fk.name);
+    probe.example_is  = std::format("the first ({})", comma_list(fk.columns));
+    return probe;
 }
 
 /// A table whose default collation is not the one the model gives.
@@ -917,9 +1066,93 @@ void add_create_table(SchemaDiff& diff, const Table& table, Dialect dialect,
     diff.operations.push_back(std::move(op));
 }
 
+/// A column this diff moves to another collation and changes in no other way.
+struct CollationMove {
+    std::size_t operation = 0;  // its index in the table's diff
+    std::string column;
+    std::string collation;      // the one it moves to
+};
+
+/// Ask the table about each collation move under a primary key or unique
+/// index: are there rows the index kept apart that the new collation calls
+/// equal? `'a'` and `'A'` are two keys under `utf8mb4_bin` and one under
+/// `utf8mb4_0900_ai_ci`, and the MODIFY is refused (1062) with the table
+/// unchanged. A move no such index covers costs nothing and is left additive.
+///
+/// The rows are grouped by the index's columns as they will compare -- every
+/// moving column under its new collation, the rest as they are -- leaving out
+/// a row with a NULL in any of them, which the index does not hold unique.
+/// A unique index over part of a column, or over an expression, cannot be
+/// asked that way, and a move under one stays destructive.
+void ask_about_collation_moves(SchemaDiff& diff, const std::vector<CollationMove>& moves,
+                               const SnapshotTable& actual, Dialect dialect) {
+    const auto moving_to = [&](std::string_view column) -> const std::string* {
+        for (const auto& move : moves) {
+            if (same_name(move.column, column)) {
+                return &move.collation;
+            }
+        }
+        return nullptr;
+    };
+
+    for (const auto& move : moves) {
+        auto& op = diff.operations[move.operation];
+        for (const auto& index : actual.indexes) {
+            if ((!index.unique && !index.primary) ||
+                std::none_of(index.columns.begin(), index.columns.end(),
+                             [&](const std::string& c) {
+                                 return same_name(c, move.column);
+                             })) {
+                continue;
+            }
+            if (!modellable_index(index, actual)) {
+                op.probes.clear();
+                op.severity = Severity::destructive;
+                op.description +=
+                    std::format(" -- unique index '{}' holds part of it or an expression "
+                                "over it, which cannot be asked whether the new collation "
+                                "calls two of its rows equal",
+                                index.name);
+                break;
+            }
+
+            std::string filled;
+            std::string grouped;
+            for (const auto& column : index.columns) {
+                const auto quoted = quote_identifier(column, dialect);
+                filled +=
+                    std::format("{}{} IS NOT NULL", filled.empty() ? "" : " AND ", quoted);
+                grouped += grouped.empty() ? "" : ", ";
+                grouped += quoted;
+                if (const std::string* collation = moving_to(column)) {
+                    grouped += std::format(" COLLATE {}", *collation);
+                }
+            }
+
+            RowProbe probe;
+            probe.count_sql = std::format(
+                "SELECT COALESCE(SUM(schemata_equal), 0) FROM (SELECT COUNT(*) AS "
+                "schemata_equal FROM {} WHERE {} GROUP BY {} HAVING COUNT(*) > 1) AS "
+                "schemata_groups",
+                quote_identifier(op.table, dialect), filled, grouped);
+            probe.breaks = std::format("hold a value another row holds under {}, in {} '{}'",
+                                       move.collation,
+                                       index.primary ? "the primary key" : "unique index",
+                                       index.primary ? std::string("PRIMARY") : index.name);
+            op.probes.push_back(std::move(probe));
+        }
+        if (!op.probes.empty()) {
+            // What it costs until the table has answered.
+            op.severity            = Severity::destructive;
+            op.severity_when_clean = Severity::additive;
+        }
+    }
+}
+
 void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
                   Dialect dialect, const Collations& aliases,
                   std::vector<RebuildReason>* rebuild, bool drops_in_place) {
+    std::vector<CollationMove> moves;
     for (const auto& column : wanted.columns) {
         const SnapshotColumn* live = actual.find_column(column.name);
 
@@ -1021,8 +1254,14 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
 
         op.kind = OperationKind::alter_column;
         op.statements.push_back(modify_column_sql(wanted.name, column, dialect, collation));
+        if (op.severity == Severity::additive &&
+            collation_differs(collation, *live, dialect)) {
+            moves.push_back(CollationMove{diff.operations.size(), column.name, collation});
+        }
         diff.operations.push_back(std::move(op));
     }
+
+    ask_about_collation_moves(diff, moves, actual, dialect);
 
     for (const auto& live : actual.columns) {
         if (model_column(wanted, live.name) != nullptr) {
@@ -1275,23 +1514,32 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
             continue;
         }
         // Rows already there may break a new rule, and then the ALTER fails
-        // with the table unchanged. That is a decision, not a detail.
-        const Severity severity =
-            already_checked(held, check) ? Severity::additive : Severity::destructive;
+        // with the table unchanged. So the table is asked: a rule no row
+        // breaks costs nothing, and one some row breaks is a decision, not a
+        // detail, and says how many.
+        const bool     held_already = already_checked(held, check);
+        const Severity severity = held_already ? Severity::additive : Severity::destructive;
+        std::vector<RowProbe> probes;
+        if (!held_already) {
+            probes.push_back(check_probe(wanted, check.expression, dialect));
+        }
 
         auto description =
             std::format("add CHECK ({}) to '{}'", check.expression, wanted.name);
 
         if (rebuild != nullptr) {
             // SQLite has no ALTER for a constraint: the table is built again
-            // with the CHECK in its CREATE TABLE.
-            rebuild->push_back(RebuildReason{std::move(description), severity});
+            // with the CHECK in its CREATE TABLE -- which copies every row
+            // into it, and fails on the first that breaks it.
+            rebuild->push_back(
+                RebuildReason{std::move(description), severity, false, std::move(probes)});
             continue;
         }
 
         SchemaOperation op;
         op.kind     = OperationKind::add_check;
         op.severity = severity;
+        op.probes   = std::move(probes);
         op.table    = wanted.name;
         op.object   = check.name;
         op.statements.push_back(
@@ -1370,6 +1618,22 @@ void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
             std::any_of(indexes.begin(), indexes.end(),
                         [&](const Index& i) { return same_name(i.name, live.name); });
         if (in_model) {
+            continue;
+        }
+
+        // The index InnoDB made for a key of the model's, left standing by a
+        // DROP FOREIGN KEY -- the order a collation move across schemas asks
+        // for takes a key off by hand. The model's key goes back under that
+        // name, over those columns, and rests on it again: it is the index a
+        // fresh build has, not one to drop.
+        const bool keys_own =
+            is_mysql_family(dialect) && !live.unique &&
+            std::any_of(wanted.foreign_keys.begin(), wanted.foreign_keys.end(),
+                        [&](const ForeignKey& fk) {
+                            return same_name(fk.name, live.name) &&
+                                   same_names(fk.columns, live.columns);
+                        });
+        if (keys_own) {
             continue;
         }
 
@@ -1770,12 +2034,27 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         if (live != nullptr && foreign_key_matches(fk, *live, snapshot, dialect)) {
             continue;
         }
+        // A new key can fail on rows already there that reference nothing, so
+        // the table is asked for them. A changed one stays destructive: what
+        // it replaces goes as well.
+        std::vector<RowProbe> probes;
+        Severity              severity = Severity::destructive;
+        if (live == nullptr) {
+            if (arrives_null(wanted, actual, fk)) {
+                severity = Severity::additive;  // every row holds NULL in the key
+            } else {
+                const bool referenced_exists = !fk.referenced_schema.empty() ||
+                                               snapshot.find(fk.referenced_table) != nullptr;
+                probes.push_back(foreign_key_probe(wanted, fk, referenced_exists, dialect));
+            }
+        }
+
         if (rebuild != nullptr) {
             // SQLite cannot add or drop a constraint on an existing table.
             rebuild->push_back(RebuildReason{
                 std::format("{} foreign key '{}'", live != nullptr ? "change" : "add",
                             fk.name),
-                Severity::destructive});  // can fail on existing orphan rows
+                severity, false, std::move(probes)});
             continue;
         }
 
@@ -1800,7 +2079,8 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
 
         SchemaOperation op;
         op.kind     = OperationKind::add_foreign_key;
-        op.severity = Severity::destructive;  // can fail on existing orphan rows
+        op.severity = severity;  // can fail on existing orphan rows
+        op.probes   = std::move(probes);
         op.table    = wanted.name;
         op.object   = fk.name;
         op.statements.push_back(add_foreign_key_sql(wanted.name, fk, dialect));
@@ -1901,16 +2181,6 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
             own->name, wanted.name, live.name);
         diff.operations.push_back(std::move(index));
     }
-}
-
-/// A comma-separated list, for a description a person has to read.
-[[nodiscard]] std::string comma_list(const std::vector<std::string>& items) {
-    std::string out;
-    for (const auto& item : items) {
-        out += out.empty() ? "" : ", ";
-        out += item;
-    }
-    return out;
 }
 
 /// Everything the live table says that a regenerated `CREATE TABLE` would not.
@@ -2070,15 +2340,22 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
     op.suspends_foreign_keys = true;
 
     // What it costs on an empty table leaves out the reasons that need one,
-    // which cost nothing there, and keeps everything else.
+    // which cost nothing there, and the ones only rows could break; and what
+    // it costs once the table has said no row breaks anything leaves out the
+    // second kind. Everything else counts in both.
     Severity    when_empty = Severity::additive;
+    Severity    when_clean = Severity::additive;
     std::string detail;
     for (const auto& reason : reasons) {
         op.severity          = worst(op.severity, reason.severity);
         op.needs_empty_table = op.needs_empty_table || reason.needs_empty_table;
-        if (!reason.needs_empty_table) {
+        if (!reason.needs_empty_table && reason.probes.empty()) {
             when_empty = worst(when_empty, reason.severity);
         }
+        if (reason.probes.empty()) {
+            when_clean = worst(when_clean, reason.severity);
+        }
+        op.probes.insert(op.probes.end(), reason.probes.begin(), reason.probes.end());
         detail += detail.empty() ? "" : "; ";
         detail += reason.description;
     }
@@ -2087,6 +2364,7 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
     for (const auto& other : superseded.operations) {
         op.severity = worst(op.severity, other.severity);
         when_empty  = worst(when_empty, other.severity);
+        when_clean  = worst(when_clean, other.severity);
         detail += "; " + other.description;
     }
     op.description = std::format("rebuild table '{}' ({})", wanted.name, detail);
@@ -2096,9 +2374,11 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
     // database has been keeping does not.
     const auto lost = rebuild_losses(wanted, actual);
     op.severity_when_empty = when_empty;
+    op.severity_when_clean = when_clean;
     if (!lost.empty()) {
         op.severity            = Severity::destructive;
         op.severity_when_empty = Severity::destructive;
+        op.severity_when_clean = Severity::destructive;
         op.description += std::format(" -- it would lose what the model cannot declare: {}",
                                       comma_list(lost));
     }
@@ -2184,7 +2464,8 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         // table comes back empty. Said out loud rather than left for the
         // reader to infer from a missing statement, and destructive whatever
         // the individual differences were.
-        op.severity = Severity::destructive;
+        op.severity            = Severity::destructive;
+        op.severity_when_clean = Severity::destructive;
         op.description += " -- no column survives the change, so every row is discarded";
     }
 
@@ -2889,6 +3170,14 @@ struct RetypedColumn {
     std::string table;  // as the model spells it
     std::string column;
     Severity    severity = Severity::widening;
+
+    /// What it costs once the table has answered its probes -- `severity`
+    /// where it has none. See `SchemaOperation::probes`.
+    Severity severity_when_clean = Severity::widening;
+
+    /// Whether it moves the column to another collation, which changes what
+    /// a key over it calls equal.
+    bool recollates = false;
 };
 
 /// Collect the table's column changes that touch more than nullability or the
@@ -2907,7 +3196,11 @@ void note_retyped_columns(const SchemaDiff& table_diff, const Table& wanted,
             continue;
         }
         if (retypes_column(*column, *live, aliases, dialect)) {
-            retyped.push_back(RetypedColumn{wanted.name, column->name, op.severity});
+            retyped.push_back(RetypedColumn{
+                wanted.name, column->name, op.severity,
+                op.probes.empty() ? op.severity : op.severity_when_clean,
+                collation_differs(expected_collation(*column, live, aliases, dialect), *live,
+                                  dialect)});
         }
     }
 }
@@ -2931,7 +3224,12 @@ void note_retyped_columns(const SchemaDiff& table_diff, const Table& wanted,
 /// At the severity of the change that needs it, not the destructive one a new
 /// key carries: the key was enforced a moment earlier over the same rows, so
 /// re-adding it cannot find an orphan the column change did not create -- and
-/// only a destructive change can create one.
+/// only a destructive change can create one, or a collation move, which is
+/// additive and changes what the key calls equal: `'a'` finds its parent `'A'`
+/// under `utf8mb4_0900_ai_ci` and none under `utf8mb4_bin`. A key lifted
+/// around a collation move asks the table, then, comparing both ends under the
+/// collation they will have: no row left without a parent, and it goes back at
+/// the move's severity; any, and it is destructive, saying how many.
 void lift_foreign_keys_around_retyped_columns(SchemaDiff& diff, std::vector<int>& ranks,
                                               const Model&                      desired,
                                               const SchemaSnapshot&             actual,
@@ -2942,10 +3240,12 @@ void lift_foreign_keys_around_retyped_columns(SchemaDiff& diff, std::vector<int>
     }
 
     struct Lift {
-        const Table*              holder   = nullptr;
-        const SnapshotForeignKey* live     = nullptr;
-        const ForeignKey*         declared = nullptr;
-        Severity                  severity = Severity::additive;
+        const Table*              holder     = nullptr;
+        const SnapshotForeignKey* live       = nullptr;
+        const ForeignKey*         declared   = nullptr;
+        Severity                  severity   = Severity::additive;
+        Severity                  when_clean = Severity::additive;
+        bool                      recollates = false;
         std::string               because;
     };
     std::vector<Lift> lifts;
@@ -2990,9 +3290,12 @@ void lift_foreign_keys_around_retyped_columns(SchemaDiff& diff, std::vector<int>
                 const auto it = std::find_if(lifts.begin(), lifts.end(),
                                              [&](const Lift& l) { return l.live == live; });
                 if (it == lifts.end()) {
-                    lifts.push_back(Lift{&table, live, &fk, change.severity, what});
+                    lifts.push_back(Lift{&table, live, &fk, change.severity,
+                                         change.severity_when_clean, change.recollates, what});
                 } else {
-                    it->severity = worst(it->severity, change.severity);
+                    it->severity   = worst(it->severity, change.severity);
+                    it->when_clean = worst(it->when_clean, change.severity_when_clean);
+                    it->recollates = it->recollates || change.recollates;
                     if (it->because.find(what) == std::string::npos) {
                         it->because += "', '" + what;
                     }
@@ -3002,9 +3305,38 @@ void lift_foreign_keys_around_retyped_columns(SchemaDiff& diff, std::vector<int>
     }
 
     for (const auto& lift : lifts) {
+        // Around a collation move, the question the re-add has to answer.
+        Severity              severity = lift.severity;
+        std::vector<RowProbe> probes;
+        if (lift.recollates && lift.when_clean != Severity::destructive) {
+            std::map<std::string, std::string> under;
+            const SnapshotTable* holder = actual.find(lift.holder->name);
+            for (const auto& name : lift.declared->columns) {
+                const Column*         column = model_column(*lift.holder, name);
+                const SnapshotColumn* live =
+                    holder != nullptr ? holder->find_column(name) : nullptr;
+                if (column == nullptr || column->type != ColumnType::text) {
+                    continue;
+                }
+                auto collation =
+                    expected_collation(*column, live, desired.collations(), dialect);
+                if (!collation.empty()) {
+                    under.emplace(ascii_lower(name), std::move(collation));
+                }
+            }
+            const bool referenced_exists =
+                !lift.declared->referenced_schema.empty() ||
+                actual.find(lift.declared->referenced_table) != nullptr;
+            probes.push_back(foreign_key_probe(*lift.holder, *lift.declared, referenced_exists,
+                                               dialect, &under));
+            severity = Severity::destructive;  // until the table has answered
+        }
+
         SchemaOperation drop;
         drop.kind     = OperationKind::drop_foreign_key;
-        drop.severity = lift.severity;
+        drop.severity = severity;
+        drop.probes   = probes;
+        drop.severity_when_clean = lift.when_clean;
         drop.table    = lift.holder->name;
         drop.object   = lift.live->name;
         drop.statements.push_back(drop_foreign_key_sql(lift.holder->name, lift.live->name, dialect));
@@ -3016,7 +3348,9 @@ void lift_foreign_keys_around_retyped_columns(SchemaDiff& diff, std::vector<int>
 
         SchemaOperation add;
         add.kind     = OperationKind::add_foreign_key;
-        add.severity = lift.severity;
+        add.severity = severity;
+        add.probes   = std::move(probes);
+        add.severity_when_clean = lift.when_clean;
         add.table    = lift.holder->name;
         add.object   = lift.declared->name;
         add.statements.push_back(add_foreign_key_sql(lift.holder->name, *lift.declared, dialect));

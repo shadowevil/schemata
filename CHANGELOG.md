@@ -5,8 +5,8 @@ versioning, with the caveat that everything before 1.0 may change.
 
 ## Unreleased
 
-What the pilot reported from rc.11: R29, R30 and R31, and from its friction
-list K1, K2, K4 and K5.
+What the pilot reported from rc.11: R29, R30, R31, R35 and R37, and from its
+friction list K1, K2, K4 and K5.
 
 ### Upgrading from rc.11
 
@@ -18,12 +18,28 @@ list K1, K2, K4 and K5.
   rewrites those columns and rebuilds every index over them, so on large
   tables schedule it. It completes rc.11's table-level heal, which gave each
   table the model's default and left the columns created under the old one
-  where they were. Like every collation change it is destructive -- a unique
-  index can refuse rows under the new collation -- so `ensure_schema()`
-  refuses it, naming each column, until it is run once with
-  `DiffOptions::allow_destructive`; `verify_schema()` lists the columns first.
-  A model that sets no default keeps its fingerprint, and its columns are not
-  compared.
+  where they were. The move is additive where it keeps the character set, so
+  a default `ensure_schema()` -- all a TEST or PROD world runs -- makes it,
+  unless a unique index over a column would find two rows equal under the new
+  collation: then it is refused, naming the index and how many rows, until
+  they are told apart or the run is allowed `DiffOptions::allow_destructive`
+  (see below). `verify_schema()` lists the columns first. A model that sets no
+  default keeps its fingerprint, and its columns are not compared.
+- **A collation change is no longer destructive by itself.** A column moving
+  to another collation of the same character set, whether its declared
+  collation changed or it follows the model's default, is additive unless the
+  table has rows a unique index would refuse under the new one; a column
+  moving to another character set is destructive, as before. Code that
+  expected `allow_destructive` to be needed for a collation move now sees it
+  applied by a default run.
+- **A new CHECK or foreign key is classed by the table's rows** (R35). Both
+  were destructive; each is now additive when no row breaks it and
+  destructive, naming how many rows and the first, when one does.
+  `verify_schema()` and `ensure_schema()` ask the table with one `SELECT` per
+  new rule, a full scan of it (and, for a key, of the referenced table's key
+  index), before the run sends anything; `diff_schema()` alone, which reads
+  no rows, still reports them destructive. A run that was allowed
+  `allow_destructive` for these alone no longer needs it.
 - **A statement refused a privilege is a `query_error`, not a
   `connection_error`** (R31). MySQL and MariaDB errors 1044, 1045 and 1049
   raised by a statement -- a prepare, an execute, a fetch, `execute()` -- now
@@ -71,8 +87,9 @@ list K1, K2, K4 and K5.
   default, and one that does not is drift: reported by `verify_schema()` as
   `alter column 't.c': collation <old> -> <new>, rebuilding every index over
   it` and moved by `ensure_schema()` with the `MODIFY COLUMN ... COLLATE` a
-  declared collation change is moved by, at its severity (destructive), a
-  foreign key over it lifted and put back as for any retyped column. The
+  declared collation change is moved by, at its severity (see the next
+  entry), a foreign key over it lifted and put back as for any retyped
+  column. The
   table default and the columns move in one run, the default first. A column
   that declares a collation is held to that one, as before; a new table's
   columns and a new column still name none and take the table's default; a
@@ -81,6 +98,47 @@ list K1, K2, K4 and K5.
   every column's collation equal to a fresh build's, and a second run changes
   nothing. A move out of another character set says so too: `collation
   latin1_swedish_ci -> utf8mb4_0900_bin and character set latin1 -> utf8mb4`.
+- **A collation move within one character set is additive.** Moving a
+  column from one collation to another of the same character set rewrites no
+  value; what can go wrong is a unique index finding two rows equal that were
+  not (`'a'` and `'A'` moving from `utf8mb4_bin` to a case-insensitive
+  collation), which the `MODIFY` would refuse (1062), or a child row no longer
+  finding its parent, which the key's re-add would refuse (1452). The move is
+  now additive, and before a run sends anything the table is asked: for each
+  primary key and unique index over the column, how many rows share a value
+  under the new collation; for each key lifted around the move, how many
+  rows find no parent under it. None, and a default `ensure_schema()` moves
+  it; any, and it is destructive, reported as `... -- 2 row(s) hold a value
+  another row holds under utf8mb4_0900_ai_ci, in unique index
+  'UX_cm_codes_code'` and refused as any destructive change is. A unique
+  index over part of a column is not asked about and keeps the move
+  destructive. A move to another character set stays destructive. Pinned on
+  both servers: `'a'`/`'A'` under a unique index is refused moving from
+  `utf8mb4_bin` to a case-insensitive collation, table untouched, and moves
+  once the duplicate is gone; the other way it is additive and made; the
+  rc.11 heal of R30 runs with a default `ensure_schema()`.
+- **A new CHECK or foreign key the rows already meet is additive** (the
+  pilot's R35). Both were destructive, as rows already there might break
+  them, which refused them on a TEST or PROD world for ever. Each is now
+  asked of the table: `SELECT COUNT(*) FROM t WHERE NOT (<expr>)` for a CHECK
+  -- a row where it is unknown passes, as the server has it -- and, for a
+  key, an anti-join counting the child rows whose columns are all non-NULL
+  and match no parent row (MATCH SIMPLE). None, and the rule is additive; any,
+  and it is destructive, reported with the count and the first offending row:
+  `add CHECK (level >= 1) to 'pc_child' -- 1 row(s) break CHECK (level >=
+  1), the first keyed (id) = ('3')`, `... 2 row(s) reference no row of
+  'pc_parent' (foreign key 'FK_pc_child_parent'), the first (parent_id) =
+  ('98')`. A key on a column the same run adds nullable, with no default,
+  breaks no row and is additive without asking. `verify_schema()` asks the
+  same questions, so it reports what `ensure_schema()` would do, and settles
+  a change that needs an empty table the same way. The question and the
+  `ALTER` are not one step: a row written between them that breaks the rule
+  fails the `ALTER` instead (MySQL 3819 for a CHECK, MariaDB 4025, 1452 for a
+  key on both), and both servers leave the table as it was. Each question is
+  a full scan of the table, and a key's an index lookup per row, once per
+  run that has something to add. On SQLite the same questions settle the
+  rebuild that adds a CHECK or a key, asked inside the run's
+  `BEGIN IMMEDIATE`; a changed key stays destructive everywhere.
 - **The two ends of a text key are held to one collation.**
   `Model::validate()` refuses, on MySQL and MariaDB, a foreign key whose paired
   text columns the model collates differently -- a column's own collation, or

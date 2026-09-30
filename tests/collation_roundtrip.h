@@ -267,12 +267,16 @@ inline void an_unrelated_change_keeps_a_collation_the_model_never_knew(const Ope
     CHECK(schemata::verify_schema(*db, kept_wide_model()).empty());
 }
 
-inline void changing_a_declared_collation_is_destructive(const OpenFn& open) {
-    // Re-collating changes what equality and ordering mean: every index over
-    // the column is rebuilt and a unique one can start rejecting rows it
-    // accepted yesterday. Reported, and not applied without being asked.
+inline void changing_a_declared_collation_moves_the_column(const OpenFn& open) {
+    // Re-collating changes what equality and ordering mean, and every index
+    // over the column is rebuilt. On MySQL and MariaDB a move within the
+    // character set changes no value, and with no unique index over the
+    // column to refuse rows it is additive: made without being asked. SQLite
+    // rebuilds the table to do it, and a rebuild that changes a column is
+    // destructive -- reported, and not applied without being asked.
     auto db = open();
     schemata::ensure_schema(*db, account_model());
+    db->execute("INSERT INTO accounts (name, token, note) VALUES ('Ann', 'x', 'n')");
 
     Model changed;
     changed.add<Account>();
@@ -285,21 +289,29 @@ inline void changing_a_declared_collation_is_destructive(const OpenFn& open) {
 
     const auto drift = schemata::verify_schema(*db, changed);
     CHECK(!drift.empty());
-    CHECK(drift.has_destructive());
 
     // And the report says what changed, rather than "text -> text".
     CHECK(drift.report().find("collation") != std::string::npos);
 
-    bool refused = false;
-    try {
-        schemata::ensure_schema(*db, changed);
-    } catch (const schemata::schema_error&) {
-        refused = true;
-    }
-    CHECK(refused);
+    if (db->dialect() == Dialect::sqlite) {
+        CHECK(drift.has_destructive());
+        bool refused = false;
+        try {
+            schemata::ensure_schema(*db, changed);
+        } catch (const schemata::schema_error&) {
+            refused = true;
+        }
+        CHECK(refused);
 
-    // Still what it was: a refused diff applies nothing at all.
-    CHECK_EQ(collation_of(*db, "accounts", "name"), expected("ci", db->dialect()));
+        // Still what it was: a refused diff applies nothing at all.
+        CHECK_EQ(collation_of(*db, "accounts", "name"), expected("ci", db->dialect()));
+        return;
+    }
+
+    CHECK(!drift.has_destructive());
+    CHECK_NOTHROW(schemata::ensure_schema(*db, changed));
+    CHECK_EQ(collation_of(*db, "accounts", "name"), std::string("utf8mb4_bin"));
+    CHECK(schemata::verify_schema(*db, changed).empty());
 }
 
 } // namespace sch_test::collation_roundtrip

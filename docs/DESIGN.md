@@ -164,6 +164,43 @@ narrowing a type, moving the primary key -- are refused by default and
 reported. `ensure_schema()` can only add and widen unless destruction is
 explicitly opted into per run.
 
+**Asking the rows.** Some changes are harmless or not depending only on the
+rows already there: a new CHECK, a new foreign key, a collation move under a
+unique index or a key. Classing them by the worst case refused them on every
+database that holds data, where no run may be allowed `allow_destructive`, so
+the differ attaches a question to such an operation instead -- a `RowProbe`,
+one `SELECT` that counts the rows that break it and one that fetches the first
+-- and the severity it has when every count is 0. `diff_schema()` reads no
+rows and reports the operation at its worst; `ensure_schema()` and
+`verify_schema()` ask the table before anything is sent, settling it to the
+clean severity or keeping it destructive with the count and the first row in
+its description, so `verify_schema()` reports what a run would do. The
+questions are:
+
+- a CHECK: `SELECT COUNT(*) FROM t WHERE NOT (<expr>)`. A row where the rule
+  is unknown passes, as it does at the server.
+- a foreign key: the child rows whose key columns are all non-NULL and that
+  match no parent row, `LEFT JOIN` on every pair (MATCH SIMPLE). A key on a
+  column the same run adds nullable, without a default, is not asked about: it
+  holds NULL in every row. A key into a table the same run creates finds no
+  parent, so every row with a value in the key breaks it.
+- a collation move: for each primary key and unique index over the column, the
+  rows in groups of more than one under `GROUP BY <columns> COLLATE <new>`,
+  NULLs left out; for each key lifted around it, the orphan question with both
+  sides under the new collation. A unique index over part of a column, which
+  no model can declare, is not asked about and keeps the move destructive.
+
+The question and the statement it clears are not one step. A row written
+between them that breaks the rule fails the statement instead; both servers
+check a new CHECK or key against every row and leave the table as it was
+(MySQL 3819, MariaDB 4025 for a CHECK, 1452 for a key), so the window costs a
+failed run, not a table left half-changed. The cost is a full scan per
+question, and an index lookup per row for a key, paid only by a run that has
+such a change to make; the answers are shared between operations that ask the
+same thing. On SQLite the questions settle the rebuild that adds a CHECK or a
+key, and are asked inside the run's `BEGIN IMMEDIATE`, so no row can slip in
+between.
+
 **Keys.** Which columns make the primary key is part of the diff. Moving it
 is destructive: one `ALTER TABLE` that drops the old key and adds the new one
 on the MySQL family, carrying any change to a column the key is made of, and
@@ -431,7 +468,8 @@ over the row -- is signed, with a CHECK; an unsigned member whose table refuses
 negatives in a larger rule is unsigned. A member the model says nothing about
 keeps what the reader saw, so a rule nobody declared is still left alone.
 
-Adding one is destructive, because rows already there may break it. A CHECK the
+Adding one is a question for the table, because rows already there may break
+it; see "Asking the rows" below. A CHECK the
 model does not declare is never proposed for dropping: rule 3 below, the same
 stance taken towards an index no model could declare. MySQL before 8.0.16 is
 refused outright rather than trusted, because it parses a CHECK and enforces
@@ -1022,9 +1060,13 @@ model gives them the new -- and the two recorded the same fingerprint. So a
 text column that declares no collation follows the model's default and is
 compared with it, as a declared one is with its own: one under another is
 drift, moved by the `MODIFY COLUMN ... COLLATE` a declared change is moved by,
-with the severity a declared change has. That is destructive, because
-re-collating rebuilds every index over the column and a unique one can refuse
-rows it held; `ensure_schema()` makes it only under `allow_destructive`. A new
+with the severity a declared change has. Within one character set that is
+additive: re-collating changes no stored value, and what it can break -- a
+unique index that finds two rows equal under the new collation, or a key whose
+child rows no longer find their parents -- is asked of the table first (see
+"Asking the rows"), so a default `ensure_schema()` makes it where nothing
+collides. A move to another character set re-encodes every value and stays
+destructive. A new
 table's columns and a new column still name no collation and take the table's
 default as they are created, so nothing new is spelled differently. A column's
 own collation stays per column, with `.collation()`. A model that gives no
