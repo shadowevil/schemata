@@ -344,6 +344,13 @@ struct DiffOptions {
     /// characters makes one longer than the 64 a schema may have, and is
     /// refused. `backup_schema`, where it is set, is the name instead.
     bool backup = false;
+
+    /// Design rules to hold the model to besides the ones every run applies
+    /// (`Model::validate()`): off by default. A model breaking one is refused
+    /// with `schema_error` before anything is read, as an invalid model is.
+    /// Give `verify_schema()` the same, so the gate refuses what the deploy
+    /// would.
+    ValidateOptions validation{};
 };
 
 /// Compare the model against a live schema.

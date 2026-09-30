@@ -1501,8 +1501,8 @@ void guard_inbound_keys(driver::Connection& c, const SchemaSnapshot& snapshot,
     throw schema_error(detail);
 }
 
-void guard_model(const Model& model, Dialect dialect) {
-    const auto problems = model.validate(dialect);
+void guard_model(const Model& model, Dialect dialect, const ValidateOptions& validation) {
+    const auto problems = model.validate(dialect, validation);
     if (problems.empty()) {
         return;
     }
@@ -2056,7 +2056,8 @@ std::string recorded_fingerprint(driver::Connection& c, std::string_view schema)
 }
 
 SchemaDiff verify_schema(driver::Connection& connection, const Model& model,
-                         const SchemaBindings& bindings, std::string_view schema) {
+                         const SchemaBindings& bindings, std::string_view schema,
+                         const ValidateOptions& validation) {
     const detail::TargetSchema target(connection, schema, &bindings);
 
     // The same gates ensure_schema applies, and for the same reason. Without
@@ -2064,7 +2065,7 @@ SchemaDiff verify_schema(driver::Connection& connection, const Model& model,
     // could be read, scaffolded correctly, attested here as a perfect match,
     // and then refused outright by ensure_schema. A deploy gate that passes
     // what the deploy will reject is worse than one that fails.
-    guard_model(model, connection.dialect());
+    guard_model(model, connection.dialect(), validation);
     guard_bindings(model, bindings, connection.dialect());
     guard_folded_table_names(connection, model);
 
@@ -2105,7 +2106,7 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
     // Named and checked before anything is read, so a name that could never
     // be made stops the call before it does anything at all.
     const auto backup = backup_name(connection, options);
-    guard_model(model, dialect);
+    guard_model(model, dialect, options.validation);
     guard_bindings(model, options.schema_bindings, dialect);
 
     // Before the fingerprint. A model naming such a table could have been

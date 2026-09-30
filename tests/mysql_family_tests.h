@@ -7239,4 +7239,33 @@ inline void a_copy_reads_one_snapshot_and_blocks_no_writer(std::string_view p,
     CHECK_EQ(in(copy.name(), "SELECT v FROM {}.snap_b WHERE id = 1"), std::int64_t{100});
 }
 
+/// The rules a model opts into reach ensure_schema() through DiffOptions and
+/// verify_schema() through its own argument: refused before anything is read,
+/// and the same model built without them.
+inline void a_rule_the_model_opts_into_is_applied_by_ensure_and_verify(std::string_view p,
+                                                                       std::uint16_t    port,
+                                                                       const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    schemata::Model model;
+    model.add<sample::Category>().add<sample::Item>();  // items.category_id has no index
+
+    schemata::DiffOptions options;
+    options.validation.foreign_keys_indexed = true;
+    const auto refused = message_of<schemata::schema_error>(
+        [&] { (void)schemata::ensure_schema(db, model, options); });
+    CHECK(refused.find("table 'items': foreign key") != std::string::npos);
+    CHECK(table_rows(db, s.name()).empty());
+
+    schemata::ValidateOptions rule;
+    rule.foreign_keys_indexed = true;
+    CHECK_THROWS_AS((void)schemata::verify_schema(db, model, {}, {}, rule),
+                    schemata::schema_error);
+
+    (void)schemata::ensure_schema(db, model);
+    CHECK(schemata::verify_schema(db, model).empty());
+    CHECK_THROWS_AS((void)schemata::verify_schema(db, model, {}, {}, rule),
+                    schemata::schema_error);
+}
+
 } // namespace sch_test::mysql_family

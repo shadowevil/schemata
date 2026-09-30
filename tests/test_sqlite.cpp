@@ -5023,3 +5023,33 @@ TEST(sqlite, a_schema_copy_is_refused_and_names_the_way_to_copy_the_file) {
     CHECK_THROWS_AS((void)ensure_schema(*db, Model{}, options), schema_error);
     CHECK(recorded_fingerprint(*db).empty());
 }
+
+// The rules a model opts into reach ensure_schema() through DiffOptions and
+// verify_schema() through its own argument: refused there before anything is
+// read, and the same model built without them.
+TEST(sqlite, a_rule_the_model_opts_into_is_applied_by_ensure_and_verify) {
+    auto  db = memory_db();
+    Model model;
+    model.add<sample::Category>().add<sample::Item>();  // items.category_id has no index
+
+    DiffOptions options;
+    options.validation.foreign_keys_indexed = true;
+    try {
+        (void)ensure_schema(*db, model, options);
+        CHECK(false);
+    } catch (const schema_error& e) {
+        CHECK(std::string_view(e.what()).find("table 'items': foreign key") !=
+              std::string_view::npos);
+    }
+    CHECK(list_tables(*db).empty());
+
+    ValidateOptions rule;
+    rule.foreign_keys_indexed = true;
+    CHECK_THROWS_AS((void)verify_schema(*db, model, {}, {}, rule), schema_error);
+
+    (void)ensure_schema(*db, model);
+    CHECK(verify_schema(*db, model).empty());
+    CHECK_THROWS_AS((void)verify_schema(*db, model, {}, {}, rule), schema_error);
+    Context ctx(*db, model);
+    CHECK_THROWS_AS((void)ctx.verify_schema({}, {}, rule), schema_error);
+}

@@ -434,6 +434,19 @@ and widen unless destruction is opted into for that call. `verify_schema`
 always reads the live schema and reports what differs, in a form fit for a
 log or a startup check.
 
+Two design rules are there to opt into, off by default: a unique key over a
+nullable column, which holds for no row that is NULL there, and a foreign key
+with no index of the model's own leading with its columns, which InnoDB fills
+in with one the model never names.
+
+```cpp
+schemata::DiffOptions options;
+options.validation.unique_columns_not_null = true;
+options.validation.foreign_keys_indexed    = true;
+schemata::ensure_schema(*db, model, options);                     // refused, naming each
+schemata::verify_schema(*db, model, {}, {}, options.validation);  // the gate, alike
+```
+
 On MySQL and MariaDB a run allowed to destroy can copy the schema first:
 
 ```cpp

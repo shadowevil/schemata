@@ -103,9 +103,13 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
 /// `DiffOptions::schema` ensures one: a physical name or an alias in
 /// `bindings`, and the session is where it was afterwards. Naming one needs
 /// the connection to have a default schema of its own to go back to.
+///
+/// `validation` holds the model to the rules `DiffOptions::validation` would
+/// in `ensure_schema()`; give both the same.
 [[nodiscard]] SchemaDiff verify_schema(driver::Connection& connection, const Model& model,
-                                       const SchemaBindings& bindings = {},
-                                       std::string_view      schema   = {});
+                                       const SchemaBindings&  bindings   = {},
+                                       std::string_view       schema     = {},
+                                       const ValidateOptions& validation = {});
 
 /// What `ensure_database()` did.
 struct EnsureDatabaseResult {

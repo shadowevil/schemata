@@ -329,6 +329,38 @@ struct Table {
     [[nodiscard]] std::vector<const Column*> key_columns() const;
 };
 
+/// Rules `Model::validate()` holds a model to only when asked: design rules a
+/// codebase may choose, rather than faults every engine would refuse.
+///
+/// Off by default, so a model that validates today still does. `DiffOptions`
+/// carries one for `ensure_schema()`, and `verify_schema()` takes one, so a
+/// deploy and its gate hold the model to the same rules; a problem either
+/// finds is refused with the rest, naming the table, the columns and the key.
+struct ValidateOptions {
+    /// Refuse a nullable column in a unique key: one `unique()` makes, or any
+    /// column of a unique index, one column or several.
+    ///
+    /// A unique key does not hold where its column is NULL. Every engine here
+    /// treats NULL as distinct from NULL, so any number of rows may hold NULL
+    /// in a UNIQUE column -- and in a unique index over `(a, b)` any number may
+    /// share an `a` beside a NULL `b`. A model that means one row per value
+    /// makes the column NOT NULL. Several columns count as well as one, since
+    /// the index says as little about those rows either way; the primary key
+    /// is never nullable, so it is not asked about.
+    bool unique_columns_not_null = false;
+
+    /// Refuse a foreign key whose columns are not the leading columns, in
+    /// order, of an index the model declares, of its primary key, or of a
+    /// column `unique()` makes a key of.
+    ///
+    /// InnoDB needs such an index to check a key against, and makes one of its
+    /// own where the table has none -- named after the constraint, and never
+    /// declared anywhere a reader of the model would look. SQLite needs none,
+    /// and without one scans the child table for every parent row deleted or
+    /// updated. Either way the index belongs in the model.
+    bool foreign_keys_indexed = false;
+};
+
 /// What each engine calls the collations a model refers to by name.
 ///
 /// Collations are the one column property with no portable vocabulary. The
@@ -514,6 +546,11 @@ public:
     ///
     /// \returns one description per problem, empty when the model is sound.
     [[nodiscard]] std::vector<std::string> validate(Dialect dialect) const;
+
+    /// As `validate(dialect)`, and also by the rules `options` turns on: each
+    /// a design rule a model may hold itself to, off unless asked for.
+    [[nodiscard]] std::vector<std::string> validate(Dialect                dialect,
+                                                    const ValidateOptions& options) const;
 
 private:
     /// Fill in any foreign key whose target entity is now registered.

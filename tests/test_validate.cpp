@@ -1467,3 +1467,222 @@ TEST(core, a_literal_the_server_respells_in_a_check_is_refused_on_the_mysql_fami
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Rules a model opts into (R41)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// A unique column that may be NULL, and a unique index over one that may.
+struct NullableUnique {
+    std::int64_t               id = 0;
+    std::optional<std::string> code;
+};
+
+struct NullableInUniqueIndex {
+    std::int64_t                id = 0;
+    std::int64_t                a  = 0;
+    std::optional<std::int64_t> b;
+};
+
+/// The same shapes, NOT NULL.
+struct PlainUnique {
+    std::int64_t id = 0;
+    std::string  code;
+    std::int64_t a = 0;
+    std::int64_t b = 0;
+};
+
+/// A parent, and children keyed to it: with no index, with one whose leading
+/// column the key is, with one it is only the second column of, keyed on a
+/// unique column, and keyed through its own primary key.
+struct RuleParent {
+    std::int64_t id = 0;
+};
+
+struct UnindexedChild {
+    std::int64_t id        = 0;
+    std::int64_t parent_id = 0;
+};
+
+struct LeadingIndexChild {
+    std::int64_t id        = 0;
+    std::int64_t parent_id = 0;
+    std::int64_t rank      = 0;
+};
+
+struct TrailingIndexChild {
+    std::int64_t id        = 0;
+    std::int64_t parent_id = 0;
+    std::int64_t rank      = 0;
+};
+
+struct UniqueKeyChild {
+    std::int64_t id        = 0;
+    std::int64_t parent_id = 0;
+};
+
+struct SharedKeyChild {
+    std::int64_t parent_id = 0;
+    std::string  note;
+};
+
+} // namespace
+
+template <>
+struct schemata::Entity<NullableUnique> {
+    static void describe(EntityBuilder<NullableUnique>& e) {
+        e.table("nullable_unique");
+        SCH_KEY(e, id);
+        SCH_PROP(e, code).max_length(16).unique();
+    }
+};
+
+template <>
+struct schemata::Entity<NullableInUniqueIndex> {
+    static void describe(EntityBuilder<NullableInUniqueIndex>& e) {
+        e.table("nullable_in_unique_index");
+        SCH_KEY(e, id);
+        SCH_PROP(e, a);
+        SCH_PROP(e, b);
+        e.index({"a", "b"}, true);
+    }
+};
+
+template <>
+struct schemata::Entity<PlainUnique> {
+    static void describe(EntityBuilder<PlainUnique>& e) {
+        e.table("plain_unique");
+        SCH_KEY(e, id);
+        SCH_PROP(e, code).max_length(16).unique();
+        SCH_PROP(e, a);
+        SCH_PROP(e, b);
+        e.index({"a", "b"}, true);
+    }
+};
+
+template <>
+struct schemata::Entity<RuleParent> {
+    static void describe(EntityBuilder<RuleParent>& e) {
+        e.table("rule_parent");
+        SCH_KEY(e, id);
+    }
+};
+
+template <>
+struct schemata::Entity<UnindexedChild> {
+    static void describe(EntityBuilder<UnindexedChild>& e) {
+        e.table("unindexed_child");
+        SCH_KEY(e, id);
+        SCH_PROP(e, parent_id);
+        e.belongs_to<RuleParent>(&UnindexedChild::parent_id);
+    }
+};
+
+template <>
+struct schemata::Entity<LeadingIndexChild> {
+    static void describe(EntityBuilder<LeadingIndexChild>& e) {
+        e.table("leading_index_child");
+        SCH_KEY(e, id);
+        SCH_PROP(e, parent_id);
+        SCH_PROP(e, rank);
+        e.belongs_to<RuleParent>(&LeadingIndexChild::parent_id);
+        e.index({"parent_id", "rank"});
+    }
+};
+
+template <>
+struct schemata::Entity<TrailingIndexChild> {
+    static void describe(EntityBuilder<TrailingIndexChild>& e) {
+        e.table("trailing_index_child");
+        SCH_KEY(e, id);
+        SCH_PROP(e, parent_id);
+        SCH_PROP(e, rank);
+        e.belongs_to<RuleParent>(&TrailingIndexChild::parent_id);
+        e.index({"rank", "parent_id"});
+    }
+};
+
+template <>
+struct schemata::Entity<UniqueKeyChild> {
+    static void describe(EntityBuilder<UniqueKeyChild>& e) {
+        e.table("unique_key_child");
+        SCH_KEY(e, id);
+        SCH_PROP(e, parent_id).unique();
+        e.belongs_to<RuleParent>(&UniqueKeyChild::parent_id);
+    }
+};
+
+template <>
+struct schemata::Entity<SharedKeyChild> {
+    static void describe(EntityBuilder<SharedKeyChild>& e) {
+        e.table("shared_key_child");
+        SCH_KEY(e, parent_id);
+        SCH_PROP(e, note).max_length(16);
+        e.belongs_to<RuleParent>(&SharedKeyChild::parent_id);
+    }
+};
+
+// Each rule, turned on, refuses its case on every engine, naming the table, the
+// columns and the key; turned off -- the default -- the same model passes.
+TEST(core, a_nullable_unique_key_is_refused_when_asked) {
+    Model nullable;
+    nullable.add<NullableUnique>().add<NullableInUniqueIndex>();
+    Model plain;
+    plain.add<PlainUnique>();
+
+    ValidateOptions rule;
+    rule.unique_columns_not_null = true;
+    for (const auto dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        CHECK(nullable.validate(dialect).empty());
+        CHECK(nullable.validate(dialect, ValidateOptions{}).empty());
+
+        const auto problems = nullable.validate(dialect, rule);
+        CHECK_EQ(problems.size(), std::size_t{2});
+        CHECK(reports(problems, "table 'nullable_unique': column 'code' is unique() and "
+                                "nullable"));
+        CHECK(reports(problems, "table 'nullable_in_unique_index': unique index "
+                                "'UX_nullable_in_unique_index_a_b' on (a, b) is over "
+                                "nullable column(s) (b)"));
+
+        CHECK(plain.validate(dialect, rule).empty());
+    }
+}
+
+TEST(core, a_foreign_key_without_an_index_is_refused_when_asked) {
+    Model unindexed;
+    unindexed.add<RuleParent>().add<UnindexedChild>().add<TrailingIndexChild>();
+    Model indexed;
+    indexed.add<RuleParent>()
+        .add<LeadingIndexChild>()
+        .add<UniqueKeyChild>()
+        .add<SharedKeyChild>();
+
+    ValidateOptions rule;
+    rule.foreign_keys_indexed = true;
+    for (const auto dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        CHECK(unindexed.validate(dialect).empty());
+
+        const auto problems = unindexed.validate(dialect, rule);
+        CHECK_EQ(problems.size(), std::size_t{2});
+        CHECK(reports(problems, "table 'unindexed_child': foreign key "
+                                "'FK_unindexed_child_rule_parent_parent_id' on (parent_id) is "
+                                "not the leading columns of any index"));
+        // Second in an index is not leading it.
+        CHECK(reports(problems, "table 'trailing_index_child': foreign key"));
+        CHECK(reports(problems, "e.index({\"parent_id\"})"));
+
+        // Leading an index, a unique() column, or the primary key: each is an
+        // index to check by.
+        CHECK(indexed.validate(dialect, rule).empty());
+    }
+
+    // Both rules at once report both.
+    ValidateOptions both;
+    both.foreign_keys_indexed    = true;
+    both.unique_columns_not_null = true;
+    Model mixed;
+    mixed.add<RuleParent>().add<UnindexedChild>().add<NullableUnique>();
+    CHECK_EQ(mixed.validate(Dialect::sqlite, both).size(), std::size_t{2});
+}

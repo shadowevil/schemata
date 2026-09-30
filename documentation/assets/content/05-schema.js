@@ -62,6 +62,7 @@ EnsureResult Context::ensure_schema(const DiffOptions&amp; options = {});</div>
     SchemaDiff  diff;                    <span class="tok-comment">// the differences found; empty when it matched</span>
     std::size_t applied = 0;             <span class="tok-comment">// statements actually executed</span>
     bool        skipped_by_fingerprint = false;
+    std::string backup_schema;           <span class="tok-comment">// the copy made first; empty for none</span>
 };</div>
   <div class="api-body">
     <p>There is no <code>refused</code> count, because a refusal is not a partial outcome: a
@@ -102,9 +103,15 @@ rather than something to reason about disabling.</p>
 
 <div class="api">
   <div class="api-sig">struct schemata::DiffOptions {
-    bool allow_destructive   = false;
-    bool drop_extra_tables   = false;
-    bool ignore_fingerprint  = false;
+    bool            allow_destructive    = false;
+    bool            drop_extra_tables    = false;
+    bool            ignore_fingerprint   = false;
+    int             lock_timeout_seconds = 30;
+    SchemaBindings  schema_bindings;
+    std::string     schema;
+    std::string     backup_schema;        <span class="tok-comment">// MySQL, MariaDB</span>
+    bool            backup = false;       <span class="tok-comment">// MySQL, MariaDB</span>
+    ValidateOptions validation;
 };</div>
   <div class="api-body">
     <ul>
@@ -121,6 +128,20 @@ rather than something to reason about disabling.</p>
           suspended.</li>
       <li><strong><code>ignore_fingerprint</code></strong> &mdash; read the live schema even
           when the recorded fingerprint matches.</li>
+      <li><strong><code>backup_schema</code></strong>, <strong><code>backup</code></strong>
+          &mdash; copy the schema into a new one before a run whose diff destroys something:
+          into the schema named, or with <code>backup</code> one named
+          <code>&lt;schema&gt;__bk_&lt;yyyymmdd&gt;_&lt;hhmmss&gt;</code> after the UTC time.
+          Made inside the schema lock, before the run's first statement, from one consistent
+          snapshot read without locking the live tables; it holds each base table's columns,
+          indexes, CHECKs and rows, and not its foreign keys, triggers or AUTO_INCREMENT
+          counter. <code>EnsureResult::backup_schema</code> names it. <code>copy_schema(db,
+          from, to)</code> makes the same copy on its own.</li>
+      <li><strong><code>validation</code></strong> &mdash; design rules to hold the model to
+          besides the ones every run applies: <code>unique_columns_not_null</code>, refusing a
+          nullable column in a unique key, and <code>foreign_keys_indexed</code>, refusing a
+          foreign key no index of the model's leads with. Off by default. Give
+          <code>verify_schema()</code> the same, as its last argument.</li>
     </ul>
   </div>
 </div>
@@ -147,8 +168,12 @@ the next run re-reads the live schema and finishes the job.</p>
 <h2 id="verify">verify_schema()</h2>
 
 <div class="api">
-  <div class="api-sig">[[nodiscard]] SchemaDiff verify_schema(driver::Connection&amp;, const Model&amp;);
-[[nodiscard]] SchemaDiff Context::verify_schema() const;</div>
+  <div class="api-sig">[[nodiscard]] SchemaDiff verify_schema(driver::Connection&amp;, const Model&amp;,
+                                  const SchemaBindings&amp;  bindings   = {},
+                                  std::string_view       schema     = {},
+                                  const ValidateOptions&amp; validation = {});
+[[nodiscard]] SchemaDiff Context::verify_schema(bindings = {}, schema = {},
+                                                validation = {}) const;</div>
   <div class="api-body">
     <p>Reports drift without changing anything. <strong>Always reads the live schema</strong>
     &mdash; there is no fingerprint shortcut, because the point of attestation is to check

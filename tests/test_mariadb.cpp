@@ -746,3 +746,6 @@ MARIADB_TEST(ensure_copies_nothing_without_a_destructive_change)
 MARIADB_TEST(a_backup_name_that_cannot_be_made_is_refused_first)
 MARIADB_TEST(copy_schema_copies_every_table_and_row)
 MARIADB_TEST(a_copy_reads_one_snapshot_and_blocks_no_writer)
+
+// Rules a model opts into.
+MARIADB_TEST(a_rule_the_model_opts_into_is_applied_by_ensure_and_verify)

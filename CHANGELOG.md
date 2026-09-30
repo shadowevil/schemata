@@ -11,7 +11,7 @@ table and column name, into a named schema, with every name quoted, every
 value bound and every statement through the statement cache. The new calls are
 in `<schemata/query/rows.h>`, included by `<schemata/schemata.h>`. And R38, a
 copy of the schema before a destructive change, made inside `ensure_schema()`'s
-lock; and R40, a deadlock's own type.
+lock; R40, a deadlock's own type; and R41, two validation rules to opt into.
 
 ### Upgrading from rc.12
 
@@ -36,6 +36,10 @@ lock; and R40, a deadlock's own type.
 - **`DiffOptions` gains `backup_schema` and `backup`, and `EnsureResult`
   `backup_schema`**, each last and initialised, so an initializer written
   before them means what it did. Both default to no copy.
+- **`verify_schema()` gains a trailing `ValidateOptions` argument**, and
+  `Context::verify_schema()` with it, defaulted; `DiffOptions` gains
+  `validation`, last and initialised; `Model::validate()` gains an overload
+  taking `ValidateOptions`. A call written before means what it did.
 - **A deadlock is a `deadlock`** (R40), where it was a plain `query_error`.
   It derives from `query_error`, so code catching that still catches it;
   `native_code()` is still 1213 and `sqlstate()` 40001, so code testing those
@@ -251,6 +255,28 @@ lock; and R40, a deadlock's own type.
   then write get `SQLITE_BUSY` at once for the second writer, a `lock_timeout`.
   MariaDB's 1020, a write lost under `innodb_snapshot_isolation`, stays a
   `query_error`, and says false.
+
+### Rules a model opts into (R41)
+
+- **`ValidateOptions`** (`<schemata/model/model.h>`) holds a model to design
+  rules `Model::validate()` does not apply unless asked, both off by default:
+  - **`unique_columns_not_null`** refuses a nullable column in a unique key --
+    one `unique()` makes, or any column of a unique index, of one column or
+    several. Every engine takes NULL as distinct from NULL, so a UNIQUE column
+    holds any number of NULLs, and a unique index over `(a, b)` any number of
+    rows sharing an `a` beside a NULL `b`. The primary key is never nullable.
+  - **`foreign_keys_indexed`** refuses a foreign key whose columns are not the
+    leading columns, in order, of an index the model declares (`indexed()`,
+    `index()`), of its primary key, or of a `unique()` column. InnoDB makes an
+    index of its own for such a key, which the model never names; SQLite makes
+    none, and scans the child table for every parent row deleted.
+  Each problem names the table, the column or columns, and the key or index.
+- **`Model::validate(dialect, options)`** applies them with the rest;
+  **`DiffOptions::validation`** has `ensure_schema()` refuse a model breaking
+  one before anything is read, as it refuses an invalid model; and
+  **`verify_schema(connection, model, bindings, schema, validation)`** gives a
+  gate the same rules. Pinned on every engine: each rule on refuses its case,
+  and the same model passes with it off.
 
 ## v0.1.0-rc.12 -- 2026-09-30
 

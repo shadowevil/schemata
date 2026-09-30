@@ -612,7 +612,117 @@ bool detail::same_collation(std::string_view a, std::string_view b) {
     return folded(a) == folded(b);
 }
 
+namespace {
+
+/// A column list as a message shows it: `(a, b)`.
+[[nodiscard]] std::string column_list(const std::vector<std::string>& names) {
+    std::string out = "(";
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        out += i == 0 ? "" : ", ";
+        out += names[i];
+    }
+    return out + ")";
+}
+
+/// Whether `columns` are the first columns of `index`, in order, compared as
+/// the engines compare column names.
+[[nodiscard]] bool leads(const std::vector<std::string>& columns,
+                         const std::vector<std::string>& index) {
+    if (columns.empty() || columns.size() > index.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < columns.size(); ++i) {
+        if (folded(columns[i]) != folded(index[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The problems `ValidateOptions` asks for, table by table.
+void validate_opted(const std::vector<Table>& tables, const ValidateOptions& options,
+                    std::vector<std::string>& problems) {
+    for (const auto& table : tables) {
+        if (options.unique_columns_not_null) {
+            for (const auto& column : table.columns) {
+                if (column.unique && column.nullable && !column.primary_key) {
+                    problems.push_back(std::format(
+                        "table '{}': column '{}' is unique() and nullable, and a unique key "
+                        "does not hold where its column is NULL -- any number of rows may "
+                        "hold NULL there. Make it NOT NULL (a member that is not "
+                        "std::optional), or leave ValidateOptions::unique_columns_not_null "
+                        "off",
+                        table.name, column.name));
+                }
+            }
+            for (const auto& index : table.indexes) {
+                if (!index.unique) {
+                    continue;
+                }
+                std::vector<std::string> nullable;
+                for (const auto& name : index.columns) {
+                    const Column* column = table.find_column(name);
+                    if (column != nullptr && column->nullable) {
+                        nullable.push_back(column->name);
+                    }
+                }
+                if (!nullable.empty()) {
+                    problems.push_back(std::format(
+                        "table '{}': unique index '{}' on {} is over nullable column(s) {}, "
+                        "and a unique key does not hold for a row holding NULL in one of "
+                        "them -- any number of such rows may share the rest. Make them NOT "
+                        "NULL, or leave ValidateOptions::unique_columns_not_null off",
+                        table.name, index.name, column_list(index.columns),
+                        column_list(nullable)));
+                }
+            }
+        }
+
+        if (options.foreign_keys_indexed) {
+            std::vector<std::string> primary;
+            for (const Column* key : table.key_columns()) {
+                primary.push_back(key->name);
+            }
+            for (const auto& fk : table.foreign_keys) {
+                bool indexed = leads(fk.columns, primary);
+                for (const auto& index : table.indexes) {
+                    indexed = indexed || leads(fk.columns, index.columns);
+                }
+                for (const auto& column : table.columns) {
+                    indexed = indexed || (column.unique && leads(fk.columns, {column.name}));
+                }
+                if (!indexed) {
+                    problems.push_back(std::format(
+                        "table '{}': foreign key '{}' on {} is not the leading columns of "
+                        "any index the model declares, of the primary key, or of a unique() "
+                        "column. InnoDB would make an index for it of its own, which the "
+                        "model never names, and SQLite would scan '{}' for every parent row "
+                        "deleted. Declare one -- indexed() on the column, or "
+                        "e.index({{\"{}\"}}) -- or leave "
+                        "ValidateOptions::foreign_keys_indexed off",
+                        table.name, fk.name, column_list(fk.columns), table.name,
+                        [&] {
+                            std::string joined;
+                            for (std::size_t i = 0; i < fk.columns.size(); ++i) {
+                                joined += i == 0 ? "" : "\", \"";
+                                joined += fk.columns[i];
+                            }
+                            return joined;
+                        }()));
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
 std::vector<std::string> Model::validate(Dialect dialect) const {
+    return validate(dialect, ValidateOptions{});
+}
+
+std::vector<std::string> Model::validate(Dialect                dialect,
+                                         const ValidateOptions& options) const {
     std::vector<std::string> problems;
 
     // Folded, like columns. SQLite compares table names without regard to
@@ -1468,6 +1578,7 @@ std::vector<std::string> Model::validate(Dialect dialect) const {
             alias, gap.second, gap.first, to_string(dialect), alias, to_string(dialect)));
     }
 
+    validate_opted(tables_, options, problems);
     return problems;
 }
 
