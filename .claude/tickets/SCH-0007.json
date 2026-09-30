@@ -1,0 +1,26 @@
+{
+  "id": "SCH-0007",
+  "summary": "Cut v0.1.0-rc.14 (R44 fingerprint per dialect: SCH-0002, SCH-0006)",
+  "status": "done",
+  "severity": "low",
+  "owner_area": "release",
+  "target_patch": "0.1.0-rc.14",
+  "tags": [
+    "build",
+    "test"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T18:28:00Z",
+  "updated": "2026-09-30T18:44:28Z",
+  "links": {
+    "commits": [
+      "dd9de4c"
+    ],
+    "files": [],
+    "tickets": [
+      "SCH-0002",
+      "SCH-0006"
+    ]
+  },
+  "body": "The user asked on 2026-09-30 to cut rc.14, following the same process as rc.13 (dd56111):\n- date the CHANGELOG section and finish its intro;\n- add rc.13 (dd56111) to the upgrade baselines in `tests/upgrade/upgrade.cmake`;\n- verify locally, because CI is still blocked on the GitHub Actions allowance;\n- commit, then tag `v0.1.0-rc.14` and push it.\n\n**Contents:** SCH-0002 (Helbreath R44, 09e3271) and SCH-0006 (aa18ac5).\n\n**Verification scope:** MSVC Debug and Release in `out/build/dual` with the upgrade tests on, against MySQL 8.4 on 3306. Then GCC under WSL with `-Werror` (`tools/gcc_check.sh`), and the SQLite floor versions (`tools/sqlite_floor.sh`).\n\n**MariaDB is left out this cut.** The user said on 2026-09-30: \"We don't need to worry about MariaDB at this time.\" The only MariaDB server here is 3307, which holds production data. rc.13 did run its suites there, but rc.14 does not, and the cut commit says so.\n\n**Done when:** the tag is pushed, and every verification result is recorded here.\n\n**Cut, 2026-09-30 (PM):** dd9de4c, tag `v0.1.0-rc.14` pushed.\n\n| check | result |\n|---|---|\n| MSVC Debug, `out/build/dual`, MySQL 8.4 on 3306, rc.13 (dd56111) added as upgrade baseline | 12/13 passed, `upgrade_mariadb` skipped (MariaDB out of scope) |\n| MSVC Release, same | 12/13 passed, `upgrade_mariadb` skipped |\n| GCC under WSL with `-Werror` (`tools/gcc_check.sh`), Debug and Release | 7/7 each |\n| SQLite floor (`tools/sqlite_floor.sh`): 3.34.1, 3.35.5, 3.37.2 | 7/7 each |\n\n- **A first Debug run was invalid, and was discarded.** Its test binaries dated from 10:01, before the rc.14 changes: the Debug build had not updated, and its output was filtered away. Rebuilding with full output succeeded with no errors, and the rerun on 13:40 binaries gave the Debug row above.\n- **No `schemata_test_*` database is left on 3306.**\n- **Found during the check:** 3306 is no longer empty. It holds Helbreath's pilot schemas `hb_world`, `hb_player` and `hb_gamedata`, created 2026-09-29. Their `update_time` is still 2026-09-29, so this run did not touch them.\n"
+}
