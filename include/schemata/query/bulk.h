@@ -305,8 +305,9 @@ std::int64_t insert_rows(driver::Connection& connection, const Model& model,
 /// (`SHOW INDEX`, which sees a `TEMPORARY` table and takes the name exactly),
 /// a prefix or functional index not counting. A table the server does not
 /// find there is refused with `query_build_error`, nothing sent. A view has no
-/// indexes of its own, so an upsert into one is refused as keyed on nothing;
-/// upsert into its base table.
+/// indexes of its own, so an upsert into one is refused as keyed on nothing, as
+/// is one into a table with no unique key; the refusal says to upsert into the
+/// base table in case it is a view.
 std::int64_t upsert_rows(driver::Connection& connection, std::string_view table,
                          const std::vector<std::string>&        columns,
                          const std::vector<std::vector<Value>>& rows,

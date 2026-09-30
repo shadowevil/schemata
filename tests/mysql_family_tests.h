@@ -2735,6 +2735,32 @@ inline void a_name_no_identifier_can_be_is_refused_unsent(std::string_view p,
                     schemata::schema_error);
     CHECK_EQ(counted("Com_create_db"), creates);
     CHECK_EQ(counted("Com_alter_db"), alters);
+
+    // A name with a NUL in it is printed up to the NUL, so what() still
+    // carries the reason after it.
+    const auto said = [](const auto& call) {
+        try {
+            call();
+        } catch (const schemata::schema_error& e) {
+            return std::string(e.what());
+        }
+        return std::string{};
+    };
+    const std::string x_nul_y("x\0y", 3);
+    const auto database = said([&] { (void)schemata::ensure_database(db, x_nul_y); });
+    CHECK(database.find("database 'x'") != std::string::npos);
+    CHECK(database.find("contains a NUL byte") != std::string::npos);
+
+    const auto schema = said([&] { (void)schemata::recorded_fingerprint(db, x_nul_y); });
+    CHECK(schema.find("schema 'x'") != std::string::npos);
+    CHECK(schema.find("contains a NUL byte") != std::string::npos);
+
+    const schemata::Model          none;
+    const schemata::SchemaBindings bound{{"world", x_nul_y}};
+    const auto aliased =
+        said([&] { (void)schemata::verify_schema(db, none, bound, "world"); });
+    CHECK(aliased.find("the alias 'world'") != std::string::npos);
+    CHECK(aliased.find("contains a NUL byte") != std::string::npos);
 }
 
 /// The finding behind the model default: a database's default collation

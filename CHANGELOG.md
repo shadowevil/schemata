@@ -13,6 +13,14 @@ versioning, with the caveat that everything before 1.0 may change.
   the model's, with `ALTER TABLE ... COLLATE=`: the table's default changes,
   and no column or row does. A model that sets none keeps its fingerprint,
   and its database is not read again.
+- **A savepoint name no identifier can be throws `query_build_error`.**
+  `savepoint()`, `release_savepoint()` and `rollback_to()`, on the driver's
+  `Connection` and on `Context`, given an empty name or one holding a NUL, now
+  throw `query_build_error` where they threw `std::invalid_argument`. A catch
+  of the old type no longer sees it.
+- **A `SchemaBinding::name` no schema can have raises `schema_error`** from
+  `ensure_schema()` and `verify_schema()`, where it raised
+  `std::invalid_argument` from the DDL that quoted it.
 
 ### Schemas
 
@@ -87,8 +95,10 @@ versioning, with the caveat that everything before 1.0 may change.
   connection's default schema is refused as such (`table` is a bare name; a
   schema-qualified `db.t` is not supported). An upsert keyed on a generated
   key sends NULL for a new entity (key 0), so each is inserted with a key the
-  engine generates, whatever the `sql_mode`. Rows go as many to a statement
-  as `max_rows_per_statement`, the parameters a statement may bind (new
+  engine generates, whatever the `sql_mode`; a key of 0 always means a new
+  entity, so a stored row keyed 0 cannot be reached by `upsert_many()`.
+  Rows go as many to a statement as `max_rows_per_statement`, the parameters
+  a statement may bind (new
   `Connection::max_parameters()`: SQLite's `SQLITE_LIMIT_VARIABLE_NUMBER`,
   65,535 on the MySQL family) and, on the servers, nine tenths of
   `max_allowed_packet` allow; a row too large for any statement is refused,

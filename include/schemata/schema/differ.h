@@ -147,7 +147,8 @@ struct SchemaBinding {
     ///
     /// Quoted into the `REFERENCES` of a key into the schema, so a name that
     /// cannot be an identifier -- one holding a NUL, say -- is refused with
-    /// `schema_error` before the schema is read.
+    /// `schema_error` by `ensure_schema()` and `verify_schema()` before the
+    /// schema is read.
     std::string name;
 
     /// The model that schema is ensured from, when the caller has it.

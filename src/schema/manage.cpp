@@ -744,7 +744,7 @@ void guard_bindings(const Model& model, const SchemaBindings& bindings, Dialect 
                     problems.push_back(std::format(
                         "the schema alias '{}' is bound to '{}', which cannot be a schema's "
                         "name: {}",
-                        fk.referenced_schema, name.substr(0, name.find('\0')), *bad));
+                        fk.referenced_schema, detail::before_nul(name), *bad));
                 }
                 continue;
             }
@@ -1792,7 +1792,9 @@ EnsureDatabaseResult ensure_database(driver::Connection& connection, std::string
     refuse_inside_a_transaction(connection, "ensure_database()");
 
     if (const auto bad = identifier_problem(name, dialect)) {
-        throw schema_error(std::format("schemata: database '{}': {}", name, *bad));
+        // Printed up to a NUL alone, or what() would end there without the reason.
+        throw schema_error(
+            std::format("schemata: database '{}': {}", detail::before_nul(name), *bad));
     }
 
     std::string charset = "utf8mb4";

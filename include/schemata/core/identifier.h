@@ -137,6 +137,13 @@ namespace schemata {
 
 namespace detail {
 
+/// What a message can print of a name the caller handed in: the part before
+/// its first NUL, or all of it when it has none. A NUL in the text would end
+/// `what()` there, and the reason after the name would go with it.
+[[nodiscard]] inline std::string_view before_nul(std::string_view name) noexcept {
+    return name.substr(0, name.find('\0'));
+}
+
 /// Refuse a name a caller handed the library that `quote_identifier()` cannot
 /// quote: an empty one, or one holding a NUL. `what` is the message's subject
 /// -- "the savepoint name", say.

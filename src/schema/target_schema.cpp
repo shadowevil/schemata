@@ -21,7 +21,7 @@ TargetSchema::TargetSchema(driver::Connection& connection, std::string_view sche
     if (bindings != nullptr) {
         if (const auto bound = bindings->find(schema); bound != bindings->end()) {
             name       = bound->second.name;
-            alias_note = std::format(" (the alias '{}' is bound to it)", schema);
+            alias_note = std::format(" (the alias '{}' is bound to it)", before_nul(schema));
         }
     }
 
@@ -30,10 +30,12 @@ TargetSchema::TargetSchema(driver::Connection& connection, std::string_view sche
         throw schema_error(std::format(
             "schemata: schema '{}' was asked for, and a target schema is a MySQL and MariaDB "
             "setting -- a SQLite connection is one database",
-            name));
+            before_nul(name)));
     }
     if (const auto bad = identifier_problem(name, dialect)) {
-        throw schema_error(std::format("schemata: schema '{}'{}: {}", name, alias_note, *bad));
+        // Printed up to a NUL alone, or what() would end there without the reason.
+        throw schema_error(std::format("schemata: schema '{}'{}: {}", before_nul(name),
+                                       alias_note, *bad));
     }
 
     std::optional<std::string> current;

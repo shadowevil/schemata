@@ -359,7 +359,8 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
             ? std::format("nothing -- it has no unique key, and every row would be inserted{}",
                           write.modelled != nullptr
                               ? ""
-                              : " (a view has no keys of its own; upsert into its base table)")
+                              : " (if it is a view, it has no keys of its own; upsert into "
+                                "its base table)")
             : std::format("its unique keys, {},", known)));
 }
 

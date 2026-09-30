@@ -285,10 +285,14 @@ void require_quotable(std::string_view name, std::string_view what) {
             std::format("schemata: {} is empty, and no identifier on any engine is", what));
     }
     if (const auto nul = name.find('\0'); nul != std::string_view::npos) {
+        if (nul == 0) {
+            throw query_build_error(std::format(
+                "schemata: {} starts with a NUL byte, and no identifier can", what));
+        }
         // Printed up to the NUL alone, so the message stays a C string.
         throw query_build_error(std::format(
             "schemata: {} holds a NUL byte after '{}', and no identifier can", what,
-            name.substr(0, nul)));
+            before_nul(name)));
     }
 }
 
