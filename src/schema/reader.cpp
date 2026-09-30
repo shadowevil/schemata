@@ -9,6 +9,7 @@
 #include <schemata/core/error.h>
 #include <schemata/core/identifier.h>
 
+#include "sql/check_expr.h"
 #include "sql/tokens.h"
 #include "target_schema.h"
 
@@ -172,36 +173,17 @@ using detail::upper;
             }
             if (backslash_escapes && text[at] == '\\' && at + 1 < text.size()) {
                 // Exactly what MySQL and MariaDB emit in COLUMN_TYPE, measured
-                // rather than assumed, and identical on both: a backslash
-                // comes back doubled, a quote comes back doubled, and newline,
-                // carriage return and NUL come back as two-character escapes.
-                //
-                // Everything else is written as the byte itself -- tab,
-                // backspace and ctrl-Z included, which is worth saying because
-                // they are the ones a list of "SQL escapes" would tempt you to
-                // add. Adding `\\b` here would turn a member genuinely holding
-                // a backslash and a 'b' into one holding a backspace.
+                // rather than assumed, and identical on both -- the same
+                // escapes MySQL puts around a CHECK_CLAUSE, so the two share
+                // `server_escape`, which says which they are and why the list
+                // is that short. Adding `\\b` here would turn a member
+                // genuinely holding a backslash and a 'b' into one holding a
+                // backspace.
                 //
                 // A real backslash is never ambiguous with these, because a
                 // real one always arrives doubled.
-                const char next = text[at + 1];
-                if (next == 'n') {
-                    value += '\n';
-                    at += 2;
-                    continue;
-                }
-                if (next == 'r') {
-                    value += '\r';
-                    at += 2;
-                    continue;
-                }
-                if (next == '0') {
-                    value += '\0';
-                    at += 2;
-                    continue;
-                }
-                if (next == '\\' || next == '\'') {
-                    value += next;
+                if (const auto meant = detail::server_escape(text[at + 1])) {
+                    value += *meant;
                     at += 2;
                     continue;
                 }
@@ -1905,6 +1887,13 @@ void read_mysql_foreign_keys(driver::Connection& c, SnapshotTable& table) {
 /// else -- so `SnapshotCheck::column` stays empty here. The differ matches on
 /// the table's whole set for exactly that reason.
 ///
+/// Each clause is kept as the server printed the expression -- what `SHOW
+/// CREATE TABLE` shows. MySQL's `CHECK_CLAUSE` escapes that once more, every
+/// quote and backslash behind a backslash, and the layer is taken off here;
+/// MariaDB's is the printed expression already. A literal in it is still in
+/// the server's own escapes, `'it\'s'`, which the differ reads as the server
+/// would.
+///
 /// The two spell the query differently. MariaDB's `CHECK_CONSTRAINTS` carries
 /// `TABLE_NAME`; MySQL's does not, and has to be joined back through
 /// `TABLE_CONSTRAINTS` to find out which table a constraint is on.
@@ -1948,7 +1937,13 @@ void read_mysql_checks(driver::Connection& c, SnapshotTable& table, Dialect dial
                   "ORDER BY c.CONSTRAINT_NAME");
         stmt->bind(0, std::string_view{table.name});
         while (stmt->step()) {
-            table.checks.push_back(SnapshotCheck{stmt->get_string(0), {}, stmt->get_string(1)});
+            // MySQL escapes the printed clause once more for the catalog, and
+            // MariaDB does not; see `detail::mysql_check_clause`.
+            auto clause = stmt->get_string(1);
+            if (dialect == Dialect::mysql) {
+                clause = detail::mysql_check_clause(clause);
+            }
+            table.checks.push_back(SnapshotCheck{stmt->get_string(0), {}, std::move(clause)});
         }
     } catch (const database_error&) {
         // A MySQL before 8.0.16 has no CHECK_CONSTRAINTS, because it has no

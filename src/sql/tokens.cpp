@@ -27,7 +27,39 @@ std::string upper(std::string_view text) {
     return out;
 }
 
-std::vector<SqlToken> tokenize(std::string_view sql) {
+std::optional<char> server_escape(char next) noexcept {
+    switch (next) {
+        case 'n': return '\n';
+        case 'r': return '\r';
+        case '0': return '\0';
+        case '\\':
+        case '\'': return next;
+        default: return std::nullopt;
+    }
+}
+
+namespace {
+
+/// What MySQL's lexer reads a backslash and `next` as, inside a string
+/// literal. `\%` and `\_` keep their backslash, so that LIKE sees an escaped
+/// wildcard; any other character stands for itself.
+[[nodiscard]] std::string lexer_escape(char next) {
+    switch (next) {
+        case '0': return std::string(1, '\0');
+        case 'b': return "\b";
+        case 'n': return "\n";
+        case 'r': return "\r";
+        case 't': return "\t";
+        case 'Z': return "\x1A";
+        case '%': return "\\%";
+        case '_': return "\\_";
+        default: return std::string(1, next);
+    }
+}
+
+} // namespace
+
+std::vector<SqlToken> tokenize(std::string_view sql, bool backslash_escapes) {
     std::vector<SqlToken> tokens;
 
     std::size_t i = 0;
@@ -66,6 +98,11 @@ std::vector<SqlToken> tokenize(std::string_view sql) {
             token.kind       = c == '\'' ? SqlToken::Kind::string : SqlToken::Kind::identifier;
             ++i;
             while (i < sql.size()) {
+                if (backslash_escapes && c == '\'' && sql[i] == '\\' && i + 1 < sql.size()) {
+                    token.text += lexer_escape(sql[i + 1]);
+                    i += 2;
+                    continue;
+                }
                 if (sql[i] == close) {
                     if (close != ']' && i + 1 < sql.size() && sql[i + 1] == close) {
                         token.text += close;

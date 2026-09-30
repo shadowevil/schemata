@@ -2313,6 +2313,100 @@ inline void a_check_is_created_enforced_and_read_back(std::string_view p, std::u
     CHECK_EQ(schemata::ensure_schema(db, model).applied, std::size_t{0});
 }
 
+/// `lit (id, x VARCHAR(20) NULL)`, holding `expression` as a CHECK of its own
+/// -- on the column when `on_column`, over the row otherwise -- or none for an
+/// empty one.
+inline schemata::Model literal_check_model(std::string_view expression, bool on_column) {
+    schemata::Column id;
+    id.name        = "id";
+    id.type        = schemata::ColumnType::int64;
+    id.primary_key = true;
+    schemata::Column x;
+    x.name       = "x";
+    x.type       = schemata::ColumnType::text;
+    x.max_length = 20;
+    x.nullable   = true;
+    if (!expression.empty() && on_column) {
+        x.check = std::string(expression);
+    }
+    schemata::Table table;
+    table.name    = "lit";
+    table.columns = {id, x};
+    if (!expression.empty() && !on_column) {
+        table.checks.push_back(schemata::TableCheck{"CK_lit_rule", std::string(expression)});
+    }
+    schemata::Model model;
+    model.add_table(std::move(table));
+    return model;
+}
+
+/// The pilot's R37. MySQL 8.4 catalogs a CHECK holding a string literal with
+/// every quote behind a backslash -- `(`x` <> _utf8mb4\'\')` -- which never
+/// read back as the model's rule: verify_schema() reported it for ever, and
+/// ensure_schema() added it again, to be refused as a duplicate name (3822)
+/// once the statements before it had committed. Each rule here, created with
+/// its table or added to one already there, reads back as itself, and a
+/// second run sends nothing.
+inline void a_check_holding_a_string_literal_reads_back_as_itself(std::string_view p,
+                                                                  std::uint16_t    port,
+                                                                  const ConnectFn& c) {
+    const std::vector<std::string> rules{
+        "x IS NULL OR x <> ''",  // the pilot's, on `display_id`
+        "x <> ''",
+        "x IN ('a', 'b')",
+        "x <> 'it''s'",
+        R"(x <> 'a\\b')",
+    };
+    for (const auto& rule : rules) {
+        for (const bool on_column : {false, true}) {
+            auto  s     = scratch(p, port, c);
+            auto& db    = s.db();
+            const auto model = literal_check_model(rule, on_column);
+            const auto what  = std::format("{} ({})", rule, on_column ? "column" : "table");
+
+            // Created with its table.
+            (void)schemata::ensure_schema(db, model);
+            auto drift = schemata::verify_schema(db, model);
+            if (!drift.empty()) {
+                ::sch_test::fail(__FILE__, __LINE__, what + ": " + drift.report());
+            }
+            schemata::DiffOptions again;
+            again.ignore_fingerprint = true;
+            const auto rerun         = schemata::ensure_schema(db, model, again);
+            CHECK(rerun.diff.empty());
+            CHECK_EQ(rerun.applied, std::size_t{0});
+
+            // Added to a table already there.
+            db.execute("DROP TABLE lit");
+            (void)schemata::ensure_schema(db, literal_check_model("", on_column), again);
+            schemata::DiffOptions add = again;
+            add.allow_destructive     = true;  // a new rule, on a table the run does not ask
+            (void)schemata::ensure_schema(db, model, add);
+            drift = schemata::verify_schema(db, model);
+            if (!drift.empty()) {
+                ::sch_test::fail(__FILE__, __LINE__, what + " added: " + drift.report());
+            }
+            CHECK_EQ(schemata::ensure_schema(db, model, again).applied, std::size_t{0});
+        }
+    }
+
+    // And the rule holds what it says: the quote and the backslash are the
+    // value's, not the spelling's.
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    (void)schemata::ensure_schema(db, literal_check_model("x <> 'it''s'", false));
+    CHECK_THROWS_AS(db.execute("INSERT INTO lit (id, x) VALUES (1, 'it''s')"),
+                    schemata::check_violation);
+    CHECK_NOTHROW(db.execute(R"(INSERT INTO lit (id, x) VALUES (2, 'it\\s'))"));
+    db.execute("DROP TABLE lit");
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    (void)schemata::ensure_schema(db, literal_check_model(R"(x <> 'a\\b')", false), again);
+    CHECK_THROWS_AS(db.execute(R"(INSERT INTO lit (id, x) VALUES (1, 'a\\b'))"),
+                    schemata::check_violation);
+    CHECK_NOTHROW(db.execute(R"(INSERT INTO lit (id, x) VALUES (2, 'a\\\\b'))"));
+}
+
 /// A table that has some of the rules already, spelled its own way.
 ///
 /// Both halves of adoption at once: the constraint that is already there

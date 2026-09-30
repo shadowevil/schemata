@@ -395,6 +395,20 @@ or not -- and the canonical forms are compared. That is also what lets a model
 adopt a database whose CHECKs somebody else wrote, in somebody else's style,
 without proposing to restate them.
 
+A string literal is read as the engine reads it. On MySQL and MariaDB a
+backslash in one escapes the character after it, and the servers print a
+literal back in those escapes: `'it''s'` comes back `'it\'s'`. So on the MySQL
+family both sides are tokenised with the server's escapes, and the model's
+`'it''s'` and the server's `'it\'s'` are one value, as are `'a\\b'` written and
+printed. MySQL's catalog adds a layer of its own: `CHECK_CLAUSE` escapes the
+printed expression once more, every quote and backslash behind a backslash,
+so `x <> ''` is catalogued as `` (`x` <> _utf8mb4\'\') ``. The reader takes that
+layer off -- the escapes an ENUM's `COLUMN_TYPE` uses, measured on both servers
+-- where every quote in the clause is escaped, which is how it tells the
+layer is there; MariaDB's clause has none. Read raw, a rule holding a literal
+never matched the model's on MySQL, and `ensure_schema()` added it again on
+every run, to be refused as a duplicate name.
+
 An expression the parser does not know -- `CASE`, a subquery, a cast -- falls
 back to its flat token stream. That direction costs a rebuild nothing needed
 and says so out loud; the other direction, two different rules reducing to one,

@@ -3,6 +3,7 @@
 // Internal. Not installed and not part of the public interface.
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -57,7 +58,27 @@ struct SqlToken {
     std::size_t end   = 0;
 };
 
-[[nodiscard]] std::vector<SqlToken> tokenize(std::string_view sql);
+/// Split a statement into tokens.
+///
+/// `backslash_escapes` reads a string literal the way MySQL and MariaDB read
+/// one by default: a backslash escapes the character after it, as the
+/// server's lexer takes it -- `\'` a quote, `\\` a backslash, `\n` a newline,
+/// `\0` a NUL, and so on. Off, it is an ordinary character, as it is on
+/// SQLite and in standard SQL. A doubled quote is one quote either way.
+[[nodiscard]] std::vector<SqlToken> tokenize(std::string_view sql,
+                                             bool             backslash_escapes = false);
+
+/// What a server means by a backslash followed by `next`, where it escapes a
+/// character in the text it reports back about its own schema: in an ENUM's
+/// COLUMN_TYPE, and around the whole of MySQL's CHECK_CLAUSE.
+///
+/// Narrower than the lexer's escapes on purpose, and measured on both servers
+/// rather than taken from a list of SQL escapes: a backslash and a quote come
+/// back escaped, and newline, carriage return and NUL as two-character
+/// escapes. Everything else is written as the byte itself -- tab, backspace
+/// and ctrl-Z included -- so `\b` there is a backslash and a `b`, never a
+/// backspace. Nothing for any other `next`: that backslash is itself.
+[[nodiscard]] std::optional<char> server_escape(char next) noexcept;
 
 [[nodiscard]] bool is_keyword(const SqlToken& token, std::string_view keyword);
 [[nodiscard]] bool is_symbol(const SqlToken& token, std::string_view symbol);

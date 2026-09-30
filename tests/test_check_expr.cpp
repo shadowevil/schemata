@@ -45,11 +45,43 @@ void differ(const char* file, int line, std::string_view a, std::string_view b) 
     }
 }
 
+/// What a model writes and what a server's catalog holds for it reduce to the
+/// same thing, read as that server reads SQL: a backslash in a literal is an
+/// escape. MySQL's clause has the catalog's own layer of escapes taken off
+/// first, as the reader takes it off.
+void same_on_server(const char* file, int line, std::string_view model,
+                    std::string_view catalog, bool mysql) {
+    const auto clause = mysql ? schemata::detail::mysql_check_clause(catalog)
+                              : std::string(catalog);
+    const auto left   = normalise_check(model, true);
+    const auto right  = normalise_check(clause, true);
+    if (left != right) {
+        sch_test::fail(file, line,
+                       std::string(model) + " -> " + left + ", but " + std::string(catalog) +
+                           " -> " + right);
+    }
+}
+
+/// Two rules a server keeps apart, read as it reads them.
+void differ_on_servers(const char* file, int line, std::string_view a, std::string_view b) {
+    const auto left  = normalise_check(a, true);
+    const auto right = normalise_check(b, true);
+    if (left == right) {
+        sch_test::fail(file, line,
+                       std::string(a) + " and " + std::string(b) + " both -> " + left);
+    }
+}
+
 } // namespace
 
 // The line a failure names should be the assertion's, not the helper's.
 #define SAME(a, b)   same(__FILE__, __LINE__, (a), (b))
 #define DIFFER(a, b) differ(__FILE__, __LINE__, (a), (b))
+#define SAME_ON_MYSQL(model, catalog) \
+    same_on_server(__FILE__, __LINE__, (model), (catalog), true)
+#define SAME_ON_MARIADB(model, catalog) \
+    same_on_server(__FILE__, __LINE__, (model), (catalog), false)
+#define DIFFER_ON_SERVERS(a, b)         differ_on_servers(__FILE__, __LINE__, (a), (b))
 
 TEST(core, check_ignores_spacing_and_case) {
     SAME("level >= 1", "LEVEL>=1");
@@ -84,6 +116,57 @@ TEST(core, check_ignores_a_charset_introducer) {
     // MySQL stores `status in (_utf8mb4'live')`. The introducer names the
     // server's charset, not anything the model asked for.
     SAME("status IN ('live', 'held')", "`status` in (_utf8mb4'live',_utf8mb4'held')");
+
+    // And what CHECK_CLAUSE really hands back on MySQL 8.4: the same, with
+    // every quote behind a backslash, which the reader takes off first.
+    SAME_ON_MYSQL("status IN ('live', 'held')",
+                  R"((`status` in (_utf8mb4\'live\',_utf8mb4\'held\')))");
+}
+
+// The pilot's R37. MySQL 8.4 keeps `display_id IS NULL OR display_id <> ''`
+// as the CHECK_CLAUSE below: the printed expression, escaped once more. Read
+// raw, `_utf8mb4\'\'` never matched the model's rule, so verify_schema()
+// reported it for ever and ensure_schema() added it again, to be refused as a
+// duplicate name (3822) after the statements before it had committed.
+TEST(core, check_reads_a_string_literal_as_mysql_catalogs_it) {
+    SAME_ON_MYSQL("display_id IS NULL OR display_id <> ''",
+                  R"(((`display_id` is null) or (`display_id` <> _utf8mb4\'\')))");
+    SAME_ON_MYSQL("x IN ('a', 'b')", R"((`x` in (_utf8mb4\'a\',_utf8mb4\'b\')))");
+
+    // A quote the model doubles, which the server prints behind a backslash
+    // and the catalog escapes again.
+    SAME_ON_MYSQL("x <> 'it''s'", R"((`x` <> _utf8mb4\'it\\\'s\'))");
+
+    // A backslash in the value: the model writes it escaped, as MySQL reads
+    // SQL, the server prints it so, and the catalog doubles both.
+    SAME_ON_MYSQL(R"(x <> 'a\\b')", R"((`x` <> _utf8mb4\'a\\\\b\'))");
+
+    // A newline in the value, printed as an escape.
+    SAME_ON_MYSQL(R"(x <> 'l1\nl2')", R"((`x` <> _utf8mb4\'l1\\nl2\'))");
+}
+
+TEST(core, check_reads_a_string_literal_as_mariadb_catalogs_it) {
+    // MariaDB's CHECK_CLAUSE is the printed expression, with the literal in
+    // the server's own escapes and no layer around it.
+    SAME_ON_MARIADB("x <> ''", "`x` <> ''");
+    SAME_ON_MARIADB("x IN ('a', 'b')", "`x` in ('a','b')");
+    SAME_ON_MARIADB("x <> 'it''s'", R"(`x` <> 'it\'s')");
+    SAME_ON_MARIADB(R"(x <> 'a\\b')", R"(`x` <> 'a\\b')");
+
+    // Which the MySQL layer is not taken off, having none.
+    CHECK_EQ(schemata::detail::mysql_check_clause(R"(`x` <> 'it\'s')"),
+             std::string(R"(`x` <> 'it\'s')"));
+}
+
+TEST(core, check_keeps_apart_literals_the_escapes_make_different) {
+    // One backslash in the value, and two.
+    DIFFER_ON_SERVERS(R"(x <> 'a\\b')", R"(x <> 'a\\\\b')");
+    // `\b` is a backspace to the server's lexer, not a backslash and a `b`.
+    DIFFER_ON_SERVERS(R"(x <> 'a\b')", R"(x <> 'a\\b')");
+    // A literal holding a quote is not two literals.
+    DIFFER_ON_SERVERS("x IN ('a'', ''b')", "x IN ('a', 'b')");
+    // And without the server's escapes, a backslash is only a backslash.
+    DIFFER(R"(x <> 'a\\b')", R"(x <> 'a\b')");
 }
 
 TEST(core, check_keeps_the_case_of_a_string_literal) {

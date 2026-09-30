@@ -100,6 +100,24 @@ list K1, K2, K4 and K5.
   referencing one, which moves its column and adds the key back. A new key
   into another schema whose text columns collate differently is refused the
   same way, where the server's 3780 came mid-run.
+- **A CHECK holding a string literal reads back as itself on MySQL** (the
+  pilot's R37). MySQL 8.4 catalogs `CHECK (display_id IS NULL OR display_id
+  <> '')` as `` ((`display_id` is null) or (`display_id` <> _utf8mb4\'\')) ``:
+  the printed expression with every quote and backslash escaped once more.
+  Read raw, the rule never matched the model's, so `verify_schema()` reported
+  it on every run and `ensure_schema()` proposed the `ADD CONSTRAINT` again,
+  which the server refused as a duplicate name (3822) after the statements
+  before it had committed. The reader now takes that layer off MySQL's
+  `CHECK_CLAUSE` (the escapes an ENUM's `COLUMN_TYPE` carries, shared with
+  that reader) where every quote in it is escaped; MariaDB's clause has no
+  such layer and is read as it is. And on MySQL and MariaDB a CHECK's string
+  literals are compared as the server reads them -- a backslash escapes the
+  character after it -- on the model's side and the server's alike, so the
+  model's `'it''s'` is the server's `'it\'s'` and a backslash written `'a\\b'`
+  is the one printed back. SQLite is unchanged. Pinned on both servers for `x
+  IS NULL OR x <> ''`, `x <> ''`, `x IN ('a', 'b')`, `x <> 'it''s'` and `x <>
+  'a\\b'`, on a column and over the row, created with the table and added to
+  one: no drift, and a second run sends nothing.
 
 ### Bulk writes
 

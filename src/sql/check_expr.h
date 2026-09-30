@@ -34,7 +34,26 @@ namespace schemata::detail {
 /// which costs a rebuild that was not needed and says so out loud. The other
 /// direction -- two different rules looking the same -- would be a silent
 /// wrong answer from `verify_schema`, and this never takes it.
-[[nodiscard]] std::string normalise_check(std::string_view expression);
+///
+/// `backslash_escapes` is for the MySQL family, where a backslash in a string
+/// literal escapes the character after it -- and where the server prints a
+/// literal back with its own escapes, `'it\'s'` for the `'it''s'` it was
+/// given. Both sides of a comparison are read with the same setting, so a
+/// model's literal and the server's print of it arrive at one value.
+[[nodiscard]] std::string normalise_check(std::string_view expression,
+                                          bool             backslash_escapes = false);
+
+/// A MySQL `CHECK_CLAUSE` as the server printed the expression.
+///
+/// MySQL escapes the printed expression once more for the catalog: every
+/// quote and backslash in it comes back behind a backslash, so
+/// `CHECK (x <> '')` reads `` (`x` <> _utf8mb4\'\') ``, and a literal
+/// holding `it's`, printed `'it\'s'`, reads `\'it\\\'s\'`. This takes that layer
+/// off -- the escapes `server_escape` knows, which are the ones measured there
+/// -- leaving the expression `SHOW CREATE TABLE` shows. A clause holding a
+/// quote no backslash escapes is not in that form, and is returned as it is:
+/// MariaDB never adds the layer.
+[[nodiscard]] std::string mysql_check_clause(std::string_view clause);
 
 /// The rules a CHECK expression enforces, one per top-level AND, each in the
 /// canonical form above.
@@ -49,6 +68,9 @@ namespace schemata::detail {
 ///
 /// Only AND. OR, XOR and NOT do not distribute that way, and are one term.
 /// An expression that does not parse is one term, in its fallback form.
-[[nodiscard]] std::vector<std::string> check_terms(std::string_view expression);
+///
+/// `backslash_escapes` as for `normalise_check`.
+[[nodiscard]] std::vector<std::string> check_terms(std::string_view expression,
+                                                   bool             backslash_escapes = false);
 
 } // namespace schemata::detail

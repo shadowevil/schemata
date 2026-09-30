@@ -1080,7 +1080,15 @@ struct DesiredCheck {
     std::vector<std::string> terms;
 };
 
-[[nodiscard]] std::vector<DesiredCheck> desired_checks(const Table& table) {
+/// Whether a CHECK on this engine reads a backslash in a string literal as an
+/// escape, as the MySQL family does and SQLite does not. The model's CHECK is
+/// SQL for that engine, and the server's print of it is too.
+[[nodiscard]] bool check_escapes(Dialect dialect) noexcept {
+    return is_mysql_family(dialect);
+}
+
+[[nodiscard]] std::vector<DesiredCheck> desired_checks(const Table& table, Dialect dialect) {
+    const bool escapes = check_escapes(dialect);
     std::vector<DesiredCheck> out;
     for (const auto& column : table.columns) {
         if (column.check) {
@@ -1088,15 +1096,15 @@ struct DesiredCheck {
                                            std::format("CK_{}_{}", table.name, column.name),
                                            Dialect::mysql),
                                        *column.check,
-                                       detail::normalise_check(*column.check),
+                                       detail::normalise_check(*column.check, escapes),
                                        column.name,
-                                       detail::check_terms(*column.check)});
+                                       detail::check_terms(*column.check, escapes)});
         }
     }
     for (const auto& check : table.checks) {
         out.push_back(DesiredCheck{check.name, check.expression,
-                                   detail::normalise_check(check.expression), {},
-                                   detail::check_terms(check.expression)});
+                                   detail::normalise_check(check.expression, escapes), {},
+                                   detail::check_terms(check.expression, escapes)});
     }
     return out;
 }
@@ -1120,7 +1128,7 @@ struct DesiredCheck {
         if (std::find(dropping.begin(), dropping.end(), &check) != dropping.end()) {
             continue;
         }
-        for (auto& term : detail::check_terms(check.expression)) {
+        for (auto& term : detail::check_terms(check.expression, check_escapes(dialect))) {
             out.insert(std::move(term));
         }
     }
@@ -1145,9 +1153,9 @@ struct DesiredCheck {
 /// Every rule the model's table enforces, one per top-level AND: its CHECKs,
 /// and the `>= 0` an unsigned integer carries where the engine has no unsigned
 /// type. What a regenerated table would hold.
-[[nodiscard]] std::set<std::string> declared_terms(const Table& wanted) {
+[[nodiscard]] std::set<std::string> declared_terms(const Table& wanted, Dialect dialect) {
     std::set<std::string> declared;
-    for (auto& check : desired_checks(wanted)) {
+    for (auto& check : desired_checks(wanted, dialect)) {
         declared.insert(check.terms.begin(), check.terms.end());
     }
     for (const auto& column : wanted.columns) {
@@ -1165,25 +1173,27 @@ struct DesiredCheck {
 /// live CHECK every term of which the model still declares is not retired,
 /// whatever the entry says -- the model's own rule wins.
 [[nodiscard]] std::vector<const SnapshotCheck*> retired_live_checks(const Table&         wanted,
-                                                                   const SnapshotTable& actual) {
+                                                                   const SnapshotTable& actual,
+                                                                   Dialect dialect) {
     std::vector<const SnapshotCheck*> out;
     if (wanted.retired_checks.empty()) {
         return out;
     }
-    const auto declared = declared_terms(wanted);
+    const bool escapes  = check_escapes(dialect);
+    const auto declared = declared_terms(wanted, dialect);
     for (const auto& live : actual.checks) {
-        const auto terms = detail::check_terms(live.expression);
-        const auto live_rule = detail::normalise_check(live.expression);
+        const auto terms     = detail::check_terms(live.expression, escapes);
+        const auto live_rule = detail::normalise_check(live.expression, escapes);
         const bool retired =
             std::any_of(wanted.retired_checks.begin(), wanted.retired_checks.end(),
                         [&](const std::string& entry) {
                             if (!live.name.empty() && same_name(live.name, entry)) {
                                 return true;
                             }
-                            if (detail::normalise_check(entry) == live_rule) {
+                            if (detail::normalise_check(entry, escapes) == live_rule) {
                                 return true;
                             }
-                            const auto entry_terms = detail::check_terms(entry);
+                            const auto entry_terms = detail::check_terms(entry, escapes);
                             return std::set<std::string>(entry_terms.begin(),
                                                          entry_terms.end()) ==
                                    std::set<std::string>(terms.begin(), terms.end());
@@ -1216,7 +1226,7 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
     // declares that only the retired CHECK held -- one clause of a compound
     // one -- is added back. What a MariaDB MODIFY puts back, the column's own
     // CHECK, does count, so it is not added twice.
-    const auto          retired = retired_live_checks(wanted, actual);
+    const auto          retired = retired_live_checks(wanted, actual, dialect);
     std::set<std::string> put_back;
     for (const SnapshotCheck* live : retired) {
         auto description = std::format("drop retired CHECK ({}) from '{}'", live->expression,
@@ -1243,7 +1253,8 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
                 expected_collation(*column, actual.find_column(column->name), aliases,
                                    dialect)));
             if (column->check) {
-                for (auto& term : detail::check_terms(*column->check)) {
+                for (auto& term :
+                     detail::check_terms(*column->check, check_escapes(dialect))) {
                     put_back.insert(std::move(term));
                 }
             }
@@ -1259,7 +1270,7 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
     // What the table enforces now, retired CHECKs included: a rule it already
     // holds every row to cannot fail on one, however it is re-added.
     const auto held = enforced_terms(actual, dialect);
-    for (const auto& check : desired_checks(wanted)) {
+    for (const auto& check : desired_checks(wanted, dialect)) {
         if (already_checked(enforced, check)) {
             continue;
         }
@@ -1928,9 +1939,9 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
     // Term by term: a live CHECK is kept when the regenerated table enforces
     // every rule in it, however the model groups them -- including the `>= 0`
     // the table will carry for an unsigned member.
-    const auto declared = declared_terms(wanted);
+    const auto declared = declared_terms(wanted, Dialect::sqlite);
     // Nor is one the model retired: going is what was asked of it.
-    const auto retired = retired_live_checks(wanted, actual);
+    const auto retired = retired_live_checks(wanted, actual, Dialect::sqlite);
     for (const auto& check : actual.checks) {
         if (std::find(retired.begin(), retired.end(), &check) != retired.end()) {
             continue;

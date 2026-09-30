@@ -12,10 +12,17 @@
 namespace schemata::detail {
 namespace {
 
+/// A literal's text in quotes, a quote inside it doubled, so that no two
+/// literals -- nor a literal and what follows it -- spell the same.
 [[nodiscard]] std::string quoted(std::string_view text) {
     std::string out;
     out += '\'';
-    out += text;
+    for (const char c : text) {
+        out += c;
+        if (c == '\'') {
+            out += '\'';
+        }
+    }
     out += '\'';
     return out;
 }
@@ -501,8 +508,8 @@ private:
 
 } // namespace
 
-std::string normalise_check(std::string_view expression) {
-    const auto tokens = without_introducers(tokenize(expression));
+std::string normalise_check(std::string_view expression, bool backslash_escapes) {
+    const auto tokens = without_introducers(tokenize(expression, backslash_escapes));
     if (tokens.empty()) {
         return {};
     }
@@ -511,8 +518,30 @@ std::string normalise_check(std::string_view expression) {
     return canonical ? *canonical : flat(tokens);
 }
 
-std::vector<std::string> check_terms(std::string_view expression) {
-    const auto tokens = without_introducers(tokenize(expression));
+std::string mysql_check_clause(std::string_view clause) {
+    std::string out;
+    out.reserve(clause.size());
+    for (std::size_t i = 0; i < clause.size(); ++i) {
+        const char c = clause[i];
+        if (c == '\'') {
+            // A quote nothing escapes: this is the clause as written, not
+            // the escaped form, and it is already what it says.
+            return std::string(clause);
+        }
+        if (c == '\\' && i + 1 < clause.size()) {
+            if (const auto meant = server_escape(clause[i + 1])) {
+                out += *meant;
+                ++i;
+                continue;
+            }
+        }
+        out += c;
+    }
+    return out;
+}
+
+std::vector<std::string> check_terms(std::string_view expression, bool backslash_escapes) {
+    const auto tokens = without_introducers(tokenize(expression, backslash_escapes));
     if (tokens.empty()) {
         return {};
     }
