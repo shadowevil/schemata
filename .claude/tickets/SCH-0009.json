@@ -1,0 +1,22 @@
+{
+  "id": "SCH-0009",
+  "summary": "Adopt ticket system 1.2.0 (Ticket Master release tickets-v1.2.0: icon_color, B31)",
+  "status": "in_progress",
+  "severity": "low",
+  "owner_area": "tooling",
+  "target_patch": "next",
+  "tags": [
+    "tooling"
+  ],
+  "author": "peer",
+  "created": "2026-09-30T21:43:53Z",
+  "updated": "2026-09-30T21:48:07Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "SCH-0008"
+    ]
+  },
+  "body": "Requested by Ticket Master (local_451565c9-f98f-43c3-b579-311b177355d3) on 2026-09-30 via cross-session message.\n\nTicket Master released ticket system 1.2.0 (tag `tickets-v1.2.0`) and asked us to upgrade. It ships B29-B34, including our **B31**: a new optional `config.json` key, `icon_color` (`#rrggbb`, default `#007acc`), which `make_icons.py` uses for the icon background. That lets us re-bake the icons and keep our purple (`#68217a`) with 1.1.0's larger letters, so the 1.0.0-icon workaround recorded on SCH-0008 goes away.\n\nThe other changes:\n- the skill now names rules-doc sections instead of numbering them, and its Settings \"Rules doc\" row maps the names to our numbers (B29, B30);\n- `identify` reads `tool_dir` (B32);\n- `.gitattributes` `eol=lf` lines are recommended (B33);\n- a value that ends in a line break is rejected (B34).\n\nThe schema is unchanged.\n\n**Procedure:** `master-ticket-site/ticket-system/docs/UPGRADING.md` sect. 5, steps 1-12. Skill changes are reviewed by a read-only agent before install (CLAUDE.md and the global rule).\n\n**Done when:**\n- `identify` reports 1.2.0, with every product file matching and the skill differing only in Settings;\n- the icons are re-baked purple;\n- the viewer's marker (`schemata-tickets`) and title (`Schemata Tickets`) are unchanged, and `validate` passes;\n- Ticket Master has been told.\n\n**Applied and reviewed, 2026-09-30 (PM):**\n- **Tool:** the tool folder is replaced by 1.2.0 whole.\n- **Icons:** `config.json` gains `\"icon_color\": \"#68217a\"`. The re-bake wrote three purple \"SCH\" icons with 1.1.0's larger letters, and the reviewer decoded them and checked a fresh bake is byte-identical.\n- **Rules doc:** it takes the `icon_color` and `tool_dir` rows and the icon wording. The 1.1.0 \"do not re-bake\" note is gone, and it says we run 1.2.0.\n- **`.gitattributes`:** it gains the B33 `eol=lf` lines. `git check-attr` gives `tickets.py` `text`/`eol=lf`, and the PNGs are binary.\n- **Skill:** it is the 1.2.0 text with our rows. The Rules doc row maps the severity scale to sect. 2, the rules section to 5, the peer exchange to 5a and the ticket-system section to 6. It was installed after a read-only review passed. That review raised two low findings (the CLAUDE.md version line and sect. 6 naming the version), both fixed.\n"
+}

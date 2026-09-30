@@ -33,5 +33,5 @@ the rules are `.claude/docs/tickets.md`; the CLI is `python tools/tickets/ticket
   in its `BACKLOG.md`) and confirms in a line. Record that B-number on our own ticket.
 
   When it announces a release, adopting it is our work: file a ticket, apply the release while keeping our
-  Settings and store, and review skill and hook changes before install. We run 1.1.0 (SCH-0008), with no
-  local changes; our icons are the 1.0.0 purple ones until a colour key ships (B31).
+  Settings and store, and review skill and hook changes before install. We run 1.2.0 (SCH-0009), with no
+  local changes; our icons are baked purple from `icon_color` `#68217a`.

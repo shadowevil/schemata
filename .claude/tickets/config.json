@@ -3,5 +3,6 @@
   "first_ticket_number": 1,
   "store_name": "Schemata",
   "short_name": "SCH Tickets",
-  "viewer_port": 18510
+  "viewer_port": 18510,
+  "icon_color": "#68217a"
 }

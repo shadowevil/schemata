@@ -5,3 +5,11 @@
 *.png binary
 *.jpg binary
 *.zip binary
+
+# The ticket system (Ticket Master's release files and our store): LF in the checkout too,
+# so the copy stays byte-identical to the release (its ADOPTING.md, B33).
+tools/tickets/** text eol=lf
+tools/tickets/icons/*.png binary
+.claude/skills/tickets/** text eol=lf
+.claude/hooks/tickets/** text eol=lf
+.claude/tickets/*.json text eol=lf

@@ -3,7 +3,7 @@
 Tickets are Schemata's queue of findings and asks. The system was adopted from the Helbreath project on
 2026-09-30 at the user's request (Helbreath's `src/tools/tickets/` and `.claude/tickets/`, adapted), so the
 two boards work the same way and can hand issues to each other (sect. 5a). Since then the ticket system's
-source belongs to the `Ticket Master` session (sect. 6); we run its release 1.1.0. **Chat is still where a
+source belongs to the `Ticket Master` session (sect. 6); we run its release 1.2.0. **Chat is still where a
 finding is reported; the ticket is where it is kept.** The `tickets` project skill
 (`.claude/skills/tickets/SKILL.md`) is the procedure for reading, filing, updating and closing; this doc holds
 the rules it follows. Where they differ, this doc wins.
@@ -23,7 +23,7 @@ Contents: 1. where tickets live - 2. the fields - 3. filing and updating (the CL
 | `tools/tickets/tickets.py` | the CLI: the only way tickets are created and edited |
 | `tools/tickets/serve.py` | the read-only viewer service (sect. 4) |
 | `tools/tickets/{index.html,app.js,style.css,manifest.webmanifest,icons/}` | the viewer page; no build step. `index.html` and `manifest.webmanifest` are templates `serve.py` fills from `config.json`: never hand-edit them |
-| `tools/tickets/make_icons.py` | bakes the three icons from `icon_text` (stdlib only), always on blue; not run here, because we keep our purple icons (sect. 4) |
+| `tools/tickets/make_icons.py` | bakes the three icons from `icon_text` on `icon_color` (stdlib only) |
 | `tools/tickets/lib/marked/`, `tools/tickets/lib/dompurify/` | the vendored markdown renderer and sanitiser the page loads, each with its `LICENSE` and `refresh.md` |
 | `.claude/hooks/tickets/` | the optional ticket-system hooks, if installed (sect. 6); log-only. Not installed here as of 2026-09-30 |
 | `build/tickets/` | the viewer's pid file and log; machine-local, git-ignored |
@@ -33,9 +33,10 @@ None of this is part of the library. CMake adds only `tools/scaffold` from `tool
 
 **`config.json` keys.** Unknown keys are ignored, so a project may keep its own. Ours is the line Ticket
 Master pinned for 1.1.0: `"id_prefix": "SCH-"`, `"first_ticket_number": 1`, `"store_name": "Schemata"`,
-`"short_name": "SCH Tickets"`, `"viewer_port": 18510`. Every other key takes its default, which gives the
-marker `schemata-tickets`, the theme key `schemata-tickets-theme`, the `Server` header `schemata-tickets`
-and the icon text `SCH` - the same values our 1.0.0 code hard-wired.
+`"short_name": "SCH Tickets"`, `"viewer_port": 18510`, plus `"icon_color": "#68217a"` since 1.2.0 (SCH-0009).
+Every other key takes its default, which gives the marker `schemata-tickets`, the theme key
+`schemata-tickets-theme`, the `Server` header `schemata-tickets` and the icon text `SCH` - the same values our
+1.0.0 code hard-wired.
 
 | key | required | when absent |
 |---|---|---|
@@ -48,7 +49,8 @@ and the icon text `SCH` - the same values our 1.0.0 code hard-wired.
 | `theme_key` | no: the browser storage key for the theme | `viewer_service` + `-theme` |
 | `server_version` | no: the HTTP `Server` header | `viewer_service` |
 | `icon_text` | no: the icon letters (A-Z, 0-9) | `id_prefix` without the hyphen, first 3 characters |
-| `tool_dir` | no: the tool folder the optional hooks guard, relative to the repo root (inside the project, not the root, not `.claude/tickets`) | the folder of the hooks' own `viewer_script` key if you set one, else the first of `tools/tickets` and `src/tools/tickets` that holds `tickets.py` |
+| `icon_color` | no: the icons' background, `#rrggbb` in either case. A bad value stops the CLI, the viewer and `make_icons.py` with an error naming the key | `#007acc` (Visual Studio blue); ours `#68217a` |
+| `tool_dir` | no: the tool folder, relative to the repo root (inside the project, not the root, not `.claude/tickets`). The optional hooks guard it, and Ticket Master's `release.py identify` compares it | the hooks: the folder of their own `viewer_script` key if you set one, else the first of `tools/tickets` and `src/tools/tickets` that holds `tickets.py`. `identify`: the first of `src/tools/tickets` and `tools/tickets` that holds it |
 
 Files are UTF-8, pretty-printed (2 spaces), LF, in a fixed field order - the CLI writes them that way, so
 every ticket diffs alike. They are tracked in git like any doc; the store is committed, and git is its
@@ -170,10 +172,9 @@ python tools/tickets/serve.py --foreground run in this console, Ctrl+C to stop
   and the phone's back gesture works (the hash is the history). Filters sit in a bottom sheet. Nothing scrolls
   sideways at 360 px - a wide table or code block scrolls inside its own box.
 - **Add to Home Screen** (iOS Safari, Android Chrome) opens it full screen with its own icon and `short_name`
-  (`SCH Tickets`): purple, "SCH", so it tells apart from Helbreath's blue "HB". 1.1.0's
-  `python tools/tickets/make_icons.py` bakes from `icon_text` but always on Visual Studio blue, with no colour
-  key, so **do not re-bake**: the three PNGs in `tools/tickets/icons/` are our 1.0.0 purple ones, kept at the
-  1.1.0 upgrade (SCH-0008) as UPGRADING sect. 4 step 7 allows. A colour key is asked of Ticket Master.
+  (`SCH Tickets`): purple, "SCH", so it tells apart from Helbreath's blue "HB". The icons are baked by
+  `python tools/tickets/make_icons.py` from `icon_text`, on the `icon_color` background (ours `#68217a`, set at
+  the 1.2.0 upgrade, SCH-0009; `--color "#rrggbb"`, quoted, overrides it for one bake).
 - **No offline mode, by design.** A service worker only registers on a secure context (localhost or HTTPS);
   over the LAN URL it would not, and the project does not run HTTPS for this. Out of reach of the PC, the
   page does not load.
@@ -266,18 +267,19 @@ running viewer. Nobody else edits them.
 - **A fault in the ticket system, or a change we want in it, goes to Ticket Master as a plain message**, sent
   by the PM: what we saw against what we expected, recreation steps, and the version we run (the skill's
   Settings). Ticket Master keeps no board: it records the report on its backlog (`B<n>` in its `BACKLOG.md`),
-  confirms in a line and files no ticket (the icon colour key, for one, is its B31). We file no ticket on our
-  board just for the report; when it comes out of ticketed work, the B-number is recorded on that ticket
-  (`CLAUDE.md`).
+  confirms in a line and files no ticket (the icon colour key, for one, was its B31, shipped in 1.2.0). We
+  file no ticket on our board just for the report; when it comes out of ticketed work, the B-number is
+  recorded on that ticket (`CLAUDE.md`).
 - **No local fork.** We never change our copy of the tool, the skill or the hooks on our own; a copy that
   matches a release outside its Settings rows is what lets `release.py identify` tell which version we run.
   (Our 1.0.0 copy carried local changes, queued upstream as B6, B7 and B9; 1.1.0 ships all three, so none
   remain.)
-- **Releases.** When Ticket Master announces one, the PM files it as a request (sect. 5a, the provenance line
-  naming `Ticket Master`), sets that ticket `in_progress` for the upgrade, and follows Ticket Master's
-  `docs/UPGRADING.md`: take the release whole, keep our configuration, have a skill or hook change reviewed by
-  a separate read-only agent before install, record the version in the skill's Settings, commit, and tell
-  Ticket Master the version we now run. 1.1.0 was adopted under SCH-0008.
+- **Releases.** We run its release 1.2.0. When Ticket Master announces one, the PM files it as a request
+  (sect. 5a, the provenance line naming `Ticket Master`), sets that ticket `in_progress` for the upgrade, and
+  follows Ticket Master's `docs/UPGRADING.md`: take the release whole, keep our configuration, have a skill or
+  hook change reviewed by a separate read-only agent before install, record the version in the skill's
+  Settings, commit, and tell Ticket Master the version we now run. 1.1.0 was adopted under SCH-0008, 1.2.0
+  under SCH-0009.
 - **Hooks** (optional). Where installed, the ticket-system hooks live in `.claude/hooks/tickets/`, write their
   logs to `build/hooks/tickets/`, and only log; they never block. One of them (T2) looks for an `in_progress`
   or `in_review` ticket requested by Ticket Master before a write into the tool's source. Installing them in a
