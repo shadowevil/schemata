@@ -64,6 +64,7 @@ constexpr unsigned kServerGone           = 2006;  // CR_SERVER_GONE_ERROR
 constexpr unsigned kServerLost           = 2013;  // CR_SERVER_LOST
 constexpr unsigned kServerLostExtended   = 2055;  // CR_SERVER_LOST_EXTENDED
 constexpr unsigned kLockWaitTimeout      = 1205;  // ER_LOCK_WAIT_TIMEOUT
+constexpr unsigned kDeadlock             = 1213;  // ER_LOCK_DEADLOCK
 constexpr unsigned kNewStmtMetadata      = 2057;  // CR_NEW_STMT_METADATA
 
 // Each defined by one client package's mysqld_error.h and not the other's, so
@@ -148,6 +149,11 @@ constexpr unsigned kConnectionKilled     = 1927;  // MariaDB ER_CONNECTION_KILLE
             // here: see rolls_back_the_transaction.
             throw lock_timeout(what, dialect, native, state);
 
+        case kDeadlock:
+            // The victim's whole transaction is gone, which the connection
+            // records from the server's flags: see rolls_back_the_transaction.
+            throw deadlock(what, dialect, native, state);
+
         default:
             throw query_error(what, dialect, native, state);
     }
@@ -173,10 +179,8 @@ constexpr unsigned kConnectionKilled     = 1927;  // MariaDB ER_CONNECTION_KILLE
 /// ended it, it was a rollback. Every other code is left to the statement it
 /// came from -- see `failure_ending` below.
 [[nodiscard]] bool rolls_back_the_transaction(unsigned int code) noexcept {
-    constexpr unsigned int deadlock          = 1213;
-    constexpr unsigned int lock_wait_timeout = 1205;
-    constexpr unsigned int record_changed    = 1020;  // MariaDB, under innodb_snapshot_isolation
-    return code == deadlock || code == lock_wait_timeout || code == record_changed;
+    constexpr unsigned int record_changed = 1020;  // MariaDB, under innodb_snapshot_isolation
+    return code == kDeadlock || code == kLockWaitTimeout || code == record_changed;
 }
 
 /// Which way a failed statement ended the transaction it ran in.

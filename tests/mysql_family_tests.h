@@ -1215,6 +1215,98 @@ inline void a_lock_wait_timeout_is_a_lock_timeout(std::string_view p,
     CHECK_EQ(stmt->get_int64(0), std::int64_t{2});
 }
 
+/// InnoDB's deadlock victim raises `deadlock`: a query_error still, with its
+/// 1213, its whole transaction rolled back and said so, and retryable -- and
+/// the other transaction goes on.
+inline void a_deadlock_is_a_deadlock(std::string_view p, std::uint16_t port,
+                                     const ConnectFn& c) {
+    auto  s     = scratch(p, port, c);
+    auto& db    = s.db();
+    auto  other = s.connect();
+    db.execute("CREATE TABLE crossed (id INT PRIMARY KEY, v INT NOT NULL) ENGINE=InnoDB");
+    std::string seed = "INSERT INTO crossed (id, v) VALUES (1, 0)";
+    for (int id = 2; id <= 40; ++id) {
+        seed += std::format(", ({}, 0)", id);
+    }
+    db.execute(seed);
+    db.execute("SET SESSION innodb_lock_wait_timeout = 30");
+    other->execute("SET SESSION innodb_lock_wait_timeout = 30");
+
+    db.begin();
+    db.execute("UPDATE crossed SET v = v + 1 WHERE id = 1");
+    // The other transaction holds far more, so InnoDB picks this one.
+    other->begin();
+    other->execute("UPDATE crossed SET v = v + 10 WHERE id >= 2");
+    bool went_on = false;
+    std::thread waiter([&] {
+        try {
+            other->execute("UPDATE crossed SET v = v + 10 WHERE id = 1");
+            went_on = true;
+        } catch (...) {
+        }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds{500});
+
+    // Recorded rather than checked here: a failed CHECK throws, and leaving
+    // with the thread still joinable would end the suite.
+    std::optional<schemata::deadlock> caught;
+    bool                              as_query_error = false;
+    try {
+        db.execute("UPDATE crossed SET v = v + 1 WHERE id = 2");
+    } catch (const schemata::deadlock& e) {
+        caught = e;
+        try {
+            throw;
+        } catch (const schemata::query_error&) {
+            as_query_error = true;
+        }
+    } catch (...) {
+    }
+    waiter.join();
+    other->commit();
+
+    CHECK(caught.has_value());
+    CHECK(as_query_error);
+    if (caught) {
+        CHECK_EQ(caught->native_code(), 1213);
+        CHECK_EQ(caught->sqlstate(), std::string("40001"));
+        CHECK(caught->retryable());
+        const schemata::database_error& base = *caught;
+        CHECK(base.retryable());
+    }
+    CHECK(db.transaction_loss() == schemata::driver::Connection::TransactionLoss::rolled_back);
+    CHECK_THROWS_AS(db.execute("SELECT 1"), schemata::query_build_error);
+    db.rollback();
+
+    // The other went on, and the victim's work is gone.
+    CHECK(went_on);
+    const auto value_of = [&](int id) {
+        auto stmt = db.prepare(std::format("SELECT v FROM crossed WHERE id = {}", id));
+        return stmt->step() ? stmt->get_int64(0) : -1;
+    };
+    CHECK_EQ(value_of(1), std::int64_t{10});
+    CHECK_EQ(value_of(2), std::int64_t{10});
+
+    // Nothing else is retryable: a statement the server refused outright.
+    try {
+        db.execute("SELECT no_such_column FROM crossed");
+        CHECK(false);
+    } catch (const schemata::database_error& e) {
+        CHECK(!e.retryable());
+    }
+    // A lock wait that gave up is.
+    other->begin();
+    other->execute("UPDATE crossed SET v = 0 WHERE id = 1");
+    db.execute("SET SESSION innodb_lock_wait_timeout = 1");
+    try {
+        db.execute("UPDATE crossed SET v = 5 WHERE id = 1");
+        CHECK(false);
+    } catch (const schemata::database_error& e) {
+        CHECK(e.retryable());
+    }
+    other->rollback();
+}
+
 inline void a_deadlock_victim_does_not_carry_on_outside_its_transaction(std::string_view p,
                                                                         std::uint16_t    port,
                                                                         const ConnectFn& c) {

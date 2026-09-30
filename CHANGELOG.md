@@ -11,7 +11,7 @@ table and column name, into a named schema, with every name quoted, every
 value bound and every statement through the statement cache. The new calls are
 in `<schemata/query/rows.h>`, included by `<schemata/schemata.h>`. And R38, a
 copy of the schema before a destructive change, made inside `ensure_schema()`'s
-lock.
+lock; and R40, a deadlock's own type.
 
 ### Upgrading from rc.12
 
@@ -36,6 +36,12 @@ lock.
 - **`DiffOptions` gains `backup_schema` and `backup`, and `EnsureResult`
   `backup_schema`**, each last and initialised, so an initializer written
   before them means what it did. Both default to no copy.
+- **A deadlock is a `deadlock`** (R40), where it was a plain `query_error`.
+  It derives from `query_error`, so code catching that still catches it;
+  `native_code()` is still 1213 and `sqlstate()` 40001, so code testing those
+  still works. Code that means to treat a deadlock apart can catch `deadlock`
+  ahead of `query_error` now. `database_error` gains the virtual
+  `retryable()`.
 
 ### Reads by name (R32)
 
@@ -224,6 +230,27 @@ lock.
   transaction the caller opened, and on SQLite, pointing at SQLite's online
   backup API and `VACUUM INTO`, each a consistent copy of the whole file.
 - The schema names both take are on the D8 list of caller-supplied identifiers.
+
+### A deadlock of its own (R40)
+
+- **`class deadlock : public query_error`** (`<schemata/core/error.h>`) is what
+  MySQL and MariaDB's error 1213 raises: InnoDB's deadlock victim. Its whole
+  transaction was rolled back -- `Connection::transaction_loss()` says
+  `rolled_back`, as it did for the `query_error` 1213 raised before, and each
+  statement is refused until the connection is rolled back. Pinned on both
+  servers with two connections crossing their updates: the victim raises
+  `deadlock` with 1213, the other goes on and commits.
+- **`database_error::retryable()`** is true for a `deadlock` and a
+  `lock_timeout`, and false for every other failure. A deadlock is retried as
+  the whole transaction; a lock-wait timeout (1205) failed only its statement
+  under the default `innodb_rollback_on_timeout=0`, with the transaction still
+  open, and the whole transaction under `=1`; on SQLite (`SQLITE_BUSY`,
+  `SQLITE_LOCKED`) the statement did not run, and inside a transaction whose
+  snapshot went stale (`SQLITE_BUSY_SNAPSHOT`) only the transaction can be
+  retried. SQLite reports no deadlock: two transactions that both read and
+  then write get `SQLITE_BUSY` at once for the second writer, a `lock_timeout`.
+  MariaDB's 1020, a write lost under `innodb_snapshot_isolation`, stays a
+  `query_error`, and says false.
 
 ## v0.1.0-rc.12 -- 2026-09-30
 

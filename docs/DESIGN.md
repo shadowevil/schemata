@@ -792,7 +792,8 @@ inspecting message strings or native codes:
       database_error          carries dialect, native code, SQLSTATE
         connection_error
         query_error
-          lock_timeout        waited for a lock and gave up; the one worth retrying
+          lock_timeout        waited for a lock and gave up; retry the statement
+          deadlock            InnoDB's victim; the transaction is gone, retry it
         constraint_violation
           unique_violation
           foreign_key_violation
@@ -827,6 +828,16 @@ again, for ever. SQLite's `CANTOPEN`, `NOTADB`, `PERM` and `AUTH` split the
 same way, at open and on a statement. Opening reads the file's header in every
 mode, read-only and without WAL included, so a file that is no database is
 refused there and not by the first statement.
+
+`lock_timeout` and `deadlock` are the two failures that running the same work
+again can cure, and `database_error::retryable()` says so of each, and of no
+other -- a loop can ask it rather than list types or native codes. They differ
+in what the work is. A deadlock took the whole transaction with it, so the
+retry is the transaction from its start; a lock-wait timeout failed only its
+statement unless `innodb_rollback_on_timeout` is on, and on SQLite the statement
+never ran. `Connection::transaction_loss()` says which, for a transaction
+`begin()` opened. Both are `query_error`s, which is what each was raised as
+before it had a name, so the handlers written then still catch them.
 
 `constraint_violation` and its subtypes are **normalised across engines**:
 the same logical violation raises the same C++ type from SQLite, MySQL and

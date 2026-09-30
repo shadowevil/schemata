@@ -1091,6 +1091,20 @@ TEST(sqlite, a_database_locked_past_the_busy_timeout_is_a_lock_timeout) {
         // Still a query_error, for a handler written before it had a name.
         CHECK_THROWS_AS(waiter->begin(), schemata::query_error);
 
+        // One a retry can cure, as a statement the engine refused is not.
+        try {
+            waiter->execute("INSERT INTO t (v) VALUES (2)");
+            CHECK(false);
+        } catch (const schemata::database_error& e) {
+            CHECK(e.retryable());
+        }
+        try {
+            waiter->execute("INSERT INTO no_such_table (v) VALUES (2)");
+            CHECK(false);
+        } catch (const schemata::database_error& e) {
+            CHECK(!e.retryable());
+        }
+
         holder->commit();
         waiter->begin();
         waiter->execute("INSERT INTO t (v) VALUES (2)");
