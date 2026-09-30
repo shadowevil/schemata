@@ -11,8 +11,10 @@ table and column name, into a named schema, with every name quoted, every
 value bound and every statement through the statement cache. The new calls are
 in `<schemata/query/rows.h>`, included by `<schemata/schemata.h>`. And R38, a
 copy of the schema before a destructive change, made inside `ensure_schema()`'s
-lock; R40, a deadlock's own type; R41, two validation rules to opt into; and
-M2, from review, what of Schemata's own tables a reader outside it may rely on.
+lock; R40, a deadlock's own type; R41, two validation rules to opt into; R39,
+migrations loaded from a directory of `.sql` files; R42, a table the model
+retires; M1 and M2, from review, the hash Schemata records named for what it
+is, and what of Schemata's own tables a reader outside it may rely on.
 
 ### Upgrading from rc.12
 
@@ -326,6 +328,50 @@ M2, from review, what of Schemata's own tables a reader outside it may rely on.
   transaction for the binary log, and a partial copy a lost connection leaves.
   Pinned: a failure part-way drops the copy and puts `sql_mode` and
   `time_zone` back, and an ensure whose copy fails applies and records nothing.
+
+### Migrations from a directory (R39)
+
+- **`migrations_from_directory(directory, dialect, DirectoryOptions)`**
+  (`<schemata/schema/migration_files.h>`, in `<schemata/schemata.h>`) lists a
+  directory's `.sql` files as migrations for `migrate()`, doing what the
+  pilot's own loader did in some 240 lines. A file named
+  `^[0-9]+_[^.]+\.sql$` is a migration whose id is its name without `.sql`,
+  ordered by its number; any other file is ignored, and a `.sql` file named
+  otherwise is refused, naming it. Two files of one number are refused
+  (`MigrationRefusal::duplicate`), naming both, and so are numbers that order
+  the files otherwise than `migrate()`'s text order of their ids (`999_x`,
+  `1000_y`).
+- **The header**, a leading block of `--` lines read as `key: value` (keys
+  ignoring case): `-- phase: any|before_schema|after_schema` (anything else
+  refused, naming the file and the three; none takes
+  `DirectoryOptions::default_phase`), `-- baseline`, and the directive
+  `DirectoryOptions::note_directive` names, whose value is `Migration::note`
+  (`"release"` reads `-- release: 1.4.0`). Every other line is a comment. A
+  directive given twice, or `baseline` given a value, is refused.
+- **Baselines.** Only the newest `-- baseline` file and those after it are
+  returned; the older ones are checked but not read or returned. `migrate()`
+  already takes a list that leaves out what a database ran -- pinned now on
+  every engine: a database that ran the replaced files runs the baseline and
+  what follows and refuses nothing, and a new one runs the baseline onward. The
+  baseline is new to both, and runs on both: it is written to be harmless where
+  its content is there.
+- **Hashes and loading.** `origin` is the file's path; `content_hash` is the
+  hash of its bytes: Schemata's own by default, `FileHash::fnv1a64` for the
+  standard FNV-1a 64 as sixteen lowercase hex digits -- the pilot's recorded
+  hashes, matched on every engine without an edit being reported -- or
+  `DirectoryOptions::hash_function`. `load_statements` reads the file again
+  when it has to run, refuses it with `migration_error` if its bytes no longer
+  hash to what they did when listed ("changed on disk since it was listed"),
+  and splits it with `split_script()`, a byte order mark left out.
+
+### The hash Schemata records, named (M1)
+
+- **`detail::Fnv1a` is not the standard FNV-1a 64**, and now says so: its
+  offset basis is 1469598103934665603, a digit short of the standard
+  14695981039346656037, and each piece ends with a separator byte. It is kept
+  -- every fingerprint and content hash recorded depends on it -- and
+  **`detail::fnv1a64_standard()`** is the standard one, pinned against its
+  published vectors (`""` is `cbf29ce484222325`, `"a"` `af63dc4c8601ec8c`).
 
 ### Schemata's own tables, read from outside (M2)
 

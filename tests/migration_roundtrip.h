@@ -13,18 +13,26 @@
 #include "harness.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <format>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 #include <schemata/core/error.h>
+#include <schemata/core/hash.h>
 #include <schemata/driver/driver.h>
 #include <schemata/model/entity.h>
 #include <schemata/schema/manage.h>
 #include <schemata/schema/migrate.h>
+#include <schemata/schema/migration_files.h>
 #include <schemata/schema/snapshot.h>
 #include <schemata/sql/script.h>
 
@@ -1350,6 +1358,125 @@ inline void ids_a_server_collation_would_equate_are_separate_migrations(const Op
 
     // Each is recorded under its own bytes, so the next run finds all four.
     CHECK(schemata::migrate(*db, list).applied.empty());
+}
+
+
+/// A directory of its own under the temp directory, removed with its files.
+class MigrationDirectory {
+public:
+    MigrationDirectory()
+        : path_(std::filesystem::temp_directory_path() /
+                std::format("schemata_migration_dir_{}",
+                            std::chrono::steady_clock::now().time_since_epoch().count())) {
+        std::filesystem::create_directories(path_);
+    }
+    ~MigrationDirectory() {
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+    }
+    MigrationDirectory(const MigrationDirectory&)            = delete;
+    MigrationDirectory& operator=(const MigrationDirectory&) = delete;
+
+    [[nodiscard]] const std::filesystem::path& path() const { return path_; }
+
+    void write(std::string_view name, std::string_view bytes) const {
+        std::ofstream out(path_ / name, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+
+private:
+    std::filesystem::path path_;
+};
+
+/// Migrations read from a directory of .sql files and run: phases and notes
+/// as the headers say, a baseline squashing the files before it on a
+/// database that ran them and on a new one, a file changed after it was
+/// listed refused with nothing run, and a history another loader recorded
+/// under the standard FNV-1a 64 of each file matched by that hash.
+inline void migrations_from_a_directory_run_as_their_files_say(const OpenFn& open) {
+    auto                     db      = open();
+    const auto               dialect = db->dialect();
+    const MigrationDirectory dir;
+    const std::string        create =
+        "-- release: 1.0.0\n"
+        "CREATE TABLE dm_items (id INTEGER NOT NULL PRIMARY KEY, v INTEGER NOT NULL);\n";
+    const std::string seed = "-- release: 1.0.0\n-- phase: after_schema\n"
+                             "INSERT INTO dm_items (id, v) VALUES (1, 10);\n";
+    dir.write("0001_create.sql", create);
+    dir.write("0002_seed.sql", seed);
+    dir.write("README.md", "The data migrations.");
+
+    // Recorded first as another loader would have: the standard FNV-1a 64 of
+    // each file's bytes, as sixteen lowercase hex digits.
+    std::vector<Migration> theirs;
+    const std::pair<std::string, std::string> files[] = {{"0001_create", create},
+                                                         {"0002_seed", seed}};
+    for (const auto& [id, bytes] : files) {
+        Migration migration;
+        migration.id           = id;
+        migration.content_hash = schemata::detail::fnv1a64_standard(bytes);
+        migration.statements   = schemata::split_script(bytes, dialect);
+        theirs.push_back(std::move(migration));
+    }
+    CHECK_EQ(schemata::migrate(*db, theirs).applied.size(), std::size_t{2});
+
+    schemata::DirectoryOptions options;
+    options.note_directive = "release";
+    options.hash           = schemata::FileHash::fnv1a64;
+    const auto listed      = schemata::migrations_from_directory(dir.path(), dialect, options);
+    CHECK_EQ(listed.size(), std::size_t{2});
+    CHECK(listed[0].phase == schemata::MigrationPhase::any);
+    CHECK(listed[1].phase == schemata::MigrationPhase::after_schema);
+    CHECK_EQ(listed[1].note, std::string("1.0.0"));
+    CHECK_EQ(listed[0].content_hash, theirs[0].content_hash);
+    // The same hash: not an edit, and nothing to run.
+    CHECK(schemata::migrate(*db, listed).applied.empty());
+    // Under Schemata's own hash the same files read as edited.
+    const auto own_hash = schemata::migrations_from_directory(dir.path(), dialect);
+    CHECK_THROWS_AS(schemata::migrate(*db, own_hash), schemata::migration_history_error);
+
+    // A baseline stating what the two built, harmless where it is there, and
+    // one after it.
+    dir.write("0003_baseline.sql",
+              "-- baseline\n-- release: 1.1.0\n"
+              "CREATE TABLE IF NOT EXISTS dm_items (id INTEGER NOT NULL PRIMARY KEY, "
+              "v INTEGER NOT NULL);\n"
+              "REPLACE INTO dm_items (id, v) VALUES (1, 10);\n");
+    dir.write("0004_more.sql", "-- release: 1.1.0\n-- phase: after_schema\n"
+                               "INSERT INTO dm_items (id, v) VALUES (2, 20);\n");
+    const auto squashed = schemata::migrations_from_directory(dir.path(), dialect, options);
+    CHECK_EQ(squashed.size(), std::size_t{2});
+    CHECK_EQ(squashed[0].id, std::string("0003_baseline"));
+
+    // A file changed after the listing: refused as it is loaded, before any
+    // migration of the run starts.
+    dir.write("0004_more.sql", "-- release: 1.1.0\n-- phase: after_schema\n"
+                               "INSERT INTO dm_items (id, v) VALUES (2, 21);\n");
+    CHECK_THROWS_AS(schemata::migrate(*db, squashed), schemata::migration_error);
+    CHECK_EQ(schemata::applied_migrations(*db).size(), std::size_t{2});
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM dm_items"), std::int64_t{1});
+
+    // Listed again: the database that ran what the baseline replaced runs the
+    // baseline and what follows, and refuses nothing it left out.
+    const auto relisted = schemata::migrations_from_directory(dir.path(), dialect, options);
+    const auto result   = schemata::migrate(*db, relisted);
+    CHECK(result.applied == (std::vector<std::string>{"0003_baseline", "0004_more"}));
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM dm_items"), std::int64_t{2});
+    CHECK_EQ(scalar(*db, "SELECT v FROM dm_items WHERE id = 2"), std::int64_t{21});
+    const auto history = schemata::applied_migrations(*db);
+    CHECK_EQ(history.size(), std::size_t{4});
+    CHECK_EQ(history.back().note, std::string("1.1.0"));
+    CHECK(schemata::migrate(*db, relisted).applied.empty());
+    CHECK(schemata::pending_migrations(*db, relisted).empty());
+
+    // A new database runs the baseline onward and nothing before it.
+    if (dialect == schemata::Dialect::sqlite) {
+        auto fresh = open();
+        CHECK(schemata::migrate(*fresh, relisted).applied ==
+              (std::vector<std::string>{"0003_baseline", "0004_more"}));
+        CHECK_EQ(scalar(*fresh, "SELECT COUNT(*) FROM dm_items"), std::int64_t{2});
+        CHECK_EQ(schemata::applied_migrations(*fresh).size(), std::size_t{2});
+    }
 }
 
 } // namespace sch_test::migration_roundtrip

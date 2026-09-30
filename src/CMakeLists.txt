@@ -26,6 +26,7 @@ add_library(sch_core STATIC
     schema/differ.cpp
     schema/manage.cpp
     schema/migrate.cpp
+    schema/migration_files.cpp
     schema/reader.cpp
     schema/target_schema.cpp
     sql/check_expr.cpp
@@ -91,6 +92,7 @@ target_sources(sch_core PUBLIC
         "${PROJECT_SOURCE_DIR}/include/schemata/schema/differ.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/schema/manage.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/schema/migrate.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/schema/migration_files.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/schema/snapshot.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/sql/ddl.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/sql/dialect.h"

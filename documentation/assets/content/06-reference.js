@@ -896,6 +896,7 @@ window.SCHEMATA_DOCS.push({
 <tr><td><code>Dialect</code></td><td>enum</td><td><a href="#/dialects">Dialects</a></td></tr>
 <tr><td><code>diff_schema</code></td><td>function</td><td><a href="#/diff">The differ</a></td></tr>
 <tr><td><code>DiffOptions</code></td><td>struct</td><td><a href="#/ensure">Ensuring</a></td></tr>
+<tr><td><code>DirectoryOptions</code> / <code>FileHash</code></td><td>struct / enum</td><td><a href="#/migrations">Migrations</a></td></tr>
 <tr><td><code>emit_expr</code></td><td>function</td><td><a href="#/predicates">Predicates</a></td></tr>
 <tr><td><code>ensure_schema</code></td><td>function</td><td><a href="#/ensure">Ensuring</a></td></tr>
 <tr><td><code>EnsureResult</code></td><td>struct</td><td><a href="#/ensure">Ensuring</a></td></tr>
@@ -928,6 +929,7 @@ window.SCHEMATA_DOCS.push({
 <tr><td><code>Migration</code></td><td>struct</td><td><a href="#/migrations">Migrations</a></td></tr>
 <tr><td><code>migration_checksum</code></td><td>function</td><td><a href="#/migrations">Migrations</a></td></tr>
 <tr><td><code>migration_error</code></td><td>exception</td><td><a href="#/errors">Errors</a></td></tr>
+<tr><td><code>migrations_from_directory</code></td><td>function</td><td><a href="#/migrations">Migrations</a></td></tr>
 <tr><td><code>Model</code></td><td>class</td><td><a href="#/model-api">Model reference</a></td></tr>
 <tr><td><code>modify_column_sql</code></td><td>function</td><td><a href="#/ddl">DDL generation</a></td></tr>
 <tr><td><code>MySqlOptions</code> / <code>MariaDbOptions</code></td><td>struct</td><td><a href="#/connecting">Connecting</a></td></tr>

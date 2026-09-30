@@ -17,6 +17,7 @@ add_executable(sch_tests
     test_cross_schema.cpp
     test_server_check_rules.cpp
     test_split_script.cpp
+    test_migration_files.cpp
     test_default_collation.cpp
     test_ddl.cpp
     test_diff_order.cpp

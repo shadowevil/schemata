@@ -497,7 +497,8 @@ window.SCHEMATA_DOCS.push({
   keywords: ['Migration', 'migrate', 'MigrateOptions', 'MigrateResult', 'AppliedMigration',
              'checksum', 'pending_migrations', 'applied_migrations', 'dry_run',
              'allow_changed', 'allow_out_of_order', 'lock_timeout_seconds', 'rename',
-             'backfill', 'idempotent', 'migrations_table', 'GET_LOCK'],
+             'backfill', 'idempotent', 'migrations_table', 'GET_LOCK',
+             'migrations_from_directory', 'DirectoryOptions', 'FileHash', 'baseline'],
   body: String.raw`
 <h2 id="why">What migrations are for</h2>
 
@@ -618,6 +619,38 @@ struct schemata::MigrateResult {
     would rather retry wants. <em>MySQL family only</em>: SQLite's lock is the database's own
     write lock, so how long a second process waits for it is the connection's
     <code>busy_timeout</code>.</p>
+  </div>
+</div>
+
+<h2 id="directory">From a directory of .sql files</h2>
+
+<div class="api">
+  <div class="api-sig">std::vector&lt;Migration&gt; schemata::migrations_from_directory(
+    const std::filesystem::path&amp; directory, Dialect dialect,
+    const DirectoryOptions&amp; options = {});
+
+struct schemata::DirectoryOptions {
+    std::string    note_directive;                       <span class="tok-comment">// "release": "-- release: 1.4.0" is the note</span>
+    MigrationPhase default_phase = MigrationPhase::any;  <span class="tok-comment">// for a file that names none</span>
+    FileHash       hash          = FileHash::schemata;   <span class="tok-comment">// or FileHash::fnv1a64</span>
+    std::function&lt;std::string(std::string_view)&gt; hash_function;  <span class="tok-comment">// any other</span>
+};</div>
+  <div class="api-body">
+    <p>Every <code>.sql</code> file in the directory named <code>^[0-9]+_[^.]+\.sql$</code>
+    &mdash; <code>0004_seed_world_content.sql</code> &mdash; is a migration: the id is the name
+    without <code>.sql</code>, the order its number. Other files are ignored; a
+    <code>.sql</code> file named otherwise, two files of one number, and numbers that order the
+    files otherwise than their ids sort as text are refused, naming the files.</p>
+    <p>A leading block of <code>--</code> lines is the header: <code>-- phase: any |
+    before_schema | after_schema</code>, <code>-- baseline</code>, and the note directive the
+    options name. Other lines are comments. Only the newest <strong>baseline</strong> and the
+    files after it are returned; <code>migrate()</code> accepts a list that leaves out what a
+    database ran, and runs the baseline there as new, so write it to be harmless where its
+    content is already there.</p>
+    <p>The content hash is of the file's bytes: Schemata's own FNV-1a by default,
+    <code>FileHash::fnv1a64</code> for the standard FNV-1a 64 (sixteen lowercase hex digits) a
+    history recorded by another loader may hold. A file is read again only to run, and refused
+    with <code>migration_error</code> if it changed on disk since it was listed.</p>
   </div>
 </div>
 

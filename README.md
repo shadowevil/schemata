@@ -659,6 +659,38 @@ schemata::Migration seed{"0004_seed_items", "item catalogue",
                          schemata::split_script(read_file("seed_items.sql"), db->dialect())};
 ```
 
+A directory of them is one call. `migrations_from_directory()`
+(`<schemata/schema/migration_files.h>`) lists every `NNNN_<name>.sql` in it
+as a migration -- the id the file's name without `.sql`, the order its number,
+the phase and a note from a leading comment block, the content hash of its
+bytes -- and reads a file only when it has to run, refusing one changed since
+the directory was listed:
+
+```sql
+-- release: 1.4.0
+-- phase: after_schema
+INSERT INTO items (id, name) VALUES (1, 'Dagger');
+```
+
+```cpp
+schemata::DirectoryOptions options;
+options.note_directive = "release";                     // "-- release: 1.4.0" is the note
+options.default_phase  = MigrationPhase::after_schema;  // for a file that names none
+const auto all = schemata::migrations_from_directory("db/world/data", db->dialect(), options);
+schemata::migrate(*db, all, {.phase = MigrationPhase::after_schema});
+```
+
+A file marked `-- baseline` states in full what the files before it built,
+and only the newest baseline onward is returned: the older files are left out,
+which `migrate()` accepts of a database that ran them. The baseline is new to
+that database too, and runs there, so write it to be harmless where its rows
+are already there (`INSERT OR REPLACE`, `ON DUPLICATE KEY UPDATE`). Two files
+of one number, a `.sql` file named otherwise, and an unknown phase are each
+refused, naming the file. The hash is Schemata's own; `options.hash =
+FileHash::fnv1a64` takes the standard FNV-1a 64 of the bytes instead, for a
+history another loader recorded that way, and `options.hash_function` any
+other.
+
 ### Schemata's own tables
 
 Schemata keeps its bookkeeping beside the model's tables, in tables named

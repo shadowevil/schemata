@@ -754,7 +754,9 @@ connection a statement runs on, not where threads come from.
   that writes beside another process has to be prepared to retry, and
   `lock_timeout` is what to catch. It covers `SQLITE_BUSY` and `SQLITE_LOCKED` in
   every extended form, and 1205 on the MySQL family, which is the same
-  condition there. It is a `query_error`, so a handler written before it
+  condition there. Plain `SQLITE_LOCKED` alone says `retryable()` false: it is
+  a conflict within the connection -- a `DROP TABLE` while a read of the table
+  is open on it -- that no other connection ends, so a retry loop would spin. It is a `query_error`, so a handler written before it
   still catches it, and it says nothing about the transaction:
   `Connection::transaction_loss()` still says whether a 1205 took that with it.
 - Some `SQLITE_BUSY` is not contention a timeout waits out. SQLite documents
@@ -1613,6 +1615,49 @@ built, with the number and the limit, rather than by the server's error once
 sent: an `in()` list is where that happens, and its length is the caller's to
 split. Each length of list is also its own statement text, so lists of many
 lengths fill the statement cache with one statement per length.
+
+### Migrations from a directory: the file's bytes are the record, and a baseline is new
+
+`migrations_from_directory()` is what a project with its migrations in
+`.sql` files wrote for itself -- the pilot's loader was some 240 lines -- and
+it decides three things a caller would otherwise decide differently each
+time.
+
+What is recorded is a hash of the file's bytes, read in binary, not of the
+statements split from it: a migration listed at every start is checked
+without being split, and a file too large to hold is read only to run. The
+bytes hashed at listing are the bytes run -- `load_statements` reads the file
+again, and refuses it where its hash moved, since a file edited between a
+deploy's listing and its run is one the history would describe wrongly. The
+hash is Schemata's own `Fnv1a` by default, so a project new to files records
+what the rest of the library would; `FileHash::fnv1a64` is the standard
+FNV-1a 64, because a project arriving with a history its own loader wrote --
+the pilot's, with the standard offset basis -- must match what it recorded or
+read every migration as edited; and `hash_function` is any other.
+
+The order is the file's number, as a number, and a directory whose numbers
+order its files otherwise than their ids sort as text is refused: `migrate()`
+orders ids as text, and `999_x` before `1000_y` by number is after it by
+text, so the list would run in an order the directory does not say, or be
+refused as out of order on a database that ran one of them.
+
+A baseline -- `-- baseline` in the header -- leaves every file before it out
+of the list. That is all `migrate()` needs to squash a history: a recorded
+migration the list leaves out is not run, not compared and not refused. What
+it does not do is skip the baseline on a database that ran the files it
+replaced -- the baseline is new there, and it runs. Recording it as run
+without running it would need the library to know which recorded ids a
+baseline stands for, and a database that ran some of them, or ran them in an
+older form, is one where the baseline's content is exactly what is missing. So
+a baseline is written to be harmless where what it states is there, as the
+pilot's are (`INSERT OR REPLACE` of every row), and the header documents it.
+
+The header is the leading block of `--` lines, read as `key: value`, keys
+ignoring case. Only `phase`, `baseline` and the caller's note directive are
+directives; every other line is a comment, since a header is written for
+people first and free text in it must not be refused. A directive given twice
+is refused rather than resolved, and `-- baseline: no` is refused rather than
+read as a baseline.
 
 ### A schema copy reads one snapshot through the client, and exists only on the servers
 

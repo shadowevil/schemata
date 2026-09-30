@@ -303,6 +303,10 @@ private:
 /// not hold together is a `schema_error`, like every other refusal to change
 /// a schema, and a statement the engine rejects is the engine's own
 /// `query_error`.
+///
+/// Also what `migrations_from_directory()` raises for a directory or file it
+/// cannot read, and what a migration it listed raises when loaded to run if
+/// the file changed on disk since it was listed.
 class migration_error : public error {
 public:
     using error::error;
