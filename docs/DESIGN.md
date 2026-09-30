@@ -415,16 +415,30 @@ dialect it names. Until v0.1.0-rc.14 all three were hashed everywhere, and a
 MySQL database read its whole live schema and rewrote `__schemata_meta`
 because a model had marked a table STRICT or said what an alias meant on
 SQLite -- about 0.3 s per schema for a line that engine could never hold.
-Every other property is still hashed on every engine, a few that one engine
-does not emit among them; each costs that engine a needless read at worst,
+
+SQLite is given less of a column than the servers are, and is hashed on no
+more than it is given. Every integer width is `INTEGER` there, STRICT or not,
+so a column's type is hashed as its signedness -- which the `CHECK (col >= 0)`
+beside an unsigned one does depend on -- and not its width; `real32` and
+`real` are both `REAL`; a date and a timestamp are both `TEXT`. A
+timestamp's digits and a blob's length and padding are not hashed there at
+all. The differ folds or skips every one of these on SQLite already, so a
+model differing in one of them is one schema to it.
+
+What SQLite does tell apart stays hashed there, even where the type name is
+the same: a boolean, `INTEGER` too, is not an integer to the emitter; a text
+column carries its collation through a rebuild where a date does not, and its
+length and padding are `VARCHAR(n)` against `CHAR(n)`. A property left hashed
+where it turns out not to matter costs that engine a needless read at worst,
 never a skipped migration.
 
 That was not a rules change, and the rules number stayed at 3: nothing is
-read or compared differently, only hashed. A model using none of the three
-hashes exactly as it did, so only a database whose model uses one is read
-again. One model hashes differently on two engines, which costs nothing: a
-fingerprint is only ever compared with the record in the database it was
-computed for.
+read or compared differently, only hashed. Each set of SQLite types hashes
+under the member most models already use -- int64, uint64, real, timestamp --
+so a model using none of what is gated hashes exactly as it did, and only a
+database whose model uses some is read again. One model hashes differently on
+two engines, which costs nothing: a fingerprint is only ever compared with the
+record in the database it was computed for.
 
 ### D5 -- Backends are chosen at link time
 

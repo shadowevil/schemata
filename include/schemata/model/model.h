@@ -562,16 +562,25 @@ public:
     /// column maps to.
     ///
     /// "Reaches the database" is a question about one database, which is what
-    /// `dialect` answers, for three properties: `Table::strict` is hashed on
-    /// SQLite alone, `default_collation()` on the MySQL family alone, and a
-    /// `collation()` mapping on the one dialect it names alone. So declaring a
-    /// SQLite collation, or marking a table STRICT, leaves a MySQL database's
-    /// fingerprint exactly where it was -- and `ensure_schema()` keeps its
-    /// fast path rather than reading a live schema that could not have
-    /// changed. Every other property is hashed on every engine, including a
-    /// few that one engine does not emit (a timestamp's precision on SQLite,
-    /// for one): changing such a property costs that engine a read, never a
-    /// missed migration.
+    /// `dialect` answers, for these and no others:
+    ///
+    /// - `Table::strict` is hashed on SQLite alone, `default_collation()` on
+    ///   the MySQL family alone, and a `collation()` mapping on the one dialect
+    ///   it names alone.
+    /// - On SQLite, a column's type is hashed as the storage SQLite is given:
+    ///   every signed integer width as one type and every unsigned width as
+    ///   another (the `CHECK (col >= 0)` depends on signedness, never width),
+    ///   `real32` as `real`, and a date as a timestamp -- all `INTEGER`,
+    ///   `REAL` or `TEXT` there, STRICT or not.
+    /// - On SQLite, a timestamp's precision and a blob's `max_length` and
+    ///   `fixed_length` are not hashed: a timestamp is `TEXT` and a blob a
+    ///   bare `BLOB`, and the differ compares none of them there.
+    ///
+    /// So declaring a SQLite collation, or marking a table STRICT, leaves a
+    /// MySQL database's fingerprint exactly where it was, and widening an
+    /// int32 to an int64 leaves a SQLite one's -- and `ensure_schema()` keeps
+    /// its fast path rather than reading a live schema that could not have
+    /// changed. Every other property is hashed on every engine.
     ///
     /// One model therefore hashes differently on two engines, which costs
     /// nothing: a fingerprint is recorded in the database it was computed for

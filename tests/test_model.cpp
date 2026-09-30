@@ -6,6 +6,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -385,7 +387,13 @@ TEST(core, fingerprint_covers_every_shape_a_column_can_have) {
             if (variant == 8 && dialect != Dialect::sqlite) {
                 continue;
             }
-            // Variant 4 on SQLite is a known false positive: SCH-0006.
+            // And a timestamp's digits, which SQLite stores as TEXT and never
+            // compares: the other way round, leaving that hash alone is the
+            // point. `sqlite_hashes_only_what_sqlite_is_given` holds it there.
+            if (variant == 4 && dialect == Dialect::sqlite) {
+                CHECK_EQ(hash(variant, dialect), base);
+                continue;
+            }
             CHECK(hash(variant, dialect) != base);
         }
     }
@@ -436,6 +444,149 @@ TEST(core, fingerprint_ignores_what_this_engine_never_emits) {
     CHECK(column(Dialect::mysql) != hash(false, false, Dialect::mysql));
     CHECK(column(Dialect::mariadb) != hash(false, false, Dialect::mariadb));
     CHECK(column(Dialect::sqlite) != hash(false, false, Dialect::sqlite));
+}
+
+namespace {
+
+/// Shapes the one column `one_column_model` varies.
+using ColumnShape = std::function<void(Column&)>;
+
+/// A table of a key and one column, shaped by `shape`: two models built from
+/// two shapes differ in that column and nothing else.
+Model one_column_model(const ColumnShape& shape) {
+    Table table;
+    table.name = "one_column";
+
+    Column id;
+    id.name        = "id";
+    id.type        = ColumnType::int64;
+    id.primary_key = true;
+    table.columns.push_back(id);
+
+    Column value;
+    value.name     = "value";
+    value.nullable = true;
+    shape(value);
+    table.columns.push_back(value);
+
+    Model m;
+    m.add_table(std::move(table));
+    return m;
+}
+
+ColumnShape typed(ColumnType type) {
+    return [type](Column& c) { c.type = type; };
+}
+
+/// Whether the two shapes are one column to SQLite and two to both servers.
+bool only_sqlite_cannot_tell(const ColumnShape& a, const ColumnShape& b) {
+    const auto fp = [](const ColumnShape& shape, Dialect dialect) {
+        return one_column_model(shape).fingerprint(dialect);
+    };
+    return fp(a, Dialect::sqlite) == fp(b, Dialect::sqlite) &&
+           fp(a, Dialect::mysql) != fp(b, Dialect::mysql) &&
+           fp(a, Dialect::mariadb) != fp(b, Dialect::mariadb);
+}
+
+/// Whether SQLite, as well as both servers, tells the two shapes apart.
+bool every_engine_tells(const ColumnShape& a, const ColumnShape& b) {
+    for (const Dialect dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        if (one_column_model(a).fingerprint(dialect) ==
+            one_column_model(b).fingerprint(dialect)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+TEST(core, sqlite_hashes_only_what_sqlite_is_given) {
+    // SCH-0006. SQLite is given one `INTEGER` for every integer width, one
+    // `REAL` for both floating types, `TEXT` for a date and a timestamp alike,
+    // a bare `BLOB` whatever its length or padding, and no digits for a
+    // timestamp. So a model differing in only one of those is one schema to
+    // SQLite, and a SQLite database must not read its live schema over it --
+    // while both servers, which are given every one of them, still must.
+    for (const ColumnType narrower :
+         {ColumnType::int8, ColumnType::int16, ColumnType::int32}) {
+        CHECK(only_sqlite_cannot_tell(typed(narrower), typed(ColumnType::int64)));
+    }
+    for (const ColumnType narrower :
+         {ColumnType::uint8, ColumnType::uint16, ColumnType::uint32}) {
+        CHECK(only_sqlite_cannot_tell(typed(narrower), typed(ColumnType::uint64)));
+    }
+    CHECK(only_sqlite_cannot_tell(typed(ColumnType::real32), typed(ColumnType::real)));
+    CHECK(only_sqlite_cannot_tell(typed(ColumnType::date), typed(ColumnType::timestamp)));
+
+    const auto stamped = [](std::optional<int> digits) -> ColumnShape {
+        return [digits](Column& c) {
+            c.type      = ColumnType::timestamp;
+            c.precision = digits;
+        };
+    };
+    CHECK(only_sqlite_cannot_tell(stamped(std::nullopt), stamped(3)));
+    CHECK(only_sqlite_cannot_tell(stamped(3), stamped(6)));
+
+    const auto blob = [](int length, bool fixed) -> ColumnShape {
+        return [length, fixed](Column& c) {
+            c.type         = ColumnType::blob;
+            c.max_length   = length;
+            c.fixed_length = fixed;
+        };
+    };
+    CHECK(only_sqlite_cannot_tell(blob(16, false), blob(16, true)));
+    CHECK(only_sqlite_cannot_tell(blob(16, false), blob(32, false)));
+    CHECK(only_sqlite_cannot_tell(typed(ColumnType::blob), blob(16, false)));
+
+    // And what SQLite is given, or reads, it still tells apart. Signedness is
+    // the CHECK beside the column. A boolean is not an integer to the emitter,
+    // text carries its collation through a rebuild, a decimal is its own
+    // affinity with its digits compared, and a text column's length and
+    // padding are VARCHAR(n) against CHAR(n) -- where a blob's are not.
+    CHECK(every_engine_tells(typed(ColumnType::int64), typed(ColumnType::uint64)));
+    CHECK(every_engine_tells(typed(ColumnType::int64), typed(ColumnType::boolean)));
+    CHECK(every_engine_tells(typed(ColumnType::text), typed(ColumnType::timestamp)));
+    CHECK(every_engine_tells(typed(ColumnType::decimal), typed(ColumnType::real)));
+    const auto text = [](int length, bool fixed) -> ColumnShape {
+        return [length, fixed](Column& c) {
+            c.type         = ColumnType::text;
+            c.max_length   = length;
+            c.fixed_length = fixed;
+        };
+    };
+    CHECK(every_engine_tells(text(16, false), text(16, true)));
+    CHECK(every_engine_tells(text(16, false), text(32, false)));
+    const auto decimal = [](int digits) -> ColumnShape {
+        return [digits](Column& c) {
+            c.type      = ColumnType::decimal;
+            c.precision = digits;
+            c.scale     = 2;
+        };
+    };
+    CHECK(every_engine_tells(decimal(8), decimal(10)));
+}
+
+TEST(core, a_sqlite_model_of_the_types_each_set_hashes_under_hashes_as_it_did) {
+    // Each set of types SQLite cannot tell apart hashes under the member most
+    // models already use: int64, uint64, real, timestamp. So a model of those
+    // alone -- no mapping, nothing STRICT, no timestamp digits, no blob
+    // length or padding -- fingerprints on SQLite exactly as it does on
+    // MySQL, which is untouched by the SQLite gates and which such a model
+    // reaches no other way. That is the hash rc.13 recorded, and such a
+    // database is not read again for this release.
+    const auto columns = {ColumnType::int64,   ColumnType::uint64,    ColumnType::real,
+                          ColumnType::decimal, ColumnType::timestamp, ColumnType::text,
+                          ColumnType::blob,    ColumnType::boolean};
+    for (const ColumnType type : columns) {
+        const auto m = one_column_model(typed(type));
+        CHECK_EQ(m.fingerprint(Dialect::sqlite), m.fingerprint(Dialect::mysql));
+    }
+
+    // One that uses another member moves on SQLite, once: the upgrade note
+    // says so.
+    const auto narrow = one_column_model(typed(ColumnType::int32));
+    CHECK(narrow.fingerprint(Dialect::sqlite) != narrow.fingerprint(Dialect::mysql));
 }
 
 TEST(core, a_model_that_asks_for_nothing_new_hashes_as_it_did) {

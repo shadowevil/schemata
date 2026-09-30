@@ -279,10 +279,12 @@ inline constexpr std::string_view meta_table = "__schemata_meta";
 ///
 /// Once `ensure_schema()` has brought a schema in line, this is the model's
 /// `Model::fingerprint(connection.dialect())` -- a model with keys into other
-/// schemas included. The dialect is part of it because three properties are
-/// hashed only on the engines that emit them (see `Model::fingerprint()`), so
-/// compare this with a fingerprint taken for the same engine and not with one
-/// taken for another.
+/// schemas included. The dialect is part of it because some properties are
+/// hashed only on the engines that emit them -- STRICT, the collation
+/// mappings and default, and on SQLite the integer widths, `real32`, a date's
+/// type, a timestamp's digits and a blob's length and padding; see
+/// `Model::fingerprint()`. So compare this with a fingerprint taken for the
+/// same engine and not with one taken for another.
 /// Where those schemas were bound is recorded as a row of its own in
 /// `__schemata_meta`, never folded into this, so one model bound in two
 /// environments of the one engine records one fingerprint in both.

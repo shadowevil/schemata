@@ -197,6 +197,37 @@ constexpr int innodb_max_key_bytes = 3072;
     }
 }
 
+/// The name a column's type is fingerprinted under on this engine.
+///
+/// On the MySQL family, its own: every type Schemata has is a different
+/// column there. On SQLite, one name for each set of types SQLite is given
+/// identically and the differ compares as one. Every signed integer width is
+/// `INTEGER` (sql/ddl.cpp, STRICT or not), and so is every unsigned one, with
+/// `CHECK (col >= 0)` beside it that depends on the signedness and never on
+/// the width; `comparable_type` folds them all, and the signedness is
+/// compared on its own (`sqlite_signedness_differs`, `with_model_signedness`),
+/// which is why the two stay apart here. `real32` and `real` are both `REAL`,
+/// and a date and a timestamp are both `TEXT` with no CHECK, folded alike.
+///
+/// The name each set hashes under is the type a model most often already
+/// uses, so a model of int64, uint64, real and timestamp columns hashes as it
+/// always did. Not boolean, which is `INTEGER` too but not an integer to the
+/// emitter -- an identity key is spelled inline only for an integer -- nor
+/// text, whose collation a rebuild carries where a date's it does not.
+[[nodiscard]] std::string_view fingerprinted_type(ColumnType type, Dialect dialect) {
+    if (is_mysql_family(dialect)) {
+        return to_string(type);
+    }
+    if (is_integer(type)) {
+        return to_string(is_unsigned(type) ? ColumnType::uint64 : ColumnType::int64);
+    }
+    switch (type) {
+        case ColumnType::real32: return to_string(ColumnType::real);
+        case ColumnType::date:   return to_string(ColumnType::timestamp);
+        default:                 return to_string(type);
+    }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -324,10 +355,10 @@ std::string Model::fingerprint(Dialect dialect) const {
     // table, so a key into `world.items` no longer matches a model's `items`.
     //
     // Not bumped for hashing per dialect (v0.1.0-rc.14): that changed what is
-    // hashed, not how a schema is read or compared. The three inputs it gates
-    // below are each left out only where their engine emits nothing, so a
-    // model using none of them hashes exactly as it did, and only a database
-    // whose model does use one is read once more.
+    // hashed, not how a schema is read or compared. What it gates below is
+    // each left out only where its engine emits nothing, so a model using
+    // none of it hashes exactly as it did, and only a database whose model
+    // does use some is read once more.
     h.add("rules 3");
 
     for (const Table* table : ordered) {
@@ -351,20 +382,44 @@ std::string Model::fingerprint(Dialect dialect) const {
         for (const auto& c : table->columns) {
             h.add("C");
             h.add(c.name);
-            h.add(to_string(c.type));
+            // Under the name this engine can tell apart: see
+            // `fingerprinted_type`. An int32 made an int64 changes nothing
+            // SQLite is given, and reading its schema over one found nothing.
+            h.add(fingerprinted_type(c.type, dialect));
             h.add(c.nullable ? "null" : "notnull");
             h.add(c.primary_key ? "pk" : "");
             h.add(c.identity ? "id" : "");
             h.add(c.unique ? "uq" : "");
-            h.add(c.max_length ? std::to_string(*c.max_length) : "");
+            // A blob's length reaches no SQLite table: it is a bare `BLOB`
+            // there, and `type_matches` compares a length on the MySQL family
+            // alone. A SQLite rebuild does read it -- to keep the live
+            // column's own spelling of its type, and to call a change widening
+            // or destructive -- but only inside an operation some other
+            // difference made, and that difference moves the hash itself. A
+            // change to the length alone, read and diffed, proposes nothing.
+            const bool on_sqlite = dialect == Dialect::sqlite;
+            h.add(c.max_length && !(on_sqlite && c.type == ColumnType::blob)
+                      ? std::to_string(*c.max_length)
+                      : "");
             h.add(c.default_sql.value_or(""));
 
             // Everything else that reaches the database. Left out, a model
             // whose only change is .precision(3) to .precision(6) hashes the
             // same as the one before it, and ensure_schema takes the fast
             // path past the very drift it was asked to heal.
-            h.add(c.fixed_length ? "fixed" : "");
-            h.add(c.precision ? std::to_string(*c.precision) : "");
+            //
+            // Two of them reach no SQLite table, and are left out there. A
+            // blob's padding: SQLite declares every blob a bare `BLOB`, and
+            // `comparable_fixed` is asked on the MySQL family alone. A
+            // timestamp's digits: it is `TEXT` there, a default of the current
+            // time is `CURRENT_TIMESTAMP` whatever they are, the on-update
+            // trigger writes all six, and `type_matches` compares them on the
+            // MySQL family alone, since comparing them anywhere else "would
+            // report drift that no DDL could ever fix".
+            h.add(c.fixed_length && !(on_sqlite && c.type == ColumnType::blob) ? "fixed" : "");
+            h.add(c.precision && !(on_sqlite && c.type == ColumnType::timestamp)
+                      ? std::to_string(*c.precision)
+                      : "");
             h.add(c.scale ? std::to_string(*c.scale) : "");
             // Not just "onupdate". The text of the SQLite trigger standing in
             // for this clause changed -- keyed on the primary key rather than

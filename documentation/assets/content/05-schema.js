@@ -87,12 +87,15 @@ rather than something to reason about disabling.</p>
     every table and column name, type, nullability, key and identity flags, uniqueness,
     lengths, fixed length, precision, scale, allowed values, the on-update flag, the collation
     alias, the default; every index and foreign key; and the collation alias table.</p>
-    <p>It excludes anything that does not reach the database, such as navigations. Three
+    <p>It excludes anything that does not reach the database, such as navigations. Some
     properties are hashed only on the engines that emit them: <code>strict()</code> on
     SQLite, the tables' default collation on the MySQL family, and an alias mapping on the
-    engine it names. <code>ensure_schema()</code> passes the connection's own dialect, so a
-    change to one of those that the engine cannot see costs it no read. Every other property
-    is hashed on every engine.</p>
+    engine it names. On SQLite a column's type is hashed as the storage it is given &mdash;
+    one integer type per signedness whatever its width, <code>real32</code> as
+    <code>real</code>, a date as a timestamp &mdash; and a timestamp's precision and a
+    blob's length and padding are not hashed at all. <code>ensure_schema()</code> passes the
+    connection's own dialect, so a change to one of those that the engine cannot see costs
+    it no read. Every other property is hashed on every engine.</p>
   </div>
 </div>
 

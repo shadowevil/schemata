@@ -849,12 +849,20 @@ as which C++ member a column maps to.</p>
 <code>Table::strict</code> on SQLite, <code>default_collation()</code> on the MySQL
 family, and a <code>collation()</code> mapping on the one dialect it names. Marking a
 table <code>strict()</code>, or declaring what an alias means on SQLite, leaves a MySQL
-database's fingerprint exactly where it was, and that database keeps its fast path.
-Every other property is hashed on every engine, a few that one engine does not emit
-among them &mdash; a timestamp's precision on SQLite, for one &mdash; so changing such
-a property costs that engine a needless read, never a missed migration. One model
-hashes differently on two engines, which costs nothing: a fingerprint is only ever
-compared with the record in the database it was computed for.</p>
+database's fingerprint exactly where it was, and that database keeps its fast path.</p>
+
+<p><strong>On SQLite, a column is hashed as SQLite is given it.</strong> Every signed
+integer width hashes as one type and every unsigned width as another &mdash; all are
+<code>INTEGER</code> there, and the <code>CHECK (col &gt;= 0)</code> beside an unsigned
+column depends on its signedness, never its width &mdash; <code>real32</code> as
+<code>real</code>, and a date as a timestamp. A timestamp's precision and a blob's
+<code>max_length</code> and <code>fixed_length</code> are not hashed there at all.
+Widening an <code>int32</code> to an <code>int64</code> leaves a SQLite database's
+fingerprint where it was.</p>
+
+<p>Every other property is hashed on every engine. One model hashes differently on
+two engines, which costs nothing: a fingerprint is only ever compared with the record
+in the database it was computed for.</p>
 
 <ul>
   <li>Tables are hashed in <strong>name</strong> order &mdash; registration order is not

@@ -5,11 +5,12 @@ versioning, with the caveat that everything before 1.0 may change.
 
 ## v0.1.0-rc.14 -- unreleased
 
-What the pilot asked for after rc.13, beginning with R44: three model
+What the pilot asked for after rc.13, beginning with R44: the model
 properties that only some engines emit -- a STRICT table, a collation mapping
-and the tables' default collation -- are hashed into the fingerprint only on
-those engines, so declaring one no longer costs the others a read of their
-live schema.
+and the tables' default collation, and on SQLite a column's integer width,
+`real32`, a date's type, a timestamp's digits and a blob's length and padding
+-- are hashed into the fingerprint only on the engines that are given them, so
+changing one no longer costs the others a read of their live schema.
 
 ### Upgrading from rc.13
 
@@ -19,12 +20,17 @@ live schema.
   SQLite) sets a `default_collation()`. A MariaDB mapping is another engine's
   on MySQL and a MySQL one is on MariaDB, so a model that maps an alias for
   both servers -- as one that runs on both has to, and as every model that
-  sets a `default_collation()` does -- moves on both. Such a database takes one
-  full live-schema read and one `__schemata_meta` rewrite on the first rc.14
-  run -- about 0.3 s per schema on the pilot's server -- and the fast path
-  every run after. Every other database keeps its fingerprint and its fast
-  path from the first run. The rules the schema is read and compared by did
-  not change, so the rules number stays at 3.
+  sets a `default_collation()` does -- moves on both. On SQLite alone, it is
+  also a database whose model has a column typed `int8`, `int16`, `int32`,
+  `uint8`, `uint16`, `uint32`, `real32` or `date`, a timestamp with a
+  `precision()`, or a blob with a `max_length()` or `fixed_length()`: those
+  types now hash as the one SQLite cannot tell them from (`int64`, `uint64`,
+  `real`, `timestamp`), and the precision, length and padding not at all.
+  Such a database takes one full live-schema read and one `__schemata_meta`
+  rewrite on the first rc.14 run -- about 0.3 s per schema on the pilot's
+  server -- and the fast path every run after. Every other database keeps its
+  fingerprint and its fast path from the first run. The rules the schema is
+  read and compared by did not change, so the rules number stays at 3.
 - **That one read is a full one.** It runs the differ like any other read:
   a database still in line with the model has nothing applied, but one
   changed out of band since its last read is found and handled as it would be
@@ -32,9 +38,9 @@ live schema.
   change it needs is destructive and `allow_destructive` is not set.
 - **`Model::fingerprint()` takes a `Dialect`,** and the no-argument form is
   gone: `model.fingerprint(connection.dialect())`, or an explicit
-  `Dialect::mysql` where there is no connection to ask. The three properties
-  can be left out where they are not emitted only if the hash is told which
-  engine it is for, and the one call inside `ensure_schema()` already had it.
+  `Dialect::mysql` where there is no connection to ask. A property can be
+  left out where it is not emitted only if the hash is told which engine it
+  is for, and the one call inside `ensure_schema()` already had it.
   The two spellings are not carried side by side, because before 1.0 the one
   right spelling is cheaper than the second one forever.
 - **One model can now hash differently on two engines.** That costs nothing:
@@ -42,7 +48,7 @@ live schema.
   compared with that database's own record. A model bound into two
   environments of the same engine still hashes alike in both.
 
-### Three properties hashed only where they are emitted (R44)
+### Properties hashed only where they are emitted (R44)
 
 - **`Table::strict` is hashed on SQLite alone.** `) STRICT` is emitted nowhere
   else, the rebuild that makes a table STRICT is SQLite's, and the guard that
@@ -54,15 +60,26 @@ live schema.
   means on SQLite is not a change a MySQL database has any way of seeing.
 - **`default_collation()` is hashed on the MySQL family alone.** SQLite has no
   table default and ignores it, so naming one moves nothing there.
+- **On SQLite, a column is hashed as SQLite is given it.** Every signed
+  integer width is `INTEGER` there, STRICT or not, and so is every unsigned
+  one, with a `CHECK (col >= 0)` that depends on the signedness and never the
+  width: a type hashes as its signedness, not its width. `real32` and `real`
+  are both `REAL`, and a date and a timestamp are both `TEXT`, so each pair
+  hashes as one. A timestamp's precision (`TEXT` has none, and the on-update
+  trigger writes all six digits) and a blob's `max_length()` and
+  `fixed_length()` (a bare `BLOB`) are not hashed there at all. The differ
+  already folded or skipped every one of these on SQLite, so widening an
+  `int32` to an `int64` never had anything to apply there, and now costs no
+  read either.
 - **Everything else stays hashed on every engine,** including the ones that
   look dialect-specific and are not: `on_update_now()` reaches MySQL as `ON
   UPDATE CURRENT_TIMESTAMP` and SQLite as a trigger, `one_of()` as an `ENUM`
-  and as a `CHECK ... IN`, `fixed_length()` as `CHAR(n)` on both, and
-  `precision`/`scale` as `DECIMAL(p,s)` on both. A few properties SQLite does
-  not emit are still hashed there -- a timestamp's precision, for one -- and
-  cost a SQLite database a needless read when changed; those are taken up on
-  their own. A gate that is wrong in the other direction silently skips a
-  migration, which is a worse bargain than the read this change is about.
+  and as a `CHECK ... IN`, a text column's `max_length()` and
+  `fixed_length()` as `VARCHAR(n)` or `CHAR(n)` on both, `precision`/`scale`
+  as `DECIMAL(p,s)` on both, and a `boolean`, `INTEGER` on SQLite, is not an
+  integer to the emitter there. A gate that is wrong in the other direction
+  silently skips a migration, which is a worse bargain than the read this
+  change is about.
 
 ## v0.1.0-rc.13 -- 2026-09-30
 
