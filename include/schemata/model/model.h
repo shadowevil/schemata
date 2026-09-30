@@ -172,6 +172,20 @@ struct Column {
 
 /// A foreign key declared on the dependent entity.
 struct ForeignKey {
+    /// The constraint's name: `constraint_name()`, or `FK_<table>_<referenced
+    /// table>_<first column>`, generated once the model is resolved.
+    ///
+    /// How the differ finds the live key this one is. On MySQL and MariaDB,
+    /// by this name first -- under the server's table-name fold -- and the
+    /// key is then held to this definition: one that differs is recreated.
+    /// Failing that, by exact shape: the one live key with the same columns,
+    /// referenced schema, table and columns, and actions, that no key the
+    /// table declares names, is this key under another name, and is renamed
+    /// to this one in place, additively, its index with it. Where the shape
+    /// picks out no single live key, nothing is guessed: this key is added
+    /// and the others reported as not in the model. SQLite records no name a
+    /// model could set, so there a key is matched by its columns and target
+    /// alone, and this name is only what the model calls it.
     std::string              name;
     std::vector<std::string> columns;
 

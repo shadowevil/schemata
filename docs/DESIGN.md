@@ -489,10 +489,18 @@ over the row -- is signed, with a CHECK; an unsigned member whose table refuses
 negatives in a larger rule is unsigned. A member the model says nothing about
 keeps what the reader saw, so a rule nobody declared is still left alone.
 
+On the MySQL family a column's own CHECK is named `CK_<table>_<column>`
+however it arrives: `CREATE TABLE` writes it as a named table constraint
+rather than beside the column, where the server would name it, and the
+definition an `ADD COLUMN` or a `MODIFY COLUMN` gives the column leaves it
+out -- MySQL added another copy on every MODIFY -- except on MariaDB for a
+CHECK the live column holds as its own, which a MODIFY without it drops. The
+name is for people; a table under the server's names matches all the same.
+
 Adding one is a question for the table, because rows already there may break
-it; see "Asking the rows" below. A CHECK the
-model does not declare is never proposed for dropping: rule 3 below, the same
-stance taken towards an index no model could declare. MySQL before 8.0.16 is
+it; see "Asking the rows" under D4. A CHECK the model does not declare is
+never proposed for dropping: rule 3 below, the same stance taken towards an
+index no model could declare. MySQL before 8.0.16 is
 refused outright rather than trusted, because it parses a CHECK and enforces
 nothing -- silently, which is the worst way for a feature to be missing.
 

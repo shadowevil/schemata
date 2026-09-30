@@ -182,6 +182,15 @@ private:
 [[nodiscard]] std::string implicit_unique_index_name(std::string_view table,
                                                      std::string_view column);
 
+/// The name a column's own CHECK is given on the MySQL family:
+/// `CK_<table>_<column>`, shortened as every generated name is.
+///
+/// One name whichever way the CHECK arrives -- in the table's `CREATE TABLE`
+/// or added to a table already there -- so a schema built in one run and one
+/// grown over several read back alike. Only for naming: the differ matches a
+/// CHECK by what it says, never by what it is called.
+[[nodiscard]] std::string column_check_name(std::string_view table, std::string_view column);
+
 [[nodiscard]] std::string create_index_sql(std::string_view table, const Index& index,
                                            Dialect dialect);
 [[nodiscard]] std::string drop_index_sql(std::string_view table, std::string_view index,

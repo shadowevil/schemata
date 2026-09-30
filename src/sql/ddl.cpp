@@ -628,6 +628,14 @@ std::string create_table_sql(const Table& table, Dialect dialect,
 
     std::string sql = std::format("CREATE TABLE {} (\n", quote(table.name, dialect));
 
+    // On the MySQL family a column's own CHECK is written as a named table
+    // constraint, under the name the differ gives one it adds later. Beside
+    // the column it took the server's name -- `<table>_chk_<n>` on MySQL, the
+    // column's on MariaDB -- so the same model built in one run and grown over
+    // two read back under different names. SQLite keeps it on the column,
+    // where its reader recognises an unsigned one.
+    const bool named_checks = is_mysql_family(dialect);
+
     bool first = true;
     for (const auto& column : table.columns) {
         if (!first) {
@@ -635,6 +643,14 @@ std::string create_table_sql(const Table& table, Dialect dialect,
         }
         first = false;
         const bool is_the_inline_key = inline_key && column.primary_key;
+        if (named_checks && column.check) {
+            Column bare = column;
+            bare.check.reset();
+            sql += "  " + column_definition_sql(bare, dialect, is_the_inline_key,
+                                                collations.get(column.name),
+                                                types.get(column.name), table.strict);
+            continue;
+        }
         sql += "  " + column_definition_sql(column, dialect, is_the_inline_key,
                                             collations.get(column.name),
                                             types.get(column.name), table.strict);
@@ -662,9 +678,18 @@ std::string create_table_sql(const Table& table, Dialect dialect,
         }
     }
 
-    // Named, unlike a column's own, so that a server reports the constraint
-    // back under a name somebody chose. The name is not what the differ
-    // recognises it by; the expression is.
+    // Named, so that a server reports the constraint back under a name
+    // somebody chose. The name is not what the differ recognises it by; the
+    // expression is.
+    if (named_checks) {
+        for (const auto& column : table.columns) {
+            if (column.check) {
+                sql += std::format(",\n  CONSTRAINT {} CHECK ({})",
+                                   quote(column_check_name(table.name, column.name), dialect),
+                                   *column.check);
+            }
+        }
+    }
     for (const auto& check : table.checks) {
         sql += std::format(",\n  CONSTRAINT {} CHECK ({})", quote(check.name, dialect),
                            check.expression);
@@ -723,6 +748,10 @@ std::string rename_table_sql(std::string_view from, std::string_view to, Dialect
 
 std::string implicit_unique_index_name(std::string_view table, std::string_view column) {
     return generated_identifier(std::format("UX_{}_{}", table, column), Dialect::mysql);
+}
+
+std::string column_check_name(std::string_view table, std::string_view column) {
+    return generated_identifier(std::format("CK_{}_{}", table, column), Dialect::mysql);
 }
 
 std::string create_index_sql(std::string_view table, const Index& index, Dialect dialect) {

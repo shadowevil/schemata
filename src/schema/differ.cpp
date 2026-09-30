@@ -1149,6 +1149,33 @@ void ask_about_collation_moves(SchemaDiff& diff, const std::vector<CollationMove
     }
 }
 
+/// The column as an `ADD COLUMN` or a `MODIFY COLUMN` spells it on the MySQL
+/// family: without its own CHECK, which `diff_checks` adds as a constraint
+/// named as `CREATE TABLE` names it (`column_check_name`). Written beside the
+/// column it took the server's name, and MySQL, which keeps a column's CHECK
+/// as the table's, added another copy of it on every MODIFY.
+///
+/// Kept on MariaDB where the live column holds it as its own -- a CHECK
+/// written beside the column there belongs to the column, and redefining the
+/// column without it drops it. SQLite spells every column whole.
+[[nodiscard]] Column as_redefined(const Column& column, const SnapshotTable& actual,
+                                  Dialect dialect) {
+    if (!is_mysql_family(dialect) || !column.check) {
+        return column;
+    }
+    const bool its_own =
+        dialect == Dialect::mariadb &&
+        std::any_of(actual.checks.begin(), actual.checks.end(), [&](const SnapshotCheck& c) {
+            return c.column_level && same_name(c.name, column.name);
+        });
+    if (its_own) {
+        return column;
+    }
+    Column bare = column;
+    bare.check.reset();
+    return bare;
+}
+
 void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
                   Dialect dialect, const Collations& aliases,
                   std::vector<RebuildReason>* rebuild, bool drops_in_place) {
@@ -1208,8 +1235,9 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
             op.severity_when_empty = Severity::additive;
             // Spelled for the table as it is. A STRICT one refuses VARCHAR(n)
             // outright, whether or not the model knows the table is STRICT.
-            op.statements.push_back(
-                add_column_sql(wanted.name, column, dialect, collation, actual.strict));
+            op.statements.push_back(add_column_sql(
+                wanted.name, as_redefined(column, actual, dialect), dialect, collation,
+                actual.strict));
             op.description = std::format("add column '{}.{}'", wanted.name, column.name);
             diff.operations.push_back(std::move(op));
             continue;
@@ -1253,7 +1281,8 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
         }
 
         op.kind = OperationKind::alter_column;
-        op.statements.push_back(modify_column_sql(wanted.name, column, dialect, collation));
+        op.statements.push_back(modify_column_sql(
+            wanted.name, as_redefined(column, actual, dialect), dialect, collation));
         if (op.severity == Severity::additive &&
             collation_differs(collation, *live, dialect)) {
             moves.push_back(CollationMove{diff.operations.size(), column.name, collation});
@@ -1300,10 +1329,11 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
 /// One CHECK the model asks for, with everything needed to place it.
 struct DesiredCheck {
     /// What to call it when it has to be added by ALTER. A column's own is
-    /// unnamed inside a CREATE TABLE -- which is how a hand-written migration
-    /// writes one, and so what an adopted table will match against -- but
-    /// `ADD CONSTRAINT` has to say something, and a name somebody can read
-    /// beats `t_chk_2`.
+    /// `column_check_name()`, the name its table's CREATE TABLE gives it on
+    /// the MySQL family too, so a table built in one run and one grown over
+    /// several read back alike; a name somebody can read beats `t_chk_2`. A
+    /// table already there under the server's names is matched all the same:
+    /// by what each CHECK says, never by its name.
     std::string name;
 
     /// As the model wrote it, which is what gets emitted.
@@ -1331,9 +1361,7 @@ struct DesiredCheck {
     std::vector<DesiredCheck> out;
     for (const auto& column : table.columns) {
         if (column.check) {
-            out.push_back(DesiredCheck{generated_identifier(
-                                           std::format("CK_{}_{}", table.name, column.name),
-                                           Dialect::mysql),
+            out.push_back(DesiredCheck{column_check_name(table.name, column.name),
                                        *column.check,
                                        detail::normalise_check(*column.check, escapes),
                                        column.name,
@@ -1519,13 +1547,23 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
         // detail, and says how many.
         const bool     held_already = already_checked(held, check);
         const Severity severity = held_already ? Severity::additive : Severity::destructive;
+        auto           description =
+            std::format("add CHECK ({}) to '{}'", check.expression, wanted.name);
+
+        // A column the same run adds is not there to be asked about; every
+        // row takes its default, which the rule may refuse.
+        const bool arriving =
+            !check.column.empty() && actual.find_column(check.column) == nullptr;
         std::vector<RowProbe> probes;
-        if (!held_already) {
+        if (!held_already && !arriving) {
             probes.push_back(check_probe(wanted, check.expression, dialect));
         }
-
-        auto description =
-            std::format("add CHECK ({}) to '{}'", check.expression, wanted.name);
+        if (!held_already && arriving) {
+            description += std::format(", on column '{}' this run adds, which the rows "
+                                       "already there take a value in that cannot be asked "
+                                       "about beforehand",
+                                       check.column);
+        }
 
         if (rebuild != nullptr) {
             // SQLite has no ALTER for a constraint: the table is built again

@@ -892,6 +892,27 @@ TEST(core, a_column_check_is_emitted_verbatim_on_every_dialect) {
     }
 }
 
+TEST(core, create_table_names_a_columns_check_on_the_mysql_family) {
+    // As the differ names one it adds to a table already there, so the two
+    // read back alike. SQLite keeps it beside the column.
+    Table table;
+    table.name   = "items";
+    auto id      = make_column("id", ColumnType::int64);
+    id.primary_key = true;
+    auto level   = make_column("level", ColumnType::int32);
+    level.check  = "level >= 1";
+    table.columns = {id, level};
+
+    for (const auto dialect : {Dialect::mysql, Dialect::mariadb}) {
+        const auto sql = create_table_sql(table, dialect);
+        CHECK(contains(sql, "CONSTRAINT `CK_items_level` CHECK (level >= 1)"));
+        CHECK(!contains(sql, "`level` INT NOT NULL CHECK"));
+    }
+    CHECK_EQ(column_check_name("items", "level"), std::string("CK_items_level"));
+    CHECK(contains(create_table_sql(table, Dialect::sqlite), "CHECK (level >= 1)"));
+    CHECK(!contains(create_table_sql(table, Dialect::sqlite), "CONSTRAINT"));
+}
+
 TEST(core, a_check_on_an_identity_key_follows_the_inline_spelling) {
     // The inline INTEGER PRIMARY KEY path returns early, and for a while took
     // the CHECK with it. AUTOINCREMENT has to sit against PRIMARY KEY; a CHECK

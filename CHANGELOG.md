@@ -6,7 +6,7 @@ versioning, with the caveat that everything before 1.0 may change.
 ## Unreleased
 
 What the pilot reported from rc.11: R29, R30, R31, R35, R36 and R37, and from
-its friction list K1, K2, K4 and K5.
+its friction list K1, K2, K4 and K5; and M3 and M4, from review.
 
 ### Upgrading from rc.11
 
@@ -40,6 +40,14 @@ its friction list K1, K2, K4 and K5.
   index), before the run sends anything; `diff_schema()` alone, which reads
   no rows, still reports them destructive. A run that was allowed
   `allow_destructive` for these alone no longer needs it.
+- **`CREATE TABLE` names a column's CHECK on MySQL and MariaDB** (M4), as
+  `CK_<table>_<column>`, the name the differ already gave one it added to a
+  table already there; the server named one written beside its column
+  (`<table>_chk_<n>` on MySQL, the column's own name on MariaDB). Tables
+  already built keep their names: CHECKs are matched by what they say, so
+  nothing is renamed and nothing is reported. Code that looked a column's
+  CHECK up by the server's name on a table built from now on finds it under
+  `CK_<table>_<column>`.
 - **A statement refused a privilege is a `query_error`, not a
   `connection_error`** (R31). MySQL and MariaDB errors 1044, 1045 and 1049
   raised by a statement -- a prepare, an execute, a fetch, `execute()` -- now
@@ -160,6 +168,23 @@ its friction list K1, K2, K4 and K5.
   and new `rename_foreign_key_sql()` spells the statement. Pinned on both
   servers, a composite cascading key included, and on MySQL for a key into
   another schema.
+- **A column's own CHECK has one name however it arrives** (M4). On MySQL
+  and MariaDB `CREATE TABLE` wrote it beside the column and the server named
+  it, while one added later was `CK_<table>_<column>`: the same model read
+  back under two names depending on how the schema had grown. `CREATE TABLE`
+  now writes it as `CONSTRAINT CK_<table>_<column> CHECK (...)`, through new
+  `column_check_name()`, which the differ uses too. And the column's
+  definition in an `ADD COLUMN` or a `MODIFY COLUMN` no longer carries it:
+  MySQL added another copy of the CHECK on every `MODIFY` (`t_chk_2`,
+  `t_chk_3`, ...), and an added column got the server's constraint beside the
+  differ's named one. On MariaDB a `MODIFY` still carries a CHECK the live
+  column holds as its own, since redefining the column without it drops it.
+  A table built under the server's names verifies clean and is not renamed.
+  An added column's CHECK cannot be asked of the rows before the column
+  exists, and stays destructive, saying so. SQLite is unchanged. Pinned on
+  both servers.
+- **How a live foreign key is matched is documented** (M3), on
+  `ForeignKey::name`: by name, failing that by exact shape as a rename.
 - **The two ends of a text key are held to one collation.**
   `Model::validate()` refuses, on MySQL and MariaDB, a foreign key whose paired
   text columns the model collates differently -- a column's own collation, or

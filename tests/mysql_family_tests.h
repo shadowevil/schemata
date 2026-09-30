@@ -4425,6 +4425,123 @@ inline void a_key_renamed_while_its_columns_widen_goes_back_under_its_new_name(
     CHECK(schemata::ensure_schema(db, model, again).diff.empty());
 }
 
+// ---------------------------------------------------------------------------
+// A column's own CHECK is named alike however it arrives (M4)
+// ---------------------------------------------------------------------------
+
+/// `ck_items (id, level INT CHECK (level >= 1), note)`; with `wide`, `level`
+/// is BIGINT, and with `graded` the table gains a nullable
+/// `grade INT CHECK (grade <= 9)`.
+inline schemata::Model checked_model(bool wide, bool graded) {
+    schemata::Column id;
+    id.name        = "id";
+    id.type        = schemata::ColumnType::int64;
+    id.primary_key = true;
+    schemata::Column level;
+    level.name  = "level";
+    level.type  = wide ? schemata::ColumnType::int64 : schemata::ColumnType::int32;
+    level.check = "level >= 1";
+    schemata::Column note;
+    note.name       = "note";
+    note.type       = schemata::ColumnType::text;
+    note.max_length = 20;
+    note.nullable   = true;
+
+    schemata::Table table;
+    table.name    = "ck_items";
+    table.columns = {id, level, note};
+    if (graded) {
+        schemata::Column grade;
+        grade.name     = "grade";
+        grade.type     = schemata::ColumnType::int32;
+        grade.nullable = true;
+        grade.check    = "grade <= 9";
+        table.columns.push_back(grade);
+    }
+    schemata::Model model;
+    model.add_table(std::move(table));
+    return model;
+}
+
+/// The names of `ck_items`' CHECKs, sorted and joined by `,`.
+inline std::string check_names(schemata::driver::Connection& db) {
+    auto stmt = db.prepare(
+        db.dialect() == schemata::Dialect::mariadb
+            ? "SELECT CONSTRAINT_NAME FROM information_schema.CHECK_CONSTRAINTS "
+              "WHERE CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME = 'ck_items' "
+              "ORDER BY CONSTRAINT_NAME"
+            : "SELECT CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS "
+              "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ck_items' "
+              "AND CONSTRAINT_TYPE = 'CHECK' ORDER BY CONSTRAINT_NAME");
+    std::string out;
+    while (stmt->step()) {
+        out += (out.empty() ? "" : ",") + stmt->get_string(0);
+    }
+    return out;
+}
+
+/// Review item M4. CREATE TABLE wrote a column's CHECK beside the column, so
+/// the server named it -- `ck_items_chk_1` on MySQL, `level` on MariaDB --
+/// while one the differ added later was `CK_ck_items_level`: one model, two
+/// spellings, depending on how the schema had grown. Now CREATE TABLE names it
+/// as the ALTER does, a column added with a CHECK carries one constraint of
+/// that name (not a second, the server's, beside the column), and a MODIFY
+/// of the column adds no copy. A table already built under the server's
+/// names is matched by what its CHECKs say: nothing to rename, and a MODIFY
+/// keeps the one it has.
+inline void a_column_check_is_named_alike_however_it_arrives(std::string_view p,
+                                                             std::uint16_t    port,
+                                                             const ConnectFn& c) {
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    {
+        auto  s  = scratch(p, port, c);
+        auto& db = s.db();
+        (void)schemata::ensure_schema(db, checked_model(false, false));
+        CHECK_EQ(check_names(db), std::string("CK_ck_items_level"));
+        db.execute("INSERT INTO ck_items (id, level) VALUES (1, 5)");
+
+        // Widened: the column is redefined, and its CHECK is not copied.
+        CHECK_NOTHROW(schemata::ensure_schema(db, checked_model(true, false), again));
+        CHECK_EQ(check_names(db), std::string("CK_ck_items_level"));
+
+        // A column added with a CHECK of its own: one constraint, so named.
+        schemata::DiffOptions anyway = again;
+        anyway.allow_destructive     = true;
+        CHECK_NOTHROW(schemata::ensure_schema(db, checked_model(true, true), anyway));
+        CHECK_EQ(check_names(db), std::string("CK_ck_items_grade,CK_ck_items_level"));
+        CHECK_THROWS_AS(
+            db.execute("INSERT INTO ck_items (id, level, grade) VALUES (2, 5, 10)"),
+            schemata::check_violation);
+        CHECK(schemata::verify_schema(db, checked_model(true, true)).empty());
+        CHECK(schemata::ensure_schema(db, checked_model(true, true), again).diff.empty());
+
+        // As a fresh build of the same model has them.
+        auto fresh = scratch(p, port, c);
+        (void)schemata::ensure_schema(fresh.db(), checked_model(true, true));
+        CHECK_EQ(check_names(fresh.db()), check_names(db));
+    }
+    {
+        auto  s  = scratch(p, port, c);
+        auto& db = s.db();
+        db.execute("CREATE TABLE ck_items (id BIGINT NOT NULL PRIMARY KEY, "
+                   "level INT NOT NULL CHECK (level >= 1), note VARCHAR(20) NULL)");
+        const auto servers = check_names(db);
+        CHECK_EQ(servers, std::string(db.dialect() == schemata::Dialect::mysql
+                                          ? "ck_items_chk_1"
+                                          : "level"));
+
+        CHECK(schemata::verify_schema(db, checked_model(false, false)).empty());
+        CHECK(schemata::ensure_schema(db, checked_model(false, false)).diff.empty());
+
+        CHECK_NOTHROW(schemata::ensure_schema(db, checked_model(true, false), again));
+        CHECK_EQ(check_names(db), servers);
+        CHECK_THROWS_AS(db.execute("INSERT INTO ck_items (id, level) VALUES (1, 0)"),
+                        schemata::check_violation);
+        CHECK(schemata::verify_schema(db, checked_model(true, false)).empty());
+    }
+}
+
 /// A model that gives no default says nothing about a column that names no
 /// collation, whatever the server has it under.
 inline void without_a_default_a_columns_collation_is_its_own(std::string_view p,
