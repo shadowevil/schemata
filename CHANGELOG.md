@@ -3,7 +3,10 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## Unreleased
+## v0.1.0-rc.11 -- 2026-09-29
+
+What the pilot reported from rc.10: R25-R28, and from its friction list N1,
+N2, N4-N10 and F1-F10.
 
 ### Upgrading from rc.10
 
@@ -12,7 +15,14 @@ versioning, with the caveat that everything before 1.0 may change.
   upgrade reads the schema once and gives every table under another default
   the model's, with `ALTER TABLE ... COLLATE=`: the table's default changes,
   and no column or row does. A model that sets none keeps its fingerprint,
-  and its database is not read again.
+  and its database is not read again. rc.10 joins the upgrade baselines.
+- **A schema binding rc.10 recorded with upper case in it is read once.**
+  Under `lower_case_table_names` = 1 or 2 the bindings a model's keys into
+  other schemas used are now recorded in `__schemata_meta` lower-cased, so
+  the first `ensure_schema()` of such a model after the upgrade reads the
+  schema once, as for a moved binding, and rewrites the record. Under
+  `lower_case_table_names` = 0, or with no key into another schema, nothing
+  is read again.
 - **A savepoint name no identifier can be throws `query_build_error`.**
   `savepoint()`, `release_savepoint()` and `rollback_to()`, on the driver's
   `Connection` and on `Context`, given an empty name or one holding a NUL, now
@@ -21,6 +31,18 @@ versioning, with the caveat that everything before 1.0 may change.
 - **A `SchemaBinding::name` no schema can have raises `schema_error`** from
   `ensure_schema()` and `verify_schema()`, where it raised
   `std::invalid_argument` from the DDL that quoted it.
+- **A driver built outside this tree needs a rebuild.** `driver::Connection`
+  gains the virtual `max_parameters()`, which answers 999 unless the driver
+  says otherwise, and both it and `driver::Statement` gain members (there is
+  no ABI promise before 1.0). For the statement cache to close a statement
+  whose `step()` threw and was caught, the driver's `step()` calls the new
+  protected `Statement::set_failed()` as the two in this tree do.
+- **Every new option is off, and every old default unchanged.** The
+  statement cache is off until `max_statements` is set, on a connection or
+  through `PoolOptions::statement_cache`; `validate_after` and
+  `connect_backoff` are zero and `reset_session_on_return` stays true, so a
+  pool checks out, retries and returns as in rc.10. Re-running a prepared
+  statement on MySQL and MariaDB no longer sends COM_STMT_RESET.
 
 ### Schemas
 
