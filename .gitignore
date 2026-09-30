@@ -7,11 +7,6 @@
 # ---------------------------------------------------------------------------
 vendor/
 
-# The ticket viewer's two vendored browser scripts (marked, DOMPurify) are
-# not client libraries: they are served by tools/tickets/serve.py, never
-# built or shipped, and are tracked. See .claude/docs/tickets.md sect. 1.
-!/tools/tickets/vendor/
-
 # ---------------------------------------------------------------------------
 # Build output
 # ---------------------------------------------------------------------------
