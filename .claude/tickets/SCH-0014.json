@@ -1,7 +1,7 @@
 {
   "id": "SCH-0014",
   "summary": "First ensure_schema fails with 1176 when one change declares an index covering a foreign key and renames the key: the plan renames an index MySQL already dropped (Helbreath)",
-  "status": "in_review",
+  "status": "done",
   "severity": "high",
   "owner_area": "schema",
   "target_patch": "0.1.0-rc.15",
@@ -14,9 +14,11 @@
   ],
   "author": "peer",
   "created": "2026-10-01T00:35:34Z",
-  "updated": "2026-10-01T02:04:15Z",
+  "updated": "2026-10-01T02:04:16Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "80f4acf"
+    ],
     "files": [
       "src/schema/differ.cpp:2911-2930"
     ],

@@ -1,7 +1,7 @@
 {
   "id": "SCH-0025",
   "summary": "A key renamed in the run that drops its resting index leaves the replacement index under the key's old name",
-  "status": "in_review",
+  "status": "done",
   "severity": "medium",
   "owner_area": "schema",
   "target_patch": "0.1.0-rc.15",
@@ -12,9 +12,11 @@
   ],
   "author": "pm",
   "created": "2026-10-01T01:48:17Z",
-  "updated": "2026-10-01T02:04:15Z",
+  "updated": "2026-10-01T02:04:16Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "80f4acf"
+    ],
     "files": [],
     "tickets": [
       "SCH-0014"

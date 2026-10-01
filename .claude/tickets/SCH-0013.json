@@ -1,7 +1,7 @@
 {
   "id": "SCH-0013",
   "summary": "A constraint-named FK index that is explicit (a dump-restored schema) survives beside the model's covering index and is never reported (Helbreath)",
-  "status": "in_review",
+  "status": "done",
   "severity": "low",
   "owner_area": "schema",
   "target_patch": "0.1.0-rc.15",
@@ -14,9 +14,11 @@
   ],
   "author": "peer",
   "created": "2026-10-01T00:22:49Z",
-  "updated": "2026-10-01T02:04:15Z",
+  "updated": "2026-10-01T02:04:16Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "80f4acf"
+    ],
     "files": [
       "include/schemata/schema/snapshot.h",
       "src/schema/differ.cpp:2414-2473",
