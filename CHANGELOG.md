@@ -10,12 +10,73 @@ at every row count from 2 to 100, and a connection kept at most 16 of those
 statements prepared, so five calls in six prepared and closed one. The 16 is
 now an option of the statement cache, and stays its default.
 
+And what it asked for next (SCH-0030): a write of "the rows that changed"
+has a different row count on nearly every call, and no bound on statements
+kept by row count answers that. A row count the cache does not keep is now
+sent as chunks of a few fixed sizes that every row count shares, so such a
+caller prepares about twenty statements and then none.
+
 ### Upgrading from rc.15
 
-- **Nothing changes for a caller who sets nothing.**
+- **A connection whose row counts fit the bound sends what it sent, in a
+  statement cache of any size.**
   `StatementCacheOptions::max_partial_bulk_statements` is 16 by default,
-  which is rc.15's rule under a name: the same statements are kept, and the
-  same commands sent.
+  which is rc.15's number under a name, and half the cache still bounds it
+  where that is fewer: that many row counts are kept as they were, each
+  prepared on its first call and one Execute after.
+- **A connection with more distinct row counts than that sends something
+  else for the ones past it**, on MySQL and MariaDB in a statement cache
+  with 24 places beyond the bound -- `max_statements` of 40 or more at the
+  default of 16 (SCH-0030). rc.15 prepared a
+  statement for the new count and closed the least recently sent of the
+  sixteen. Now the sixteen kept stay, and the new count's rows go as
+  chunks: statements of 16 rows times a power of two, largest first, then
+  one of what is left under 16. What that changes for such a call:
+  - no Prepare and no Close, once the chunk sizes are prepared; and two or
+    three Executes where there was one;
+  - **it is a call of several statements.** With no transaction open it
+    sends `START TRANSACTION` and `COMMIT` around its chunks, where rc.15
+    sent one statement alone; inside the caller's transaction, or one the
+    server has open, it takes a savepoint. It is all or nothing either
+    way, as before. Under `LOCK TABLES` that `START TRANSACTION` releases
+    the locks, as it does for any call of several statements: set
+    `autocommit = 0` before taking them to keep them. On a table that
+    keeps no transactions (MyISAM, MEMORY) the rows of the chunks before a
+    failure stay, where one statement left the rows ahead of the failing
+    one;
+  - the sixteen row counts kept are the first sixteen sent and then the
+    ones sent most, not the last sixteen. A row count that is 16 of the
+    connection's last 64 partial statements, and twice what the least sent
+    of the kept ones is besides, takes that one's place; one whose count
+    has stopped coming also gives up its place when the cache closes it
+    for being idle (`max_idle`, 300 s by default);
+  - **a row count that repeats, arrives after the sixteen places are
+    taken, and is under a quarter of the connection's partial statements
+    stays chunks**: about five commands a call, where rc.15 kept it at one
+    by closing the least recently sent (and prepared on some four calls in
+    ten doing it; the connection now prepares on none). Raise
+    `max_partial_bulk_statements` to cover the row counts that repeat;
+  - **the cache holds the chunk statements besides, and wants sizing for
+    them**: 20 for a shape of eleven columns, 24 at the most, kept like any
+    statement and not counted against the 16. Allow 24 places for each
+    table written at varying row counts, on top of the row counts kept and
+    your own queries. A connection composes one shape for every 24 places
+    its cache has past the row counts it may keep -- one shape in a cache
+    of 40, two in 64, four in 128, ten in 256, at the default bound -- and
+    a shape past those is prepared and closed as in rc.15.
+
+  To keep a row count one Execute, raise `max_partial_bulk_statements` to
+  cover it. To have rc.15's commands back, use a statement cache under 40,
+  or none.
+- **`max_partial_bulk_statements = 0` means every partial statement is sent
+  as chunks**, where chunks are sent; elsewhere it is prepared and closed on
+  its own, as zero meant before.
+- **A first sending in a statement cache that is already full, and a
+  partial statement of more than 4,096 parameters, are sent as chunks too**
+  where rc.15 prepared and closed them. The chunk statements take cache
+  places as full statements do: the least recently used go for them.
+- **SQLite, a statement cache without 24 places past the bound (under 40
+  at the default), and the statement cache off are unchanged.**
 - **`StatementCacheOptions` gains a member, at the end.** What initialises
   it by position or by name compiles and means what it did. Code that
   depends on its size or on its number of members -- a structured binding
@@ -27,8 +88,9 @@ now an option of the statement cache, and stays its default.
   statements short of a full one that `insert_many()`, `upsert_many()`,
   `insert_rows()` and `upsert_rows()` keep prepared on a connection at once.
   Each row count is a statement of its own, so it is the number of row counts
-  a connection can repeat without preparing: past it, one that is kept takes
-  the place of the least recently sent of the others. Set it where the rest
+  a connection can repeat at one Execute each: past it a new row count is
+  sent as chunks (SCH-0030, below) or, where chunks are not sent, takes the
+  place of the least recently sent of the others. Set it where the rest
   of the cache's options are set: `Connection::set_statement_cache()` for one
   connection, `PoolOptions::statement_cache` for every connection a pool
   opens.
@@ -37,8 +99,9 @@ now an option of the statement cache, and stays its default.
   binding more than 4,096 parameters is not kept, as before. Each one kept is
   a prepared statement on the server, counted against its
   `max_prepared_stmt_count` like any the cache holds.
-- **Zero keeps none.** Every partial statement is then prepared and closed on
-  its own, as in rc.14, and full statements are still kept.
+- **Zero keeps none under its own row count.** Every partial statement is
+  then sent as chunks or, where chunks are not sent, prepared and closed on
+  its own as in rc.14; full statements are still kept.
 - **Changed on a live connection, it holds from the next multi-row write.**
   `set_statement_cache()` closes nothing for it: at the connection's next
   write with a partial statement, a lowered number closes the least recently
@@ -53,7 +116,9 @@ now an option of the statement cache, and stays its default.
   begin, `upsert_rows` of N rows, commit, N uniform in 2 to 100 in a fixed
   sequence that takes all ninety-nine values, a table of eleven BIGINT
   columns, statement cache of 256; least, median and most of nine runs after
-  a first one, two series of each; nearly all of a call here is the commit):
+  a first one, two series of each; nearly all of a call here is the commit;
+  taken before the chunks of SCH-0030, which replace the Prepare and the
+  Close of the row at 16 with Executes -- see the table below for that):
 
   | `max_partial_bulk_statements` | ms for 1,000 calls | commands a call |
   |---|---|---|
@@ -62,12 +127,129 @@ now an option of the statement cache, and stays its default.
   | statements prepared by hand, one a row count | 2122 / 2215 / 2314 | 3.00 |
 
   Commands were counted in `performance_schema` from a second connection. In
-  the tests, on the wire: ninety-nine row counts a round are 99 Prepares and
-  99 Closes every round at 16, and at 128 are 99 Prepares in the first round
-  and none after; in a cache already full of 256 other statements, none from
-  the third round.
+  the tests, on the wire: ninety-nine row counts a round at 128 are 99
+  Prepares in the first round and none after; in a cache already full of 256
+  other statements, none from the third round. At 16 they were 99 Prepares
+  and 99 Closes every round, and with the chunks are 19 Prepares in the
+  first round and none after.
 - **Not covered:** every statement here was run on MySQL 8.4 and SQLite.
   MariaDB shares the code and the tests, and none was run against one.
+
+### A row count that is not kept is sent as chunks (SCH-0030)
+
+- **What is sent.** On MySQL and MariaDB, with a statement cache of 40
+  statements or more at the default bound (24 places past the row counts
+  it may keep), a statement short of a full one that the cache will
+  not keep under its own row count is sent as statements of fixed sizes,
+  largest first: 16 rows times a power of two, none binding more than 4,096
+  parameters, then the rows left under 16 as one statement. 200 rows of
+  eleven columns are 128, 64 and 8; 139 are 128 and 11. Each size has one
+  SQL text whatever the call, kept in the cache as a full statement is and
+  not counted against `max_partial_bulk_statements`.
+- **When.** Where rc.15 prepared a statement and closed it: the bound on
+  row counts kept reached, or set to zero; a first sending in a cache
+  already full; more than 4,096 parameters. A row count already kept, or
+  one the bound has room for, is its own statement and one Execute, as
+  before -- so a caller whose row count repeats is unchanged from its first
+  call. The rows left over from a call past the cut are composed by the
+  same rule, inside the transaction the call already has.
+- **Each part fits what cut the statement.** A part is never larger than
+  the statement it stands for, so `max_rows_per_statement`, the parameter
+  limit and the packet hold for each. One past 4,096 parameters, under a
+  `max_rows_per_statement` set above the default, repeats the largest size.
+- **All or nothing, as a call of several statements is.** A transaction of
+  the call's own, or a savepoint in the caller's or in one the server has
+  open, by the same code as before; a row the server refuses in a late
+  chunk leaves none of the earlier ones. The count returned is the sum of
+  the statements', which is what one statement returned. A row count of 1
+  to 15, or exactly a chunk size, is one statement and is sent alone.
+- **A small cache is left alone.** The sizes come to 24 statements at the
+  most for a shape, so in a statement cache without 24 places past the row
+  counts it may keep -- `min(max_statements / 2,
+  max_partial_bulk_statements) + 24 > max_statements`, which is under 40 at
+  the default bound -- nothing is composed and the rule is rc.15's, the
+  number of row counts kept included. Twelve and sixteen row counts in
+  turn, in caches of 32 and 36, are one Execute a call (in the tests).
+- **As many shapes as the cache has room for.** A connection composes one
+  shape -- a table, its columns and a kind of write -- for every 24 places
+  its cache has beside the row counts it may keep. A shape past those is
+  left rc.15's rule, and takes a composed shape's place once that one has
+  gone 256 partial statements without being composed. Four tables written
+  at 1 to 200 rows in turn, in the tests: in a cache of 40 the one composed
+  prepares nothing and the four together no more than in a cache of 39; in
+  a cache of 64, two prepare nothing; in one of 128, all four.
+- **The kept places go to the row counts sent most.** A row count that
+  arrives after the bound is full is sent as chunks, and the connection
+  counts it among its last 64 partial statements: at 16 of them, and twice
+  what the least sent of the kept ones is besides, it takes that one's
+  place and is one Execute from then on. Fifteen row counts sent once and
+  then a hundred rows every call: chunks for 17 calls, kept on the 18th
+  (in the tests, on the wire). Row counts that take turns do not reach
+  the 16 -- 21 drawn at random at the default bound, and 200, were no
+  Prepare and no Close in a thousand calls each.
+- **Why not keep a statement a row count:** a prepared multi-row statement
+  costs MySQL 8.4 about 8 KiB a row of eleven columns -- 0.9 MiB for a
+  hundred rows, 3.1 MiB for 372 -- and one for every count from 1 to 200
+  came to 157 MiB a connection. The 19 chunk sizes those row counts use are
+  about 3 MiB, and the 20 the shape has to the cut about 5 (measured,
+  `performance_schema` memory by thread; the last two figures derived from
+  the per-row one).
+- **Measured** (Release, MSVC, MySQL 8.4.8 on loopback; 1,000 `upsert_rows`
+  calls of a table of eleven BIGINT columns, the row count uniform in a
+  fixed sequence; statement cache of 256, default bound; least, median and
+  most of five runs after a first, two series; against raw libmysql with
+  one statement a row count prepared and kept by hand):
+
+  | row counts | around each call | raw libmysql, ms | now, ms | commands a call, raw / now |
+  |---|---|---|---|---|
+  | 1 to 200 | begin, commit | 2665 / 2972 / 3669 and 2807 / 2840 / 3138 | 3259 / 3391 / 3485 and 3287 / 3389 / 3446 | 3.00 / 6.07 |
+  | 1 to 200 | nothing | 2630 / 2718 / 2757 and 2637 / 2740 / 2797 | 3203 / 3261 / 3304 and 3117 / 3158 / 3269 | 1.00 / 4.07 |
+  | 1 to 200 | one transaction for all 1,000 | 1731 / 1788 / 1855 and 1814 / 1845 / 1915 | 2126 / 2276 / 2395 and 2098 / 2199 / 2376 | 1.00 / 4.07 |
+  | 30 to 50 | begin, commit | 1785 / 1893 / 1915 and 1891 / 1902 / 1982 | 1986 / 2031 / 2092 and 2151 / 2182 / 2324 | 3.00 / 3.62 |
+  | 30 to 50 | nothing | 1749 / 1785 / 1936 and 1817 / 1918 / 1963 | 1955 / 2070 / 2116 and 1901 / 2065 / 2098 | 1.00 / 1.62 |
+  | 30 to 50 | one transaction for all 1,000 | 764 / 789 / 875 and 789 / 844 / 858 | 899 / 937 / 970 and 907 / 924 / 1092 | 1.00 / 1.62 |
+  | 100 every call | begin, commit | 2790 / 2820 / 2863 | 2855 / 2947 / 3248 | 3.00 / 3.00 |
+
+  No Prepare after the first run in any row; in the first, 35 statements
+  for 1 to 200 (16 row counts and 19 chunk sizes) where raw prepared 198,
+  and 21 for 30 to 50. For 1 to 200 a call is 2.45 Executes and, on four
+  calls in five, a savepoint pair or a `START TRANSACTION` and `COMMIT`;
+  for 30 to 50, 1.21 Executes and the pair on one call in five. The gap to
+  raw is those commands -- a round trip is 0.084 ms here, so about 0.26 ms
+  of the 0.4 ms a call -- and the rest is the server's own cost of running
+  two or three statements for one (0.10 to 0.15 ms a call more statement
+  time by its own count). rc.15 at the same settings was 0.92 Prepares a
+  call and 4.83 commands for 1 to 200. Times on this machine moved by up
+  to 30% between sessions; the two series here were taken in one.
+
+  And two mixes, taken later and on a noisier machine, so read the
+  commands and not the times (same settings; min / median / max ms of five
+  runs, two series):
+
+  | rows a call | around each call | raw libmysql, ms | now, ms | commands a call, raw / now |
+  |---|---|---|---|---|
+  | 16 row counts once, then 100 every call | begin, commit | 3480 / 3794 / 4266 and 4068 / 4123 / 4215 | 3997 / 4175 / 4378 and 3771 / 3837 / 4044 | 3.00 / 3.00 |
+  | the same | nothing | 3282 / 3490 / 3610 and 3126 / 3306 / 3576 | 3203 / 3622 / 3819 and 3271 / 3528 / 3573 | 1.00 / 1.00 |
+  | 30 to 50 and 100 by turns | begin, commit | 2804 / 2887 / 2976 and 2339 / 2558 / 3013 | 2892 / 3135 / 3520 and 2576 / 2706 / 3076 | 3.00 / 3.39 |
+  | the same | nothing | 2280 / 2311 / 2588 and 2281 / 2526 / 2837 | 2341 / 2675 / 2716 and 2498 / 2648 / 2770 | 1.00 / 1.39 |
+
+  In the first the hundred rows were chunks for 17 calls of the first run
+  and one Execute for every call after; before the kept places went to the
+  row counts sent most, that mix was 5 commands a call for ever. In the
+  second the hundred rows are kept from the start and the 21 other counts
+  share the other fifteen places and the chunks: 1.14 Executes a call, no
+  Prepare.
+
+  In the tests, on the wire: every row count from 1 to 200 once a round, in
+  a shuffled order, is no Prepare and no Close from the second round on,
+  with and without the caller's transaction; and likewise 30 to 50.
+- **Not done:** padding an upsert to a fixed size with repeats of its last
+  row (one command, but it fires the table's triggers for each repeat and
+  cannot be done to an insert); a single statement over `JSON_TABLE(?)`
+  (silently NULL for a value of the wrong type unless every column says
+  `ERROR ON ERROR`, and no faster); the values written into the SQL text.
+- **Not covered:** MariaDB shares the code and the tests, and none was run
+  against one.
 
 ## v0.1.0-rc.15 -- 2026-09-30
 

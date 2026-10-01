@@ -300,11 +300,26 @@ calls of any size share their full statements. The statements short of a
 full one are bounded, since each row count is a statement of its own: at most
 16 a connection and at most half the cache, and in a full cache one takes
 another statement's place only when it is sent a second time. The 16 is
-`StatementCacheOptions::max_partial_bulk_statements`: a caller whose calls
-take more row counts than that prepares and closes a statement on most of
-them, and raises it to the number that repeat in a cache of at least twice
-as many -- 128 in a cache of 256, for calls of 2 to 100 rows. With the cache
-off, the default, a call is cut and prepared as it always was.
+`StatementCacheOptions::max_partial_bulk_statements`. On MySQL and MariaDB,
+in a cache of 40 statements or more, a row count past those is not prepared
+for the call: its rows go as chunks of a few fixed sizes -- 16 rows times a
+power of two, then what is left under 16 -- that every row count of the
+shape shares, so a caller whose count differs on every call prepares about
+twenty statements and then none (two hundred rows are 128, 64 and 8; 2.45
+Executes a call for 1 to 200 rows, measured). A row count that is kept
+stays one Execute, so raise the 16 for the counts that repeat -- 128 in a
+cache of 256 -- and not past them: each statement kept costs the server
+about 8 KiB a row of eleven columns. A row count that starts to repeat
+after the 16 places are taken earns one: sent 16 times among the
+connection's last 64 partial statements, it takes the place of the kept
+one sent least. Size the cache for the chunks: up to 24 places for each
+table written at varying row counts, beside the row counts kept and your
+own queries -- a connection composes one shape for every 24 places it has
+past the ones kept (one in a cache of 40, two in 64, ten in 256), and
+prepares and closes for a shape past those. A call sent as several chunks
+is a call of several statements, in a transaction of its own or under a
+savepoint, as below. With the cache off, the default, a call is cut and
+prepared as it always was.
 
 A call is all or nothing on a table that keeps
 transactions (InnoDB, SQLite) -- in a transaction of its own, or under a
@@ -844,7 +859,8 @@ schemata::ConnectionPool cached([options] { return schemata::mysql(options); }, 
 
 `max_partial_bulk_statements`, 16 unless set, is how many of the cache's
 places a multi-row write's partial statements may hold at once, and never
-more than half of them; see
+more than half of them; past it, and at zero, a partial statement is sent
+as chunks. See
 [multi-row inserts and upserts](#multi-row-inserts-and-upserts).
 
 A statement from `prepare_cached()` is lent: hold it for the call that uses

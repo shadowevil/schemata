@@ -431,8 +431,12 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
 ///   the cache lets its least recently used go;
 /// - never more than `StatementCacheOptions::max_partial_bulk_statements`
 ///   of them at once (16 unless set), nor more than half of what the cache
-///   may hold -- none, in a cache of one: past that the one kept takes the
-///   place of the least recently sent of the others.
+///   may hold -- none, in a cache of one. Past that, where the statement can
+///   be sent as chunks instead (`composing`), it is not kept and the ones
+///   kept stay, so a caller whose count varies stops preparing -- but for a
+///   row count sent much more than the least sent of them, below. Where it
+///   cannot, the one kept takes the place of the least recently sent of the
+///   others.
 ///
 /// So a shape that never comes back takes no statement's place, and one that
 /// does costs a full cache one Prepare more than an empty one. Nor is one
@@ -444,19 +448,32 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
 /// fit the bound sends no more than that many others between two sendings of
 /// one, so each is still remembered when it comes back.
 ///
-/// \returns false where it is not to be kept, and is prepared and closed on
-///          its own as every short statement once was.
+/// At the bound where `composing`, a row count sent often takes the place of
+/// the one sent least: the connection remembers the row counts of the last
+/// `bulk_recent_shorts` statements cut short, and one not kept that is
+/// `bulk_earned_sendings` of them, and twice what the least sent of the kept
+/// ones is besides, is kept in its place. A window and not a running count,
+/// so that an old burst holds nothing once that many statements have passed;
+/// and the margin is what keeps row counts that merely take turns -- 21 of
+/// them at a bound of 16, or 200 -- from ever meeting it.
+///
+/// \param composing whether a statement not kept is sent as chunks, which is
+///        what decides what happens at the bound.
+/// \param most the bound on the ones kept.
+/// \returns false where it is not to be kept: it is then sent as chunks, or
+///          where it cannot be, prepared and closed on its own as every short
+///          statement once was.
 [[nodiscard]] bool keep_short(driver::Connection& connection, const std::string& text,
-                              std::size_t parameters) {
+                              std::size_t parameters, bool composing, std::size_t most) {
     const auto capacity = detail::statement_cache_capacity(connection);
-    const auto most     = detail::partial_statement_capacity(connection);
     auto&      facts    = detail::session_facts(connection);
     auto&      kept     = facts.short_statements;
+    const auto is_text  = [&](const detail::KeptShort& one) { return one.text == text; };
 
     // The bound lowered since -- `set_statement_cache()` on a live connection
     // -- takes the least recently sent beyond it now, whatever this one is.
     while (kept.size() > most) {
-        detail::drop_cached_statement(connection, kept.front());
+        detail::drop_cached_statement(connection, kept.front().text);
         kept.erase(kept.begin());
     }
     if (most == 0 || parameters > detail::bulk_default_parameters) {
@@ -467,7 +484,18 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
     connection.evict_idle_statements();
 
     try {
-        if (const auto found = std::find(kept.begin(), kept.end(), text);
+        const auto shape = std::hash<std::string_view>{}(text);
+        auto&      recent = facts.short_recent;
+        if (composing) {
+            if (recent.size() < detail::bulk_recent_shorts) {
+                recent.push_back(shape);
+            } else {
+                recent[facts.short_recent_next] = shape;
+                facts.short_recent_next = (facts.short_recent_next + 1) % recent.size();
+            }
+        }
+
+        if (const auto found = std::find_if(kept.begin(), kept.end(), is_text);
             found != kept.end()) {
             if (detail::statement_is_cached(connection, text)) {
                 // The most recently sent last, so a shape in use is never the
@@ -480,10 +508,41 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
             kept.erase(found);
         }
 
+        if (composing && kept.size() >= most) {
+            // The bound reached, and chunks to send it as. First the places
+            // the cache has let go of are given up.
+            std::erase_if(kept, [&](const detail::KeptShort& one) {
+                return !detail::statement_is_cached(connection, one.text);
+            });
+        }
+        if (composing && kept.size() >= most) {
+            // The ones kept stay, unless this one is sent so much more than
+            // the least sent of them that the place is better its own.
+            const auto sent = [&](std::size_t one) {
+                return static_cast<std::size_t>(std::count(recent.begin(), recent.end(), one));
+            };
+            const auto mine = sent(shape);
+            if (mine < detail::bulk_earned_sendings) {
+                return false;
+            }
+            auto        least = kept.begin();
+            std::size_t fewest = sent(least->shape);
+            for (auto one = kept.begin() + 1; one != kept.end(); ++one) {
+                if (const auto count = sent(one->shape); count < fewest) {
+                    least  = one;
+                    fewest = count;
+                }
+            }
+            if (mine < 2 * fewest + detail::bulk_earned_sendings) {
+                return false;
+            }
+            detail::drop_cached_statement(connection, least->text);
+            kept.erase(least);
+        }
+
         if (connection.cached_statements() >= capacity) {
             // A full cache: the place would be another statement's.
             auto&      seen  = facts.short_statements_seen;
-            const auto shape = std::hash<std::string_view>{}(text);
             const auto again = std::find(seen.begin(), seen.end(), shape);
             if (again == seen.end()) {
                 const auto remembered = std::max(detail::bulk_remembered_shorts, 2 * most);
@@ -496,10 +555,10 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
             seen.erase(again);
         }
         while (kept.size() >= most) {
-            detail::drop_cached_statement(connection, kept.front());
+            detail::drop_cached_statement(connection, kept.front().text);
             kept.erase(kept.begin());
         }
-        kept.push_back(text);
+        kept.push_back({text, shape});
     } catch (...) {
         // Not counted, so not kept: prepared and closed, which is all it costs.
         return false;
@@ -511,17 +570,142 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
 /// prepared.
 void forget_short(driver::Connection& connection, const std::string& text) noexcept {
     auto& kept = detail::session_facts(connection).short_statements;
-    if (const auto found = std::find(kept.begin(), kept.end(), text); found != kept.end()) {
+    if (const auto found = std::find_if(
+            kept.begin(), kept.end(),
+            [&](const detail::KeptShort& one) { return one.text == text; });
+        found != kept.end()) {
         kept.erase(found);
     }
 }
 
+/// What a connection composes by: whether it does at all, and how many of
+/// the statements cut short it keeps under their own row count.
+struct Composing {
+    /// The MySQL family, in a statement cache with room for one shape's
+    /// chunks past the ones kept.
+    bool on = false;
+
+    /// The bound on the ones kept.
+    std::size_t most = 0;
+
+    /// How many shapes are composed at once.
+    std::size_t shapes = 0;
+};
+
+/// Whether `shape` is one of the shapes this connection composes, or may
+/// become one: there are fewer than the cache has room for, or the one that
+/// has gone longest without being composed has gone long enough. Nothing is
+/// taken yet; `compose_shape()` does that, once a statement is composed.
+[[nodiscard]] bool may_compose(detail::SessionFacts& facts, std::size_t shape,
+                               std::size_t shapes) noexcept {
+    auto& composed = facts.composed_shapes;
+    // The cache made smaller since: the ones longest unused go.
+    while (composed.size() > shapes) {
+        composed.erase(std::min_element(
+            composed.begin(), composed.end(),
+            [](const detail::ComposedShape& a, const detail::ComposedShape& b) {
+                return a.last < b.last;
+            }));
+    }
+    for (const auto& one : composed) {
+        if (one.shape == shape) {
+            return true;
+        }
+    }
+    if (composed.size() < shapes) {
+        return true;
+    }
+    for (const auto& one : composed) {
+        if (facts.partial_writes - one.last >= detail::bulk_composed_shape_idle) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Note that `shape` was composed now, taking a place among the composed
+/// shapes if it has none: a free one, or the one longest unused.
+void compose_shape(detail::SessionFacts& facts, std::size_t shape, std::size_t shapes) {
+    auto& composed = facts.composed_shapes;
+    for (auto& one : composed) {
+        if (one.shape == shape) {
+            one.last = facts.partial_writes;
+            return;
+        }
+    }
+    if (composed.size() < shapes) {
+        composed.push_back({shape, facts.partial_writes});
+        return;
+    }
+    auto oldest = std::min_element(
+        composed.begin(), composed.end(),
+        [](const detail::ComposedShape& a, const detail::ComposedShape& b) {
+            return a.last < b.last;
+        });
+    if (oldest != composed.end()) {
+        *oldest = {shape, facts.partial_writes};
+    }
+}
+
+/// What becomes of a statement short of a full one.
+struct ShortPlan {
+    /// Its own SQL, by its row count.
+    std::string text;
+
+    /// Kept in the statement cache under that SQL, as `keep_short()` said.
+    bool kept = false;
+
+    /// Not kept: the row counts of the statements it is sent as, largest
+    /// first, each an ordinary entry of the statement cache. Empty where it
+    /// is not composed, and is prepared and closed under its own SQL.
+    std::vector<std::size_t> parts;
+};
+
+/// Decide it, once for each short statement of a call.
+///
+/// A row count that is kept, or that the rule keeps now, is one statement of
+/// its own. One the rule would have prepared and closed -- the bound on kept
+/// ones reached or set to zero, a first sending in a full cache, more than
+/// 4,096 parameters -- is composed of the fixed sizes of
+/// `detail::compose_bulk_statement()`, so that a caller whose row count
+/// varies prepares those few statements and no other. That is for as many
+/// shapes as the cache has room for the chunk statements of: a shape past
+/// those is left the rule of a connection that composes nothing.
+[[nodiscard]] ShortPlan plan_short(driver::Connection& connection, const detail::BulkSql& sql,
+                                   std::size_t count, std::size_t columns,
+                                   const Composing& composing) {
+    auto& facts = detail::session_facts(connection);
+    ++facts.partial_writes;
+
+    // The shape: the statement's text without its rows.
+    const std::size_t shape =
+        std::hash<std::string_view>{}(sql.head) * static_cast<std::size_t>(1099511628211ull) ^
+        std::hash<std::string_view>{}(sql.tail);
+    const bool may = composing.on && may_compose(facts, shape, composing.shapes);
+
+    ShortPlan plan;
+    plan.text = sql.text(count);
+    plan.kept = keep_short(connection, plan.text, count * columns, may, composing.most);
+    if (!plan.kept && may) {
+        plan.parts = detail::compose_bulk_statement(count, columns);
+        if (!plan.parts.empty()) {
+            compose_shape(facts, shape, composing.shapes);
+        }
+    }
+    return plan;
+}
+
 /// Send every statement, in order, and add up what the engine counted.
+///
+/// \param only the plan of the call's one statement, where it has one and it
+///        is short: made by the caller, who needed it to know whether the
+///        call is one statement or several.
 [[nodiscard]] std::int64_t run_statements(driver::Connection&                    connection,
                                           const detail::BulkSql&                 sql,
                                           const std::vector<std::vector<Value>>& rows,
                                           const std::vector<std::size_t>&        chunks,
-                                          std::size_t per_statement) {
+                                          std::size_t      per_statement,
+                                          const Composing& composing, const ShortPlan* only) {
     std::int64_t total = 0;
     std::size_t  next  = 0;
 
@@ -547,7 +731,8 @@ void forget_short(driver::Connection& connection, const std::string& text) noexc
         // Every full statement has the same text, so it is prepared once and
         // kept. One cut short has a text of its own, by its row count, and is
         // kept as well -- a call repeated in the same shape is one Execute --
-        // among a bounded few of its kind.
+        // among a bounded few of its kind; past those it is sent as chunks,
+        // whose texts every row count shares.
         if (count == per_statement) {
             if (!full) {
                 full = connection.prepare_cached(sql.text(count));
@@ -557,31 +742,58 @@ void forget_short(driver::Connection& connection, const std::string& text) noexc
             bind_chunk(*full, next, count);
             while (full->step()) {
             }
+            total += connection.affected_rows();
         } else {
             // Given back first, so the room a short statement is found has
             // the full one already in it.
             full = driver::CachedStatement{};
-            const auto text = sql.text(count);
-            if (keep_short(connection, text, count * rows[next].size())) {
+            const ShortPlan made = only != nullptr
+                                       ? ShortPlan{}
+                                       : plan_short(connection, sql, count, rows[next].size(),
+                                                    composing);
+            const ShortPlan& plan = only != nullptr ? *only : made;
+            if (plan.kept) {
                 driver::CachedStatement stmt;
                 try {
-                    stmt = connection.prepare_cached(text);
+                    stmt = connection.prepare_cached(plan.text);
                 } catch (...) {
-                    forget_short(connection, text);
+                    forget_short(connection, plan.text);
                     throw;
                 }
                 bind_chunk(*stmt, next, count);
                 while (stmt->step()) {
                 }
-            } else {
-                auto stmt = connection.prepare(text);
+                total += connection.affected_rows();
+            } else if (plan.parts.empty()) {
+                auto stmt = connection.prepare(plan.text);
                 bind_chunk(*stmt, next, count);
                 while (stmt->step()) {
+                }
+                total += connection.affected_rows();
+            } else {
+                // Composed: each size has one text whatever the call, kept
+                // as a full statement is. One that follows itself is held,
+                // since the cache does not have a statement while it is lent.
+                driver::CachedStatement part;
+                std::size_t             part_rows = 0;
+                std::size_t             first     = next;
+                for (const std::size_t size : plan.parts) {
+                    if (size != part_rows) {
+                        part      = driver::CachedStatement{};
+                        part      = connection.prepare_cached(sql.text(size));
+                        part_rows = size;
+                    } else {
+                        part->reset();
+                    }
+                    bind_chunk(*part, first, size);
+                    while (part->step()) {
+                    }
+                    total += connection.affected_rows();
+                    first += size;
                 }
             }
         }
         next += count;
-        total += connection.affected_rows();
     }
     return total;
 }
@@ -622,10 +834,34 @@ void forget_short(driver::Connection& connection, const std::string& text) noexc
     const auto per_statement = detail::bulk_rows_per_statement(limits);
     const auto chunks        = detail::plan_bulk_chunks(rows, limits);
 
+    // A short statement the cache will not keep under its own row count is
+    // sent as chunks of a few fixed sizes, on the MySQL family and in a cache
+    // with room for them: a caller whose count varies then prepares those and
+    // nothing else. SQLite prepares in the process, and a small cache would
+    // be handed over to them, so both are left as they were.
+    // And for as many shapes as the cache has room for the chunks of, beside
+    // the row counts it keeps: see `bulk_composed_shapes()`.
+    const auto capacity = detail::statement_cache_capacity(connection);
+    Composing  composing;
+    composing.most = detail::partial_statement_capacity(connection);
+    if (is_mysql_family(dialect)) {
+        composing.shapes = detail::bulk_composed_shapes(capacity, composing.most);
+    }
+    composing.on = composing.shapes != 0;
+
+    // A call of one statement, and that one short: planned here, since
+    // composed of several it is a call of several.
+    ShortPlan        plan;
+    const ShortPlan* only = nullptr;
+    if (chunks.size() == 1 && chunks.front() != per_statement) {
+        plan = plan_short(connection, sql, chunks.front(), write.columns.size(), composing);
+        only = &plan;
+    }
+
     // One statement is atomic on its own, on every engine, where the table
     // keeps transactions.
-    if (chunks.size() == 1) {
-        return run_statements(connection, sql, rows, chunks, per_statement);
+    if (chunks.size() == 1 && (only == nullptr || plan.kept || plan.parts.size() <= 1)) {
+        return run_statements(connection, sql, rows, chunks, per_statement, composing, only);
     }
 
     // A transaction the server has open and the connection's count does not
@@ -643,7 +879,8 @@ void forget_short(driver::Connection& connection, const std::string& text) noexc
     if (!joining) {
         connection.begin();
         try {
-            total = run_statements(connection, sql, rows, chunks, per_statement);
+            total = run_statements(connection, sql, rows, chunks, per_statement, composing,
+                                   only);
         } catch (...) {
             try {
                 connection.rollback();
@@ -663,7 +900,7 @@ void forget_short(driver::Connection& connection, const std::string& text) noexc
     const auto savepoint = bulk_savepoint();
     connection.savepoint(savepoint);
     try {
-        total = run_statements(connection, sql, rows, chunks, per_statement);
+        total = run_statements(connection, sql, rows, chunks, per_statement, composing, only);
         connection.release_savepoint(savepoint);
     } catch (...) {
         try {
@@ -904,6 +1141,42 @@ std::size_t bulk_rows_per_statement(const BulkChunkLimits& limits) {
     // statement can pass, this one only where a call is cut by default.
     return std::clamp<std::size_t>(limits.default_parameters / limits.columns, 1,
                                    by_parameters);
+}
+
+std::vector<std::size_t> compose_bulk_statement(std::size_t rows, std::size_t columns) {
+    std::vector<std::size_t> parts;
+    if (columns == 0 || columns > bulk_default_parameters) {
+        return parts;
+    }
+    // The most rows a part may carry: 4,096 parameters, as for any statement
+    // of these that is kept.
+    const std::size_t most = bulk_default_parameters / columns;
+    std::size_t       left = rows;
+
+    if (most >= bulk_chunk_unit) {
+        std::size_t size = bulk_chunk_unit;
+        while (size * 2 <= most) {
+            size *= 2;
+        }
+        // Largest first. Only the largest can come more than once: a short
+        // statement past 4,096 parameters, under a `max_rows_per_statement`
+        // set above the default.
+        for (; size >= bulk_chunk_unit; size /= 2) {
+            while (left >= size) {
+                parts.push_back(size);
+                left -= size;
+            }
+        }
+    }
+    // What is left is under sixteen rows, or the rows are too wide for
+    // sixteen of them to a statement.
+    const std::size_t small = std::min(most, bulk_chunk_unit - 1);
+    while (left != 0) {
+        const std::size_t size = std::min(left, small);
+        parts.push_back(size);
+        left -= size;
+    }
+    return parts;
 }
 
 std::vector<std::size_t> plan_bulk_chunks(const std::vector<std::vector<Value>>& rows,

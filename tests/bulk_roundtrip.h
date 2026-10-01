@@ -561,11 +561,16 @@ inline void the_short_statements_kept_are_bounded(const OpenFn& open) {
     CHECK_EQ(most, std::size_t{16});
 
     // One more kept for each new count, up to the bound and never past it.
+    // On the servers, in a cache this large, a count past the bound is sent
+    // as chunks: of sixteen rows and of the rows left over, which are
+    // statements already kept, and from thirty-two rows on of thirty-two,
+    // which is one more.
+    const bool composed = schemata::is_mysql_family(db->dialect());
     for (std::size_t rows = 1; rows <= most; ++rows) {
         CHECK_EQ(send(rows), rows);
     }
     for (std::size_t rows = most + 1; rows <= 3 * most; ++rows) {
-        CHECK_EQ(send(rows), most);
+        CHECK_EQ(send(rows), most + (composed && rows >= 2 * most ? 1 : 0));
     }
 
     // Half the cache where that is fewer: six statements, three of them
@@ -787,10 +792,18 @@ inline void the_partial_statements_kept_follow_the_option(const OpenFn& open) {
     // More than 4,096 parameters in one statement: not kept, whatever the
     // bound. (Where the engine binds fewer to a statement, there is no such
     // statement to send.)
+    // On the servers it is sent as chunks, and the one of 2,048 rows is a
+    // statement the cache did not have; the others it did.
     if (db->max_parameters() >= 4200) {
         schemata::BulkOptions whole;
         whole.max_rows_per_statement = 65535;
-        CHECK_EQ(send(2100, whole), std::size_t{99});
+        CHECK_EQ(send(2100, whole),
+                 std::size_t{99} + (schemata::is_mysql_family(db->dialect()) ? 1 : 0));
+        set(256, 128);
+        db->clear_statement_cache();
+        for (std::size_t rows = 1; rows <= 99; ++rows) {
+            CHECK_EQ(send(rows), rows);
+        }
     }
 
     // 128 in a cache of 20: half the cache, ten.
@@ -822,6 +835,66 @@ inline void the_partial_statements_kept_follow_the_option(const OpenFn& open) {
     threes.max_rows_per_statement = 3;
     CHECK_EQ(send(6, threes), std::size_t{1});
     CHECK_EQ(kp_rows(*db), next - 1);
+}
+
+/// Every row count from one row to 255 writes its rows, in order and whole,
+/// as an insert and as an upsert over them, where few row counts are kept
+/// and the rest are sent however the engine sends them: on the servers, as
+/// chunks. Checked row by row after every call.
+inline void every_row_count_writes_its_rows(const OpenFn& open) {
+    using schemata::Value;
+    auto db = open();
+    db->execute("CREATE TABLE rc (id BIGINT PRIMARY KEY, v BIGINT, s VARCHAR(40))");
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements              = 64;
+    cache.max_partial_bulk_statements = 4;
+    db->set_statement_cache(cache);
+    const std::vector<std::string> columns{"id", "v", "s"};
+    schemata::BulkOptions          keyed;
+    keyed.key_columns = {"id"};
+
+    // What the rows of one call hold: told apart by the call and by the row.
+    const auto text_of = [](std::int64_t id, std::int64_t call) {
+        return std::format("row {} of call {}", id, call);
+    };
+    const auto wrong = [&](std::int64_t first, std::size_t count, std::int64_t call) {
+        auto stmt = db->prepare("SELECT id, v, s FROM rc WHERE id >= ? AND id < ? ORDER BY id");
+        stmt->bind(0, first);
+        stmt->bind(1, first + static_cast<std::int64_t>(count));
+        std::int64_t expect = first;
+        std::int64_t bad    = 0;
+        while (stmt->step()) {
+            if (stmt->get_int64(0) != expect || stmt->get_int64(1) != expect * 1000 + call ||
+                stmt->get_string(2) != text_of(expect, call)) {
+                ++bad;
+            }
+            ++expect;
+        }
+        return bad + (first + static_cast<std::int64_t>(count) - expect);
+    };
+
+    std::int64_t next = 1;
+    for (std::size_t count = 1; count <= 255; ++count) {
+        const auto call = static_cast<std::int64_t>(count);
+        const auto rows = [&](std::int64_t stamp) {
+            std::vector<std::vector<Value>> out;
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto id = next + static_cast<std::int64_t>(i);
+                out.push_back({Value(id), Value(id * 1000 + stamp), Value(text_of(id, stamp))});
+            }
+            return out;
+        };
+        CHECK_EQ(schemata::insert_rows(*db, "rc", columns, rows(call)),
+                 static_cast<std::int64_t>(count));
+        CHECK_EQ(wrong(next, count, call), std::int64_t{0});
+        // And the same rows again as an upsert that changes every one.
+        (void)schemata::upsert_rows(*db, "rc", columns, rows(call + 1000), keyed);
+        CHECK_EQ(wrong(next, count, call + 1000), std::int64_t{0});
+        next += static_cast<std::int64_t>(count);
+    }
+    auto total = db->prepare("SELECT COUNT(*) FROM rc");
+    CHECK(total->step());
+    CHECK_EQ(total->get_int64(0), next - 1);
 }
 
 /// A call of several statements joins a transaction the server has open and

@@ -1672,6 +1672,94 @@ one of them by then, and none would ever be kept. Twice the bound, because a
 caller whose shapes fit the bound sends fewer than that between two sendings
 of one.
 
+None of that helps a caller whose row count has no reason to repeat
+(SCH-0030): the pilot's checkpoint writes the rows that changed, 30 to 50 of
+79, and its acceptance is every count from 1 to 200. Keeping a statement a
+count is not the answer, though it meets the test: a prepared multi-row
+statement costs MySQL 8.4 about 8 KiB a row of eleven columns -- 0.9 MiB for
+a hundred rows -- and one for every count to 200 came to 157 MiB a
+connection (measured). So where the rule above would prepare a statement and
+close it -- the bound reached, or zero; a first sending in a full cache; one
+past 4,096 parameters -- the rows are sent as chunks instead: 16 rows times
+a power of two, largest first and none past 4,096 parameters, then what is
+left under 16 as one statement. Two hundred rows are 128, 64 and 8. Each
+size is one text whatever the call, so it is kept like a full statement and
+not counted against the bound; eleven columns have 20 of them, about 5 MiB
+on the server, and no shape more than 24. The cost is in round trips: 2.45
+Executes a call for 1 to 200 rows at the default bound and 1.21 for 30 to
+50, and the transaction or savepoint a call of several statements takes --
+4.07 commands a call where a statement kept by hand is 1.00, and 15 to 25%
+more time on loopback, a third of it the server's own per statement
+(measured).
+
+What is kept under its own row count is unchanged up to the bound, so a
+caller whose count repeats is one Execute from its first call as before.
+At the bound the ones kept stay against a count that merely comes by:
+letting a new count take the least recently sent one's place, as rc.15 did,
+is what made a varying caller prepare on every call. But first come cannot
+be the whole rule either. Fifteen counts sent once and then a hundred rows
+a thousand times left the hundred rows as chunks for ever, five commands a
+call where they had been one (found in review, measured); on the pilot's
+connection the checkpoint's 21 counts could take the places its 47
+hundred-row saves need. So the places go to the counts sent most. The
+connection remembers the row counts of its last 64 statements cut short,
+and a count not kept that is 16 of them, and twice what the least sent of
+the kept ones is besides, takes that one's place: a count that dominates
+is kept by its sixteenth call or its eighteenth, and one that stopped
+coming is the first to go. A window and not a decayed counter, because it
+forgets exactly -- nothing of a burst is left 64 statements later -- and
+64 hashes are half a kilobyte. The margin is for the counts that take
+turns: 21 drawn at random are three of the 64 each, give or take, and
+200 are one or none, so none reaches 16 and nothing is prepared once the
+chunks are (a thousand random calls of each, counted on the wire). With a
+margin of four in place of sixteen they displace one another all day.
+Counts idle past `max_idle` still leave with the cache's own eviction.
+
+The chunks are for the MySQL family, where the cache has room for them:
+SQLite prepares in the process and gains nothing. With the cache off
+nothing is kept, so nothing is composed. And they are for as many shapes as
+the cache can hold the chunks of. A shape's chunk statements are up to 24,
+and four tables written at varying counts through a cache of 32 that
+composed them all prepared on 731 calls of 800 -- worse than rc.15, with
+the extra Executes on top (found in review, measured). So a connection
+composes one shape for every 24 places the cache has beside the row counts
+it may keep: none under a cache of 40 at the default bound of 16, one from
+40, two at 64, four at 128, ten at 256. The room is not made by keeping
+fewer row counts. That was tried -- eight kept in a cache of 32, to leave
+the 24 -- and twelve row counts taking turns went from one command a call
+to 2.16 (found in review, measured): the ones cut off never earn a place
+back, taking turns. A cache without the room is left rc.15's rule whole.
+A shape past the ones composed takes that rule too, and takes a composed
+shape's place once that one has gone 256 statements cut short without
+being composed -- by count, like everything else here, so that it does not
+depend on a clock. In the tests four such tables in a cache of 40 and of
+64 prepare no more than in a cache of 39, and the shapes composed prepare
+nothing; and twelve and sixteen row counts in turn are one Execute a call
+in caches of 32 and 36.
+
+One thing the rule gives up. A row count that repeats, arrives after the
+bound is full, and is under a quarter of the connection's statements cut
+short does not reach the sixteen in sixty-four, and stays chunks -- about
+five commands a call where rc.15's least-recently-sent rule had it at one,
+though the connection as a whole sends no Prepare where it sent some four
+hundred in a thousand calls (found in review, measured). The bound is the
+remedy: `max_partial_bulk_statements` raised to the row counts that repeat.
+
+What else was measured and left (1,000 upserts of 1 to 200 rows, eleven
+columns, Release, MySQL 8.4 on loopback): the eight powers of two alone,
+2.3 MiB and 5.57 commands a call; a multiple of 16 and one of 1 to 15, 3.60
+commands but 27 statements, 11.5 MiB to 200 rows and about 34 at the cut;
+padding an upsert to a fixed size with repeats of its last row, which is
+one command and leaves the affected count alone, but fires the table's
+triggers for each repeat, adds one a repeat under `found_rows`, and cannot
+be done to an insert; one statement over `JSON_TABLE(?)`, which needs
+`ERROR ON ERROR` on every column not to write NULL for a value of the wrong
+type, base64 for binary and a string for a DECIMAL, and was no faster; the
+values written into the SQL text, which moves escaping into the library;
+and a one-row statement run once a row, a hundred commands a call and ten
+times the time. Oracle's client library has no array binding; MariaDB's has,
+for MariaDB servers.
+
 Two rules were tried before this one. The first never let a short statement
 take another statement's place, and a connection whose cache filled up
 before its first repeated bulk call kept none of that call's statements

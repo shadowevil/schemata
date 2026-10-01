@@ -7,6 +7,7 @@
 
 #include "harness.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -183,6 +184,111 @@ TEST(core, the_statement_cache_options_take_the_partial_bound_last) {
     CHECK_EQ(by_name.max_statements, std::size_t{256});
     CHECK(by_name.max_idle == std::chrono::seconds(300));
     CHECK_EQ(by_name.max_partial_bulk_statements, std::size_t{128});
+}
+
+TEST(core, a_short_statement_is_composed_of_a_few_fixed_sizes) {
+    using V = std::vector<std::size_t>;
+    CHECK_EQ(detail::bulk_chunk_unit, std::size_t{16});
+
+    // Eleven columns: 372 rows to a full statement, so a short one is 371 at
+    // the most.
+    CHECK(detail::compose_bulk_statement(1, 11) == V{1});
+    CHECK(detail::compose_bulk_statement(15, 11) == V{15});
+    CHECK(detail::compose_bulk_statement(16, 11) == V{16});
+    CHECK(detail::compose_bulk_statement(17, 11) == (V{16, 1}));
+    CHECK(detail::compose_bulk_statement(100, 11) == (V{64, 32, 4}));
+    CHECK(detail::compose_bulk_statement(200, 11) == (V{128, 64, 8}));
+    CHECK(detail::compose_bulk_statement(371, 11) == (V{256, 64, 32, 16, 3}));
+    CHECK(detail::compose_bulk_statement(0, 11).empty());
+
+    // No part past 4,096 parameters, so the largest comes more than once
+    // where the statement it stands for was cut above the default.
+    CHECK(detail::compose_bulk_statement(5000, 2) == (V{2048, 2048, 512, 256, 128, 8}));
+    CHECK(detail::compose_bulk_statement(4095, 1) ==
+          (V{2048, 1024, 512, 256, 128, 64, 32, 16, 15}));
+
+    // Rows too wide for sixteen to a statement: as many as fit, at a time.
+    CHECK(detail::compose_bulk_statement(30, 300) == (V{13, 13, 4}));
+    CHECK(detail::compose_bulk_statement(3, 4096) == (V{1, 1, 1}));
+    // And one row past 4,096 parameters is not composed, nor one of nothing.
+    CHECK(detail::compose_bulk_statement(3, 4097).empty());
+    CHECK(detail::compose_bulk_statement(3, 0).empty());
+
+    // For every count and width: the rows add up, largest first, each part
+    // within 4,096 parameters; and the sizes a shape uses are few -- 24 at
+    // the most, which is what `bulk_composed_shape_places` allows a shape.
+    for (const std::size_t width : {1u, 2u, 3u, 11u, 64u, 255u, 256u, 257u, 1000u, 4096u}) {
+        std::vector<std::size_t> sizes;
+        const std::size_t        full = detail::bulk_default_parameters / width;
+        for (std::size_t rows = 1; rows <= std::max<std::size_t>(full, 40); ++rows) {
+            const auto  parts = detail::compose_bulk_statement(rows, width);
+            std::size_t sum   = 0;
+            for (std::size_t i = 0; i < parts.size(); ++i) {
+                sum += parts[i];
+                CHECK(parts[i] >= 1);
+                CHECK(parts[i] * width <= detail::bulk_default_parameters);
+                CHECK(i == 0 || parts[i] <= parts[i - 1]);
+                if (std::find(sizes.begin(), sizes.end(), parts[i]) == sizes.end()) {
+                    sizes.push_back(parts[i]);
+                }
+            }
+            CHECK_EQ(sum, rows);
+            // Short of a full statement, no size comes twice but the last
+            // sizes of rows too wide for sixteen.
+            if (rows < full && full >= 2 * detail::bulk_chunk_unit) {
+                CHECK(std::adjacent_find(parts.begin(), parts.end()) == parts.end());
+            }
+        }
+        CHECK(sizes.size() <= 24);
+        CHECK(sizes.size() <= detail::bulk_composed_shape_places);
+    }
+}
+
+TEST(core, the_shapes_composed_are_what_the_cache_has_room_for) {
+    // One shape for every 24 places beside the row counts kept, and none
+    // where there are not 24: at the default bound of sixteen, none under a
+    // cache of 40.
+    static_assert(detail::bulk_composed_shapes(31, 15) == 0);
+    static_assert(detail::bulk_composed_shapes(32, 16) == 0);
+    static_assert(detail::bulk_composed_shapes(39, 16) == 0);
+    static_assert(detail::bulk_composed_shapes(40, 16) == 1);
+    static_assert(detail::bulk_composed_shapes(63, 16) == 1);
+    static_assert(detail::bulk_composed_shapes(64, 16) == 2);
+    static_assert(detail::bulk_composed_shapes(128, 16) == 4);
+    static_assert(detail::bulk_composed_shapes(256, 16) == 10);
+    static_assert(detail::bulk_composed_shapes(256, 128) == 5);
+    // The floor follows the bound: half the cache where that is fewer, and
+    // nothing at zero.
+    static_assert(detail::bulk_composed_shapes(46, 23) == 0);
+    static_assert(detail::bulk_composed_shapes(47, 23) == 1);
+    static_assert(detail::bulk_composed_shapes(48, 24) == 1);
+    static_assert(detail::bulk_composed_shapes(23, 0) == 0);
+    static_assert(detail::bulk_composed_shapes(24, 0) == 1);
+    static_assert(detail::bulk_composed_shapes(64, 0) == 2);
+    static_assert(detail::bulk_composed_shapes(0, 0) == 0);
+
+    // Whatever the cache and the bound: shapes are composed exactly where
+    // one's chunks fit beside the row counts kept, and the chunks of all of
+    // them fit with those.
+    for (std::size_t capacity = 0; capacity <= 600; ++capacity) {
+        for (const std::size_t bound : {0u, 1u, 8u, 16u, 64u, 128u, 300u}) {
+            const auto kept   = std::min<std::size_t>(bound, capacity / 2);
+            const auto shapes = detail::bulk_composed_shapes(capacity, kept);
+            CHECK_EQ(shapes != 0, kept + detail::bulk_composed_shape_places <= capacity);
+            CHECK(shapes * detail::bulk_composed_shape_places + kept <= capacity);
+            CHECK((shapes + 1) * detail::bulk_composed_shape_places + kept > capacity);
+        }
+    }
+    // Twenty sizes for eleven columns, to the cut at 372 rows.
+    std::vector<std::size_t> sizes;
+    for (std::size_t rows = 1; rows < 372; ++rows) {
+        for (const auto part : detail::compose_bulk_statement(rows, 11)) {
+            if (std::find(sizes.begin(), sizes.end(), part) == sizes.end()) {
+                sizes.push_back(part);
+            }
+        }
+    }
+    CHECK_EQ(sizes.size(), std::size_t{20});
 }
 
 TEST(core, a_bulk_statement_is_cut_to_the_packet) {

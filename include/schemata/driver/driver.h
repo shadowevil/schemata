@@ -332,18 +332,40 @@ struct StatementCacheOptions {
     /// A multi-row statement short of a full one -- the last of a call, or
     /// the only one of a call that fits in a statement -- has SQL of its own
     /// for each row count, so a caller sending many row counts sends many
-    /// statements, and this is how many of them the cache holds at a time:
-    /// past it, one that is kept takes the place of the least recently sent
-    /// of the others. A caller whose calls take more row counts than this
-    /// prepares and closes a statement on most of them; set it to the number
-    /// of row counts that repeat. See `BulkOptions` for the rest of what is
-    /// kept and when.
+    /// statements, and this is how many of them the cache holds at a time,
+    /// each under its own row count and run as one Execute.
+    ///
+    /// Past it, on MySQL and MariaDB in a cache with 24 places beyond it
+    /// (`max_statements` of 40 or more at the default of 16), a new row
+    /// count is not kept and takes no other's place: it is sent as
+    /// chunks of a few fixed sizes -- 16, 32, 64 rows and so on, and one of
+    /// 1 to 15 -- which are statements every row count of the shape shares.
+    /// So a caller whose row count varies prepares those and stops, at the
+    /// cost of a few Executes a call where a row count kept is one; and a
+    /// row count that then comes often -- 16 of the connection's last 64
+    /// partial statements, and twice what the least sent of the kept ones
+    /// is besides -- takes that one's place. One that repeats but is under
+    /// a quarter of those statements stays chunks: raise this to cover the
+    /// row counts that repeat. Size `max_statements` for the chunks: up to
+    /// 24 places for each table written at varying row counts, beside the
+    /// row counts kept here and the caller's own queries. A connection
+    /// composes one shape for every 24 places the cache has past the ones
+    /// it may keep; a shape past those is prepared and closed as in a
+    /// smaller cache. Elsewhere
+    /// -- SQLite, a smaller cache -- one that is kept takes the place of the
+    /// least recently sent of the others, and a caller with more row counts
+    /// than this prepares and closes a statement on most calls. See
+    /// `BulkOptions` for the rest of what is kept and when.
     ///
     /// Never more than half of `max_statements`, whatever is set here: 128
-    /// asks for a cache of 256. Zero keeps none: every partial statement is
-    /// prepared and closed on its own, and only full statements are kept.
-    /// Each one kept is a prepared statement on the server like any other,
-    /// of 4,096 parameters at most.
+    /// asks for a cache of 256. Zero keeps none under its own row count:
+    /// every partial statement is sent as chunks where that is done, and
+    /// prepared and closed on its own where it is not; full statements are
+    /// kept either way. Each one kept is a prepared statement on the server
+    /// like any other, of 4,096 parameters at most, and costs it memory by
+    /// its parameters -- about 0.9 MiB for a hundred rows of eleven columns
+    /// on MySQL 8.4 (measured) -- so raise it for the row counts that
+    /// repeat, not to cover every count a caller might send.
     ///
     /// Changed on a live connection (`set_statement_cache()`), it holds from
     /// that connection's next multi-row write: lowered, the least recently
