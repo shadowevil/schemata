@@ -1,0 +1,27 @@
+{
+  "id": "SCH-0011",
+  "summary": "Report recorded migrations the supplied list leaves out, so a deleted migration file is noticed (Helbreath, from HB-0143)",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "schema",
+  "target_patch": "backlog",
+  "tags": [
+    "peer_helbreath",
+    "requirement",
+    "migration",
+    "api"
+  ],
+  "author": "peer",
+  "created": "2026-10-01T00:04:05Z",
+  "updated": "2026-10-01T00:04:05Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "include/schemata/schema/migrate.h",
+      "src/schema/migrate.cpp",
+      "src/schema/migration_files.cpp"
+    ],
+    "tickets": []
+  },
+  "body": "Requested by Helbreath SDL3 (local_12efe13c-c8a7-4b1c-8405-dd18f1f852f3) on 2026-09-30 via cross-session message.\n\n**This is a heads-up, not yet the requirement.** Helbreath says the full text follows when its sql agent's report lands; append it here when it does. Its ticket is HB-0143 (`C:\\Users\\ShadowEvil\\source\\Helbreath-SDL\\Helbreath\\.claude\\tickets\\HB-0143.json`), and it waits on us.\n\n**Seen (v0.1.0-rc.14, dd9de4c):** `migrate()` ignores recorded ids that the supplied list leaves out, and `migrations_from_directory()` reports no superseded or missing ids. So a migration file that is already recorded in `__schemata_migrations` can be deleted from disk and nothing notices.\n\n**Wanted:** Schemata reports recorded ids absent from the supplied list, opt-in, as an error or a returned list, so the pilot can refuse or warn at boot.\n\n**Investigation, 2026-09-30 (PM), from source at dd9de4c; nothing run:**\n\n*The behaviour is by design, and it is the pilot's own earlier ask.* `migrate()`'s contract (`include/schemata/schema/migrate.h:322-336`) says \"The list need not hold what has run\": a recorded migration the list leaves out is \"neither run nor looked at again\". That is what lets a project squash its history into a baseline and hand over only the baseline onward. `migrations_from_directory()` does exactly that (`migration_files.h:111-131`), and `tests/migration_roundtrip.h:771` notes the pilot does too. So a blanket \"refuse every unlisted recorded id\" would break baselines. The feature has to tell a superseded id from a missing one.\n\n*What an unlisted recorded id still does today:*\n- It anchors the order rule (`src/schema/migrate.cpp:802-836`). A never-run migration that sorts below the highest completed recorded id is refused as `out_of_order`, whether or not that id is in the list.\n- A listed id that matches a recorded one except in case is refused as `case_twin` (`migrate.cpp:766-791`). So a rename that changes only case is already caught. A rename to a different id is not: the old id reads as unlisted, and the new one as never run.\n\n*Three kinds of unlisted recorded id, relative to the list as sorted:*\n\n| where the id sorts | what it means | legitimate? |\n|---|---|---|\n| below the first listed id | replaced by a baseline or squash. But also the first file or files deleted, when the first listed migration is not a baseline | only when the first listed migration is a baseline |\n| between the first and last listed ids | deleted, or renamed to another id | never, by the contract: a baseline sorts after everything it replaces |\n| above the last listed id | the database is ahead of the code: a newer build migrated it and an older one is booting, or the newest file was deleted | never |\n\n*What the library does not know today:*\n- `Migration` carries no baseline flag. `migrations_from_directory()` knows which file is the newest baseline (`src/schema/migration_files.cpp:65`, `:425`) but returns plain migrations. So `migrate()` cannot tell row 1's two cases apart.\n- An unlisted recorded id that is not `complete` (a migration that stopped partway, then its file was deleted) is never resumed and never reported.\n\n*Cost:* `migrate()` and `pending_migrations()` already read every history row into `records` in one query, so the check needs no extra round trip. It touches no fingerprint.\n\n*What a caller can do today:* take `applied_migrations()`, subtract the list's ids, and treat anything at or above the list's first id as missing. Helbreath has said it will not work around it.\n\n*Shapes that fit the existing API (to settle against the full text):*\n1. **A read call,** the mirror of `pending_migrations()`: recorded ids the list leaves out, each with where it sorts (superseded, missing or ahead) and its `AppliedMigration`. Nothing is refused, and the caller decides.\n2. **An opt-in refusal** in `MigrateOptions`, off by default so every current caller behaves as it did. It raises `migration_history_error` with a new `MigrationRefusal` kind, carrying the id, before anything runs.\n3. **A baseline flag on `Migration`,** set by `migrations_from_directory()`, so ids below a first migration that is not a baseline count as missing too.\n\n**Not known:** whether Helbreath wants the error, the list or both; whether \"the database is ahead of the code\" (row 3) should count; and whether a superseded id should be reported at all.\n\n**Done when:** to be written against the full requirement. At the least:\n- a recorded id inside the listed range that the list leaves out is reported;\n- ids a baseline replaced are not;\n- with the option off, `migrate()` behaves exactly as in rc.14.\n"
+}
