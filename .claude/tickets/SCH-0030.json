@@ -1,7 +1,7 @@
 {
   "id": "SCH-0030",
   "summary": "A multi-row upsert whose row count varies per call prepares a statement on almost every call: keep one shape prepared whatever the row count (Helbreath HB-0259)",
-  "status": "in_review",
+  "status": "done",
   "severity": "medium",
   "owner_area": "query",
   "target_patch": "next",
@@ -14,9 +14,11 @@
   ],
   "author": "peer",
   "created": "2026-10-01T14:47:22Z",
-  "updated": "2026-10-01T18:25:07Z",
+  "updated": "2026-10-01T18:25:08Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "42b11fa"
+    ],
     "files": [
       "include/schemata/query/bulk.h"
     ],
