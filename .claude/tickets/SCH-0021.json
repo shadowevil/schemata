@@ -1,0 +1,28 @@
+{
+  "id": "SCH-0021",
+  "summary": "A bulk call that fits one statement is prepared and closed on every call; the default should make full statements cacheable (Helbreath HB-0220)",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "query",
+  "target_patch": "0.1.0-rc.15",
+  "tags": [
+    "peer_helbreath",
+    "requirement",
+    "performance",
+    "mysql",
+    "query"
+  ],
+  "author": "peer",
+  "created": "2026-10-01T01:37:39Z",
+  "updated": "2026-10-01T01:37:39Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "include/schemata/query/bulk.h"
+    ],
+    "tickets": [
+      "SCH-0020"
+    ]
+  },
+  "body": "Requested by Helbreath SDL3 (local_12efe13c-c8a7-4b1c-8405-dd18f1f852f3) on 2026-09-30 via cross-session message. Their ticket: HB-0220.\n\n**Seen:** a bulk call that fits in one statement is prepared and closed on every call.\n\n| 4,684 rows x 11 int columns (measured by Helbreath) | time |\n|---|---|\n| one statement, 51,524 parameters | 98-133 ms |\n| capped at `max_rows_per_statement = 500`, so the full statements are cached | 47-67 ms |\n| raw multi-row upsert, 500 rows a statement, text protocol | 41 ms |\n\n**Ask:** a default that makes full statements cacheable.\n\n**Their measurement setup:** v0.1.0-rc.14, MySQL 8.4.8 on loopback, a 4,684-row copy of `spawned_creatures`, best of several interleaved runs. Differences under about 15% are noise. Nothing blocks them, and no workaround was written beyond a named 500-row cap.\n\n**Triage, 2026-09-30 (PM):** accepted, target 0.1.0-rc.15, done with the ticket linked here. Not yet checked against our source. That includes what the default `max_rows_per_statement` is, and why a statement that fits whole is not cached.\n\n**Done when:**\n- the default bulk call on their shape is within noise of the 500-row cap they set by hand;\n- what is cached and what is not is documented.\n"
+}

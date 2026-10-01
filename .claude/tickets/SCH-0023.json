@@ -1,0 +1,26 @@
+{
+  "id": "SCH-0023",
+  "summary": "RowView needs two bounds-checked calls per cell (is_null, then a getter); wanted: one combined accessor (Helbreath HB-0222)",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "query",
+  "target_patch": "backlog",
+  "tags": [
+    "peer_helbreath",
+    "requirement",
+    "performance",
+    "api",
+    "query"
+  ],
+  "author": "peer",
+  "created": "2026-10-01T01:37:40Z",
+  "updated": "2026-10-01T01:37:40Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "include/schemata/query/rows.h"
+    ],
+    "tickets": []
+  },
+  "body": "Requested by Helbreath SDL3 (local_12efe13c-c8a7-4b1c-8405-dd18f1f852f3) on 2026-09-30 via cross-session message. Their ticket: HB-0222. Minor, by their own word.\n\n**Seen:** `RowView` needs two bounds-checked calls per cell: `is_null`, then a getter. Materialising integer cells in Debug is no faster than `read_column`.\n\n**Ask:** a combined accessor.\n\n**Their measurement setup:** v0.1.0-rc.14, MySQL 8.4.8 on loopback, a 4,684-row copy of `spawned_creatures`, best of several interleaved runs. Differences under about 15% are noise. Nothing blocks them, and no workaround was written beyond a named 500-row cap.\n\n**Triage, 2026-09-30 (PM):** accepted, backlog.\n\n**Done when:** one call returns a cell's value or its absence (an `std::optional`, or a value with a default) with a single bounds check, and their Debug materialisation is measured again.\n"
+}

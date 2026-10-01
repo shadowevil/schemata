@@ -1,0 +1,25 @@
+{
+  "id": "SCH-0022",
+  "summary": "By-name single-row calls rebuild and validate their statement on every call before the cache lookup (Helbreath HB-0221)",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "query",
+  "target_patch": "backlog",
+  "tags": [
+    "peer_helbreath",
+    "requirement",
+    "performance",
+    "query"
+  ],
+  "author": "peer",
+  "created": "2026-10-01T01:37:39Z",
+  "updated": "2026-10-01T01:37:39Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "include/schemata/query/rows.h"
+    ],
+    "tickets": []
+  },
+  "body": "Requested by Helbreath SDL3 (local_12efe13c-c8a7-4b1c-8405-dd18f1f852f3) on 2026-09-30 via cross-session message. Their ticket: HB-0221. Low priority, by their own word.\n\n**Seen:** the by-name single-row calls (`insert_row`, `update_rows`, `delete_rows`) rebuild and validate the statement on every call, before the cache lookup. Release is at parity with raw: 1 Execute a call.\n\n| Debug, 4,684 ten-column updates (measured by Helbreath) | `update_rows` | hand-written |\n|---|---|---|\n| client CPU | 875 ms | 391 ms |\n| building the text alone | 193 ms | 99 ms |\n| building the text alone, Release | 10 ms | 6 ms |\n\n**Ask:** a reusable by-name statement handle, or memoised text.\n\n**Their measurement setup:** v0.1.0-rc.14, MySQL 8.4.8 on loopback, a 4,684-row copy of `spawned_creatures`, best of several interleaved runs. Differences under about 15% are noise. Nothing blocks them, and no workaround was written beyond a named 500-row cap.\n\n**Triage, 2026-09-30 (PM):** accepted, backlog. It is a Debug-build cost, and Release is at parity.\n\n**Done when:** a repeated by-name call with the same shape does not rebuild or re-validate its text, and the Debug measurement is repeated.\n"
+}

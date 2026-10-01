@@ -1,0 +1,26 @@
+{
+  "id": "SCH-0020",
+  "summary": "A short bulk call is never cached and re-reads max_allowed_packet: a one-row upsert_rows is 4 wire commands (Helbreath HB-0219)",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "query",
+  "target_patch": "0.1.0-rc.15",
+  "tags": [
+    "peer_helbreath",
+    "requirement",
+    "performance",
+    "mysql",
+    "query"
+  ],
+  "author": "peer",
+  "created": "2026-10-01T01:37:39Z",
+  "updated": "2026-10-01T01:37:39Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "include/schemata/query/bulk.h"
+    ],
+    "tickets": []
+  },
+  "body": "Requested by Helbreath SDL3 (local_12efe13c-c8a7-4b1c-8405-dd18f1f852f3) on 2026-09-30 via cross-session message. Their ticket: HB-0219.\n\n**Seen:** short bulk calls are never cached, and each one re-reads the packet size. A one-row `upsert_rows` is 4 wire commands: an Execute for `max_allowed_packet`, then Prepare, Execute and Close (counted in `performance_schema`).\n\n| 1,000 single-row upserts in one transaction (Release; measured by Helbreath) | time |\n|---|---|\n| `upsert_rows`, one row a call | 356-445 ms |\n| raw prepared statement | 123-151 ms |\n\n**Ask:** keep `max_allowed_packet` per connection, and run a short statement through the statement cache; or ship a single-row `upsert_row`.\n\n**Their measurement setup:** v0.1.0-rc.14, MySQL 8.4.8 on loopback, a 4,684-row copy of `spawned_creatures`, best of several interleaved runs. Differences under about 15% are noise. Nothing blocks them, and no workaround was written beyond a named 500-row cap.\n\n**Triage, 2026-09-30 (PM):** accepted, target 0.1.0-rc.15. It is done with the next ticket (the uncached full statement), once SCH-0014 has landed. Not yet checked against our source.\n\n**Done when:**\n- a repeated one-row bulk call costs one Execute after the first call, counted the way they counted it;\n- `max_allowed_packet` is read once per connection;\n- the 1,000-upsert measurement is repeated.\n"
+}
