@@ -1,7 +1,7 @@
 {
   "id": "SCH-0028",
   "summary": "The cap on kept partial-size bulk statements is a constant (16), not an option: a caller with more row counts than that prepares on most calls (Helbreath)",
-  "status": "in_review",
+  "status": "done",
   "severity": "low",
   "owner_area": "query",
   "target_patch": "next",
@@ -16,7 +16,9 @@
   "created": "2026-10-01T05:53:30Z",
   "updated": "2026-10-01T06:16:29Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "b9ebf81"
+    ],
     "files": [
       "include/schemata/query/bulk.h"
     ],
