@@ -1,7 +1,7 @@
 {
   "id": "SCH-0024",
   "summary": "Adopt ticket system 1.2.2 (Ticket Master release tickets-v1.2.2: a safer writer in tickets.py, B41)",
-  "status": "in_progress",
+  "status": "done",
   "severity": "low",
   "owner_area": "tooling",
   "target_patch": "next",
@@ -12,7 +12,9 @@
   "created": "2026-10-01T01:40:41Z",
   "updated": "2026-10-01T01:44:23Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "225cc6a"
+    ],
     "files": [],
     "tickets": [
       "SCH-0010"
