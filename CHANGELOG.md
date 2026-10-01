@@ -3,7 +3,7 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## v0.1.0-rc.15 -- unreleased
+## v0.1.0-rc.15 -- 2026-09-30
 
 What the pilot asked for after rc.14 (SCH-0011): a migration file deleted
 after a database ran it is noticed. An edit to an applied migration has always
