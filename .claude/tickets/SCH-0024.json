@@ -1,0 +1,22 @@
+{
+  "id": "SCH-0024",
+  "summary": "Adopt ticket system 1.2.2 (Ticket Master release tickets-v1.2.2: a safer writer in tickets.py, B41)",
+  "status": "in_progress",
+  "severity": "low",
+  "owner_area": "tooling",
+  "target_patch": "next",
+  "tags": [
+    "tooling"
+  ],
+  "author": "peer",
+  "created": "2026-10-01T01:40:41Z",
+  "updated": "2026-10-01T01:44:23Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "SCH-0010"
+    ]
+  },
+  "body": "Requested by Ticket Master (local_451565c9-f98f-43c3-b579-311b177355d3) on 2026-09-30 via cross-session message.\n\nTicket Master released 1.2.2 (tag `tickets-v1.2.2`), a patch with no config or schema change.\n\n**What changes for us (B41, in `tickets.py`):**\n- `new` creates exclusively and never overwrites. On an id race it takes the next id, so the id has to be read from the \"created <id>\" line.\n- `set` writes to a temp file and then replaces.\n- A line-ending character in a summary or target is refused, and `validate` reports one.\n\n**What does not affect us:** the `import` mode (B40) is for migrations only, and the hooks changed but we do not run them.\n\n**Steps:**\n- copy the tool folder (only `tickets.py` differs);\n- add `.claude/tickets/*.tmp` to `.gitignore`;\n- set the skill's version row to 1.2.2, after a read-only review;\n- check with `identify`;\n- commit, and tell Ticket Master.\n\n**Done when:** `identify` shows 1.2.2 with 14/14 product files matching, the skill row reads 1.2.2, `validate` passes, the viewer is running again, and Ticket Master has been told.\n\n**Installed, 2026-09-30:** tickets.py from the 1.2.2 export, the `.claude/tickets/*.tmp` ignore rule, the rules doc additions and the skill version row. A separate read-only reviewer passed the staged skill (one byte differs from the installed 1.2.1 skill: the version row). `release.py identify` answers closest release 1.2.2, 14 of 14 product files match, 0 local changes; `validate` passes on 24 tickets; the viewer answers on 18510. Hooks stay uninstalled.\n"
+}

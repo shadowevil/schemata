@@ -83,3 +83,6 @@ Thumbs.db
 # worktree of this repository, not content of it.
 # ---------------------------------------------------------------------------
 .claude/worktrees/
+
+# The ticket CLI writes through a short-lived .tmp file; a killed run can leave one behind.
+.claude/tickets/*.tmp

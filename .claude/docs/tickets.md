@@ -3,7 +3,7 @@
 Tickets are Schemata's queue of findings and asks. The system was adopted from the Helbreath project on
 2026-09-30 at the user's request (Helbreath's `src/tools/tickets/` and `.claude/tickets/`, adapted), so the
 two boards work the same way and can hand issues to each other (sect. 5a). Since then the ticket system's
-source belongs to the `Ticket Master` session (sect. 6); we run its release 1.2.1. **Chat is still where a
+source belongs to the `Ticket Master` session (sect. 6); we run its release 1.2.2. **Chat is still where a
 finding is reported; the ticket is where it is kept.** The `tickets` project skill
 (`.claude/skills/tickets/SKILL.md`) is the procedure for reading, filing, updating and closing; this doc holds
 the rules it follows. Where they differ, this doc wins.
@@ -64,7 +64,7 @@ backup.
 | field | meaning |
 |---|---|
 | `id` | `SCH-` + four or more digits; the file name |
-| `summary` | one line (max 200) saying what is wrong or wanted |
+| `summary` | one line (max 200) saying what is wrong or wanted; a line break is refused |
 | `body` | GitHub-flavoured markdown (tables, task lists, fenced code, links, images): the finding, the **measured facts**, the ask, and "done when". Cite code by function or `file:line (as of <date>)`. A peer board's ticket is cited here, by id and absolute JSON path (sect. 5a) |
 | `tags` | names from `tags.json`; add a tag there first (with a colour readable on both themes). Names are `[a-z0-9_]`, so the peer tag is `peer_helbreath` |
 | `status` | `open` / `in_progress` / `in_review` / `blocked` / `done` / `wont_do`. The viewer shows `open` as a gray **TODO** and `in_review` as **In review**; the stored values stay as written. `in_review` counts as active |
@@ -96,7 +96,11 @@ python tools/tickets/tickets.py list --active --owner drivers
 python tools/tickets/tickets.py list --tag mysql --severity high,medium --text deadlock
 python tools/tickets/tickets.py show SCH-0005
 python tools/tickets/tickets.py validate
+python tools/tickets/tickets.py import <scratchpad>/records.json --dry-run
 ```
+
+`import` creates many tickets from one JSON file, with their original dates. It is for migrating from another
+tracker (Ticket Master's `ADOPTING.md`, "Migrating from another tracker"), not for daily filing.
 
 - `new` takes the next free id; `--body-file -` reads the body from stdin. Defaults: `--status open`,
   `--target next`.
@@ -274,12 +278,12 @@ running viewer. Nobody else edits them.
   matches a release outside its Settings rows is what lets `release.py identify` tell which version we run.
   (Our 1.0.0 copy carried local changes, queued upstream as B6, B7 and B9; 1.1.0 ships all three, so none
   remain.)
-- **Releases.** We run its release 1.2.1. When Ticket Master announces one, the PM files it as a request
+- **Releases.** We run its release 1.2.2. When Ticket Master announces one, the PM files it as a request
   (sect. 5a, the provenance line naming `Ticket Master`), sets that ticket `in_progress` for the upgrade, and
   follows Ticket Master's `docs/UPGRADING.md`: take the release whole, keep our configuration, have a skill or
   hook change reviewed by a separate read-only agent before install, record the version in the skill's
   Settings, commit, and tell Ticket Master the version we now run. 1.1.0 was adopted under SCH-0008, 1.2.0
-  under SCH-0009, 1.2.1 under SCH-0010.
+  under SCH-0009, 1.2.1 under SCH-0010, 1.2.2 under SCH-0024.
 - **Hooks** (optional). Where installed, the ticket-system hooks live in `.claude/hooks/tickets/`, write their
   logs to `build/hooks/tickets/`, and only log; they never block. One of them (T2) looks for an `in_progress`
   or `in_review` ticket requested by Ticket Master before a write into the tool's source. Installing them in a
