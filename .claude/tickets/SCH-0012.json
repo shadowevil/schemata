@@ -1,0 +1,26 @@
+{
+  "id": "SCH-0012",
+  "summary": "copy_schema moves rows through the client: a schema backup is slower than a server-side INSERT ... SELECT (Helbreath measurement)",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "schema",
+  "target_patch": "backlog",
+  "tags": [
+    "performance",
+    "copy",
+    "mysql"
+  ],
+  "author": "pm",
+  "created": "2026-10-01T00:06:08Z",
+  "updated": "2026-10-01T00:06:08Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "src/schema/copy.cpp"
+    ],
+    "tickets": [
+      "SCH-0011"
+    ]
+  },
+  "body": "A measurement from Helbreath SDL3, sent 2026-09-30 with the full text of SCH-0011 and marked \"a measurement and not a request\". They adopted `DiffOptions::backup_schema` as it is. It is filed so the number is kept.\n\n| what (their 27-table, 53,243-row world schema, MySQL 8.4.8; measured by Helbreath) | Debug | Release |\n|---|---|---|\n| `backup_schema` (`copy_schema` inside `ensure_schema`), v0.1.0-rc.14 | 2.0-2.1 s | 1.5-1.8 s |\n| their old hand-written `CREATE TABLE ... LIKE` + `INSERT ... SELECT` | 0.9-1.9 s | 1.1-1.2 s |\n\nThey put the row movement alone at about 1.0-1.5 s against 0.6-0.7 s.\n\n**Cause, as they read it:** `copy_schema` moves rows through the client in pages of at most 2,000, where `INSERT ... SELECT` stays inside the server.\n\n**Not known (not checked against our source):**\n- Whether the client-side paging is what our strict copy needs. The copy handles an ENUM's error value row by row and counts warnings (`src/schema/copy.cpp`, the rc.13 work).\n- Whether a server-side `INSERT ... SELECT` under `STRICT_ALL_TABLES`, inside the same snapshot, could do the common case and fall back to pages only for a table that holds an error value.\n\nNobody is blocked. Helbreath runs it only on its DEV destructive opt-in, and values the consistent snapshot and the lock.\n\n**Done when:** either a same-server copy of a table with no ENUM/SET error values stays inside the server, with the measurement repeated, or this is closed `wont_do` with the reason the client path is required.\n"
+}
