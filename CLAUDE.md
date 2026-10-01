@@ -18,6 +18,12 @@ the rules are `.claude/docs/tickets.md`; the CLI is `python tools/tickets/ticket
   what verified it. Commit the ticket edit with the next change set.
 - **Blocked or dropped work** gets `blocked` or `open`, plus a line saying why. A peer's issue is filed and
   triaged (target, note) as soon as it arrives.
+- **A requirement that arrives fully fleshed out is started without waiting for the user** (user rule,
+  2026-09-30: "when you receive a requirement that is fully fleshed out, you don't have to wait on me,
+  especially if it makes sense"). When a peer's requirement is complete (what, why and acceptance) and makes
+  sense, the PM triages it, sets its ticket `in_progress`, runs the implement-then-review loop and lands it,
+  then reports. A preview, an unclear ask, or one that does not make sense is still raised with the user
+  first. Cutting a release stays the user's call.
 - **Check the board before reporting a status to the user:** `list --active`. It must match what is actually
   in flight, and any drift is fixed first.
 - Make sure the viewer runs on 18510 at session start and after a long quiet gap.

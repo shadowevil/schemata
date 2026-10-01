@@ -1,7 +1,7 @@
 {
   "id": "SCH-0011",
   "summary": "Report recorded migrations the supplied list leaves out, so a deleted migration file is noticed (Helbreath, from HB-0143)",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "schema",
   "target_patch": "0.1.0-rc.15",
@@ -13,7 +13,7 @@
   ],
   "author": "peer",
   "created": "2026-10-01T00:04:05Z",
-  "updated": "2026-10-01T00:06:08Z",
+  "updated": "2026-10-01T00:19:45Z",
   "links": {
     "commits": [],
     "files": [
