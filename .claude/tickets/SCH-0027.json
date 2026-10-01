@@ -1,0 +1,30 @@
+{
+  "id": "SCH-0027",
+  "summary": "Cut v0.1.0-rc.15 (SCH-0011, SCH-0013, SCH-0014, SCH-0020, SCH-0021, SCH-0025)",
+  "status": "done",
+  "severity": "low",
+  "owner_area": "release",
+  "target_patch": "0.1.0-rc.15",
+  "tags": [
+    "build",
+    "test"
+  ],
+  "author": "pm",
+  "created": "2026-10-01T03:56:27Z",
+  "updated": "2026-10-01T04:07:09Z",
+  "links": {
+    "commits": [
+      "c008a82"
+    ],
+    "files": [],
+    "tickets": [
+      "SCH-0011",
+      "SCH-0013",
+      "SCH-0014",
+      "SCH-0020",
+      "SCH-0021",
+      "SCH-0025"
+    ]
+  },
+  "body": "The user asked on 2026-09-30 to cut rc.15, by the same process as rc.14 (SCH-0007, dd9de4c):\n- date the CHANGELOG section;\n- add rc.14 (dd9de4c) to the upgrade baselines in `tests/upgrade/upgrade.cmake`;\n- verify locally (CI is not pursued; Windows MSVC plus WSL GCC is the bar);\n- commit, then tag `v0.1.0-rc.15` and push it.\n\n**Contents:** SCH-0011 (021b50d), SCH-0014 / SCH-0013 / SCH-0025 (80f4acf), SCH-0020 / SCH-0021 (930cfb0).\n\n**Verification scope:** MSVC Debug and Release in `out/build/dual` with the upgrade tests on, against MySQL 8.4 on 3306; GCC under WSL with `-Werror` (`tools/gcc_check.sh`); the SQLite floor versions (`tools/sqlite_floor.sh`). MariaDB is left out, by the user's standing call.\n\n**Done when:** the tag is pushed and every verification result is recorded here.\n\n**Cut, 2026-09-30 (PM):** c008a82, tag `v0.1.0-rc.15` pushed.\n\n| check | result |\n|---|---|\n| MSVC Debug, `out/build/dual`, MySQL 8.4 on 3306, rc.14 (dd9de4c) added as upgrade baseline | 12/13 passed, `upgrade_mariadb` skipped (MariaDB out of scope) |\n| MSVC Release, same | 12/13 passed, `upgrade_mariadb` skipped |\n| GCC under WSL with `-Werror` (`tools/gcc_check.sh`), Debug and Release | 7/7 each |\n| SQLite floor (`tools/sqlite_floor.sh`): 3.34.1, 3.35.5, 3.37.2 | 7/7 each |\n\nBoth builds exited 0 with no errors or warnings; the test binaries are dated 22:58 (Debug) and 23:04 (Release), after the last source change. A first WSL run did not start (Git Bash rewrote the script path, exit 127) and was rerun with path conversion off. No `schemata*` database is left on 3306.\n"
+}
