@@ -119,7 +119,9 @@ struct DirectoryOptions {
 ///
 /// Only the newest baseline and the files after it are returned; the older
 /// ones are listed, their headers checked and their names held to the rules
-/// above, but not read further or returned. `migrate()` takes such a list as
+/// above, but not read further or returned -- `list_migration_directory()`
+/// returns their ids beside the list, as `superseded`. `migrate()` takes such
+/// a list as
 /// it promises to: a recorded migration the list leaves out is not run, not
 /// compared and not refused -- it still anchors the order rule, and the
 /// baseline sorts after every file it replaced. So on a database that
@@ -130,6 +132,21 @@ struct DirectoryOptions {
 /// no database had yet. A baseline that has run is compared with what it was,
 /// as any migration is, so a baseline is never edited once shipped: squash
 /// again into a newer one.
+///
+/// **A superseded file stays on disk** where a deleted migration is to be
+/// noticed. A baseline makes the files before it unnecessary to a new
+/// database, and deleting them looks like tidying up; but to `migrate()` a
+/// database that ran a file since deleted and one that ran a file a baseline
+/// replaced are the same thing, a recorded id the list leaves out. What tells
+/// them apart is the file still being there. `list_migration_directory()`
+/// reports the replaced files' ids as `DirectoryListing::superseded`; passed
+/// as `MigrateOptions::known_ids` with `MigrateOptions::refuse_missing` set,
+/// a recorded id that no file in the directory names -- before the baseline
+/// or after it -- is refused as `MigrationRefusal::missing`. Delete a
+/// superseded file under that check and every database that ran it is refused:
+/// the directory is append-only, a baseline included. This function returns
+/// the list alone, which is all a caller that does not ask for the check
+/// needs.
 ///
 /// **What each migration holds.** `origin` is the file's path, `directory`
 /// joined with the file's name. `content_hash` is the hash of the file's
@@ -161,5 +178,53 @@ struct DirectoryOptions {
 [[nodiscard]] std::vector<Migration> migrations_from_directory(
     const std::filesystem::path& directory, Dialect dialect,
     const DirectoryOptions& options = {});
+
+/// What a directory of migration files holds: the list to run, and the ids of
+/// the files a baseline took out of it.
+struct DirectoryListing {
+    /// What `migrations_from_directory()` returns: the newest baseline and
+    /// the files after it, in order, or every file where none is a baseline.
+    std::vector<Migration> migrations;
+
+    /// The ids of the files before the newest baseline, in order: the
+    /// migrations it replaced, whose files are still in the directory. Empty
+    /// where no file is a baseline, or the first is. With two baselines it
+    /// holds everything before the newer -- the older baseline too.
+    ///
+    /// For `MigrateOptions::known_ids`. A database that ran these has them on
+    /// record, and `migrations` names none of them, so under
+    /// `MigrateOptions::refuse_missing` they would each read as a file
+    /// deleted. Here they are vouched for by the only thing that can: the
+    /// file being there.
+    std::vector<std::string> superseded;
+};
+
+/// `migrations_from_directory()`, with the ids of the files it leaves out.
+///
+/// The same listing, held to the same rules and refused for the same faults,
+/// by the same exceptions -- whose messages name `migrations_from_directory()`
+/// whichever of the two was called; `migrations_from_directory()` is this
+/// call's `migrations`. What this adds is `superseded`, which that call works
+/// out and drops.
+///
+/// It is what lets a deleted migration file be told from a superseded one:
+///
+///     const auto listing = list_migration_directory(dir, db->dialect());
+///     MigrateOptions options;
+///     options.refuse_missing = true;
+///     options.known_ids      = listing.superseded;
+///     migrate(*db, listing.migrations, options);
+///
+/// Every `.sql` file in the directory is then named, in `migrations` or in
+/// `known_ids`, and a database that has recorded an id none of them has is
+/// refused as `MigrationRefusal::missing`. So the superseded files have to
+/// stay where they are: see "A superseded file stays on disk" above.
+///
+/// Nothing is sent to a database.
+///
+/// \throws as `migrations_from_directory()`.
+[[nodiscard]] DirectoryListing list_migration_directory(const std::filesystem::path& directory,
+                                                        Dialect                      dialect,
+                                                        const DirectoryOptions& options = {});
 
 } // namespace schemata

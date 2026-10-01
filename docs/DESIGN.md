@@ -772,8 +772,8 @@ public APIs take one from the caller instead, and each goes through the same
 - The target schema of `DiffOptions::schema` (`ensure_schema()`) and
   `MigrateOptions::schema` (`migrate()`), and the `schema` argument of
   `verify_schema()` (free and on `Context`), `read_schema()`,
-  `recorded_fingerprint()`, `applied_migrations()` and `pending_migrations()`:
-  the schema name, sent as `USE`.
+  `recorded_fingerprint()`, `applied_migrations()`, `pending_migrations()` and
+  `missing_migrations()`: the schema name, sent as `USE`.
 - `SchemaBinding::name` in `DiffOptions::schema_bindings`: the schema name, in
   the `REFERENCES` of a key into it.
 - The DDL builders of `<schemata/sql/ddl.h>` that take a name as a string --
@@ -1741,6 +1741,35 @@ the ids a database recorded anchor `migrate()`'s order rule whether the list
 holds them or not, so one numbered lower is refused as out of order, and an
 existing file given the `-- baseline` line has changed, and is refused as
 changed.
+
+That a recorded migration the list leaves out is not looked at is also what
+hides a deleted file: to `migrate()`, a migration a baseline replaced and one
+whose file was removed after it ran are the same thing. Telling them apart
+from where the id sorts was considered and dropped. It needs a baseline flag
+on `Migration`, it cannot say which of two unlisted ids below a baseline was
+replaced and which was deleted, and it makes "the database is ahead of the
+code" a third case with a rule of its own. The pilot's rule is simpler and
+decides all three: **a superseded file stays on disk**, so a directory is
+append-only even after a baseline, and "missing" is a recorded id that no
+known file names. Nothing is inferred from order.
+
+So the check is three small things. `list_migration_directory()` returns the
+ids of the files before the newest baseline beside the list -- the loader
+already listed them and read their headers, and dropped them.
+`MigrateOptions::known_ids` takes them, or the ids a hand-squashed list
+replaced: the caller vouching for an id is the only way `migrate()`, which
+sees a list and never a directory, can know a file is there. And
+`MigrateOptions::refuse_missing` refuses a recorded id in neither, as
+`MigrationRefusal::missing`, beside the other history checks and before
+anything runs. It is off by default because on would refuse every existing
+caller of a baseline, who passes no `known_ids`; off, nothing is read that
+was not read before. `missing_migrations()` is the same function over the same
+rows, returned instead of thrown, so the two cannot disagree; it takes a list
+rather than a directory so a caller that builds its list in code has it too,
+and returns the history rows rather than ids because the caller holds nothing
+else about a migration it no longer has. Ids are compared as bytes, as the
+history is keyed: a known id in another case names nothing, and the refusal
+says so, where a listed one that never ran is still a `case_twin` first.
 
 The header is the leading block of `--` lines, read as `key: value`, keys
 ignoring case. Only `phase`, `baseline` and the caller's note directive are

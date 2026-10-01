@@ -448,6 +448,9 @@ MYSQL_MIGRATION_TEST(an_empty_list_is_a_no_op)
 MYSQL_MIGRATION_TEST(a_migration_with_no_statements_still_counts_as_run)
 MYSQL_MIGRATION_TEST(a_migration_renamed_by_case_after_it_ran_is_refused)
 MYSQL_MIGRATION_TEST(ids_a_server_collation_would_equate_are_separate_migrations)
+MYSQL_MIGRATION_TEST(a_recorded_migration_nothing_names_is_refused_where_asked)
+MYSQL_MIGRATION_TEST(a_missing_migration_that_never_finished_is_reported)
+MYSQL_MIGRATION_TEST(a_deleted_migration_file_is_refused_and_a_superseded_one_is_not)
 
 #define MYSQL_TYPES_TEST(name) TEST(mysql, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MYSQL_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::types_roundtrip::name([&scratch] { return scratch.connect(); }); }
 #define MYSQL_TYPES_TEST_ARG(name, arg) TEST(mysql, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MYSQL_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::types_roundtrip::name([&scratch] { return scratch.connect(); }, arg); }

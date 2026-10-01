@@ -512,7 +512,10 @@ window.SCHEMATA_DOCS.push({
              'checksum', 'pending_migrations', 'applied_migrations', 'dry_run',
              'allow_changed', 'allow_out_of_order', 'lock_timeout_seconds', 'rename',
              'backfill', 'idempotent', 'migrations_table', 'GET_LOCK',
-             'migrations_from_directory', 'DirectoryOptions', 'FileHash', 'baseline'],
+             'migrations_from_directory', 'DirectoryOptions', 'FileHash', 'baseline',
+             'list_migration_directory', 'DirectoryListing', 'superseded', 'known_ids',
+             'refuse_missing', 'missing_migrations', 'MigrationRefusal', 'missing',
+             'deleted migration'],
   body: String.raw`
 <h2 id="why">What migrations are for</h2>
 
@@ -614,6 +617,8 @@ struct schemata::MigrateResult {
     bool allow_changed        = false;
     bool allow_out_of_order   = false;
     int  lock_timeout_seconds = 30;
+    bool refuse_missing       = false;
+    std::vector&lt;std::string&gt; known_ids;
 };</div>
   <div class="api-body">
     <p><strong><code>allow_changed</code></strong> &mdash; accepts a migration whose statements
@@ -633,6 +638,21 @@ struct schemata::MigrateResult {
     would rather retry wants. <em>MySQL family only</em>: SQLite's lock is the database's own
     write lock, so how long a second process waits for it is the connection's
     <code>busy_timeout</code>.</p>
+    <p><strong><code>refuse_missing</code></strong> &mdash; refuses a database that has
+    recorded a migration nothing given names. Off by default, and off a recorded id the list
+    leaves out is not looked at: that is what lets a baseline replace older migrations, and
+    also what lets a migration file be deleted after it ran with nothing noticing. On, every
+    row of the history table must be named by a migration in the list or by an id in
+    <code>known_ids</code>; one that is neither raises <code>migration_history_error</code>
+    with <code>kind() == MigrationRefusal::missing</code> and <code>id()</code> the lowest such
+    id, before anything runs &mdash; in a dry run, in every pass of a phased startup, and for
+    an empty list too. A database a newer build has migrated is refused as well. A recorded
+    migration that stopped partway and is named by nothing is missing like any other, and the
+    message says it never finished.</p>
+    <p><strong><code>known_ids</code></strong> &mdash; recorded ids the caller vouches for
+    though the list does not hold them: <code>DirectoryListing::superseded</code>, or the ids
+    a list squashed by hand replaced. Read only with <code>refuse_missing</code>. Compared byte
+    for byte, as the history is keyed: an id that differs only in case names nothing.</p>
   </div>
 </div>
 
@@ -673,6 +693,35 @@ struct schemata::DirectoryOptions {
     <code>FileHash::fnv1a64</code> for the standard FNV-1a 64 (sixteen lowercase hex digits) a
     history recorded by another loader may hold. A file is read again only to run, and refused
     with <code>migration_error</code> if it changed on disk since it was listed.</p>
+  </div>
+</div>
+
+<h3 id="deleted-files">Noticing a deleted file</h3>
+
+<div class="api">
+  <div class="api-sig">struct schemata::DirectoryListing {
+    std::vector&lt;Migration&gt;   migrations;  <span class="tok-comment">// what migrations_from_directory() returns</span>
+    std::vector&lt;std::string&gt; superseded;  <span class="tok-comment">// ids of the files before the newest baseline</span>
+};
+
+[[nodiscard]] DirectoryListing schemata::list_migration_directory(
+    const std::filesystem::path&amp; directory, Dialect dialect,
+    const DirectoryOptions&amp; options = {});</div>
+  <div class="api-body">
+    <p>A migration file deleted after a database ran it is not noticed by default: a recorded
+    id the list leaves out is also exactly what a baseline looks like. What tells the two apart
+    is the file still being there, so <code>list_migration_directory()</code> returns the ids
+    of the files the newest baseline replaced beside the list, to be passed as
+    <code>MigrateOptions::known_ids</code>:</p>
+<pre><code data-lang="cpp">const auto listing = schemata::list_migration_directory("db/world/data", db-&gt;dialect());
+schemata::MigrateOptions options;
+options.refuse_missing = true;
+options.known_ids      = listing.superseded;
+schemata::migrate(*db, listing.migrations, options);</code></pre>
+    <p>A recorded id that no file in the directory names is then refused as
+    <code>MigrationRefusal::missing</code>. <strong>A superseded file has to stay on
+    disk</strong> for the check to pass: delete one and every database that ran it is refused.
+    Under the check a directory is append-only, a baseline included.</p>
   </div>
 </div>
 
@@ -723,6 +772,11 @@ applied_migrations(driver::Connection&amp; connection);
 [[nodiscard]] std::vector&lt;std::string&gt;
 pending_migrations(driver::Connection&amp;, const std::vector&lt;Migration&gt;&amp;);
 
+[[nodiscard]] std::vector&lt;AppliedMigration&gt;
+missing_migrations(driver::Connection&amp;, const std::vector&lt;Migration&gt;&amp;,
+                   const std::vector&lt;std::string&gt;&amp; known_ids = {},
+                   std::string_view schema = {});
+
 [[nodiscard]] std::string migration_checksum(const Migration&amp;);
 
 inline constexpr std::string_view migrations_table = "__schemata_migrations";</div>
@@ -733,6 +787,13 @@ inline constexpr std::string_view migrations_table = "__schemata_migrations";</d
     commonest way to call it &mdash; passing a list built on the spot &mdash; cannot hand back
     references to a vector that has already gone. A migration that died partway is pending: it
     still has statements left.</p>
+    <p><code>missing_migrations()</code> returns the recorded migrations that neither the list
+    nor <code>known_ids</code> names, in id order: the set
+    <code>MigrateOptions::refuse_missing</code> refuses, with nothing refused, for a caller
+    that would rather warn. It returns the history rows rather than ids &mdash; a missing
+    migration is in nothing the caller holds, so its row is all there is to say when it ran
+    and whether it finished. A read of the history alone: it never calls
+    <code>load_statements</code>.</p>
     <p><code>migration_checksum()</code> is exposed so a tool can show <em>why</em> a migration
     is reported as changed.</p>
   </div>

@@ -335,10 +335,10 @@ void read_header(MigrationFile& file, std::string_view note_key, Dialect dialect
     return detail::Fnv1a().add(bytes).hex();
 }
 
-/// `migrations_from_directory()`, but for turning a filesystem failure into a
+/// `list_migration_directory()`, but for turning a filesystem failure into a
 /// `migration_error` naming the path.
-std::vector<Migration> list_directory(const std::filesystem::path& directory, Dialect dialect,
-                                      const DirectoryOptions& options) {
+DirectoryListing list_directory(const std::filesystem::path& directory, Dialect dialect,
+                                const DirectoryOptions& options) {
     const auto note_key = lowered(trimmed(options.note_directive));
     if (note_key == "phase" || note_key == "baseline") {
         throw migration_error(std::format(
@@ -432,7 +432,17 @@ std::vector<Migration> list_directory(const std::filesystem::path& directory, Di
         }
     }
 
-    std::vector<Migration> out;
+    DirectoryListing listing;
+
+    // The files the newest baseline replaced: there, named by the rules and
+    // their headers read, so each is a migration the directory still knows
+    // though it hands over none of it.
+    listing.superseded.reserve(from);
+    for (std::size_t i = 0; i < from; ++i) {
+        listing.superseded.push_back(files[i].id);
+    }
+
+    auto& out = listing.migrations;
     out.reserve(files.size() - from);
     for (std::size_t i = from; i < files.size(); ++i) {
         auto&      file  = files[i];
@@ -467,14 +477,14 @@ std::vector<Migration> list_directory(const std::filesystem::path& directory, Di
         };
         out.push_back(std::move(migration));
     }
-    return out;
+    return listing;
 }
 
 } // namespace
 
-std::vector<Migration> migrations_from_directory(const std::filesystem::path& directory,
-                                                 Dialect                      dialect,
-                                                 const DirectoryOptions&      options) {
+DirectoryListing list_migration_directory(const std::filesystem::path& directory,
+                                          Dialect                      dialect,
+                                          const DirectoryOptions&      options) {
     try {
         return list_directory(directory, dialect, options);
     } catch (const HashFailure& failure) {
@@ -490,6 +500,12 @@ std::vector<Migration> migrations_from_directory(const std::filesystem::path& di
             std::format("schemata: migrations_from_directory(): cannot read a name in {}: {}",
                         shown(directory), e.code().message()));
     }
+}
+
+std::vector<Migration> migrations_from_directory(const std::filesystem::path& directory,
+                                                 Dialect                      dialect,
+                                                 const DirectoryOptions&      options) {
+    return list_migration_directory(directory, dialect, options).migrations;
 }
 
 } // namespace schemata

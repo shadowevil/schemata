@@ -167,7 +167,8 @@ argument on `migrate()`, `verify_schema()` and the ledger reads keeps each
 schema's history its own. The session's default schema is the same
 afterwards. An alias is resolved where the call has bindings --
 `ensure_schema()` and `verify_schema()`; `migrate()`, `applied_migrations()`,
-`pending_migrations()`, `recorded_fingerprint()` and `read_schema()` take the
+`pending_migrations()`, `missing_migrations()`, `recorded_fingerprint()` and
+`read_schema()` take the
 physical name, `options.schema_bindings.at("world").name` here. The multi-row
 writes reach one too, through `BulkOptions::schema` -- see below. Every call
 pointed at a schema this way needs the connection to have a default schema of
@@ -722,6 +723,32 @@ normalized, so one spelled in NFD records another id than in NFC. The
 hash is Schemata's own; `options.hash = FileHash::fnv1a64` takes the standard
 FNV-1a 64 of the bytes instead, for a history another loader recorded that
 way, and `options.hash_function` any other.
+
+A file deleted after a database ran it goes unnoticed by default, since a
+recorded id the list leaves out is also what a baseline looks like. To have
+it refused, list the directory with `list_migration_directory()`, which
+returns the same list and, beside it, the ids of the files the newest
+baseline replaced:
+
+```cpp
+const auto listing =
+    schemata::list_migration_directory("db/world/data", db->dialect(), options);
+schemata::MigrateOptions checked;
+// Every recorded id must be named: by the list, or by a file a baseline replaced.
+checked.refuse_missing = true;
+checked.known_ids      = listing.superseded;
+schemata::migrate(*db, listing.migrations, checked);
+```
+
+A recorded id that no file names is then refused as
+`MigrationRefusal::missing`, naming the lowest, before anything runs -- a
+deleted file, a renamed one, or a database a newer build has migrated. **A
+superseded file therefore stays on disk:** it is the file being there that
+tells a migration a baseline replaced from one that was deleted, so under the
+check a directory is append-only, a baseline included. A list built in code
+passes the ids it squashed as `known_ids` itself. `missing_migrations(*db,
+listing.migrations, listing.superseded)` is the same test as a read, returning
+the history rows nothing names, for a start-up that would rather warn.
 
 ### Schemata's own tables
 

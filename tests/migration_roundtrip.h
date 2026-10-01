@@ -1502,4 +1502,338 @@ inline void a_migration_file_named_outside_ascii_is_recorded_in_utf8(const OpenF
     CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM dm_cafe"), std::int64_t{0});
 }
 
+/// The ids of history rows, as `missing_migrations()` returns them.
+inline std::vector<std::string> ids_of(
+    const std::vector<schemata::AppliedMigration>& records) {
+    std::vector<std::string> out;
+    for (const auto& record : records) {
+        out.push_back(record.id);
+    }
+    return out;
+}
+
+/// What `MigrateOptions::refuse_missing` refuses, and what it leaves alone: a
+/// recorded id that neither the list nor `known_ids` names -- in the middle of
+/// the list, above its end (the database ahead of the code), all of them for
+/// an empty list -- with `missing_migrations()` returning the same set each
+/// time, and nothing changed for a caller that does not ask.
+inline void a_recorded_migration_nothing_names_is_refused_where_asked(const OpenFn& open) {
+    using schemata::MigrationRefusal;
+    auto db = open();
+    const Migration m1{"0001_a", "", {"CREATE TABLE mm_a (id INTEGER NOT NULL PRIMARY KEY)"}};
+    const Migration m2{"0002_b", "", {"CREATE TABLE mm_b (id INTEGER NOT NULL PRIMARY KEY)"}};
+    const Migration m3{"0003_c", "", {"CREATE TABLE mm_c (id INTEGER NOT NULL PRIMARY KEY)"}};
+
+    // A migration that would load its statements, to show the read never does.
+    int       loads = 0;
+    Migration lazy{"0009_lazy", "", {}};
+    lazy.content_hash    = "file:lazy";
+    lazy.load_statements = [&loads] {
+        ++loads;
+        return std::vector<std::string>{"SELECT 1"};
+    };
+
+    schemata::MigrateOptions strict;
+    strict.refuse_missing = true;
+    schemata::MigrateOptions strict_dry = strict;
+    strict_dry.dry_run                  = true;
+
+    // No history table yet: nothing recorded, so nothing missing, and the
+    // first run is refused nothing.
+    CHECK(schemata::missing_migrations(*db, {m1}).empty());
+    CHECK(schemata::missing_migrations(*db, {}).empty());
+    CHECK(!table_is_present(*db, "__schemata_migrations"));
+    CHECK(schemata::migrate(*db, {}, strict).applied.empty());
+    CHECK(!table_is_present(*db, "__schemata_migrations"));
+    CHECK_EQ(schemata::migrate(*db, {m1, m2, m3}, strict).applied.size(), std::size_t{3});
+
+    // Every recorded id in the list: nothing missing.
+    CHECK(schemata::missing_migrations(*db, {m1, m2, m3}).empty());
+    CHECK(schemata::migrate(*db, {m1, m2, m3}, strict).applied.empty());
+
+    // The database ahead of the code: a recorded id above the last listed.
+    {
+        const std::vector<Migration> older{m1, m2};
+        const auto missing = schemata::missing_migrations(*db, older);
+        CHECK(ids_of(missing) == std::vector<std::string>{"0003_c"});
+        CHECK(missing.front().complete);
+        CHECK(!missing.front().applied_at.empty());
+        const auto refused = refusal_of(*db, older, strict);
+        CHECK(refused.kind() == MigrationRefusal::missing);
+        CHECK_EQ(refused.id(), std::string{"0003_c"});
+        CHECK(refused.recorded_checksum().empty());
+        CHECK(std::string_view{refused.what()}.find("'0003_c'") != std::string_view::npos);
+        // Still a schema_error, for code that catches that.
+        CHECK_THROWS_AS(schemata::migrate(*db, older, strict), schemata::schema_error);
+        // Not asked: as it always was.
+        CHECK(schemata::migrate(*db, older).applied.empty());
+    }
+
+    // One from the middle of the list, and a dry run refuses it too.
+    {
+        const std::vector<Migration> holed{m1, m3};
+        CHECK(ids_of(schemata::missing_migrations(*db, holed)) ==
+              std::vector<std::string>{"0002_b"});
+        CHECK_EQ(refusal_of(*db, holed, strict).id(), std::string{"0002_b"});
+        const auto dry = refusal_of(*db, holed, strict_dry);
+        CHECK(dry.kind() == MigrationRefusal::missing);
+        CHECK_EQ(dry.id(), std::string{"0002_b"});
+    }
+
+    // Each pass of a phased startup takes the whole list, and refuses alike.
+    for (const auto phase : {schemata::MigrationPhase::before_schema,
+                             schemata::MigrationPhase::after_schema,
+                             schemata::MigrationPhase::any}) {
+        auto pass  = strict;
+        pass.phase = phase;
+        const auto refused = refusal_of(*db, {m1, m3}, pass);
+        CHECK(refused.kind() == MigrationRefusal::missing);
+        CHECK_EQ(refused.id(), std::string{"0002_b"});
+    }
+
+    // A list squashed by hand: the ids it replaced, vouched for.
+    {
+        const std::vector<Migration> squashed{m3};
+        CHECK(ids_of(schemata::missing_migrations(*db, squashed)) ==
+              (std::vector<std::string>{"0001_a", "0002_b"}));
+        // Several: the lowest is named, and the message counts the rest.
+        const auto both = refusal_of(*db, squashed, strict);
+        CHECK_EQ(both.id(), std::string{"0001_a"});
+        CHECK(std::string_view{both.what()}.find("1 more") != std::string_view::npos);
+
+        auto vouched      = strict;
+        vouched.known_ids = {"0001_a"};
+        CHECK(ids_of(schemata::missing_migrations(*db, squashed, vouched.known_ids)) ==
+              std::vector<std::string>{"0002_b"});
+        CHECK_EQ(refusal_of(*db, squashed, vouched).id(), std::string{"0002_b"});
+
+        // All of them, with one no database recorded and one the list holds
+        // too: neither is a fault.
+        vouched.known_ids = {"0002_b", "0001_a", "0000_never", "0003_c"};
+        CHECK(schemata::missing_migrations(*db, squashed, vouched.known_ids).empty());
+        CHECK(schemata::migrate(*db, squashed, vouched).applied.empty());
+
+        // A known id in another case names nothing: bytes, as the history is
+        // keyed. The message says what it found.
+        vouched.known_ids = {"0001_A", "0002_b"};
+        CHECK(ids_of(schemata::missing_migrations(*db, squashed, vouched.known_ids)) ==
+              std::vector<std::string>{"0001_a"});
+        const auto cased = refusal_of(*db, squashed, vouched);
+        CHECK(cased.kind() == MigrationRefusal::missing);
+        CHECK_EQ(cased.id(), std::string{"0001_a"});
+        CHECK(std::string_view{cased.what()}.find("'0001_A'") != std::string_view::npos);
+        CHECK(std::string_view{cased.what()}.find("only in case") != std::string_view::npos);
+
+        // Not asked: known_ids is not read, whatever it holds.
+        schemata::MigrateOptions unasked;
+        unasked.known_ids = {"0001_A"};
+        CHECK(schemata::migrate(*db, squashed, unasked).applied.empty());
+        CHECK(schemata::migrate(*db, squashed).applied.empty());
+    }
+
+    // An empty list: every recorded id is missing, where an empty list is
+    // otherwise a no-op.
+    {
+        CHECK_EQ(schemata::missing_migrations(*db, {}).size(), std::size_t{3});
+        const auto emptied = refusal_of(*db, {}, strict);
+        CHECK(emptied.kind() == MigrationRefusal::missing);
+        CHECK_EQ(emptied.id(), std::string{"0001_a"});
+        CHECK(std::string_view{emptied.what()}.find("2 more") != std::string_view::npos);
+        CHECK_EQ(refusal_of(*db, {}, strict_dry).id(), std::string{"0001_a"});
+        CHECK(schemata::migrate(*db, {}).applied.empty());
+        auto vouched      = strict;
+        vouched.known_ids = {"0001_a", "0002_b", "0003_c"};
+        CHECK(schemata::migrate(*db, {}, vouched).applied.empty());
+    }
+
+    // The one that ran, respelled in the list: a case twin first, which says
+    // the same thing more exactly. The read, which refuses nothing, reports
+    // the recorded spelling as named by nothing.
+    {
+        Migration respelled = m3;
+        respelled.id        = "0003_C";
+        const std::vector<Migration> list{m1, m2, respelled};
+        CHECK(refusal_of(*db, list, strict).kind() == MigrationRefusal::case_twin);
+        CHECK(ids_of(schemata::missing_migrations(*db, list)) ==
+              std::vector<std::string>{"0003_c"});
+    }
+
+    // The one that ran, renumbered lower: out of order where the check is
+    // off, which never says the old id has gone; missing where it is on.
+    {
+        Migration renumbered = m3;
+        renumbered.id        = "0002_z";
+        const std::vector<Migration> list{m1, m2, renumbered};
+        CHECK(refusal_of(*db, list).kind() == MigrationRefusal::out_of_order);
+        const auto refused = refusal_of(*db, list, strict);
+        CHECK(refused.kind() == MigrationRefusal::missing);
+        CHECK_EQ(refused.id(), std::string{"0003_c"});
+    }
+
+    // A migration with no record is never loaded: not by the read, and not
+    // by a run refused before it would have run.
+    CHECK(ids_of(schemata::missing_migrations(*db, {m1, m2, lazy})) ==
+          std::vector<std::string>{"0003_c"});
+    CHECK(refusal_of(*db, {m1, m2, lazy}, strict).kind() == MigrationRefusal::missing);
+    CHECK(refusal_of(*db, {m1, m2, lazy}, strict_dry).kind() == MigrationRefusal::missing);
+    CHECK_EQ(loads, 0);
+
+    // Nothing above ran, recorded or changed anything.
+    CHECK_EQ(schemata::applied_migrations(*db).size(), std::size_t{3});
+    CHECK(!has_table(*db, "mm_lazy"));
+}
+
+/// A recorded migration that stopped partway and that nothing names is
+/// missing like any other, and the refusal says it never finished: nothing is
+/// left to resume it.
+inline void a_missing_migration_that_never_finished_is_reported(const OpenFn& open) {
+    auto db = open();
+    const Migration first{"0001_a", "",
+                          {"CREATE TABLE mu_a (id INTEGER NOT NULL PRIMARY KEY)"}};
+    const Migration stuck{"0002_stuck", "",
+                          {"CREATE TABLE mu_b (id INTEGER NOT NULL PRIMARY KEY)",
+                           "INSERT INTO mu_absent (id) VALUES (1)"}};
+
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        // A failed run leaves no row here, so the row is put as the MySQL
+        // family leaves it: begun, one statement recorded, not complete.
+        schemata::migrate(*db, {first});
+        exec(*db, "INSERT INTO __schemata_migrations "
+                  "(id, applied_at, checksum, steps, complete) "
+                  "VALUES ('0002_stuck', '2026-01-01 00:00:00.000000', 'x', 1, 0)");
+    } else {
+        CHECK_THROWS_AS(schemata::migrate(*db, {first, stuck}), schemata::database_error);
+    }
+
+    const auto history = schemata::applied_migrations(*db);
+    CHECK_EQ(history.size(), std::size_t{2});
+    CHECK(!history.back().complete);
+    CHECK_EQ(history.back().steps, std::size_t{1});
+
+    // Its migration gone from the list: not pending, since no migration is
+    // left to be pending, and with the check off nothing says a word.
+    CHECK(schemata::pending_migrations(*db, {first}).empty());
+    CHECK(schemata::migrate(*db, {first}).applied.empty());
+
+    const auto missing = schemata::missing_migrations(*db, {first});
+    CHECK(ids_of(missing) == std::vector<std::string>{"0002_stuck"});
+    CHECK(!missing.front().complete);
+    CHECK_EQ(missing.front().steps, std::size_t{1});
+
+    schemata::MigrateOptions strict;
+    strict.refuse_missing = true;
+    const auto refused    = refusal_of(*db, {first}, strict);
+    CHECK(refused.kind() == schemata::MigrationRefusal::missing);
+    CHECK_EQ(refused.id(), std::string{"0002_stuck"});
+    CHECK(std::string_view{refused.what()}.find("never finished") != std::string_view::npos);
+
+    // Vouched for, it is let through unfinished: known_ids only names.
+    strict.known_ids = {"0002_stuck"};
+    CHECK(schemata::migrate(*db, {first}, strict).applied.empty());
+    CHECK(!schemata::applied_migrations(*db).back().complete);
+}
+
+/// The pilot's three cases, through the directory: a recorded file deleted is
+/// refused by name; a newer baseline with the replaced files still beside it
+/// is not, their ids passed as known; and a replaced file deleted beside the
+/// baseline is refused again.
+inline void a_deleted_migration_file_is_refused_and_a_superseded_one_is_not(
+    const OpenFn& open) {
+    using schemata::MigrationRefusal;
+    auto                     db      = open();
+    const auto               dialect = db->dialect();
+    const MigrationDirectory dir;
+    const std::string        world =
+        "CREATE TABLE md_world (id INTEGER NOT NULL PRIMARY KEY, v INTEGER NOT NULL);\n";
+    const std::string x = "INSERT INTO md_world (id, v) VALUES (1, 10);\n";
+    dir.write("0003_w.sql", world);
+    dir.write("0004_x.sql", x);
+
+    /// The directory as it is now, checked: every file named, in the list or
+    /// as superseded.
+    const auto checked = [](const schemata::DirectoryListing& listing) {
+        schemata::MigrateOptions options;
+        options.refuse_missing = true;
+        options.known_ids      = listing.superseded;
+        return options;
+    };
+
+    /// What the database has recorded that no file of the listing names.
+    const auto unnamed = [&db](const schemata::DirectoryListing& listing) {
+        return ids_of(
+            schemata::missing_migrations(*db, listing.migrations, listing.superseded));
+    };
+
+    const auto whole = schemata::list_migration_directory(dir.path(), dialect);
+    CHECK(whole.superseded.empty());
+    CHECK(schemata::migrate(*db, whole.migrations, checked(whole)).applied ==
+          (std::vector<std::string>{"0003_w", "0004_x"}));
+    CHECK(schemata::migrate(*db, whole.migrations, checked(whole)).applied.empty());
+    CHECK(schemata::missing_migrations(*db, whole.migrations, whole.superseded).empty());
+
+    // 1. The file of a recorded migration deleted.
+    std::filesystem::remove(dir.path() / "0004_x.sql");
+    {
+        const auto listing = schemata::list_migration_directory(dir.path(), dialect);
+        CHECK_EQ(listing.migrations.size(), std::size_t{1});
+
+        // Unasked, as rc.14: nothing pending, nothing refused, nothing run.
+        CHECK(schemata::pending_migrations(*db, listing.migrations).empty());
+        CHECK(schemata::migrate(*db, listing.migrations).applied.empty());
+        CHECK(schemata::migrate(*db, schemata::migrations_from_directory(dir.path(), dialect))
+                  .applied.empty());
+
+        CHECK(unnamed(listing) == std::vector<std::string>{"0004_x"});
+        const auto refused = refusal_of(*db, listing.migrations, checked(listing));
+        CHECK(refused.kind() == MigrationRefusal::missing);
+        CHECK_EQ(refused.id(), std::string{"0004_x"});
+
+        auto dry    = checked(listing);
+        dry.dry_run = true;
+        CHECK_EQ(refusal_of(*db, listing.migrations, dry).id(), std::string{"0004_x"});
+    }
+
+    // 2. The file back, and a newer baseline beside it: the replaced files
+    // are still there, so their ids are known, and nothing is refused.
+    dir.write("0004_x.sql", x);
+    dir.write("0005_y.sql",
+              "-- baseline\n"
+              "CREATE TABLE IF NOT EXISTS md_world (id INTEGER NOT NULL PRIMARY KEY, "
+              "v INTEGER NOT NULL);\n"
+              "REPLACE INTO md_world (id, v) VALUES (1, 10);\n");
+    {
+        const auto listing = schemata::list_migration_directory(dir.path(), dialect);
+        CHECK_EQ(listing.migrations.size(), std::size_t{1});
+        CHECK(listing.superseded == (std::vector<std::string>{"0003_w", "0004_x"}));
+        CHECK(unnamed(listing).empty());
+
+        // The list alone names neither replaced file: without known_ids both
+        // read as deleted, which is why the listing reports them.
+        CHECK(ids_of(schemata::missing_migrations(*db, listing.migrations)) ==
+              (std::vector<std::string>{"0003_w", "0004_x"}));
+        schemata::MigrateOptions bare;
+        bare.refuse_missing = true;
+        CHECK_EQ(refusal_of(*db, listing.migrations, bare).id(), std::string{"0003_w"});
+
+        CHECK(schemata::migrate(*db, listing.migrations, checked(listing)).applied ==
+              std::vector<std::string>{"0005_y"});
+        CHECK(schemata::migrate(*db, listing.migrations, checked(listing)).applied.empty());
+        CHECK_EQ(schemata::applied_migrations(*db).size(), std::size_t{3});
+        CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM md_world"), std::int64_t{1});
+    }
+
+    // 3. A replaced file deleted beside the baseline: refused.
+    std::filesystem::remove(dir.path() / "0004_x.sql");
+    {
+        const auto listing = schemata::list_migration_directory(dir.path(), dialect);
+        CHECK(listing.superseded == std::vector<std::string>{"0003_w"});
+        CHECK(unnamed(listing) == std::vector<std::string>{"0004_x"});
+        const auto refused = refusal_of(*db, listing.migrations, checked(listing));
+        CHECK(refused.kind() == MigrationRefusal::missing);
+        CHECK_EQ(refused.id(), std::string{"0004_x"});
+        // Unasked, the baseline list runs as it always did.
+        CHECK(schemata::migrate(*db, listing.migrations).applied.empty());
+    }
+}
+
 } // namespace sch_test::migration_roundtrip

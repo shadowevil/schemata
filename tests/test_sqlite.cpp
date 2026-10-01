@@ -3207,6 +3207,9 @@ SQLITE_MIGRATION_TEST(an_empty_list_is_a_no_op)
 SQLITE_MIGRATION_TEST(a_migration_with_no_statements_still_counts_as_run)
 SQLITE_MIGRATION_TEST(a_migration_renamed_by_case_after_it_ran_is_refused)
 SQLITE_MIGRATION_TEST(ids_a_server_collation_would_equate_are_separate_migrations)
+SQLITE_MIGRATION_TEST(a_recorded_migration_nothing_names_is_refused_where_asked)
+SQLITE_MIGRATION_TEST(a_missing_migration_that_never_finished_is_reported)
+SQLITE_MIGRATION_TEST(a_deleted_migration_file_is_refused_and_a_superseded_one_is_not)
 
 #define SQLITE_TYPES_TEST(name) TEST(sqlite, name) { sch_test::types_roundtrip::name([] { return schemata::sqlite(":memory:"); }); }
 

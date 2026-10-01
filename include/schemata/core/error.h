@@ -255,6 +255,12 @@ enum class MigrationRefusal {
     /// A migration cannot be recorded or run as given: no id, an id too long
     /// for the history table, or a statement string holding two statements.
     malformed,
+    /// The database has recorded a migration that nothing given names: its id
+    /// is neither in the list nor in `MigrateOptions::known_ids`. Almost
+    /// always a migration file deleted or renamed after it ran -- or a
+    /// database a newer build has migrated. Raised only where
+    /// `MigrateOptions::refuse_missing` asks for it.
+    missing,
 };
 
 /// `migrate()` refused a migration list, before running any of it.
@@ -263,6 +269,9 @@ enum class MigrationRefusal {
 /// own, so code that catches that still does. What a caller needs to act on
 /// it -- name the file, wait, retry, or tell someone -- is here rather than
 /// only in the text.
+///
+/// `MigrationRefusal` may gain an enumerator in a later release, as it gained
+/// `missing`: a `switch` over `kind()` wants a `default`.
 class migration_history_error : public schema_error {
 public:
     migration_history_error(const std::string& what, MigrationRefusal kind, std::string id,
@@ -276,7 +285,9 @@ public:
 
     [[nodiscard]] MigrationRefusal kind() const noexcept { return kind_; }
 
-    /// The migration refused. Empty only for one with no id.
+    /// The migration refused. Empty only for one with no id. For `missing`
+    /// it is the recorded id nothing names -- the lowest, where there are
+    /// several; `missing_migrations()` lists them all.
     [[nodiscard]] const std::string& id() const noexcept { return id_; }
 
     /// For `changed` and `partial`: the checksum the database recorded, and

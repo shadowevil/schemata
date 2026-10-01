@@ -672,6 +672,90 @@ const Migration& with_statements(const Migration& migration, Loaded& loaded) {
     return finished;
 }
 
+/// The history rows nothing given names: those whose id is neither a
+/// migration's nor one of `known_ids`, in id order.
+///
+/// Byte for byte, as the history is keyed -- see `MigrateOptions::known_ids`.
+/// What `missing_migrations()` returns and `refuse_missing` refuses, so the
+/// two cannot come to disagree.
+[[nodiscard]] std::vector<const AppliedMigration*> missing_from(
+    const std::vector<Migration>&                  migrations,
+    const std::vector<std::string>&                known_ids,
+    const std::map<std::string, AppliedMigration>& records) {
+    std::vector<const AppliedMigration*> missing;
+    if (records.empty()) {
+        return missing;
+    }
+    std::set<std::string_view> named;
+    for (const auto& migration : migrations) {
+        named.insert(migration.id);
+    }
+    named.insert(known_ids.begin(), known_ids.end());
+    for (const auto& [id, record] : records) {
+        if (!named.contains(id)) {
+            missing.push_back(&record);
+        }
+    }
+    return missing;
+}
+
+/// Refuse a history holding a migration nothing given names, for
+/// `MigrateOptions::refuse_missing`.
+///
+/// The lowest is the one named: the first a person would look for, and the
+/// same one however many follow it.
+void refuse_missing_migrations(const std::vector<Migration>&                  migrations,
+                               const std::map<std::string, AppliedMigration>& records,
+                               const MigrateOptions&                          options) {
+    const auto missing = missing_from(migrations, options.known_ids, records);
+    if (missing.empty()) {
+        return;
+    }
+    const AppliedMigration& first = *missing.front();
+
+    // With nothing to resume it, an unfinished one stays unfinished for good,
+    // which is worse than the file being gone and worth its own sentence.
+    const auto unfinished =
+        first.complete
+            ? std::string{}
+            : std::format(" It stopped after {} statement(s) and never finished: with no "
+                          "migration to resume it, what it had left will never run.",
+                          first.steps);
+
+    // A known id in another case is the likeliest way to get here while
+    // believing the id was vouched for. None is the id itself, or it would
+    // have named it.
+    std::string twin;
+    for (const auto& known : options.known_ids) {
+        if (lower(known) == lower(first.id)) {
+            twin = std::format(" MigrateOptions::known_ids holds '{}', which differs from it "
+                               "only in case and does not name it: ids are compared byte for "
+                               "byte, as the history table keys them.",
+                               known);
+            break;
+        }
+    }
+
+    const auto more =
+        missing.size() == 1
+            ? std::string{}
+            : std::format(" {} more recorded migration(s) are named by nothing either; "
+                          "missing_migrations() lists them all.",
+                          missing.size() - 1);
+
+    throw migration_history_error(
+        std::format("schemata: the database has recorded migration '{}' (first run {}), but "
+                    "no migration given has that id and MigrateOptions::known_ids does not "
+                    "name it.{}{}{} That is almost always a migration file deleted or renamed "
+                    "after it ran -- the database holds what it did, and one built from the "
+                    "migrations given now would not -- or a database that a newer build has "
+                    "already migrated. Put the migration back as it was. If a baseline "
+                    "replaced it, keep its file beside the baseline, or pass its id in "
+                    "MigrateOptions::known_ids.",
+                    first.id, first.applied_at, unfinished, twin, more),
+        MigrationRefusal::missing, first.id);
+}
+
 /// Refuse a list that cannot be applied, before anything is applied.
 ///
 /// Checked up front rather than as each migration comes round, so a run
@@ -789,6 +873,15 @@ void guard_list(const std::vector<Migration>& migrations,
                             label(migration), twin->second, twin->second),
                 MigrationRefusal::case_twin, migration.id);
         }
+    }
+
+    // A recorded migration nothing names, where the caller asked for that to
+    // be refused. After the case twin, which is the same finding said more
+    // exactly -- the recorded id is in the list, respelled -- and before the
+    // order rule, which would report a file renamed to a lower number as a
+    // new migration out of order and never say the old one had gone.
+    if (options.refuse_missing) {
+        refuse_missing_migrations(migrations, records, options);
     }
 
     // A new migration that sorts before one already applied would run against
@@ -1068,6 +1161,19 @@ std::vector<std::string> pending_migrations(driver::Connection&           c,
     return ids;
 }
 
+std::vector<AppliedMigration> missing_migrations(driver::Connection&             c,
+                                                 const std::vector<Migration>&   migrations,
+                                                 const std::vector<std::string>& known_ids,
+                                                 std::string_view                schema) {
+    const detail::TargetSchema target(c, schema);
+    const auto                 records = history(c);
+    std::vector<AppliedMigration> missing;
+    for (const AppliedMigration* record : missing_from(migrations, known_ids, records)) {
+        missing.push_back(*record);
+    }
+    return missing;
+}
+
 namespace {
 
 /// Whether the schema holds no table or view but Schemata's own.
@@ -1239,6 +1345,13 @@ MigrateResult migrate(driver::Connection& c, const std::vector<Migration>& migra
 
     MigrateResult result;
     if (migrations.empty()) {
+        // Nothing to run, but not nothing to refuse: an empty list is what a
+        // directory emptied of its files hands over, and every recorded id is
+        // then one nothing names. Read as a dry run reads -- no lock, and no
+        // history table made for a list that will never fill it.
+        if (options.refuse_missing) {
+            refuse_missing_migrations(migrations, history(c), options);
+        }
         return result;
     }
 

@@ -222,6 +222,67 @@ struct MigrateOptions {
     /// beside each migration this call starts, at most
     /// `max_migration_note_length` bytes. Empty records nothing.
     std::string applied_by{};
+
+    /// Refuse a database that has recorded a migration nothing given names.
+    ///
+    /// Off by default, and off `migrate()` is what it was: a recorded id the
+    /// list leaves out is not looked at, which is what lets a baseline stand
+    /// in for the migrations it replaced. It is also what lets a migration
+    /// file be deleted after it ran with nothing noticing -- the more
+    /// destructive half of breaking an append-only history. An edit is refused
+    /// as `changed`; a delete, without this, leaves a database holding what
+    /// the file did and a source tree that no longer builds it, and every run
+    /// reports nothing pending.
+    ///
+    /// On, every row of the history table must be named: by a migration in the
+    /// list, or by an id in `known_ids`. One that is neither is refused with
+    /// `migration_history_error` of kind `MigrationRefusal::missing`, before
+    /// anything runs, in a dry run as in a real one, and in every pass of a
+    /// phased startup alike -- each pass is handed the whole list, and the
+    /// check is of the list, not of the pass.
+    /// An empty list is checked too, where otherwise it returns at once: a
+    /// directory emptied of its files is the case in point. For a list that
+    /// is not empty the check reads the history `migrate()` reads anyway, and
+    /// adds no round trip; an empty list reads the history, which it
+    /// otherwise would not.
+    ///
+    /// A listed migration that has run and since gained a `content_hash` may
+    /// have its loader called before the refusal, as before any refusal of
+    /// this kind: its record is moved to the new hash first. Nothing runs and
+    /// nothing is written.
+    ///
+    /// **Which id.** `id()` is the lowest recorded id nothing names, and the
+    /// message says how many more there are; `missing_migrations()` returns
+    /// them all.
+    ///
+    /// **Bytes, not case.** Ids are compared byte for byte, as the history is
+    /// keyed. A recorded `0004_seed` is not named by `0004_SEED` in
+    /// `known_ids`: on a filesystem that tells the two apart they are two
+    /// files, and a file renamed by case is a rename -- the message says so
+    /// where that is what it found. In the *list*, an id that never ran and
+    /// differs from a recorded one only in case is refused first, as
+    /// `case_twin`.
+    ///
+    /// **A migration that stopped partway** and is named by nothing is missing
+    /// like any other, and the message says it is unfinished: with no
+    /// migration to resume it, the statements it had left will never run.
+    ///
+    /// **It also refuses a database ahead of the code** -- one a newer build
+    /// has migrated, started by an older one -- since its newest ids are in
+    /// no list the older build has. That is the rule, not a side effect: the
+    /// older build's model is not the one that database was migrated for.
+    bool refuse_missing = false;
+
+    /// Recorded ids the caller vouches for though the list does not hold
+    /// them, for `refuse_missing`: the migrations a baseline replaced, whose
+    /// files are still there -- `DirectoryListing::superseded` -- or the ids a
+    /// list squashed by hand used to hold. Read only when `refuse_missing` is
+    /// set; otherwise ignored, whatever it holds.
+    ///
+    /// Only names: an id here is not run, not compared with what was recorded
+    /// and not held to any rule of the list -- it may be one no database
+    /// recorded, and may repeat one in the list.
+    std::vector<std::string> known_ids{};
 };
 
 struct MigrateResult {
@@ -319,6 +380,35 @@ inline constexpr std::string_view migrations_table = "__schemata_migrations";
     driver::Connection& connection, const std::vector<Migration>& migrations,
     std::string_view schema = {});
 
+/// The migrations the database has recorded that nothing given names: every
+/// history row whose id is neither in `migrations` nor in `known_ids`, in id
+/// order. Empty when every row is named, and when there is no history table.
+///
+/// The set `MigrateOptions::refuse_missing` refuses, with nothing refused: for
+/// a caller that would rather warn than stop, or that wants every id where the
+/// refusal names the lowest. It is the same test over the same rows -- ids
+/// compared byte for byte, a row not `complete` counted like any other -- so
+/// `migrate()` with `refuse_missing` and the same `known_ids` throws
+/// `MigrationRefusal::missing` exactly when this is not empty, naming this
+/// list's first id. (A list `migrate()` refuses for another reason first -- a
+/// duplicate, a `case_twin` -- is not refused here: this checks nothing
+/// else.)
+///
+/// The records rather than their ids, unlike `pending_migrations()`: a pending
+/// migration is in the caller's list, which says the rest about it, and a
+/// missing one is in nothing the caller has. Its row is all there is to say
+/// what was lost -- when it ran, whether it finished, the note and who ran
+/// it -- and it is a copy, so nothing here points into a vector that has gone.
+///
+/// A read, and only of the history: it takes no lock, creates nothing, never
+/// calls `load_statements`, and holds the list to none of `migrate()`'s rules.
+///
+/// `schema` as for `applied_migrations()`, and needing the same default
+/// schema to go back to.
+[[nodiscard]] std::vector<AppliedMigration> missing_migrations(
+    driver::Connection& connection, const std::vector<Migration>& migrations,
+    const std::vector<std::string>& known_ids = {}, std::string_view schema = {});
+
 /// Apply every pending migration, in id order.
 ///
 /// **The list need not hold what has run.** Only the migrations given are
@@ -334,6 +424,18 @@ inline constexpr std::string_view migrations_table = "__schemata_migrations";
 /// so a baseline is a new id, after every one any database has run. A
 /// migration given that has run is compared with what it was, and an edit is
 /// refused as ever.
+///
+/// The same latitude hides a delete: a migration removed from the list after
+/// it ran reads exactly as one a baseline replaced. `MigrateOptions::
+/// refuse_missing` takes the latitude back for a caller that wants a deleted
+/// migration noticed. Every recorded id must then be named, by the list or by
+/// `MigrateOptions::known_ids`, and one that is not is refused as
+/// `MigrationRefusal::missing` before anything runs. A baseline still works
+/// under it, on one condition: **what it replaced must stay nameable** -- the
+/// replaced ids passed as `known_ids`, which for a directory means the
+/// superseded files stay on disk, where `list_migration_directory()` finds
+/// them and reports their ids. Delete a superseded file and every database
+/// that ran it is refused. `missing_migrations()` is the same test as a read.
 ///
 /// **Only one process at a time.** The run takes a lock for its whole
 /// duration -- `GET_LOCK()` on the MySQL family, the write lock an immediate
@@ -414,7 +516,10 @@ inline constexpr std::string_view migrations_table = "__schemata_migrations";
 ///         than one statement -- carrying `kind()`, `id()` and, for an edit,
 ///         both checksums, or when a note is longer than
 ///         `max_migration_note_length`. Each names the migration's `origin` if
-///         it has one.
+///         it has one. With `MigrateOptions::refuse_missing`, also when the
+///         database has recorded an id that neither the list nor `known_ids`
+///         names (`MigrationRefusal::missing`, `id()` the lowest such) -- for
+///         an empty list and a dry run too.
 /// \throws schema_error when `applied_by` is longer than
 ///         `max_migration_note_length`, when another process holds the lock, when the target
 ///         schema is refused (see `MigrateOptions::schema`), or when a history

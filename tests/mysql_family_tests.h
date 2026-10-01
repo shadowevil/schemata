@@ -3176,6 +3176,60 @@ inline void two_schemas_keep_their_own_migration_history(std::string_view p, std
     CHECK(schemata::pending_migrations(db, player, z.name()).empty());
     CHECK_EQ(schemata::pending_migrations(db, player, y.name()).size(), std::size_t{2});
     CHECK_EQ(current_schema(db), s.name());
+
+    // What each schema recorded that a list does not name is its own too: y
+    // ran nothing of `player`, so its one row is missing from that list, and
+    // z's two are named by it. Read and refused in the target, and the
+    // session left where it was.
+    CHECK(schemata::missing_migrations(db, player, {}, z.name()).empty());
+    const auto y_missing = schemata::missing_migrations(db, player, {}, y.name());
+    CHECK_EQ(y_missing.size(), std::size_t{1});
+    CHECK_EQ(y_missing.front().id, std::string{"0001_items"});
+    CHECK(schemata::missing_migrations(db, player, {"0001_items"}, y.name()).empty());
+    CHECK(schemata::missing_migrations(db, player).empty());
+    auto strict_z           = into_z;
+    strict_z.refuse_missing = true;
+    CHECK(schemata::migrate(db, player, strict_z).applied.empty());
+    auto strict_y           = into_y;
+    strict_y.refuse_missing = true;
+    strict_y.dry_run        = true;
+    try {
+        (void)schemata::migrate(db, player, strict_y);
+        CHECK(false);
+    } catch (const schemata::migration_history_error& e) {
+        CHECK(e.kind() == schemata::MigrationRefusal::missing);
+        CHECK_EQ(e.id(), std::string{"0001_items"});
+    }
+    CHECK_EQ(current_schema(db), s.name());
+
+    // A real run, refused in the target under its lock: nothing of the list
+    // has run there, and the session is back where it was.
+    strict_y.dry_run = false;
+    try {
+        (void)schemata::migrate(db, player, strict_y);
+        CHECK(false);
+    } catch (const schemata::migration_history_error& e) {
+        CHECK(e.kind() == schemata::MigrationRefusal::missing);
+        CHECK_EQ(e.id(), std::string{"0001_items"});
+    }
+    CHECK_EQ(current_schema(db), s.name());
+    CHECK(!schema_has_table(db, y.name(), "chars"));
+    CHECK_EQ(schemata::applied_migrations(db, y.name()).size(), std::size_t{1});
+
+    // An empty list reads the target's history too, and is refused by it.
+    try {
+        (void)schemata::migrate(db, {}, strict_y);
+        CHECK(false);
+    } catch (const schemata::migration_history_error& e) {
+        CHECK(e.kind() == schemata::MigrationRefusal::missing);
+        CHECK_EQ(e.id(), std::string{"0001_items"});
+    }
+    CHECK_EQ(current_schema(db), s.name());
+
+    // Vouched for, the empty list is the no-op it always was, in the target.
+    strict_y.known_ids = {"0001_items"};
+    CHECK(schemata::migrate(db, {}, strict_y).applied.empty());
+    CHECK_EQ(current_schema(db), s.name());
 }
 
 /// MySQL cannot put a session back to having no default schema, so a

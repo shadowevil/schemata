@@ -3,6 +3,101 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## v0.1.0-rc.15 -- unreleased
+
+What the pilot asked for after rc.14 (SCH-0011): a migration file deleted
+after a database ran it is noticed. An edit to an applied migration has always
+been refused; a delete was not, because a recorded migration the list leaves
+out is exactly what a baseline looks like, and `migrate()` accepts that by
+design. The check is opt-in, and tells the two apart by the one thing that
+does: whether a file still names the id.
+
+### Upgrading from rc.14
+
+- **Nothing changes for a caller who sets nothing.** `MigrateOptions::
+  refuse_missing` is off by default, and off, `migrate()` is rc.14's: a
+  recorded id the list leaves out is not looked at, `known_ids` is not read,
+  no query is added and nothing new is refused. `migrations_from_directory()`
+  keeps its signature and returns what it did.
+- **`MigrationRefusal` gains an enumerator, `missing`.** It is raised only
+  under `refuse_missing`, so no existing call can meet it; but a `switch` over
+  `migration_history_error::kind()` that lists every enumerator and has no
+  `default` is now one short, and warns (or, with warnings as errors, stops)
+  where the compiler checks that. Add the case or a `default`.
+- **`MigrateOptions` gains two members at its end,** `refuse_missing` and
+  `known_ids`. Designated initializers and member assignment are unaffected.
+
+### A deleted migration file is noticed (SCH-0011)
+
+- **`MigrateOptions::refuse_missing`** refuses a database that has recorded a
+  migration nothing given names. Every row of `__schemata_migrations` must
+  then be named by a migration in the list or by an id in
+  **`MigrateOptions::known_ids`**; one that is neither raises
+  `migration_history_error` of kind **`MigrationRefusal::missing`**, before
+  anything runs. Without it, deleting `0004_x.sql` after it ran leaves a
+  database holding what the file did and a source tree that no longer builds
+  it, and every run reports nothing pending.
+- **A superseded file has to stay on disk for the check to pass.** A baseline
+  takes the files before it out of the list, so the database that ran them has
+  recorded ids the list does not hold -- the same shape as a delete. What
+  tells them apart is the file still being there.
+  **`list_migration_directory()`** (`<schemata/schema/migration_files.h>`)
+  returns a `DirectoryListing { migrations, superseded }`: `migrations` is
+  what `migrations_from_directory()` returns, and `superseded` is the ids of
+  the files before the newest baseline, in order, which that call already
+  listed and checked and then dropped. Pass `superseded` as `known_ids`:
+
+      const auto listing =
+          schemata::list_migration_directory(dir, db->dialect());
+      schemata::MigrateOptions options;
+      options.refuse_missing = true;
+      options.known_ids      = listing.superseded;
+      schemata::migrate(*db, listing.migrations, options);
+
+  A recorded `0004_x` whose file is deleted is refused, naming it; with a
+  newer baseline `0005_y.sql` and `0004_x.sql` still beside it nothing is
+  refused; with `0004_x.sql` deleted beside the baseline it is refused again.
+  So under the check a directory is append-only, a baseline included: delete a
+  superseded file and every database that ran it is refused. A list squashed
+  by hand passes the ids it replaced as `known_ids` itself.
+- **`missing_migrations(connection, migrations, known_ids = {}, schema = {})`**
+  is the same test as a read, beside `pending_migrations()`: the recorded
+  migrations neither the list nor `known_ids` names, in id order, with nothing
+  refused -- for a caller that would rather warn at start than stop. It
+  returns `AppliedMigration` records rather than ids, because a missing
+  migration is in nothing the caller holds: its row is all there is to say
+  when it ran, whether it finished and who ran it. It takes a list, not a
+  directory, so it serves a list built in code too. A read of the history
+  alone: no lock, nothing created, `load_statements` never called.
+- **Which id the refusal names.** The lowest recorded id nothing names; the
+  message says how many more there are, and `missing_migrations()` returns
+  them all.
+- **A database ahead of the code is refused too.** One migrated by a newer
+  build and started by an older has recorded ids above the older build's last,
+  which nothing it has names. That is the rule and not a side effect: "missing"
+  is a recorded id no known file names, wherever it sorts.
+- **A dry run refuses, and so does every pass.** `dry_run` reports the same
+  refusal a real run raises. Each pass of a phased startup is given the whole
+  list, and the check is of the list, so `before_schema` and `after_schema`
+  refuse alike. An empty list -- a directory emptied of its files -- is
+  checked as well, where it otherwise returns at once; it still takes no lock
+  and creates no history table.
+- **Ids are compared byte for byte,** as the history is keyed. A `known_ids`
+  entry that differs from a recorded id only in case does not name it -- on a
+  filesystem that tells them apart they are two files -- and the message says
+  that is what it found. A *listed* migration that never ran and differs from
+  a recorded id only in case is still refused first, as `case_twin`.
+- **A migration that stopped partway and is named by nothing is missing like
+  any other,** and the message says it never finished: with no migration left
+  to resume it, the statements it had left will never run.
+- **Where it sits among the refusals.** After `case_twin`, before
+  `out_of_order`: a file renumbered lower after it ran was reported as a new
+  migration out of order and never as an old one gone; under the check it is
+  `missing`, naming the id the database recorded.
+- **No added round trip for a list that is not empty.** The check reads the
+  history rows `migrate()` has already read. An empty list reads the history,
+  which it otherwise would not.
+
 ## v0.1.0-rc.14 -- 2026-09-30
 
 What the pilot asked for after rc.13, R44, and what its review found: the model

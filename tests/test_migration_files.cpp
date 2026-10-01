@@ -209,6 +209,80 @@ TEST(core, a_directory_hands_over_the_newest_baseline_onward) {
     CHECK_EQ(migrations_from_directory(dir.path(), Dialect::sqlite).size(), std::size_t{5});
 }
 
+// The listing names the files the newest baseline replaced: none without a
+// baseline, those before it with one, and with two everything before the
+// newer -- the older baseline among them. Its list is the one
+// migrations_from_directory() returns.
+TEST(core, a_directory_listing_names_the_files_a_baseline_replaced) {
+    const TempDirectory dir;
+    const auto same_list = [&] {
+        const auto listing = list_migration_directory(dir.path(), Dialect::sqlite);
+        const auto plain   = migrations_from_directory(dir.path(), Dialect::sqlite);
+        CHECK(ids_of(listing.migrations) == ids_of(plain));
+        for (std::size_t i = 0; i < plain.size() && i < listing.migrations.size(); ++i) {
+            CHECK_EQ(listing.migrations[i].content_hash, plain[i].content_hash);
+            CHECK_EQ(listing.migrations[i].origin, plain[i].origin);
+            CHECK(static_cast<bool>(listing.migrations[i].load_statements));
+        }
+        return listing;
+    };
+
+    // An empty directory: neither.
+    CHECK(same_list().migrations.empty());
+    CHECK(same_list().superseded.empty());
+
+    // No baseline: every file is in the list, and none is superseded.
+    dir.write("0001_a.sql", "CREATE TABLE a (id INTEGER);\n");
+    dir.write("0002_b.sql", "CREATE TABLE IF NOT EXISTS a (id INTEGER);\n");
+    dir.write("0003_c.sql", "INSERT INTO a VALUES (1);\n");
+    {
+        const auto listing = same_list();
+        CHECK(ids_of(listing.migrations) ==
+              (std::vector<std::string>{"0001_a", "0002_b", "0003_c"}));
+        CHECK(listing.superseded.empty());
+    }
+
+    // One baseline: what sorts before it, in order.
+    dir.write("0002_b.sql", "-- baseline\nCREATE TABLE IF NOT EXISTS a (id INTEGER);\n");
+    {
+        const auto listing = same_list();
+        CHECK(ids_of(listing.migrations) == (std::vector<std::string>{"0002_b", "0003_c"}));
+        CHECK(listing.superseded == std::vector<std::string>{"0001_a"});
+    }
+
+    // Two: everything before the newer, the older baseline too.
+    dir.write("0004_d.sql", "-- Baseline\nCREATE TABLE IF NOT EXISTS a (id INTEGER);\n");
+    dir.write("0005_e.sql", "INSERT INTO a VALUES (2);\n");
+    {
+        const auto listing = same_list();
+        CHECK(ids_of(listing.migrations) == (std::vector<std::string>{"0004_d", "0005_e"}));
+        CHECK(listing.superseded == (std::vector<std::string>{"0001_a", "0002_b", "0003_c"}));
+    }
+
+    // A superseded file deleted is simply not named: that is the whole of
+    // how a deleted file is told from a replaced one.
+    dir.remove("0002_b.sql");
+    CHECK(same_list().superseded == (std::vector<std::string>{"0001_a", "0003_c"}));
+
+    // The baseline first: nothing before it.
+    dir.remove("0001_a.sql");
+    dir.remove("0003_c.sql");
+    {
+        const auto listing = same_list();
+        CHECK(ids_of(listing.migrations) == (std::vector<std::string>{"0004_d", "0005_e"}));
+        CHECK(listing.superseded.empty());
+    }
+
+    // Refused as migrations_from_directory() is, for the same faults.
+    dir.write("0001_a.sql", "-- phase: sometime\nCREATE TABLE a (id INTEGER);\n");
+    CHECK(refused<migration_history_error>([&] {
+              (void)list_migration_directory(dir.path(), Dialect::sqlite);
+          }).find("0001_a.sql") != std::string::npos);
+    CHECK(refused<migration_error>([&] {
+              (void)list_migration_directory(dir.path() / "absent", Dialect::sqlite);
+          }).find("is not a directory") != std::string::npos);
+}
+
 // What a directory cannot be read as, refused naming the file.
 TEST(core, a_directory_refuses_what_it_cannot_read_as_migrations) {
     const TempDirectory dir;
