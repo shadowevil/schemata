@@ -5,7 +5,9 @@
 #include <cmath>
 #include <cstdint>
 #include <format>
+#include <functional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 
@@ -382,13 +384,117 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
 }
 
 /// The server's `max_allowed_packet`, for this session.
+///
+/// Asked once per session and kept on the connection: the session's value is
+/// read only, set from the global one when the session starts, so nothing a
+/// caller sends can move it -- `SET SESSION` is refused by the server, and a
+/// `SET GLOBAL` reaches only the sessions started after it. A session reset
+/// starts one, and forgets this. Read every call, it was a round trip per
+/// call for an answer that could not change.
 [[nodiscard]] std::size_t max_allowed_packet(driver::Connection& connection) {
-    auto stmt = connection.prepare_cached("SELECT @@max_allowed_packet");
-    if (!stmt->step() || stmt->is_null(0)) {
-        return 0;
+    auto& facts = detail::session_facts(connection);
+    if (facts.max_allowed_packet.has_value()) {
+        return *facts.max_allowed_packet;
     }
-    const auto bytes = stmt->get_int64(0);
-    return bytes > 0 ? static_cast<std::size_t>(bytes) : 0;
+
+    // Not through the statement cache: asked once, it is not worth a place.
+    std::size_t packet = 0;
+    {
+        auto stmt = connection.prepare("SELECT @@max_allowed_packet");
+        if (stmt->step() && !stmt->is_null(0)) {
+            const auto bytes = stmt->get_int64(0);
+            packet           = bytes > 0 ? static_cast<std::size_t>(bytes) : 0;
+        }
+    }
+    facts.max_allowed_packet = packet;
+    return packet;
+}
+
+/// Whether a statement cut short is to be kept in the statement cache, making
+/// room for it among the ones of its kind where it is.
+///
+/// A short statement's text is its shape -- the table, the columns, the kind
+/// of write and the row count -- so a call repeated in the same shape finds
+/// its statement prepared. But a caller whose row count varies sends a new
+/// text every call, and left to the statement cache alone those would push
+/// out everything else it holds. So a place that is another statement's has
+/// to be earned by coming back:
+///
+/// - with a place free in the cache, it is kept at once;
+/// - with the cache full, one not seen before is not kept, and is remembered;
+///   one remembered -- sent a second time -- is kept as any statement is, and
+///   the cache lets its least recently used go;
+/// - never more than `bulk_kept_shorts` of them at once, nor more than half
+///   of what the cache may hold -- none, in a cache of one: past that the
+///   one kept takes the place of the least recently sent of the others.
+///
+/// So a shape that never comes back takes no statement's place, and one that
+/// does costs a full cache one Prepare more than an empty one. Nor is one
+/// kept that binds more than `bulk_default_parameters`: the bound is on how
+/// many are kept, and one of 60,000 parameters is not one of 16.
+///
+/// \returns false where it is not to be kept, and is prepared and closed on
+///          its own as every short statement once was.
+[[nodiscard]] bool keep_short(driver::Connection& connection, const std::string& text,
+                              std::size_t parameters) {
+    const auto capacity = detail::statement_cache_capacity(connection);
+    const auto most     = std::min(capacity / 2, detail::bulk_kept_shorts);
+    if (most == 0 || parameters > detail::bulk_default_parameters) {
+        return false;
+    }
+    // What has sat idle too long goes first, as it would when the statement
+    // is asked for: a place about to come free is a free place.
+    connection.evict_idle_statements();
+
+    auto& facts = detail::session_facts(connection);
+    auto& kept  = facts.short_statements;
+    try {
+        if (const auto found = std::find(kept.begin(), kept.end(), text);
+            found != kept.end()) {
+            if (detail::statement_is_cached(connection, text)) {
+                // The most recently sent last, so a shape in use is never the
+                // one closed for the shapes that come and go around it.
+                std::rotate(found, found + 1, kept.end());
+                return true;
+            }
+            // The cache let go of it since -- evicted, idle, or closed for
+            // failing -- so it is a new one again, to find room for.
+            kept.erase(found);
+        }
+
+        if (connection.cached_statements() >= capacity) {
+            // A full cache: the place would be another statement's.
+            auto&      seen  = facts.short_statements_seen;
+            const auto shape = std::hash<std::string_view>{}(text);
+            const auto again = std::find(seen.begin(), seen.end(), shape);
+            if (again == seen.end()) {
+                if (seen.size() >= detail::bulk_remembered_shorts) {
+                    seen.erase(seen.begin());
+                }
+                seen.push_back(shape);
+                return false;
+            }
+            seen.erase(again);
+        }
+        while (kept.size() >= most) {
+            detail::drop_cached_statement(connection, kept.front());
+            kept.erase(kept.begin());
+        }
+        kept.push_back(text);
+    } catch (...) {
+        // Not counted, so not kept: prepared and closed, which is all it costs.
+        return false;
+    }
+    return true;
+}
+
+/// Take back the place `keep_short()` gave a statement that was then not
+/// prepared.
+void forget_short(driver::Connection& connection, const std::string& text) noexcept {
+    auto& kept = detail::session_facts(connection).short_statements;
+    if (const auto found = std::find(kept.begin(), kept.end(), text); found != kept.end()) {
+        kept.erase(found);
+    }
 }
 
 /// Send every statement, in order, and add up what the engine counted.
@@ -399,7 +505,11 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
                                           std::size_t per_statement) {
     std::int64_t total = 0;
     std::size_t  next  = 0;
-    std::string  full;
+
+    // The full statement, held for the chunks that run it one after another:
+    // prepared once a call even with the statement cache off, where giving it
+    // back after every chunk closed it every time.
+    driver::CachedStatement full;
 
     // Bound from the rows where they are: the driver copies what it keeps of
     // a string or a blob, and a copy here as well would hold every payload of
@@ -416,20 +526,39 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
 
     for (const std::size_t count : chunks) {
         // Every full statement has the same text, so it is prepared once and
-        // kept; one cut short has a text of its own, and is not worth a place
-        // in the cache.
+        // kept. One cut short has a text of its own, by its row count, and is
+        // kept as well -- a call repeated in the same shape is one Execute --
+        // among a bounded few of its kind.
         if (count == per_statement) {
-            if (full.empty()) {
-                full = sql.text(count);
+            if (!full) {
+                full = connection.prepare_cached(sql.text(count));
+            } else {
+                full->reset();
             }
-            auto stmt = connection.prepare_cached(full);
-            bind_chunk(*stmt, next, count);
-            while (stmt->step()) {
+            bind_chunk(*full, next, count);
+            while (full->step()) {
             }
         } else {
-            auto stmt = connection.prepare(sql.text(count));
-            bind_chunk(*stmt, next, count);
-            while (stmt->step()) {
+            // Given back first, so the room a short statement is found has
+            // the full one already in it.
+            full = driver::CachedStatement{};
+            const auto text = sql.text(count);
+            if (keep_short(connection, text, count * rows[next].size())) {
+                driver::CachedStatement stmt;
+                try {
+                    stmt = connection.prepare_cached(text);
+                } catch (...) {
+                    forget_short(connection, text);
+                    throw;
+                }
+                bind_chunk(*stmt, next, count);
+                while (stmt->step()) {
+                }
+            } else {
+                auto stmt = connection.prepare(text);
+                bind_chunk(*stmt, next, count);
+                while (stmt->step()) {
+                }
             }
         }
         next += count;
@@ -463,6 +592,12 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
     limits.table          = write.shown;
     if (is_mysql_family(dialect)) {
         limits.packet_budget = max_allowed_packet(connection) / 10 * 9;
+        // Cut smaller only where the statements cut are kept: with the
+        // statement cache off every one is prepared and closed, and one
+        // statement for the call is the fewest of those.
+        if (detail::statement_cache_capacity(connection) != 0) {
+            limits.default_parameters = detail::bulk_default_parameters;
+        }
     }
 
     const auto per_statement = detail::bulk_rows_per_statement(limits);
@@ -472,6 +607,17 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
     // keeps transactions.
     if (chunks.size() == 1) {
         return run_statements(connection, sql, rows, chunks, per_statement);
+    }
+
+    // A transaction the server has open and the connection's count does not
+    // know -- one begun as raw SQL, or the standing one of a session at
+    // `autocommit = 0` with work pending -- is joined like the caller's own.
+    // A BEGIN there would commit that work on the MySQL family, and with it
+    // every row of this call, past any ROLLBACK the caller sends; SQLite
+    // would refuse it. Read from the status the server last sent: no round
+    // trip, except after an error.
+    if (!joining) {
+        joining = detail::server_has_transaction(connection);
     }
 
     std::int64_t total = 0;
@@ -494,6 +640,7 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
     // Inside the caller's transaction, under a savepoint of its own: a failed
     // statement is undone by every engine, the statements before it are not.
     // On a table that keeps no transaction -- MyISAM, MEMORY -- neither is.
+    // Nothing is committed here: the transaction is the caller's to end.
     const auto savepoint = bulk_savepoint();
     connection.savepoint(savepoint);
     try {
@@ -728,7 +875,16 @@ std::size_t bulk_rows_per_statement(const BulkChunkLimits& limits) {
             "may bind on this connection ({})",
             limits.columns, limits.table, limits.max_parameters));
     }
-    return limits.max_rows == 0 ? by_parameters : std::min(limits.max_rows, by_parameters);
+    if (limits.max_rows != 0) {
+        return std::min(limits.max_rows, by_parameters);
+    }
+    if (limits.default_parameters == 0 || limits.columns == 0) {
+        return by_parameters;
+    }
+    // At least a row, however wide: the parameter limit is the bound no
+    // statement can pass, this one only where a call is cut by default.
+    return std::clamp<std::size_t>(limits.default_parameters / limits.columns, 1,
+                                   by_parameters);
 }
 
 std::vector<std::size_t> plan_bulk_chunks(const std::vector<std::vector<Value>>& rows,

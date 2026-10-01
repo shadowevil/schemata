@@ -9,6 +9,7 @@
 
 #include "harness.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -472,6 +473,362 @@ inline void a_bad_call_is_refused_with_nothing_sent(const OpenFn& open) {
         schemata::query_build_error);
 
     CHECK_EQ(count(*db, "bulk_items"), std::int64_t{0});
+}
+
+/// A two-column table the model does not hold, on a connection keeping up to
+/// `kept` statements prepared. Created first: DDL empties the cache.
+inline std::unique_ptr<schemata::driver::Connection> open_keeping(const OpenFn& open,
+                                                                  std::size_t   kept) {
+    auto db = open();
+    db->execute("CREATE TABLE kp (id BIGINT PRIMARY KEY, v BIGINT)");
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = kept;
+    db->set_statement_cache(cache);
+    return db;
+}
+
+/// The next `rows` rows of `kp`, numbered on from the last this gave.
+inline std::vector<std::vector<schemata::Value>> pairs(std::int64_t& next, std::size_t rows) {
+    std::vector<std::vector<schemata::Value>> out;
+    for (std::size_t i = 0; i < rows; ++i, ++next) {
+        out.push_back({schemata::Value(next), schemata::Value(next * 2)});
+    }
+    return out;
+}
+
+/// The rows of `kp`, read without the statement cache, which the tests below
+/// count the statements of.
+inline std::int64_t kp_rows(schemata::driver::Connection& db) {
+    auto stmt = db.prepare("SELECT COUNT(*) FROM kp");
+    return stmt->step() ? stmt->get_int64(0) : -1;
+}
+
+/// A write is kept prepared by its shape from its first call, whatever its
+/// row count: one row, a hundred, an upsert beside an insert, and a full
+/// statement with them.
+inline void a_bulk_write_is_kept_prepared_by_its_shape(const OpenFn& open) {
+    auto         db   = open_keeping(open, 8);
+    std::int64_t next = 1;
+    const std::vector<std::string> columns{"id", "v"};
+
+    for (int call = 0; call < 3; ++call) {
+        CHECK_EQ(schemata::insert_rows(*db, "kp", columns, pairs(next, 1)), std::int64_t{1});
+        CHECK_EQ(db->cached_statements(), std::size_t{1});
+    }
+
+    // The upsert is another text, kept beside it.
+    schemata::BulkOptions by_id;
+    by_id.key_columns = {"id"};
+    for (int call = 0; call < 3; ++call) {
+        (void)schemata::upsert_rows(
+            *db, "kp", columns,
+            {{schemata::Value(std::int64_t{1}), schemata::Value(std::int64_t{100 + call})}},
+            by_id);
+        CHECK_EQ(db->cached_statements(), std::size_t{2});
+    }
+
+    // A hundred rows a call: a third.
+    for (int call = 0; call < 3; ++call) {
+        CHECK_EQ(schemata::insert_rows(*db, "kp", columns, pairs(next, 100)),
+                 std::int64_t{100});
+        CHECK_EQ(db->cached_statements(), std::size_t{3});
+    }
+
+    // Two full statements of three rows: one text, kept once.
+    schemata::BulkOptions threes;
+    threes.max_rows_per_statement = 3;
+    CHECK_EQ(schemata::insert_rows(*db, "kp", columns, pairs(next, 6), threes),
+             std::int64_t{6});
+    CHECK_EQ(db->cached_statements(), std::size_t{4});
+    CHECK_EQ(kp_rows(*db), std::int64_t{3 + 300 + 6});
+}
+
+/// A caller whose row count varies does not fill the statement cache: no
+/// more than `bulk_kept_shorts` statements cut short are kept, and no more
+/// than half the cache -- none in a cache of one -- the least recently sent
+/// closed for the newest. With places free in the cache they take those and
+/// each other's; in a full one a count sent once takes no place at all.
+inline void the_short_statements_kept_are_bounded(const OpenFn& open) {
+    auto         db   = open_keeping(open, 64);
+    std::int64_t next = 1;
+    const std::vector<std::string> columns{"id", "v"};
+    const auto send = [&](std::size_t rows) {
+        CHECK_EQ(schemata::insert_rows(*db, "kp", columns, pairs(next, rows)),
+                 static_cast<std::int64_t>(rows));
+        return db->cached_statements();
+    };
+    const std::size_t most = schemata::detail::bulk_kept_shorts;
+    CHECK_EQ(most, std::size_t{16});
+
+    // One more kept for each new count, up to the bound and never past it.
+    for (std::size_t rows = 1; rows <= most; ++rows) {
+        CHECK_EQ(send(rows), rows);
+    }
+    for (std::size_t rows = most + 1; rows <= 3 * most; ++rows) {
+        CHECK_EQ(send(rows), most);
+    }
+
+    // Half the cache where that is fewer: six statements, three of them
+    // short ones. Three statements of the caller's own are kept first, and
+    // thirty row counts later they are all still there -- lent out again
+    // together, nothing is left in the cache but the three short ones.
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 6;
+    db->set_statement_cache(cache);
+    db->clear_statement_cache();
+    const std::vector<std::string> own{"SELECT COUNT(*) FROM kp WHERE id > 0",
+                                       "SELECT COUNT(*) FROM kp WHERE id > 1",
+                                       "SELECT COUNT(*) FROM kp WHERE id > 2"};
+    for (const auto& sql : own) {
+        auto stmt = db->prepare_cached(sql);
+        CHECK(stmt->step());
+    }
+    CHECK_EQ(db->cached_statements(), std::size_t{3});
+    for (std::size_t rows = 1; rows <= 30; ++rows) {
+        CHECK_EQ(send(rows), std::min<std::size_t>(3 + rows, 6));
+    }
+    {
+        auto a = db->prepare_cached(own[0]);
+        auto b = db->prepare_cached(own[1]);
+        auto d = db->prepare_cached(own[2]);
+        CHECK_EQ(db->cached_statements(), std::size_t{3});
+    }
+    CHECK_EQ(db->cached_statements(), std::size_t{6});
+
+    // A cache of one keeps none of them: half of one is none, and the one
+    // place is left to whatever else the caller runs.
+    cache.max_statements = 1;
+    db->set_statement_cache(cache);
+    db->clear_statement_cache();
+    CHECK_EQ(send(1), std::size_t{0});
+    CHECK_EQ(send(1), std::size_t{0});
+    CHECK_EQ(send(2), std::size_t{0});
+
+    // A cache of two keeps one, replaced by the next, beside a full statement.
+    cache.max_statements = 2;
+    db->set_statement_cache(cache);
+    CHECK_EQ(send(1), std::size_t{1});
+    CHECK_EQ(send(2), std::size_t{1});
+    CHECK_EQ(send(2), std::size_t{1});
+    schemata::BulkOptions threes;
+    threes.max_rows_per_statement = 3;
+    CHECK_EQ(schemata::insert_rows(*db, "kp", columns, pairs(next, 6), threes),
+             std::int64_t{6});
+    CHECK_EQ(db->cached_statements(), std::size_t{2});
+    CHECK_EQ(send(5), std::size_t{2});
+    CHECK_EQ(send(7), std::size_t{2});
+
+    // One turned off keeps none; the rows land all the same.
+    cache.max_statements = 0;
+    db->set_statement_cache(cache);
+    CHECK_EQ(send(1), std::size_t{0});
+    CHECK_EQ(send(2), std::size_t{0});
+    CHECK_EQ(kp_rows(*db), next - 1);
+}
+
+/// A cache full of statements of the caller's own.
+struct FullCache {
+    std::unique_ptr<schemata::driver::Connection> db;
+    std::vector<std::string>                      own;
+    std::int64_t                                  next = 1;
+
+    /// Empty the cache, size it to `capacity` and fill it with the caller's.
+    void fill(std::size_t capacity) {
+        schemata::driver::StatementCacheOptions cache;
+        cache.max_statements = capacity;
+        db->set_statement_cache(cache);
+        db->clear_statement_cache();
+        own.clear();
+        for (std::size_t i = 0; i < capacity; ++i) {
+            own.push_back(std::format("SELECT COUNT(*) FROM kp WHERE id > {}", i));
+            auto stmt = db->prepare_cached(own.back());
+            CHECK(stmt->step());
+        }
+        CHECK_EQ(db->cached_statements(), capacity);
+    }
+
+    /// Insert `rows` more rows in one call; the statements kept afterwards.
+    std::size_t send(std::size_t rows) {
+        CHECK_EQ(schemata::insert_rows(*db, "kp", {"id", "v"}, pairs(next, rows)),
+                 static_cast<std::int64_t>(rows));
+        return db->cached_statements();
+    }
+
+    /// How many of the caller's own the cache still holds: all lent out
+    /// together, so that one prepared afresh pushes no other out. Giving them
+    /// back makes them the most recently used, and pushes out any short
+    /// statement that had taken the place of one.
+    [[nodiscard]] std::size_t own_kept() const {
+        const auto before = db->cached_statements();
+        std::vector<schemata::driver::CachedStatement> lent;
+        for (const auto& sql : own) {
+            lent.push_back(db->prepare_cached(sql));
+        }
+        return before - db->cached_statements();
+    }
+};
+
+inline FullCache open_full(const OpenFn& open, std::size_t capacity = 8) {
+    FullCache out{open_keeping(open, capacity), {}};
+    out.fill(capacity);
+    return out;
+}
+
+/// In a full cache a place has to be earned by coming back: a shape is
+/// prepared and closed on its own the first time, kept the second, at the
+/// cost of the cache's least recently used statement, and there from then
+/// on. One, two, three or four shapes repeating in a cache of eight each
+/// take one place, and no more however often they run.
+inline void a_repeated_write_earns_its_place_in_a_full_cache(const OpenFn& open) {
+    const std::vector<std::size_t> shapes{1, 100, 7, 33};
+    auto full = open_full(open);
+    for (std::size_t repeating = 1; repeating <= shapes.size(); ++repeating) {
+        full.fill(8);
+        // The first round keeps nothing.
+        for (std::size_t i = 0; i < repeating; ++i) {
+            CHECK_EQ(full.send(shapes[i]), std::size_t{8});
+        }
+        CHECK_EQ(full.own_kept(), std::size_t{8});
+        // The second keeps each, and the rounds after change nothing.
+        for (int round = 2; round <= 5; ++round) {
+            for (std::size_t i = 0; i < repeating; ++i) {
+                CHECK_EQ(full.send(shapes[i]), std::size_t{8});
+            }
+        }
+        CHECK_EQ(full.own_kept(), 8 - repeating);
+    }
+    CHECK_EQ(kp_rows(*full.db), full.next - 1);
+}
+
+/// A caller whose row count never repeats takes no statement's place in a
+/// full cache, however many counts it sends: every one of the caller's own
+/// is still there. A shape the cache has let go of since it was kept earns
+/// its place again the same way, by coming back.
+inline void a_write_that_never_repeats_displaces_nothing(const OpenFn& open) {
+    auto full = open_full(open);
+    for (std::size_t rows = 1; rows <= 30; ++rows) {
+        CHECK_EQ(full.send(rows), std::size_t{8});
+    }
+    CHECK_EQ(full.own_kept(), std::size_t{8});
+
+    // More counts than are remembered between two sendings of one: forgotten,
+    // it is as if never sent.
+    CHECK_EQ(full.send(400), std::size_t{8});
+    for (std::size_t rows = 101; rows <= 100 + schemata::detail::bulk_remembered_shorts;
+         ++rows) {
+        (void)full.send(rows);
+    }
+    CHECK_EQ(full.send(400), std::size_t{8});
+    CHECK_EQ(full.own_kept(), std::size_t{8});
+
+    // Kept on its second sending in a row; pushed out when the caller's own
+    // come back as the most recently used; then not kept, then kept again.
+    CHECK_EQ(full.send(400), std::size_t{8});
+    CHECK_EQ(full.own_kept(), std::size_t{7});
+    CHECK_EQ(full.own_kept(), std::size_t{8});
+    CHECK_EQ(full.send(400), std::size_t{8});
+    CHECK_EQ(full.own_kept(), std::size_t{8});
+    CHECK_EQ(full.send(400), std::size_t{8});
+    CHECK_EQ(full.own_kept(), std::size_t{7});
+    CHECK_EQ(kp_rows(*full.db), full.next - 1);
+}
+
+/// Full caches of one to four: none kept in a cache of one, one in a cache
+/// of two or three, two in a cache of four. Past that a shape that comes
+/// back takes the place of the least recently sent other, not a third place.
+inline void a_small_full_cache_keeps_half_at_most(const OpenFn& open) {
+    auto full = open_full(open, 1);
+    for (std::size_t capacity = 1; capacity <= 4; ++capacity) {
+        full.fill(capacity);
+        // Three shapes, three rounds, the cache full throughout.
+        for (int round = 0; round < 3; ++round) {
+            for (const std::size_t rows : {std::size_t{2}, std::size_t{3}, std::size_t{4}}) {
+                CHECK_EQ(full.send(rows), capacity);
+            }
+        }
+        CHECK_EQ(full.own_kept(), capacity - capacity / 2);
+    }
+    CHECK_EQ(kp_rows(*full.db), full.next - 1);
+}
+
+/// A call of several statements joins a transaction the server has open and
+/// the connection did not begin -- one opened as raw SQL -- as it joins the
+/// caller's own: under a savepoint, committing nothing. The caller's ROLLBACK
+/// takes the call's rows with its own, and a failed call takes back its own
+/// rows alone.
+inline void a_call_joins_a_transaction_begun_as_raw_sql(const OpenFn& open) {
+    auto db = open();
+    db->execute("CREATE TABLE kp (id BIGINT PRIMARY KEY, v BIGINT)");
+    std::int64_t next = 1;
+    const std::vector<std::string> columns{"id", "v"};
+    schemata::BulkOptions twos;
+    twos.max_rows_per_statement = 2;
+
+    db->execute("BEGIN");
+    db->execute("INSERT INTO kp VALUES (1000, 0)");
+    CHECK(!db->in_transaction());  // the connection's count knows nothing of it
+    CHECK_EQ(schemata::insert_rows(*db, "kp", columns, pairs(next, 5), twos), std::int64_t{5});
+    CHECK_EQ(kp_rows(*db), std::int64_t{6});
+    db->execute("ROLLBACK");
+    CHECK_EQ(kp_rows(*db), std::int64_t{0});
+
+    // The third statement collides with the caller's row.
+    db->execute("BEGIN");
+    db->execute("INSERT INTO kp VALUES (1000, 0)");
+    auto rows = pairs(next, 5);
+    rows[4]   = {schemata::Value(std::int64_t{1000}), schemata::Value(std::int64_t{1})};
+    CHECK_THROWS_AS(schemata::insert_rows(*db, "kp", columns, rows, twos),
+                    schemata::constraint_violation);
+    CHECK_EQ(kp_rows(*db), std::int64_t{1});
+    db->execute("COMMIT");
+    CHECK_EQ(kp_rows(*db), std::int64_t{1});
+
+    // With none open, the call's transaction is its own, as it was.
+    CHECK_EQ(schemata::insert_rows(*db, "kp", columns, pairs(next, 5), twos), std::int64_t{5});
+    CHECK(!db->in_transaction());
+    CHECK_EQ(kp_rows(*db), std::int64_t{6});
+}
+
+/// A kept statement the engine refuses is closed, not kept, and the call
+/// fails as it did before: the same error, nothing of the call written, and
+/// the same call done right afterwards goes through.
+inline void a_kept_statement_that_fails_is_closed(const OpenFn& open) {
+    auto         db   = open_keeping(open, 8);
+    std::int64_t next = 1;
+    const std::vector<std::string> columns{"id", "v"};
+
+    CHECK_EQ(schemata::insert_rows(*db, "kp", columns, pairs(next, 1)), std::int64_t{1});
+    CHECK_EQ(db->cached_statements(), std::size_t{1});
+    std::int64_t again = 1;
+    CHECK_THROWS_AS(schemata::insert_rows(*db, "kp", columns, pairs(again, 1)),
+                    schemata::constraint_violation);
+    CHECK_EQ(db->cached_statements(), std::size_t{0});
+    CHECK(!db->in_transaction());
+    CHECK_EQ(schemata::insert_rows(*db, "kp", columns, pairs(next, 1)), std::int64_t{1});
+    CHECK_EQ(db->cached_statements(), std::size_t{1});
+
+    // Three rows, kept, then one of the three colliding: none is written.
+    CHECK_EQ(schemata::insert_rows(*db, "kp", columns, pairs(next, 3)), std::int64_t{3});
+    CHECK_EQ(schemata::insert_rows(*db, "kp", columns, pairs(next, 3)), std::int64_t{3});
+    CHECK_EQ(db->cached_statements(), std::size_t{2});
+    auto rows = pairs(next, 3);
+    rows[2]   = {schemata::Value(std::int64_t{1}), schemata::Value(std::int64_t{0})};
+    CHECK_THROWS_AS(schemata::insert_rows(*db, "kp", columns, rows),
+                    schemata::constraint_violation);
+    CHECK_EQ(db->cached_statements(), std::size_t{1});
+    CHECK_EQ(kp_rows(*db), std::int64_t{8});
+
+    // Inside the caller's transaction the same, and the transaction is the
+    // caller's still.
+    db->begin();
+    CHECK_THROWS_AS(schemata::insert_rows(*db, "kp", columns, rows),
+                    schemata::constraint_violation);
+    CHECK(db->in_transaction());
+    rows[2] = {schemata::Value(next), schemata::Value(std::int64_t{0})};
+    CHECK_EQ(schemata::insert_rows(*db, "kp", columns, rows), std::int64_t{3});
+    CHECK_EQ(db->cached_statements(), std::size_t{2});
+    db->rollback();
+    CHECK_EQ(kp_rows(*db), std::int64_t{8});
 }
 
 /// The Context forwarders reach the same calls, with the Context's model.

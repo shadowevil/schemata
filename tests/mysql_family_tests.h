@@ -6796,7 +6796,8 @@ inline void a_bulk_upsert_counts_an_unchanged_row_under_found_rows(std::string_v
 }
 
 /// Every full statement has the same text, so the statement cache prepares
-/// it once; the short one at the end is prepared and closed on its own.
+/// it once; the short one at the end has a text of its own, and is prepared
+/// once as well where the next call ends on as many rows.
 inline void a_bulk_write_prepares_its_full_statements_once(std::string_view p,
                                                            std::uint16_t    port,
                                                            const ConnectFn& c) {
@@ -6823,7 +6824,8 @@ inline void a_bulk_write_prepares_its_full_statements_once(std::string_view p,
     CHECK_EQ(schemata::insert_rows(db, "sc", {"id", "v"}, rows_from(1), options),
              std::int64_t{35});
     const auto b = stmt_counts(db);
-    // max_allowed_packet, the full statement, the short one.
+    // max_allowed_packet, the full statement, the short one. Only the first
+    // is closed: it is asked once, and not through the cache.
     CHECK_EQ(b.prepares - a.prepares, std::int64_t{1 + 1 + 1 + 1});
     CHECK_EQ(b.executes - a.executes, std::int64_t{1 + 3 + 1 + 1});
     CHECK_EQ(b.closes - a.closes, std::int64_t{1 + 1});
@@ -6831,10 +6833,510 @@ inline void a_bulk_write_prepares_its_full_statements_once(std::string_view p,
     CHECK_EQ(schemata::insert_rows(db, "sc", {"id", "v"}, rows_from(101), options),
              std::int64_t{35});
     const auto d = stmt_counts(db);
-    // Only the short statement is prepared again.
-    CHECK_EQ(d.prepares - b.prepares, std::int64_t{1 + 1});
-    CHECK_EQ(d.executes - b.executes, std::int64_t{1 + 3 + 1 + 1});
+    // Nothing but Executes: three full statements and the short one. The
+    // packet is not asked for twice.
+    CHECK_EQ(d.prepares - b.prepares, std::int64_t{0 + 1});
+    CHECK_EQ(d.executes - b.executes, std::int64_t{3 + 1 + 1});
+    CHECK_EQ(d.closes - b.closes, std::int64_t{0 + 1});
     CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM sc"), std::int64_t{70});
+}
+
+/// A one-row bulk write repeated is one Execute a call after the first, with
+/// the statement cache on: the statement is kept, and neither the packet nor
+/// the table's keys are asked for again.
+inline void a_repeated_one_row_bulk_write_is_one_execute(std::string_view p,
+                                                         std::uint16_t    port,
+                                                         const ConnectFn& c) {
+    using schemata::Value;
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE one (id INT PRIMARY KEY, v INT)");
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 4;
+    db.set_statement_cache(cache);
+
+    schemata::BulkOptions by_id;
+    by_id.key_columns = {"id"};
+    const auto upsert = [&](std::int64_t v) {
+        (void)schemata::upsert_rows(db, "one", {"id", "v"}, {{Value(std::int64_t{1}), Value(v)}},
+                                    by_id);
+    };
+
+    // Each count also takes in stmt_counts' own statement: a prepare and an
+    // execute before it reads, and its close after.
+    const auto a = stmt_counts(db);
+    upsert(1);
+    const auto b = stmt_counts(db);
+    // max_allowed_packet and SHOW INDEX, each prepared, run and closed; then
+    // the statement, prepared and run.
+    CHECK_EQ(b.prepares - a.prepares, std::int64_t{2 + 1 + 1});
+    CHECK_EQ(b.executes - a.executes, std::int64_t{2 + 1 + 1});
+    CHECK_EQ(b.closes - a.closes, std::int64_t{2 + 0 + 1});
+
+    auto before = b;
+    for (std::int64_t v = 2; v <= 4; ++v) {
+        upsert(v);
+        const auto after = stmt_counts(db);
+        CHECK_EQ(after.prepares - before.prepares, std::int64_t{0 + 1});
+        CHECK_EQ(after.executes - before.executes, std::int64_t{1 + 1});
+        CHECK_EQ(after.closes - before.closes, std::int64_t{0 + 1});
+        before = after;
+    }
+    CHECK_EQ(session_int(db, "SELECT v FROM one WHERE id = 1"), std::int64_t{4});
+
+    // The insert the same: prepared with its first call, one Execute after.
+    before = stmt_counts(db);
+    for (std::int64_t id = 2; id <= 4; ++id) {
+        CHECK_EQ(schemata::insert_rows(db, "one", {"id", "v"}, {{Value(id), Value(id)}}),
+                 std::int64_t{1});
+        const auto after = stmt_counts(db);
+        CHECK_EQ(after.prepares - before.prepares, std::int64_t{(id == 2 ? 1 : 0) + 1});
+        CHECK_EQ(after.executes - before.executes, std::int64_t{1 + 1});
+        CHECK_EQ(after.closes - before.closes, std::int64_t{0 + 1});
+        before = after;
+    }
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM one"), std::int64_t{4});
+}
+
+/// A call of a hundred rows -- short of a full statement -- repeated in one
+/// shape is one Execute after the first. A caller varying its row count
+/// around it prepares and, past the bound, closes one statement for each new
+/// count, and never the one in use.
+inline void a_repeated_bulk_write_of_one_shape_is_one_execute(std::string_view p,
+                                                              std::uint16_t    port,
+                                                              const ConnectFn& c) {
+    using schemata::Value;
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE hs (id INT PRIMARY KEY, v INT)");
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 8;  // so four statements cut short at most
+    db.set_statement_cache(cache);
+
+    schemata::BulkOptions by_id;
+    by_id.key_columns = {"id"};
+    std::int64_t tick = 0;
+    // Rows 1 to `count`, overwritten each call.
+    const auto upsert = [&](std::size_t count) {
+        ++tick;
+        std::vector<std::vector<Value>> rows;
+        for (std::size_t i = 1; i <= count; ++i) {
+            rows.push_back({Value(static_cast<std::int64_t>(i)), Value(tick)});
+        }
+        (void)schemata::upsert_rows(db, "hs", {"id", "v"}, rows, by_id);
+    };
+
+    const auto a = stmt_counts(db);
+    upsert(100);
+    const auto b = stmt_counts(db);
+    // max_allowed_packet and SHOW INDEX, each prepared, run and closed; then
+    // the statement, prepared and run.
+    CHECK_EQ(b.prepares - a.prepares, std::int64_t{2 + 1 + 1});
+    CHECK_EQ(b.executes - a.executes, std::int64_t{2 + 1 + 1});
+    CHECK_EQ(b.closes - a.closes, std::int64_t{2 + 0 + 1});
+
+    auto before = b;
+    for (int call = 0; call < 3; ++call) {
+        upsert(100);
+        const auto after = stmt_counts(db);
+        CHECK_EQ(after.prepares - before.prepares, std::int64_t{0 + 1});
+        CHECK_EQ(after.executes - before.executes, std::int64_t{1 + 1});
+        CHECK_EQ(after.closes - before.closes, std::int64_t{0 + 1});
+        before = after;
+    }
+
+    // Thirty-nine other row counts, the hundred rows again after each. Every
+    // new count is a Prepare; with four kept at most, and the hundred rows
+    // one of them, every count from the fourth on closes the oldest of the
+    // other three: thirty-six. The hundred rows are never prepared again.
+    for (std::size_t count = 2; count <= 40; ++count) {
+        upsert(count);
+        upsert(100);
+        CHECK(db.cached_statements() <= std::size_t{4});
+    }
+    const auto d = stmt_counts(db);
+    CHECK_EQ(d.prepares - before.prepares, std::int64_t{39 + 1});
+    CHECK_EQ(d.executes - before.executes, std::int64_t{39 + 39 + 1});
+    CHECK_EQ(d.closes - before.closes, std::int64_t{36 + 1});
+    CHECK_EQ(db.cached_statements(), std::size_t{4});
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM hs"), std::int64_t{100});
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM hs WHERE v = " + std::to_string(tick)),
+             std::int64_t{100});
+}
+
+/// max_allowed_packet is read once per session, whether the statement cache
+/// is on or not: not again after the cache is emptied, since nothing sent
+/// through a session can change its value, and again after a session reset.
+inline void a_bulk_write_reads_the_packet_once_per_session(std::string_view p,
+                                                           std::uint16_t    port,
+                                                           const ConnectFn& c) {
+    using schemata::Value;
+    auto s = scratch(p, port, c);
+    s.db().execute("CREATE TABLE pk (id INT PRIMARY KEY, v INT)");
+
+    // With no statement cache: every statement is prepared, run and closed.
+    auto         plain = c(scratch_options(p, port, s));
+    std::int64_t id    = 0;
+    const auto insert = [&](schemata::driver::Connection& db) {
+        ++id;
+        CHECK_EQ(schemata::insert_rows(db, "pk", {"id", "v"}, {{Value(id), Value(id)}}),
+                 std::int64_t{1});
+    };
+    // What one call cost: its statements, without stmt_counts' own.
+    const auto cost = [&](schemata::driver::Connection& db) {
+        const auto a = stmt_counts(db);
+        insert(db);
+        const auto b = stmt_counts(db);
+        return StmtCounts{b.prepares - a.prepares - 1, b.executes - a.executes - 1,
+                          b.closes - a.closes - 1};
+    };
+
+    auto first = cost(*plain);
+    CHECK_EQ(first.prepares, std::int64_t{2});  // the packet, and the insert
+    CHECK_EQ(first.executes, std::int64_t{2});
+    CHECK_EQ(first.closes, std::int64_t{2});
+    for (int call = 0; call < 2; ++call) {
+        const auto next = cost(*plain);
+        CHECK_EQ(next.prepares, std::int64_t{1});  // the insert alone
+        CHECK_EQ(next.executes, std::int64_t{1});
+        CHECK_EQ(next.closes, std::int64_t{1});
+    }
+
+    // The session's value is read only, which is what makes once enough.
+    CHECK_THROWS_AS(plain->execute("SET SESSION max_allowed_packet = 1048576"),
+                    schemata::database_error);
+
+    // With the cache on, and emptied: the insert is prepared again, the
+    // packet is not read again.
+    auto& db = s.db();
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 4;
+    db.set_statement_cache(cache);
+    first = cost(db);
+    CHECK_EQ(first.prepares, std::int64_t{2});
+    CHECK_EQ(first.executes, std::int64_t{2});
+    CHECK_EQ(first.closes, std::int64_t{1});  // the packet's; the insert is kept
+    db.clear_statement_cache();
+    auto next = cost(db);
+    CHECK_EQ(next.prepares, std::int64_t{1});
+    CHECK_EQ(next.executes, std::int64_t{1});
+    db.execute("CREATE TABLE pk_other (id INT PRIMARY KEY)");  // DDL empties it too
+    next = cost(db);
+    CHECK_EQ(next.prepares, std::int64_t{1});
+    CHECK_EQ(next.executes, std::int64_t{1});
+
+    // A session reset starts a session, which takes the global value as it is
+    // by then: read again, once.
+    db.reset_session();
+    next = cost(db);
+    CHECK_EQ(next.prepares, std::int64_t{2});
+    CHECK_EQ(next.executes, std::int64_t{2});
+    next = cost(db);
+    CHECK_EQ(next.prepares, std::int64_t{0});
+    CHECK_EQ(next.executes, std::int64_t{1});
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM pk"), id);
+}
+
+/// With the statement cache on and no max_rows_per_statement, a call is cut
+/// to statements of 4,096 parameters, so the full ones share a text whatever
+/// the call's row count; a call that fits in one statement is kept by its
+/// shape; max_rows_per_statement set past the default sends one statement as
+/// before, too large to keep; a call the cut splits is all or nothing; and
+/// with the cache off nothing is cut that was not before.
+inline void a_bulk_write_is_cut_to_4096_parameters_by_default(std::string_view p,
+                                                              std::uint16_t    port,
+                                                              const ConnectFn& c) {
+    using schemata::Value;
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE dc (id INT PRIMARY KEY, v INT)");
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 8;
+    db.set_statement_cache(cache);
+
+    std::int64_t next = 1;
+    const auto rows_of = [&](std::size_t count) {
+        std::vector<std::vector<Value>> rows;
+        for (std::size_t i = 0; i < count; ++i, ++next) {
+            rows.push_back({Value(next), Value(next)});
+        }
+        return rows;
+    };
+    // What one call cost: its statements, without stmt_counts' own.
+    const auto cost = [&](std::size_t count, const schemata::BulkOptions& options = {}) {
+        const auto rows = rows_of(count);
+        const auto a    = stmt_counts(db);
+        CHECK_EQ(schemata::insert_rows(db, "dc", {"id", "v"}, rows, options),
+                 static_cast<std::int64_t>(count));
+        const auto b = stmt_counts(db);
+        return StmtCounts{b.prepares - a.prepares - 1, b.executes - a.executes - 1,
+                          b.closes - a.closes - 1};
+    };
+
+    // 5,000 rows of two columns: two statements of 2,048 rows and one of 904.
+    auto call = cost(5000);
+    CHECK_EQ(call.prepares, std::int64_t{1 + 1 + 1});  // the packet, the full, the short
+    CHECK_EQ(call.executes, std::int64_t{1 + 2 + 1});
+    CHECK_EQ(call.closes, std::int64_t{1});  // the packet's
+    call = cost(5000);
+    CHECK_EQ(call.prepares, std::int64_t{0});
+    CHECK_EQ(call.executes, std::int64_t{2 + 1});
+    CHECK_EQ(call.closes, std::int64_t{0});
+
+    // Another row count: the full statement is the one already kept, and
+    // only the last is new.
+    call = cost(4500);
+    CHECK_EQ(call.prepares, std::int64_t{1});
+    CHECK_EQ(call.executes, std::int64_t{2 + 1});
+    CHECK_EQ(call.closes, std::int64_t{0});
+
+    // A call of exactly a full statement is that statement.
+    call = cost(2048);
+    CHECK_EQ(call.prepares, std::int64_t{0});
+    CHECK_EQ(call.executes, std::int64_t{1});
+
+    // One that fits in a single statement, short of a full one: prepared the
+    // first time, run the second.
+    call = cost(300);
+    CHECK_EQ(call.prepares, std::int64_t{1});
+    CHECK_EQ(call.executes, std::int64_t{1});
+    CHECK_EQ(call.closes, std::int64_t{0});
+    call = cost(300);
+    CHECK_EQ(call.prepares, std::int64_t{0});
+    CHECK_EQ(call.executes, std::int64_t{1});
+    CHECK_EQ(call.closes, std::int64_t{0});
+
+    // max_rows_per_statement lifts the default: 10,000 parameters in one
+    // statement, as before.
+    schemata::BulkOptions whole;
+    whole.max_rows_per_statement = 65535;
+    call = cost(5000, whole);
+    CHECK_EQ(call.prepares, std::int64_t{1});
+    CHECK_EQ(call.executes, std::int64_t{1});
+    CHECK_EQ(call.closes, std::int64_t{1});  // 10,000 parameters: not kept
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM dc"), next - 1);
+
+    // A call the default cuts in three, the third colliding with a row
+    // already there: nothing of it is written, no transaction is left open,
+    // and the same rows done right go in.
+    const auto written = next - 1;
+    auto       bad     = rows_of(5000);
+    bad[4500]          = {Value(std::int64_t{1}), Value(std::int64_t{0})};
+    CHECK_THROWS_AS(schemata::insert_rows(db, "dc", {"id", "v"}, bad),
+                    schemata::constraint_violation);
+    CHECK(!db.in_transaction());
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM dc"), written);
+    bad[4500] = {Value(next), Value(next)};
+    ++next;
+    CHECK_EQ(schemata::insert_rows(db, "dc", {"id", "v"}, bad), std::int64_t{5000});
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM dc"), written + 5000);
+
+    // With the statement cache off the call is one statement, as before:
+    // the packet and the statement, each prepared, run and closed.
+    auto       plain = c(scratch_options(p, port, s));
+    const auto rows  = rows_of(5000);
+    const auto a     = stmt_counts(*plain);
+    CHECK_EQ(schemata::insert_rows(*plain, "dc", {"id", "v"}, rows), std::int64_t{5000});
+    const auto b = stmt_counts(*plain);
+    CHECK_EQ(b.prepares - a.prepares, std::int64_t{1 + 1 + 1});
+    CHECK_EQ(b.executes - a.executes, std::int64_t{1 + 1 + 1});
+    CHECK_EQ(b.closes - a.closes, std::int64_t{1 + 1 + 1});
+    CHECK_EQ(session_status(*plain, "Com_begin"), std::string("0"));
+}
+
+/// A cache full of statements nobody is running, and a bulk writer arriving
+/// after it filled. One, two, three or four shapes repeating: each is
+/// prepared and closed on its own the first time, prepared and kept the
+/// second -- one of the cold statements closed for it -- and one Execute from
+/// its third call on. Then thirty-nine row counts sent once each around a
+/// hundred-row call: each prepared and closed on its own, the hundred rows
+/// never prepared again, and none of the caller's statements displaced.
+inline void a_repeated_bulk_write_in_a_full_cache_is_one_execute_from_its_third_call(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    using schemata::Value;
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE fc (id INT PRIMARY KEY, v INT)");
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 8;
+    db.set_statement_cache(cache);
+
+    std::int64_t next = 1;
+    const auto insert = [&](std::size_t count) {
+        std::vector<std::vector<Value>> rows;
+        for (std::size_t i = 0; i < count; ++i, ++next) {
+            rows.push_back({Value(next), Value(next)});
+        }
+        CHECK_EQ(schemata::insert_rows(db, "fc", {"id", "v"}, rows),
+                 static_cast<std::int64_t>(count));
+    };
+    std::vector<std::string> own;
+    for (int i = 0; i < 8; ++i) {
+        own.push_back(std::format("SELECT COUNT(*) FROM fc WHERE id > {}", i));
+    }
+    const auto fill = [&] {
+        db.clear_statement_cache();
+        for (const auto& sql : own) {
+            auto stmt = db.prepare_cached(sql);
+            CHECK(stmt->step());
+        }
+        CHECK_EQ(db.cached_statements(), std::size_t{8});
+    };
+    insert(1);  // max_allowed_packet, read once and out of the way
+
+    const std::vector<std::size_t> shapes{1, 100, 7, 33};
+    for (std::int64_t repeating = 1; repeating <= 4; ++repeating) {
+        fill();
+        // Each count also takes in stmt_counts' own statement: a prepare and
+        // an execute before it reads, and its close after.
+        auto before = stmt_counts(db);
+        const auto round = [&] {
+            for (std::int64_t i = 0; i < repeating; ++i) {
+                insert(shapes[static_cast<std::size_t>(i)]);
+            }
+            const auto after = stmt_counts(db);
+            const StmtCounts cost{after.prepares - before.prepares - 1,
+                                  after.executes - before.executes - 1,
+                                  after.closes - before.closes - 1};
+            before = after;
+            return cost;
+        };
+        auto cost = round();  // not kept: prepared, run, closed
+        CHECK_EQ(cost.prepares, repeating);
+        CHECK_EQ(cost.executes, repeating);
+        CHECK_EQ(cost.closes, repeating);
+        cost = round();  // kept: prepared and run, a cold statement closed for each
+        CHECK_EQ(cost.prepares, repeating);
+        CHECK_EQ(cost.executes, repeating);
+        CHECK_EQ(cost.closes, repeating);
+        for (int more = 0; more < 3; ++more) {
+            cost = round();
+            CHECK_EQ(cost.prepares, std::int64_t{0});
+            CHECK_EQ(cost.executes, repeating);
+            CHECK_EQ(cost.closes, std::int64_t{0});
+        }
+        CHECK_EQ(db.cached_statements(), std::size_t{8});
+    }
+
+    // The four are kept. Thirty-nine counts sent once each, the hundred rows
+    // after each: 39 statements prepared, run and closed, 39 Executes of the
+    // hundred rows, and nothing of the cache touched.
+    const auto a = stmt_counts(db);
+    for (std::size_t count = 200; count < 239; ++count) {
+        insert(count);
+        insert(100);
+        CHECK_EQ(db.cached_statements(), std::size_t{8});
+    }
+    const auto b = stmt_counts(db);
+    CHECK_EQ(b.prepares - a.prepares, std::int64_t{39 + 1});
+    CHECK_EQ(b.executes - a.executes, std::int64_t{39 + 39 + 1});
+    CHECK_EQ(b.closes - a.closes, std::int64_t{39 + 1});
+
+    // All eight of the caller's, lent together so that one prepared afresh
+    // pushes no other out: the four the repeating shapes took are prepared
+    // again, and no fifth.
+    {
+        std::vector<schemata::driver::CachedStatement> lent;
+        for (const auto& sql : own) {
+            lent.push_back(db.prepare_cached(sql));
+        }
+        const auto e = stmt_counts(db);
+        CHECK_EQ(e.prepares - b.prepares, std::int64_t{4 + 1});
+    }
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM fc"), next - 1);
+}
+
+/// A call of several statements made while the server has a transaction open
+/// that the connection's count does not know joins it under a savepoint,
+/// where it used to send START TRANSACTION and commit the caller's pending
+/// work and its own rows with it. Pinned here: a session at autocommit = 0
+/// with work pending; one with nothing pending, which the server does not
+/// report as a transaction, so the call runs in one of its own and is
+/// committed; and LOCK TABLES, which no status flag shows, and whose locks
+/// the call's START TRANSACTION releases -- unless autocommit = 0 was set
+/// before they were taken, which keeps them.
+inline void a_bulk_write_joins_a_transaction_only_the_server_knows(std::string_view p,
+                                                                   std::uint16_t    port,
+                                                                   const ConnectFn& c) {
+    using schemata::Value;
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE jt (id INT PRIMARY KEY, v INT)");
+    auto elsewhere = c(scratch_options(p, port, s));
+    // What is committed: another session sees nothing else.
+    const auto committed = [&] { return session_int(*elsewhere, "SELECT COUNT(*) FROM jt"); };
+
+    std::int64_t next = 1;
+    const auto rows_of = [&](std::size_t count) {
+        std::vector<std::vector<Value>> rows;
+        for (std::size_t i = 0; i < count; ++i, ++next) {
+            rows.push_back({Value(next), Value(next)});
+        }
+        return rows;
+    };
+    schemata::BulkOptions twos;
+    twos.max_rows_per_statement = 2;
+
+    // autocommit = 0, a row pending: joined, and the ROLLBACK takes it all.
+    db.execute("SET autocommit = 0");
+    db.execute("INSERT INTO jt VALUES (1000, 0)");
+    CHECK(!db.in_transaction());
+    CHECK_EQ(schemata::insert_rows(db, "jt", {"id", "v"}, rows_of(5), twos), std::int64_t{5});
+    CHECK_EQ(committed(), std::int64_t{0});
+    db.execute("ROLLBACK");
+    CHECK_EQ(committed(), std::int64_t{0});
+
+    // The same, with a call that fails in its last statement: the pending row
+    // is still the caller's to commit, and nothing of the call is.
+    db.execute("INSERT INTO jt VALUES (1000, 0)");
+    auto bad = rows_of(5);
+    bad[4]   = {Value(std::int64_t{1000}), Value(std::int64_t{1})};
+    CHECK_THROWS_AS(schemata::insert_rows(db, "jt", {"id", "v"}, bad, twos),
+                    schemata::constraint_violation);
+    db.execute("COMMIT");
+    CHECK_EQ(committed(), std::int64_t{1});
+
+    // autocommit = 0 and nothing pending: the server reports no transaction
+    // until a statement opens one, so the call begins and commits its own.
+    // Its rows are committed, and a ROLLBACK after it undoes nothing.
+    CHECK_EQ(schemata::insert_rows(db, "jt", {"id", "v"}, rows_of(5), twos), std::int64_t{5});
+    db.execute("ROLLBACK");
+    CHECK_EQ(committed(), std::int64_t{1 + 5});
+    db.execute("SET autocommit = 1");
+
+    // LOCK TABLES: the lock holds another session out until the call's START
+    // TRANSACTION releases it, as the server does for any.
+    elsewhere->execute("SET SESSION lock_wait_timeout = 1");
+    db.execute("LOCK TABLES jt WRITE");
+    CHECK_THROWS_AS(elsewhere->execute("INSERT INTO jt VALUES (2000, 0)"),
+                    schemata::database_error);
+    CHECK_EQ(schemata::insert_rows(db, "jt", {"id", "v"}, rows_of(5), twos), std::int64_t{5});
+    elsewhere->execute("INSERT INTO jt VALUES (2000, 0)");
+    db.execute("UNLOCK TABLES");
+    CHECK_EQ(committed(), std::int64_t{1 + 5 + 5 + 1});
+
+    // What keeps the locks: autocommit = 0 set before they are taken. The
+    // call then sends no START TRANSACTION, with a row pending or with none,
+    // and the other session is still held out after it.
+    const auto held_out = [&] {
+        CHECK_THROWS_AS(elsewhere->execute("INSERT INTO jt VALUES (3000, 0)"),
+                        schemata::database_error);
+    };
+    for (const bool pending : {false, true}) {
+        db.execute("SET autocommit = 0");
+        db.execute("LOCK TABLES jt WRITE");
+        if (pending) {
+            db.execute("INSERT INTO jt VALUES (4000, 0)");
+        }
+        CHECK_EQ(schemata::insert_rows(db, "jt", {"id", "v"}, rows_of(5), twos),
+                 std::int64_t{5});
+        held_out();
+        db.execute("COMMIT");
+        held_out();
+        db.execute("UNLOCK TABLES");
+        db.execute("SET autocommit = 1");
+    }
+    CHECK_EQ(committed(), std::int64_t{1 + 5 + 5 + 1 + 5 + 1 + 5});
 }
 
 /// A write larger than the server's max_allowed_packet is cut to fit it, and

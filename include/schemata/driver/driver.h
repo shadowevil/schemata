@@ -24,6 +24,20 @@ class TargetSchema;
 /// statement cache is next emptied. Defined where the library uses it.
 struct SessionFacts;
 [[nodiscard]] SessionFacts& session_facts(driver::Connection& connection);
+
+/// Internal: the most statements a connection's cache keeps, zero where it is
+/// off; whether it keeps one for `sql` right now; and closing that one, if it
+/// does.
+[[nodiscard]] std::size_t statement_cache_capacity(
+    const driver::Connection& connection) noexcept;
+[[nodiscard]] bool statement_is_cached(const driver::Connection& connection,
+                                       std::string_view          sql) noexcept;
+void drop_cached_statement(driver::Connection& connection, std::string_view sql) noexcept;
+
+/// Internal: whether the server says a transaction is open on this session,
+/// whatever the connection's own count holds. False where the driver cannot
+/// say.
+[[nodiscard]] bool server_has_transaction(const driver::Connection& connection);
 } // namespace schemata::detail
 
 namespace schemata::driver {
@@ -522,6 +536,11 @@ public:
     /// the unique keys and generated-key columns, a temporary table's going
     /// with the session, but keeps the schemas found: they are the server's,
     /// not the session's.
+    ///
+    /// One answer is not forgotten here: the session's `max_allowed_packet`,
+    /// which the multi-row writes of `<schemata/query/bulk.h>` read once. Its
+    /// session value is read only, so only a new session can hold another,
+    /// and only `reset_session()` forgets it.
     void clear_statement_cache() noexcept;
 
     /// How many times this connection has emptied its statement cache for DDL
@@ -741,7 +760,10 @@ public:
     ///
     /// The statement cache is emptied first, and the unique keys `upsert_rows()`
     /// read and the generated-key columns `insert_row()` read are forgotten;
-    /// the target schemas found are kept (see `clear_statement_cache()`).
+    /// the target schemas found are kept (see `clear_statement_cache()`). The
+    /// `max_allowed_packet` a multi-row write read is forgotten too, and read
+    /// again by the next one: the reset session takes the global value as it
+    /// is by then.
     ///
     /// \throws whatever the reset raises; a connection that cannot be cleaned
     ///         is not one to hand to anybody else.
@@ -881,6 +903,15 @@ private:
     // generated key, and the schemas they found; emptied with the statement
     // cache.
     friend detail::SessionFacts& detail::session_facts(Connection& connection);
+    // The multi-row writes bound the statements cut short they keep in the
+    // cache, and close the oldest for the newest.
+    friend std::size_t detail::statement_cache_capacity(const Connection& connection) noexcept;
+    friend bool        detail::statement_is_cached(const Connection& connection,
+                                                   std::string_view  sql) noexcept;
+    friend void        detail::drop_cached_statement(Connection&      connection,
+                                                     std::string_view sql) noexcept;
+    // A multi-row write joins a transaction opened behind the count's back.
+    friend bool detail::server_has_transaction(const Connection& connection);
     struct SessionFactsDeleter {
         void operator()(detail::SessionFacts* facts) const noexcept;
     };

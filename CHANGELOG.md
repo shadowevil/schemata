@@ -20,6 +20,15 @@ columns that nothing reported. Both come from the index standing under the
 key's name, and one rule ends both: once the model covers a key, that index
 is neither renamed nor kept.
 
+And what the pilot measured on its write paths (SCH-0020, SCH-0021): a
+multi-row write repeated in the same shape -- a row at a time in one place,
+exactly a hundred rows a call in another -- prepared and closed its statement
+on every call, and asked the server for `max_allowed_packet` each time besides.
+With the statement cache on, a statement is now kept prepared by its shape;
+with it on or off, the packet is asked for once. And a call of several
+statements no longer begins a transaction on top of one the server already
+has open.
+
 ### Upgrading from rc.14
 
 - **Nothing changes for a caller who sets nothing.** `MigrateOptions::
@@ -69,6 +78,56 @@ is neither renamed nor kept.
   severity -- destructive, for an index nobody declares -- and says both
   reasons in its description. Code that filters drift by kind, or counts
   drops, sees one operation where rc.14 gave two.
+
+- **Nothing changes in what a multi-row write sends for a caller who sets
+  nothing and opens its transactions through the connection**, but for one
+  statement fewer (SCH-0020, SCH-0021). The statement
+  cache is off by default, and with it off `insert_many()`, `upsert_many()`,
+  `insert_rows()` and `upsert_rows()` cut a call into the same statements as
+  rc.14 and prepare and close each as rc.14 did. The one difference:
+  `SELECT @@max_allowed_packet` is sent once per session, not once per call,
+  so every call after a session's first is a Prepare, an Execute and a Close
+  fewer. Code that counts a connection's statements sees that. A caller who
+  opens transactions as raw SQL, or runs at `autocommit = 0`, should read the
+  last entry of this list.
+- **With the statement cache on, a multi-row write on MySQL or MariaDB with
+  no `max_rows_per_statement` is cut to 4,096 parameters a statement**
+  (SCH-0021), where rc.14 sent as many rows as 65,535 parameters and the
+  packet allowed. A call between the two -- 373 to 5,957 rows of eleven
+  columns, say -- was one statement and is now several, in a transaction of
+  the call's own or under its savepoint in the caller's: what a call past the
+  parameter limit always was. The rows written and the count returned are the
+  same, the call is all or nothing on a table that keeps transactions, and on
+  one that keeps none (MyISAM, MEMORY) the rows ahead of the one that failed
+  stay, all as before. What differs: the server sees more, smaller statements
+  -- thirteen for 4,684 rows of eleven columns -- and a call of that size made
+  with no transaction open now sends `START TRANSACTION` and `COMMIT` around
+  them, as any call of several statements does. Under `LOCK TABLES` that
+  releases the locks; see the last entry of this list. Set
+  `max_rows_per_statement` to 65535 for rc.14's cut; any value is honoured up
+  to the parameter limit. SQLite is cut as it was, cache on or off.
+- **With the statement cache on, a multi-row write can leave statements in it
+  that rc.14 did not** (SCH-0020, SCH-0021): the ones short of a full
+  statement. Each is a server-side prepared statement, counted against the
+  server's `max_prepared_stmt_count` like any the cache holds. There are at
+  most 16 a connection and at most half of
+  `StatementCacheOptions::max_statements`, and in a cache already full one
+  takes another statement's place only when it is sent a second time.
+  `SELECT @@max_allowed_packet` no longer takes a place in the cache.
+- **A multi-row write of several statements joins a transaction the server
+  has open, where rc.14 began one on top of it** (found in review of
+  SCH-0021). This is for a caller who opens transactions behind the
+  connection's count: `START TRANSACTION` sent through `execute()`, or a
+  session at `autocommit = 0`. rc.14's `START TRANSACTION` committed that
+  caller's pending work, and its `COMMIT` the call's rows, whatever the caller
+  did next; now neither is sent, and the rows wait for the caller's own
+  COMMIT or ROLLBACK. A caller who relied on the call committing must commit.
+  On SQLite the same call was refused (`cannot start a transaction within a
+  transaction`) and now runs. Not changed, because the server does not report
+  them: under `LOCK TABLES` the call's `START TRANSACTION` still releases the
+  locks (set `autocommit = 0` before taking them to keep them), and in a
+  session at `autocommit = 0` with nothing pending the call still commits its
+  own rows.
 
 ### A deleted migration file is noticed (SCH-0011)
 
@@ -229,6 +288,139 @@ comparison.
   one statement; SQLite, which keeps no index for a key, is untouched.
 - **Not covered:** every statement here was run on MySQL 8.4 alone. MariaDB
   is planned the same statements, and none was run against one.
+
+### A repeated multi-row write is one Execute (SCH-0020, SCH-0021)
+
+- **A statement is kept prepared by its shape.** With the connection's
+  statement cache on, a statement of `insert_many()`, `upsert_many()`,
+  `insert_rows()` or `upsert_rows()` is kept in it whatever its row count, on
+  every engine. A statement's SQL is its shape -- the table and its schema,
+  the columns, the kind of write and the number of rows -- so a call repeated
+  in one shape is one Execute a statement: after its first call where the
+  cache has a place free, after its second where the cache is full. rc.14 kept
+  only a statement that was full (`max_rows_per_statement` rows, or as many
+  as the parameter limit allowed), so a one-row call, a hundred-row call and
+  any call that fit in one statement were a Prepare, an Execute and a Close
+  every time.
+- **A statement cut short takes another statement's place only by coming
+  back.** A full statement has one text whatever the call; a statement cut
+  short -- the last of a call, or the only one of a call that fits in a
+  statement -- has a text for each row count, and a caller whose count varies
+  would fill an LRU cache with statements nobody runs twice. So:
+  - with a place free in the cache, one is kept at once;
+  - with the cache full, one the connection has not sent before is prepared
+    and closed on its own, as in rc.14, and remembered. Sent a second time it
+    is kept as any statement is, and the cache's least recently used
+    statement goes for it. The connection remembers the last 64 it sent and
+    did not keep, by a hash each;
+  - a connection keeps at most 16 of them at once, and at most half of
+    `max_statements`: one in a cache of two or three, none in a cache of one.
+    Past that, one that is kept takes the place of the least recently sent
+    of the others, so a shape in use is never the one closed;
+  - one binding more than 4,096 parameters is not kept.
+
+  A caller whose row count never repeats therefore takes no statement's place
+  in a full cache, and pays the Prepare and the Close it paid in rc.14. A
+  shape that repeats costs a full cache one Prepare more than an empty one,
+  then one Execute a call: one, two, three and four shapes repeating in a
+  full cache of eight were each no Prepare from their third call on
+  (measured). One the cache has since let go of, in a cache too small for
+  what runs through it, earns its place again the same way.
+- **`max_allowed_packet` is read once per session** and kept on the
+  connection, whether the statement cache is on or not. rc.14 read it on every
+  call: a round trip, through the cache where that was on and a Prepare, an
+  Execute and a Close where it was off. What makes once enough: the session's
+  value is read only. The server refuses `SET SESSION max_allowed_packet`
+  (1621), and `SET GLOBAL max_allowed_packet` reaches only sessions started
+  after it, so nothing sent through a connection changes what it read. It is
+  kept across a `USE`, DDL and `clear_statement_cache()`, which cannot move
+  it, and read again after `Connection::reset_session()` -- a pool's return,
+  by default -- since the server's reset starts the session's variables from
+  the globals as they are by then. A connection opened to replace a dead one
+  reads its own. So a `SET GLOBAL` takes effect for this library where it
+  takes effect for the server: at the next session.
+- **With the statement cache on, a call with no `max_rows_per_statement` is
+  cut to 4,096 parameters a statement on the MySQL family**: 372 rows of
+  eleven columns, 2,048 of two, and always at least a row. One statement for
+  the whole call was the fewest round trips, but its text belonged to that
+  row count alone and the server's cost of preparing it grew with its
+  parameters. Cut, every call shares its full statements whatever its size,
+  and prepares at most its last. With the cache off nothing is kept, so
+  nothing is gained by cutting, and the call is cut as in rc.14. SQLite,
+  which prepares in the process, is left at its parameter limit.
+- **A full statement is prepared once a call**, held across the statements
+  that run it. With the statement cache off and a `max_rows_per_statement`
+  that cuts a call into several full statements, rc.14 prepared and closed
+  the same text for each.
+- **Unchanged:** the SQL of each statement; the rows written and the count
+  returned; what is refused before anything is sent; that a call of one
+  statement sends it alone. A statement the engine refuses raises what it
+  raised, and is closed rather than kept, as any cached statement is.
+  `max_rows_per_statement`, where set, cuts as it did. Nothing is added to or
+  removed from the public API.
+- **Measured** (Release, MSVC, MySQL 8.4.8 on loopback, a table of eleven INT
+  columns holding 4,684 rows, statement cache of 64; the range is the best of
+  each of six rounds over two runs, rc.14 and this build alternating; the
+  machine was not quiet, and differences under about 15% are noise):
+
+  | cache on | rc.14 | now |
+  |---|---|---|
+  | 1,000 one-row `upsert_rows` calls in one transaction | 538-622 ms | 145-233 ms |
+  | the same through one raw prepared statement | 201-241 ms | 154-221 ms |
+  | 47 `upsert_rows` calls of 100 rows | 259-303 ms | 145-184 ms |
+  | 4,684 rows in one `upsert_rows` call, default options | 228-248 ms | 114-145 ms |
+  | the same with `max_rows_per_statement = 500` | 144-162 ms | 111-144 ms |
+
+  Commands a call, counted in `performance_schema` from a second connection,
+  from the second call on:
+
+  | | rc.14 | now |
+  |---|---|---|
+  | one row, cache on, with room in it | 4 (Execute for the packet; Prepare, Execute, Close) | 1 (Execute) |
+  | 100 rows, cache on | 4 | 1 |
+  | 4,684 rows, default options, cache on | 4 | 15 (`START TRANSACTION`, 13 Executes, `COMMIT`; no Prepare) |
+  | one row, cache off | 6 (Prepare, Execute, Close for the packet and again for the statement) | 3 (Prepare, Execute, Close) |
+  | 100 rows, cache off | 6 | 3 |
+  | 4,684 rows, default options, cache off | 6 | 3: one statement, as in rc.14 |
+- **Not covered:** every statement here was run on MySQL 8.4 and SQLite.
+  MariaDB shares the code and the tests, and none was run against one.
+
+### A multi-row write joins a transaction the server has open (SCH-0021)
+
+Found in review, and older than this release: it held for any call of several
+statements in rc.14.
+
+- **A call of several statements made while the server has a transaction
+  open that the connection did not begin joins it, under a savepoint.** The
+  connection's count of its transactions knows `begin()` and a `Context`
+  scope. It does not know `START TRANSACTION` sent as raw SQL through
+  `execute()`, nor the standing transaction of a session at `autocommit = 0`.
+  rc.14 went by the count alone and sent `START TRANSACTION`, which on MySQL
+  and MariaDB commits whatever is pending, and then `COMMIT`: the caller's
+  earlier rows and the call's own were committed, and a `ROLLBACK` from the
+  caller afterwards undid nothing. On SQLite the BEGIN was refused. The call
+  now asks what the server last reported -- the status flags of the last
+  packet, or SQLite's autocommit flag; no round trip, but for one straight
+  after an error -- and where a transaction is open it runs under its
+  `schemata_bulk_` savepoint, as it does inside the caller's own: released
+  at the end with nothing committed, rolled back to on a failure, which
+  takes the call's rows and leaves the caller's.
+- **`LOCK TABLES` is not seen.** A lock is not a transaction and no status
+  flag shows it, so under `LOCK TABLES` with no transaction open a call of
+  several statements still sends `START TRANSACTION`, and the server releases
+  the locks, as it does for any -- and as a `START TRANSACTION` of the
+  caller's own would, or `Connection::begin()`. What keeps them, measured on
+  MySQL 8.4: `SET autocommit = 0` before `LOCK TABLES`. A call of three
+  statements then leaves the locks held, with a row pending or with none.
+  Or keep such a call to one statement. Documented on `BulkOptions`, and
+  both pinned by a test.
+- **Nor is `autocommit = 0` with nothing pending.** The server opens that
+  session's transaction with the first statement that needs one, and reports
+  none before it. A call of several statements made there begins and commits
+  its own, and its rows are committed whatever the caller sends next. With
+  a row written and pending, the transaction is reported, and joined.
+- **A call of one statement is as it was:** sent alone, in whatever the
+  session has open.
 
 ## v0.1.0-rc.14 -- 2026-09-30
 

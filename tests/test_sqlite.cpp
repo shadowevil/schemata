@@ -4948,6 +4948,30 @@ SQLITE_BULK_TEST(a_failure_in_a_later_statement_writes_nothing)
 SQLITE_BULK_TEST(a_call_inside_a_transaction_joins_it)
 SQLITE_BULK_TEST(a_bad_call_is_refused_with_nothing_sent)
 SQLITE_BULK_TEST(a_context_writes_many_rows)
+SQLITE_BULK_TEST(a_bulk_write_is_kept_prepared_by_its_shape)
+SQLITE_BULK_TEST(the_short_statements_kept_are_bounded)
+SQLITE_BULK_TEST(a_repeated_write_earns_its_place_in_a_full_cache)
+SQLITE_BULK_TEST(a_write_that_never_repeats_displaces_nothing)
+SQLITE_BULK_TEST(a_small_full_cache_keeps_half_at_most)
+SQLITE_BULK_TEST(a_call_joins_a_transaction_begun_as_raw_sql)
+SQLITE_BULK_TEST(a_kept_statement_that_fails_is_closed)
+
+// SQLite prepares in the process, so a call is not cut to the 4,096
+// parameters a MySQL-family statement binds by default: 5,000 rows of two
+// columns go in one statement, which binds too many to be kept. Cut at
+// 2,048 rows the cache would hold the full statement and the short one.
+TEST(sqlite, a_bulk_write_is_not_cut_to_the_mysql_default) {
+    namespace bulk = sch_test::bulk_roundtrip;
+    auto db = bulk::open_keeping([] { return schemata::sqlite(":memory:"); }, 8);
+    if (db->max_parameters() < 10000) {
+        SKIP("this SQLite binds fewer than 10,000 parameters to a statement");
+    }
+    std::int64_t next = 1;
+    CHECK_EQ(schemata::insert_rows(*db, "kp", {"id", "v"}, bulk::pairs(next, 5000)),
+             std::int64_t{5000});
+    CHECK_EQ(db->cached_statements(), std::size_t{0});
+    CHECK_EQ(bulk::kp_rows(*db), std::int64_t{5000});
+}
 
 // ---------------------------------------------------------------------------
 // Reads and writes by table and column name, run identically against every

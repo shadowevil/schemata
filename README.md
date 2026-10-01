@@ -290,7 +290,19 @@ ctx.upsert_rows("stock", {"sku", "qty"},       // a table no entity maps
 As many rows to a statement as the engine takes: bounded by
 `max_rows_per_statement`, by the parameters one statement may bind (32766 on
 SQLite, 65,535 on MySQL and MariaDB), and on the servers by nine tenths of
-`max_allowed_packet`. A call is all or nothing on a table that keeps
+`max_allowed_packet`, read once per session. With the statement cache on, a
+statement is kept prepared by its shape -- table, columns, kind of write, row
+count -- so a call repeated in one shape, a row at a time or a hundred, is one
+Execute a statement after its first call (after its second, in a cache that
+is already full), and on the servers a call that sets no
+`max_rows_per_statement` is cut to 4,096 parameters a statement, so that
+calls of any size share their full statements. The statements short of a
+full one are bounded, since each row count is a statement of its own: at most
+16 a connection and at most half the cache, and in a full cache one takes
+another statement's place only when it is sent a second time. With the cache
+off, the default, a call is cut and prepared as it always was.
+
+A call is all or nothing on a table that keeps
 transactions (InnoDB, SQLite) -- in a transaction of its own, or under a
 savepoint in one already open; on MyISAM, MEMORY and the other
 non-transactional MySQL engines the rows written before a failure stay. An

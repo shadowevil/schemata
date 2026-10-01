@@ -33,17 +33,72 @@ namespace schemata {
 /// - no more than fit the parameters one statement may bind
 ///   (`Connection::max_parameters()`: 32766 on a current SQLite, 65,535 on the
 ///   MySQL family);
+/// - on the MySQL family, with the connection's statement cache on and
+///   `max_rows_per_statement` not set, no more than bind 4,096 parameters
+///   between them -- 372 rows of 11 columns, and always at least one row. A
+///   statement carrying a whole call is one that only a call of exactly as
+///   many rows can reuse, and the server prepares it at a cost by its
+///   parameters; cut this way, every call shares its full statements, kept
+///   prepared, and prepares at most its last. With the cache on, 4,684 rows
+///   of 11 columns in one statement of 51,524 parameters, prepared for the
+///   call, took about two thirds longer than the same rows cut and already
+///   prepared (measured, MySQL 8.4 on loopback). With the cache off there is
+///   nothing to share -- every statement is prepared and closed -- so the
+///   call is left in as few statements as the other bounds allow, as on
+///   SQLite, which prepares in the process;
 /// - on the MySQL family, no more than fit in nine tenths of the server's
-///   `max_allowed_packet`, read once per call, with each row's size estimated
-///   from its values: a string or a blob by its length in bytes, a number --
-///   a bool included, which is bound as a BIGINT -- at its full width, and a
-///   few bytes of overhead for each. A row that does not fit on its own is
-///   refused, naming it, before anything is sent.
+///   `max_allowed_packet`, with each row's size estimated from its values: a
+///   string or a blob by its length in bytes, a number -- a bool included,
+///   which is bound as a BIGINT -- at its full width, and a few bytes of
+///   overhead for each. A row that does not fit on its own is refused, naming
+///   it, before anything is sent. The packet is read once per session and
+///   kept on the connection: the session's value is read only, so `SET
+///   SESSION max_allowed_packet` is refused by the server and a `SET GLOBAL`
+///   reaches only sessions started after it. It is read again after
+///   `Connection::reset_session()` -- a pool's return, by default -- and by a
+///   new connection.
 ///
-/// Every full statement has the same SQL, so it is prepared once through the
-/// connection's statement cache (`Connection::prepare_cached()`) and run once
-/// per statement; a statement cut short -- the last, or one the packet ended
-/// early -- is prepared and closed on its own.
+/// **What is kept prepared.** With the connection's statement cache on
+/// (`Connection::prepare_cached()`; it is off by default), on every engine,
+/// a statement's SQL is its shape: the table and its schema, the columns, the
+/// kind of write and the number of rows. So a call repeated in the same shape
+/// -- one row at a time, or a hundred -- is one Execute a statement where it
+/// was a Prepare, an Execute and a Close: after its first call where the
+/// cache has a place free, after its second where the cache is full.
+///
+/// - Every full statement has the same SQL whatever the call, and is kept as
+///   any statement is. Within one call it is prepared once and run for each
+///   full statement, with the cache on or off.
+/// - A statement cut short -- the last of a call, the only one of a call that
+///   fits in a statement, or one the packet ended early -- has SQL of its own
+///   for each row count, and a caller whose count varies would fill the cache
+///   with them. So one takes another statement's place only by coming
+///   back:
+///   - with a place free in the cache, it is kept at once;
+///   - with the cache full, one the connection has not sent before is
+///     prepared and closed on its own, and remembered; sent a second time it
+///     is kept as any statement is, and the cache's least recently used
+///     statement goes for it. The connection remembers the last 64 it sent
+///     and did not keep;
+///   - a connection keeps no more than 16 of them at once, and no more than
+///     half of what its cache may hold
+///     (`StatementCacheOptions::max_statements`) -- one in a cache of two or
+///     three, none in a cache of one. Past that, one that is kept takes the
+///     place of the least recently sent of the others;
+///   - one that binds more than 4,096 parameters is not kept.
+///
+/// So a caller whose row count never repeats takes no statement's place in a
+/// full cache, and pays a Prepare and a Close a call, as before; and a shape
+/// that repeats costs a full cache one Prepare more than an empty one, then
+/// one Execute a call. One the cache has since let go of -- the least
+/// recently used, in a cache too small for what runs through it -- earns its
+/// place again the same way.
+///
+/// With the statement cache off every statement is prepared and closed on its
+/// own, but for a call's full statement, above. What is kept leaves the cache
+/// as any statement does: the least recently used when it is full, one idle
+/// past `max_idle`, one the engine refused, and all of them wherever
+/// `Connection::prepare_cached()` says the cache is emptied.
 ///
 /// **A call is all or nothing, on a table that keeps transactions** -- InnoDB,
 /// and every SQLite table. With no transaction open it runs in one of its own,
@@ -57,6 +112,24 @@ namespace schemata {
 /// the other non-transactional engines -- `BEGIN`, `ROLLBACK` and savepoints
 /// undo nothing, and the rows written before a failure stay written, those of
 /// the failing statement ahead of the row it failed on included.
+///
+/// An open transaction is one the connection began (`Connection::begin()`, a
+/// `Context` scope) or one the server reports open that it did not: begun as
+/// raw SQL through `execute()`, or the standing transaction of a session at
+/// `autocommit = 0` once a statement has work pending in it. That one is
+/// joined the same way, under the savepoint, and nothing is committed: it is
+/// the caller's to end. Two things the server does not report, on the MySQL
+/// family, and a call of several statements then begins and commits a
+/// transaction of its own:
+///
+/// - **`LOCK TABLES`.** The call's `START TRANSACTION` releases the session's
+///   table locks, as the server does for any -- as would one the caller
+///   sent, or `Connection::begin()`. What keeps them: `SET autocommit = 0`
+///   before `LOCK TABLES`, which a call of several statements then leaves
+///   held (measured, MySQL 8.4); or keeping such a call to one statement.
+/// - **`autocommit = 0` with nothing pending.** No transaction is open until
+///   a statement starts one, so the call's rows are committed by the call,
+///   and a `ROLLBACK` after it does not take them back.
 ///
 /// **It bypasses the change tracker**, as `Query::update()` does: nothing is
 /// tracked or snapshotted, and an entity a `Context` tracks keeps the values it
@@ -73,7 +146,11 @@ namespace schemata {
 /// `<schemata/query/rows.h>`. See `TableTarget` for how it is resolved and checked.
 struct BulkOptions : TableTarget {
     /// Rows per statement at most. Zero, the default, sends as many as the
-    /// parameter limit and the packet allow.
+    /// parameter limit and the packet allow -- and, on the MySQL family with
+    /// the statement cache on, no more than bind 4,096 parameters, as above.
+    /// Set it to lift that: any value is honoured up to the parameter limit,
+    /// so one at or past it (65,535, say) sends a call that fits in one
+    /// statement as one.
     std::size_t max_rows_per_statement = 0;
 
     /// An upsert's key: the columns whose collision makes a row an update.
@@ -143,6 +220,22 @@ struct BulkUpsert {
 /// of the null map.
 [[nodiscard]] std::size_t bulk_value_bytes(const Value& value) noexcept;
 
+/// The parameters a MySQL-family statement binds at most where
+/// `BulkOptions::max_rows_per_statement` is not set and the statement cache
+/// is on; and the most a statement cut short may bind and be kept in it.
+inline constexpr std::size_t bulk_default_parameters = 4096;
+
+/// The statements cut short a connection keeps in its statement cache at
+/// most, where half the cache's `max_statements` is not fewer.
+inline constexpr std::size_t bulk_kept_shorts = 16;
+
+/// How many statements cut short a connection remembers having sent and not
+/// kept, its cache being full, so as to keep one that is sent again. A hash
+/// each. Sized past the 47 calls of the save this was written for, so that a
+/// shape sent once a save is still remembered at the next however many
+/// other shapes the save sends between.
+inline constexpr std::size_t bulk_remembered_shorts = 64;
+
 /// What a multi-row write is cut to fit.
 struct BulkChunkLimits {
     /// Values per row.
@@ -153,6 +246,12 @@ struct BulkChunkLimits {
 
     /// `Connection::max_parameters()`.
     std::size_t max_parameters = 0;
+
+    /// The parameters a statement binds where `max_rows` is zero:
+    /// `bulk_default_parameters` on the MySQL family with the statement
+    /// cache on; zero for no bound but `max_parameters`, as on SQLite and
+    /// with the cache off.
+    std::size_t default_parameters = 0;
 
     /// The bytes a statement's SQL and parameters may come to; zero where no
     /// packet bounds them, as on SQLite.
@@ -169,7 +268,8 @@ struct BulkChunkLimits {
 };
 
 /// Rows per full statement: `max_rows`, bounded by the parameters a statement
-/// may bind.
+/// may bind; with no `max_rows`, as many as bind `default_parameters`, one at
+/// the least.
 ///
 /// \throws query_build_error when one row has more columns than a statement
 ///         may bind parameters.

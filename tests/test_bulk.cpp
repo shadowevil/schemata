@@ -126,6 +126,43 @@ TEST(core, a_bulk_statement_binds_no_more_than_the_engine_allows) {
     CHECK_THROWS_AS((void)detail::bulk_rows_per_statement(limits), query_build_error);
 }
 
+TEST(core, a_mysql_family_statement_binds_4096_parameters_by_default) {
+    BulkChunkLimits limits;
+    limits.columns            = 11;
+    limits.max_parameters     = 65535;
+    limits.default_parameters = detail::bulk_default_parameters;
+    CHECK_EQ(detail::bulk_default_parameters, std::size_t{4096});
+    CHECK_EQ(detail::bulk_rows_per_statement(limits), std::size_t{372});
+
+    // 4,684 rows of 11 columns: twelve statements of one text, and a short one.
+    std::vector<std::vector<Value>> rows(4684, std::vector<Value>(11, Value(std::int64_t{1})));
+    auto expected = std::vector<std::size_t>(12, 372);
+    expected.push_back(220);
+    CHECK(detail::plan_bulk_chunks(rows, limits) == expected);
+
+    // max_rows_per_statement set is honoured as it was, up to the parameters.
+    limits.max_rows = 500;
+    CHECK_EQ(detail::bulk_rows_per_statement(limits), std::size_t{500});
+    limits.max_rows = 65535;
+    CHECK_EQ(detail::bulk_rows_per_statement(limits), std::size_t{5957});
+    CHECK(detail::plan_bulk_chunks(rows, limits) == std::vector<std::size_t>({4684}));
+    limits.max_rows = 0;
+
+    // A row wider than the default is still a row to a statement, and the
+    // parameter limit still bounds a statement where it is the lower.
+    limits.columns = 5000;
+    CHECK_EQ(detail::bulk_rows_per_statement(limits), std::size_t{1});
+    limits.columns        = 3;
+    limits.max_parameters = 999;
+    CHECK_EQ(detail::bulk_rows_per_statement(limits), std::size_t{333});
+
+    // No default, as on SQLite: as many as the parameters allow.
+    limits.columns            = 11;
+    limits.max_parameters     = 32766;
+    limits.default_parameters = 0;
+    CHECK_EQ(detail::bulk_rows_per_statement(limits), std::size_t{2978});
+}
+
 TEST(core, a_bulk_statement_is_cut_to_the_packet) {
     BulkChunkLimits limits;
     limits.columns        = 2;

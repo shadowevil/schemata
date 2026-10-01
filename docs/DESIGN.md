@@ -1610,11 +1610,112 @@ A write into another schema than the session's names the schema in each
 statement rather than switching to it. The schema calls switch -- everything
 they read and write is relative to the session's schema -- but a bulk write
 is one table, qualifying it is complete, and a `USE` would empty the
-statement cache that the write's full statements are kept in.
+statement cache that the write's statements are kept in.
 
 The two count differently too: SQLite one for each row inserted or
 overwritten, the servers two for an overwrite and none for a row sent with the
 values it already had -- one, under `MySqlOptions::found_rows`.
+
+A multi-row statement's text is its shape: the table, the columns, the kind of
+write and the number of rows. With the statement cache on, a call repeated in
+one shape -- the pilot writes a row at a time in one place and exactly a
+hundred rows a call in another -- is one Execute a statement after its first
+call, or after its second in a cache already full, where a statement short of
+a full one used to be prepared and closed every time. The row count being
+part of the text is also the hazard: a caller whose count varies sends a new
+text every call, and an LRU cache given all of them
+would hand its capacity to statements nobody runs twice. A count is not
+enough of a bound: sixteen statements nobody runs twice still push sixteen
+queries out of a cache that was full of queries. What tells a shape worth a
+place from one that is not is whether it comes back, so that is the rule.
+With a place free in the cache a short statement is kept at once, since it
+costs nobody anything. With the cache full, one the connection has not sent
+before is prepared and closed on its own, as in rc.14, and remembered; sent a
+second time, it is kept as any statement is, and the cache's least recently
+used goes for it. Around that there are still never more than sixteen, nor
+more than half the cache (none in a cache of one, where one would only take
+turns with the caller's statement) -- past that, one that is kept takes the
+place of the least recently sent other, so a shape in use is never the one
+closed -- and none binds more than 4,096 parameters, since a count of
+sixteen says nothing about sixteen statements of 60,000 parameters each.
+Full statements are not counted: a call has one text for them whatever its
+size.
+
+So a caller whose row count never repeats takes no statement's place in a
+full cache at all, and a shape that repeats costs a full cache one Prepare
+more than an empty one. What the connection remembers is the hash of each
+short statement it sent and did not keep, the last 64 of them: eight bytes
+each, so the memory is bounded whatever the statements' size, and 64 because
+the pilot's save is 47 calls -- a shape sent once a save is still remembered
+at the next, however many other shapes the save sent between. Two texts of
+one hash are both taken for seen, which keeps one a call early and costs
+nothing else. The list is emptied with the cache.
+
+Two rules were tried before this one. The first never let a short statement
+take another statement's place, and a connection whose cache filled up
+before its first repeated bulk call kept none of that call's statements
+however often it ran. The second let the first two on a connection in
+unconditionally: enough for two repeating shapes, but three evicted one
+another on every call while cold statements kept their places, and a shape
+pushed out after the two were spent was prepared on every call until the
+cache was next emptied. Keeping only shapes seen twice everywhere, free
+place or not, would make the second call of every shape a Prepare for
+nothing; keeping only short statements under some row count rests on a
+number no caller's batch size has a reason to fall under.
+
+On the MySQL family, with the statement cache on, a call with no
+`max_rows_per_statement` is cut to statements of 4,096 parameters. One
+statement for the whole call -- 65,535 parameters allow 5,957 rows of eleven
+columns -- is the fewest round trips, but its text belongs to that row count
+alone, and the server's cost of preparing it grows with its parameters: 4,684
+rows of eleven columns took about two thirds longer in one statement prepared
+for the call than cut into statements already prepared (measured, Release,
+MySQL 8.4 on loopback: about 230 to 250 ms against 115 to 145). Cut, every
+call shares its full statements whatever its size and prepares at most the
+last. That is a gain only where the statements are kept. With the cache off,
+which is the default, each of the thirteen would be prepared and closed --
+41 commands where one statement is 3, for the same time -- so there the call
+is cut as it always was, and a caller who sets nothing sees no more
+statements than before. A call that is cut is several statements in a
+transaction of the call's own or under its savepoint, which is what a call
+past the parameter limit always was. SQLite prepares in the process and is
+left at its parameter limit. `max_rows_per_statement` set to anything is
+honoured up to the parameter limit, so setting it at or past that limit is
+the way back to one statement. Within a call the full statement is held
+across the statements that run it, so a cache-off caller with a cap of its
+own prepares it once a call rather than once a statement.
+
+A call of several statements needs a transaction around it, and whether one
+is open is not only the connection's count to say. The count knows
+`begin()`; it does not know a `START TRANSACTION` sent as raw SQL, or the
+standing transaction of a session at `autocommit = 0`. Beginning one on top
+of either is the wrong thing on every engine: MySQL and MariaDB commit what
+was pending, and the call's own COMMIT then commits its rows past any
+ROLLBACK the caller sends later; SQLite refuses the BEGIN. So before it
+begins, the call asks what the server last said (the status flags of the
+last packet on the MySQL family, the autocommit flag on SQLite: no round
+trip, but for one straight after an error), and where a transaction is open
+it joins it under its savepoint, as
+it joins the caller's own, and commits nothing. Two things the flags do not
+show. `LOCK TABLES` is not a transaction, and the call's `START TRANSACTION`
+releases the locks as the server does for any -- a caller keeps them by
+setting `autocommit = 0` before taking them, which a call of several
+statements was measured to leave held; and a session at `autocommit
+= 0` with nothing pending has no transaction until a statement starts one,
+so the call begins and commits its own and its rows are committed. Both are
+documented rather than worked around: the first cannot be seen from the
+client, and the second would take reading `@@autocommit`, a round trip a
+call, for a mode `MySqlOptions::init_statements` already refuses to set.
+
+`max_allowed_packet` is read once per session and kept on the connection. Its
+session value is read only -- the server refuses `SET SESSION
+max_allowed_packet`, and `SET GLOBAL` reaches only sessions started afterwards
+-- so nothing sent through a connection changes what it read, and reading it
+on every call was a round trip for an answer that could not differ. It is not
+forgotten where the statement cache is emptied, since a `USE` or DDL cannot
+move it; it is forgotten by `reset_session()`, because the server's reset
+starts the session's variables again from the globals as they are by then,
+and a connection opened to replace a dead one reads its own.
 
 A multi-row write runs as one transaction, or under a savepoint inside the
 caller's, because a call cut into several statements would otherwise leave the

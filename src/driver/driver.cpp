@@ -107,6 +107,40 @@ void Connection::StatementCacheDeleter::operator()(StatementCache* cache) const 
     delete cache;
 }
 
+} // namespace schemata::driver
+
+namespace schemata::detail {
+
+std::size_t statement_cache_capacity(const driver::Connection& connection) noexcept {
+    return connection.statement_cache_ ? connection.statement_cache_->options.max_statements
+                                       : 0;
+}
+
+bool server_has_transaction(const driver::Connection& connection) {
+    const auto open = connection.server_in_transaction();
+    return open.has_value() && *open;
+}
+
+bool statement_is_cached(const driver::Connection& connection, std::string_view sql) noexcept {
+    return connection.statement_cache_ && connection.statement_cache_->by_sql.contains(sql);
+}
+
+void drop_cached_statement(driver::Connection& connection, std::string_view sql) noexcept {
+    if (!connection.statement_cache_) {
+        return;
+    }
+    auto& cache = *connection.statement_cache_;
+    if (const auto found = cache.by_sql.find(sql); found != cache.by_sql.end()) {
+        const auto entry = found->second;
+        cache.by_sql.erase(found);
+        cache.entries.erase(entry);
+    }
+}
+
+} // namespace schemata::detail
+
+namespace schemata::driver {
+
 void Connection::SessionFactsDeleter::operator()(detail::SessionFacts* facts) const noexcept {
     delete facts;
 }
