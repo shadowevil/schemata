@@ -1,0 +1,24 @@
+{
+  "id": "SCH-0015",
+  "summary": "Optimistic concurrency: a version column checked on UPDATE and DELETE, raising an error when no row matched",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "query",
+  "target_patch": "backlog",
+  "tags": [
+    "requirement",
+    "api",
+    "query"
+  ],
+  "author": "user",
+  "created": "2026-10-01T00:57:30Z",
+  "updated": "2026-10-01T00:57:30Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "include/schemata/context/context.h:358"
+    ],
+    "tickets": []
+  },
+  "body": "Asked for by the user on 2026-09-30, from a review of what Entity Framework has that Schemata lacks: \"We should probably file that as a ticket.\"\n\n**What is missing:** a concurrency token. Entity Framework marks a column as a row version, adds it to the `WHERE` of every `UPDATE` and `DELETE` the tracker sends, and raises `DbUpdateConcurrencyException` when no row matched. Schemata has none. Two writers that load the same row both save, and the second silently overwrites the first.\n\n**Where the code stands (as of 2026-09-30, read only; nothing run):** `include/schemata/context/context.h:358` says \"There is no optimistic concurrency, and none is planned here\": `save_changes()` returns normally when an update matched nothing. This ticket reverses that decision. The change tracker already builds the per-row `UPDATE ... WHERE <key>` that the check extends.\n\n**Shape to settle when it is scheduled:**\n- How a column is declared as the token in `describe()`.\n- Whether Schemata increments an integer itself or uses an engine value (a timestamp with `on_update_now`).\n- The error type, and what it carries: the entity, the key, and the expected version.\n- What `save_changes()` leaves applied when one row of several conflicts.\n\n**Engine notes:** the check is plain SQL on SQLite, MySQL and MariaDB. On the MySQL family the count of rows matched against rows changed depends on the connection's `found_rows` option (`MySqlOptions`), so the check has to count matched rows.\n\n**Not known:** whether the pilot needs it. Nobody has asked.\n\n**Done when:** a stale write is refused with a typed error on all three engines, a current write passes and advances the version, and a model that declares no token behaves exactly as it does today.\n"
+}

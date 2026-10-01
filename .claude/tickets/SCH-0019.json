@@ -1,0 +1,24 @@
+{
+  "id": "SCH-0019",
+  "summary": "Declare views in the model, so the differ creates, compares and replaces them",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "model",
+  "target_patch": "backlog",
+  "tags": [
+    "requirement",
+    "api",
+    "diff"
+  ],
+  "author": "user",
+  "created": "2026-10-01T00:58:29Z",
+  "updated": "2026-10-01T00:58:29Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "include/schemata/schema/snapshot.h:365"
+    ],
+    "tickets": []
+  },
+  "body": "Asked for by the user on 2026-09-30.\n\n**What is missing:** a model cannot declare a view. Schemata only protects one that exists: a schema change that would break a view is refused, and the view is otherwise outside every diff.\n\n**Where the code stands (as of 2026-09-30, read only):**\n- `include/schemata/schema/snapshot.h:365-370`: `SnapshotView` is \"SQLite only\", and \"Schemata does not model one, so views take no part in a diff\". Views are read for one purpose, to stop a column a view names being taken away.\n- `docs/DESIGN.md`, \"A view is never broken to make a schema change\": the check is by name and deliberately blunt, and `allow_destructive` does not lift it.\n- On MySQL and MariaDB views are not read at all.\n\n**Shape to settle when it is scheduled:**\n- How a view is declared: a name and its `SELECT`, as raw SQL per dialect.\n- Whether an entity can be mapped onto a view for reading, as EF's keyless entity types are.\n- How a definition is compared. Each engine stores a rewritten form of the text, so a hash of the declared text recorded beside the fingerprint may be the only stable comparison.\n- The order of work: a view is dropped before the columns it names change and created again after.\n- What happens to a view the model does not declare. Today it is left alone.\n\n**Not known:** whether the pilot uses views. Nobody has asked.\n\n**Done when:**\n- A declared view is created and kept current on all three engines.\n- A table change under a declared view is made by replacing the view, not refused.\n- A view the model does not declare is treated exactly as today.\n"
+}

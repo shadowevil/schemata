@@ -1,0 +1,24 @@
+{
+  "id": "SCH-0017",
+  "summary": "Global query filters: a filter declared once on an entity and applied to every query of it (soft delete, tenancy)",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "query",
+  "target_patch": "backlog",
+  "tags": [
+    "requirement",
+    "api",
+    "query"
+  ],
+  "author": "user",
+  "created": "2026-10-01T00:57:35Z",
+  "updated": "2026-10-01T00:57:35Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "include/schemata/query/query.h"
+    ],
+    "tickets": []
+  },
+  "body": "Asked for by the user on 2026-09-30.\n\n**What is missing:** Entity Framework's `HasQueryFilter`. A predicate declared once with the entity is added to every query of that entity, so \"not deleted\" or \"this tenant\" cannot be forgotten at a call site. In Schemata every `from<T>()` has to repeat it.\n\n**Where the code stands (as of 2026-09-30):** a search of `src/` and `include/` for a query or global filter finds nothing. The builder already composes filters into one tree (`where()`, the relationship filters), which is what a declared filter would join.\n\n**Shape to settle when it is scheduled:**\n- Where it is declared: `describe()`, or on the `Model`.\n- How a filter takes a runtime value, such as the current tenant.\n- The opt-out for one query (EF's `IgnoreQueryFilters`).\n- Whether it applies to rows loaded by `include()` and to relationship filters.\n- Whether it applies to set-based `update()` and `remove()`, and to the reads and writes by table name, which have no entity.\n\n**Not known:** whether the pilot wants it. Nobody has asked.\n\n**Done when:**\n- A filter declared on an entity is applied to every query of it and to its rows reached through `include()`.\n- One query can opt out.\n- A model that declares none emits exactly the SQL it does today.\n"
+}

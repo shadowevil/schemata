@@ -1,0 +1,27 @@
+{
+  "id": "SCH-0018",
+  "summary": "Declare generated (computed) columns in the model, so the differ creates and compares them",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "model",
+  "target_patch": "backlog",
+  "tags": [
+    "requirement",
+    "api",
+    "diff"
+  ],
+  "author": "user",
+  "created": "2026-10-01T00:58:27Z",
+  "updated": "2026-10-01T00:58:30Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "src/schema/differ.cpp:1629-1680",
+      "src/schema/differ.cpp:3403"
+    ],
+    "tickets": [
+      "SCH-0019"
+    ]
+  },
+  "body": "Asked for by the user on 2026-09-30.\n\n**What is missing:** a model cannot declare a generated column (`GENERATED ALWAYS AS (...) VIRTUAL | STORED`), which SQLite, MySQL and MariaDB all support. The reader sees one a database already has, but the model cannot say it, so a table that has one is treated with caution, not managed.\n\n**Where the code stands (as of 2026-09-30, read only):**\n- `src/schema/reader.cpp:1012-1025` reads a table's generated columns (`SnapshotTable::generated_columns`, `SnapshotColumn::generated`).\n- `src/schema/differ.cpp:1629-1680`: the row probes that class a move as safe are not asked on a table that has a generated column, because its expressions \"are\" outside what the model knows. Such a move stays destructive.\n- `src/schema/differ.cpp:3403` and `:3447`: a SQLite table rebuild lists a generated column, and an index over one, among what it would lose. A rebuild is therefore destructive on any table that has one.\n- An index over a generated column is one \"no model can declare\", and is skipped.\n\n**Shape to settle when it is scheduled:**\n- How the expression is written in `describe()`. It is raw SQL per dialect, as `default_sql` and CHECK expressions are.\n- Stored against virtual.\n- How the entity member is mapped: it is read back and never written.\n- How an expression is compared with what the server reports. Each engine rewrites the expression text, which is the same problem CHECK expressions have.\n\n**Not known:** whether the pilot has any generated column. Nobody has asked.\n\n**Done when:**\n- A declared generated column is created, compared and kept across a SQLite rebuild on all three engines.\n- An index over one can be declared.\n- A table whose generated columns are all declared no longer forces a destructive classing on their account.\n"
+}

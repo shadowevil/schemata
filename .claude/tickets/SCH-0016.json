@@ -1,0 +1,26 @@
+{
+  "id": "SCH-0016",
+  "summary": "Ask MySQL and MariaDB for the cheapest ALTER algorithm (INSTANT, INPLACE, LOCK=NONE) and say when a change cannot be made online",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "schema",
+  "target_patch": "backlog",
+  "tags": [
+    "requirement",
+    "mysql",
+    "mariadb",
+    "diff",
+    "performance"
+  ],
+  "author": "user",
+  "created": "2026-10-01T00:57:33Z",
+  "updated": "2026-10-01T00:57:33Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "src/sql/ddl.cpp"
+    ],
+    "tickets": []
+  },
+  "body": "Asked for by the user on 2026-09-30, as low priority.\n\n**What is missing:** every `ALTER TABLE` and `CREATE INDEX` Schemata sends leaves the algorithm and the lock level to the server. On a large live table the server may copy the table or block writes for the whole statement, and `ensure_schema()` gives no warning before it does.\n\n**Where the code stands (as of 2026-09-30):** a search of `src/` and `include/` for `ALGORITHM=` and `LOCK=NONE` finds nothing. No statement names either.\n\n**Shape to settle when it is scheduled:**\n- Whether to name the cheapest algorithm per operation and let the server refuse it, or to leave the server's default in place and only report.\n- An option that refuses a change the server cannot make online, described before anything runs.\n- What `verify_schema()` and a dry run say about an operation that would copy the table.\n\n**Engine notes:** MySQL 8.0 and later and MariaDB 10.3 and later differ in which operations are `INSTANT` and which are only `INPLACE`. SQLite has no equivalent, so this is the MySQL family only.\n\n**Not known (nothing measured):**\n- What algorithm the server picks today for the operations the differ emits.\n- How long any of them holds a lock on the pilot's tables. Helbreath's largest schema is about 53,000 rows, where this is unlikely to show.\n\n**Done when:**\n- For each operation kind the differ emits on the MySQL family, it is recorded which algorithm the server can use.\n- The statement asks for it, or the choice is documented.\n- A change that cannot be made online is named as such before it runs.\n"
+}
