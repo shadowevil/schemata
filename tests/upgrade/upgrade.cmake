@@ -33,6 +33,7 @@ find_package(Git REQUIRED)
 #   18797b3  v0.1.0-rc.12, the last before a model could retire a table
 #   dd56111  v0.1.0-rc.13, the last before a fingerprint was hashed per engine
 #   dd9de4c  v0.1.0-rc.14, the last before an index under a covered key's name was dropped
+#   c008a82  v0.1.0-rc.15, the last before a varying row count was sent as fixed sizes
 #
 # A cache variable, so a build directory configured before a baseline was
 # added keeps its old list until it is given the new one.
@@ -50,6 +51,7 @@ set(SCHEMATA_UPGRADE_BASELINES
     "18797b3e0c56f770d70d7d7bdf5f012bb6c89a0c"
     "dd561117ba825677695625b112614e0c51e47c97"
     "dd9de4c6bc801808f7585995d52105dbafe29400"
+    "c008a8269c18d43e28a5bd7225330fb0c6e20fb4"
     CACHE STRING "Commits whose databases this build must take over")
 
 set(_upgrade_root "${CMAKE_BINARY_DIR}/upgrade")

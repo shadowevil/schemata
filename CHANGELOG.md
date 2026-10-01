@@ -3,7 +3,7 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## v0.1.0-rc.16 -- unreleased
+## v0.1.0-rc.16 -- 2026-10-01
 
 What the pilot measured on rc.15 (SCH-0028): its saves send a multi-row write
 at every row count from 2 to 100, and a connection kept at most 16 of those
