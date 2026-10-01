@@ -1,0 +1,23 @@
+{
+  "id": "SCH-0029",
+  "summary": "A cheap by-name way to ask whether tables' content changed since last looked, without reading the rows (Helbreath HB-0253)",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "query",
+  "target_patch": "next",
+  "tags": [
+    "peer_helbreath",
+    "requirement",
+    "performance",
+    "query"
+  ],
+  "author": "peer",
+  "created": "2026-10-01T14:00:00Z",
+  "updated": "2026-10-01T14:00:00Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": []
+  },
+  "body": "Requested by Helbreath SDL3 (local_12efe13c-c8a7-4b1c-8405-dd18f1f852f3) on 2026-10-01 via cross-session message. Their ticket: HB-0253.\n\n**Need:** a cheap way to ask \"did the content of these tables change since I last looked\", by name through Schemata, without reading the rows.\n\n**Why:** their world server reloads its in-memory catalogs when `hb_world` content changes. Every 60 s the reader connection fingerprints 6 groups of tables by reading and hashing their rows: 20 SELECT statements a check. Measured by Helbreath, idle check on the reader thread: Release +3.2 to +6.2 ms, Debug +16.8 to +17.4 ms, on top of 2.9-6.3 ms / 12.0-12.5 ms for the existing cache rebuild.\n\n**Ask:** a `table_checksums(tables)` style call, or a change-token call, that maps to the cheapest correct mechanism per backend and says what it guarantees. They note raw MySQL offers `CHECKSUM TABLE` (exact, one statement for all tables, but scans) and `information_schema` `UPDATE_TIME` for InnoDB (cheap, but coarse and reset on restart). Nothing was worked around on their side.\n\n**Triage, 2026-10-01 (PM):** accepted as backlog, low, not started. It is a new public call with an open design choice, not a complete requirement: the two MySQL mechanisms give different guarantees (exact but a scan against cheap but coarse and lost on restart), and SQLite has no per-table equivalent (`PRAGMA data_version` is per database file and only sees other connections' writes). Not checked against our source or measured here. The choice of guarantee is raised with the user before work starts.\n\n**Done when (provisional):** a documented call answers the question in one statement on MySQL and MariaDB for a list of tables, states its guarantee per engine, and their idle probe is re-measured.\n"
+}

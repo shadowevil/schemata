@@ -1,0 +1,29 @@
+{
+  "id": "SCH-0030",
+  "summary": "A multi-row upsert whose row count varies per call prepares a statement on almost every call: keep one shape prepared whatever the row count (Helbreath HB-0259)",
+  "status": "in_progress",
+  "severity": "medium",
+  "owner_area": "query",
+  "target_patch": "next",
+  "tags": [
+    "peer_helbreath",
+    "requirement",
+    "performance",
+    "mysql",
+    "query"
+  ],
+  "author": "peer",
+  "created": "2026-10-01T14:47:22Z",
+  "updated": "2026-10-01T14:47:22Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "include/schemata/query/bulk.h"
+    ],
+    "tickets": [
+      "SCH-0021",
+      "SCH-0028"
+    ]
+  },
+  "body": "Requested by Helbreath SDL3 (local_12efe13c-c8a7-4b1c-8405-dd18f1f852f3) on 2026-10-01 via cross-session message, on v0.1.0-rc.15 (c008a82). Their ticket: HB-0259.\n\n**Seen:** their sky checkpoint writes one multi-row upsert into `sky_state` every 30 s holding only the maps whose state changed, roughly 30-50 of 79, so the row count differs on nearly every call. Each row count is its own SQL text, so the statement cache misses: a checkpoint is 5 wire commands when the shape is cached and one more round trip (a Prepare) when the row count is new, which is most checkpoints, and older statements are closed in turn. Every \"only what changed\" batch they write will behave the same (creature saves per map are next). Measured by Helbreath; not yet measured here.\n\n**Ask:** one multi-row write per row shape (table, columns, kind) stays prepared whatever the number of rows a call carries. The how is ours. Their suggestions: a fixed set of chunk sizes (powers of two) composed inside one transaction; a single-row statement pipelined or array-bound; a `JSON_TABLE` / `VALUES` form with one parameter. Their user's decision of 2026-09-30 (as relayed): no padding, bucketing or hand-written SQL on their side.\n\n**Their acceptance:** N consecutive multi-row upserts of one shape with row counts varying 1..200 produce zero Prepare commands after warm-up, stay atomic per call, and are measured against raw libmysql for the same workload with the cause of any gap named.\n\n**Triage, 2026-10-01 (PM):** accepted, complete and sensible, started under the standing rule. SCH-0028's option does not answer it: 200 row counts need 200 kept statements. First step is to measure the candidate designs against each other before choosing one; a call that already repeats in one row count must not get slower.\n\n**Done when:** their acceptance holds on live MySQL, counted on the wire; a fixed-row-count caller's command count and time are unchanged; the behaviour and its cost are documented.\n"
+}
