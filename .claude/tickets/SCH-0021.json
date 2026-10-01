@@ -1,7 +1,7 @@
 {
   "id": "SCH-0021",
   "summary": "A bulk call that fits one statement is prepared and closed on every call; the default should make full statements cacheable (Helbreath HB-0220)",
-  "status": "in_review",
+  "status": "done",
   "severity": "low",
   "owner_area": "query",
   "target_patch": "0.1.0-rc.15",
@@ -14,9 +14,11 @@
   ],
   "author": "peer",
   "created": "2026-10-01T01:37:39Z",
-  "updated": "2026-10-01T03:53:52Z",
+  "updated": "2026-10-01T03:53:53Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "930cfb0"
+    ],
     "files": [
       "include/schemata/query/bulk.h"
     ],
