@@ -68,7 +68,8 @@ struct SessionFacts {
 
     /// The multi-row statements cut short that this connection may have in
     /// its statement cache, by their text, the most recently sent last: no
-    /// more than `bulk_kept_shorts`, and no more than half of what the cache
+    /// more than `StatementCacheOptions::max_partial_bulk_statements` (16
+    /// unless set), and no more than half of what the cache
     /// may hold. One is in the cache only while it is here; the cache may
     /// have let go of one that is still here -- evicted, idle, or closed for
     /// failing -- which is found out, and the place given up, when it or
@@ -77,7 +78,8 @@ struct SessionFacts {
 
     /// The statements cut short that this connection sent while its cache
     /// was full and did not keep, by the hash of their text, the most recent
-    /// last: no more than `bulk_remembered_shorts`. One found here is being
+    /// last: no more than twice the bound above, and `bulk_remembered_shorts`
+    /// where that is fewer. One found here is being
     /// sent a second time, and is kept from then on. Two texts of one hash
     /// are both taken for seen, which keeps one a call early and costs
     /// nothing else.

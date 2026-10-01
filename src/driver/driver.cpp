@@ -1,5 +1,6 @@
 #include <schemata/driver/driver.h>
 
+#include <algorithm>
 #include <atomic>
 #include <exception>
 #include <format>
@@ -114,6 +115,14 @@ namespace schemata::detail {
 std::size_t statement_cache_capacity(const driver::Connection& connection) noexcept {
     return connection.statement_cache_ ? connection.statement_cache_->options.max_statements
                                        : 0;
+}
+
+std::size_t partial_statement_capacity(const driver::Connection& connection) noexcept {
+    if (!connection.statement_cache_) {
+        return 0;
+    }
+    const auto& options = connection.statement_cache_->options;
+    return std::min(options.max_statements / 2, options.max_partial_bulk_statements);
 }
 
 bool server_has_transaction(const driver::Connection& connection) {

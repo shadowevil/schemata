@@ -1641,6 +1641,20 @@ sixteen says nothing about sixteen statements of 60,000 parameters each.
 Full statements are not counted: a call has one text for them whatever its
 size.
 
+Sixteen is the default and not the rule: the number is
+`StatementCacheOptions::max_partial_bulk_statements`, set with the rest of
+the cache's options on a connection or through a pool's (SCH-0028). The
+pilot's saves send every row count from 2 to 100, ninety-nine shapes that
+all repeat, and at sixteen five calls in six prepared and closed a statement:
+4.66 commands a call, measured, where a statement prepared by hand takes
+3.00. At 128 in a cache of 256 it is 3.00. Sixteen stays the default because
+a cache is sized for its caller's queries, and a caller who set nothing
+should not find more of it than that given to a write's row counts. Half the
+cache bounds it whatever is asked, and 4,096 parameters each one; zero keeps
+none, and leaves the full statements kept. It is read at each write and not
+when it is set, so a change on a live connection holds from the next one:
+lowered, the least recently sent beyond it are closed then.
+
 So a caller whose row count never repeats takes no statement's place in a
 full cache at all, and a shape that repeats costs a full cache one Prepare
 more than an empty one. What the connection remembers is the hash of each
@@ -1650,6 +1664,13 @@ the pilot's save is 47 calls -- a shape sent once a save is still remembered
 at the next, however many other shapes the save sent between. Two texts of
 one hash are both taken for seen, which keeps one a call early and costs
 nothing else. The list is emptied with the cache.
+
+The 64 is a floor. Where more than 32 may be kept the connection remembers
+twice as many as that: ninety-nine shapes sent in turn through a full cache
+each come back after ninety-eight others, a list of 64 has forgotten every
+one of them by then, and none would ever be kept. Twice the bound, because a
+caller whose shapes fit the bound sends fewer than that between two sendings
+of one.
 
 Two rules were tried before this one. The first never let a short statement
 take another statement's place, and a connection whose cache filled up

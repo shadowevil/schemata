@@ -7246,6 +7246,97 @@ inline void a_repeated_bulk_write_in_a_full_cache_is_one_execute_from_its_third_
     CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM fc"), next - 1);
 }
 
+/// Ninety-nine row counts a round, two rows to a hundred, in a cache of 256.
+/// At the default bound of sixteen every statement is prepared and closed
+/// every round, the sixteen kept being the last sixteen sent. With
+/// `max_partial_bulk_statements` at 128 each is prepared once and every round
+/// after is Executes alone. And in a cache that was full before the first of
+/// them, each earns its place on its second sending -- which takes the
+/// connection remembering all ninety-nine between -- and is Executes alone
+/// from its third.
+inline void ninety_nine_row_counts_are_kept_under_a_raised_bound(std::string_view p,
+                                                                 std::uint16_t    port,
+                                                                 const ConnectFn& c) {
+    using schemata::Value;
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE nn (id INT PRIMARY KEY, v INT)");
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 256;
+    db.set_statement_cache(cache);
+
+    std::int64_t next = 1;
+    const auto insert = [&](std::size_t count) {
+        std::vector<std::vector<Value>> rows;
+        for (std::size_t i = 0; i < count; ++i, ++next) {
+            rows.push_back({Value(next), Value(next)});
+        }
+        CHECK_EQ(schemata::insert_rows(db, "nn", {"id", "v"}, rows),
+                 static_cast<std::int64_t>(count));
+    };
+    insert(1);  // max_allowed_packet, read once and out of the way
+
+    // What a round of the ninety-nine cost, without stmt_counts' own.
+    const auto round = [&] {
+        const auto a = stmt_counts(db);
+        for (std::size_t count = 2; count <= 100; ++count) {
+            insert(count);
+        }
+        const auto b = stmt_counts(db);
+        return StmtCounts{b.prepares - a.prepares - 1, b.executes - a.executes - 1,
+                          b.closes - a.closes - 1};
+    };
+
+    // The default: sixteen kept, so by the time a count comes round again
+    // its statement has long been closed for another.
+    db.clear_statement_cache();
+    auto cost = round();
+    CHECK_EQ(cost.prepares, std::int64_t{99});
+    CHECK_EQ(cost.closes, std::int64_t{99 - 16});
+    cost = round();
+    CHECK_EQ(cost.prepares, std::int64_t{99});
+    CHECK_EQ(cost.executes, std::int64_t{99});
+    CHECK_EQ(cost.closes, std::int64_t{99});
+    CHECK_EQ(db.cached_statements(), std::size_t{16});
+
+    // 128: each prepared once, and nothing but Executes after.
+    cache.max_partial_bulk_statements = 128;
+    db.set_statement_cache(cache);
+    db.clear_statement_cache();
+    cost = round();
+    CHECK_EQ(cost.prepares, std::int64_t{99});
+    CHECK_EQ(cost.closes, std::int64_t{0});
+    for (int more = 0; more < 3; ++more) {
+        cost = round();
+        CHECK_EQ(cost.prepares, std::int64_t{0});
+        CHECK_EQ(cost.executes, std::int64_t{99});
+        CHECK_EQ(cost.closes, std::int64_t{0});
+    }
+    CHECK_EQ(db.cached_statements(), std::size_t{99});
+
+    // The same bound in a cache already full of 256 other statements.
+    db.clear_statement_cache();
+    for (int i = 0; i < 256; ++i) {
+        auto stmt = db.prepare_cached(std::format("SELECT COUNT(*) FROM nn WHERE id > {}", i));
+        CHECK(stmt->step());
+    }
+    CHECK_EQ(db.cached_statements(), std::size_t{256});
+    cost = round();  // not kept: prepared, run, closed
+    CHECK_EQ(cost.prepares, std::int64_t{99});
+    CHECK_EQ(cost.closes, std::int64_t{99});
+    cost = round();  // kept, one of the other statements closed for each
+    CHECK_EQ(cost.prepares, std::int64_t{99});
+    CHECK_EQ(cost.closes, std::int64_t{99});
+    for (int more = 0; more < 2; ++more) {
+        cost = round();
+        CHECK_EQ(cost.prepares, std::int64_t{0});
+        CHECK_EQ(cost.executes, std::int64_t{99});
+        CHECK_EQ(cost.closes, std::int64_t{0});
+    }
+    CHECK_EQ(db.cached_statements(), std::size_t{256});
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM nn"), next - 1);
+}
+
 /// A call of several statements made while the server has a transaction open
 /// that the connection's count does not know joins it under a savepoint,
 /// where it used to send START TRANSACTION and commit the caller's pending

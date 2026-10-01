@@ -7,6 +7,7 @@
 
 #include "harness.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -161,6 +162,27 @@ TEST(core, a_mysql_family_statement_binds_4096_parameters_by_default) {
     limits.max_parameters     = 32766;
     limits.default_parameters = 0;
     CHECK_EQ(detail::bulk_rows_per_statement(limits), std::size_t{2978});
+}
+
+TEST(core, the_statement_cache_options_take_the_partial_bound_last) {
+    // Sixteen unless set, under the name the rule has had.
+    const driver::StatementCacheOptions defaults;
+    CHECK_EQ(defaults.max_statements, std::size_t{0});
+    CHECK_EQ(defaults.max_partial_bulk_statements, std::size_t{16});
+    CHECK_EQ(detail::bulk_kept_shorts, std::size_t{16});
+
+    // Added at the end, so what initialised the two fields before it still
+    // does, by position and by name.
+    const driver::StatementCacheOptions by_position{64, std::chrono::seconds(10)};
+    CHECK_EQ(by_position.max_statements, std::size_t{64});
+    CHECK(by_position.max_idle == std::chrono::seconds(10));
+    CHECK_EQ(by_position.max_partial_bulk_statements, std::size_t{16});
+
+    const driver::StatementCacheOptions by_name{.max_statements = 256,
+                                                .max_partial_bulk_statements = 128};
+    CHECK_EQ(by_name.max_statements, std::size_t{256});
+    CHECK(by_name.max_idle == std::chrono::seconds(300));
+    CHECK_EQ(by_name.max_partial_bulk_statements, std::size_t{128});
 }
 
 TEST(core, a_bulk_statement_is_cut_to_the_packet) {

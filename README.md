@@ -299,7 +299,11 @@ is already full), and on the servers a call that sets no
 calls of any size share their full statements. The statements short of a
 full one are bounded, since each row count is a statement of its own: at most
 16 a connection and at most half the cache, and in a full cache one takes
-another statement's place only when it is sent a second time. With the cache
+another statement's place only when it is sent a second time. The 16 is
+`StatementCacheOptions::max_partial_bulk_statements`: a caller whose calls
+take more row counts than that prepares and closes a statement on most of
+them, and raises it to the number that repeat in a cache of at least twice
+as many -- 128 in a cache of 256, for calls of 2 to 100 rows. With the cache
 off, the default, a call is cut and prepared as it always was.
 
 A call is all or nothing on a table that keeps
@@ -837,6 +841,11 @@ schemata::PoolOptions pool_options;
 pool_options.statement_cache = cache;    // every connection a pool opens
 schemata::ConnectionPool cached([options] { return schemata::mysql(options); }, pool_options);
 ```
+
+`max_partial_bulk_statements`, 16 unless set, is how many of the cache's
+places a multi-row write's partial statements may hold at once, and never
+more than half of them; see
+[multi-row inserts and upserts](#multi-row-inserts-and-upserts).
 
 A statement from `prepare_cached()` is lent: hold it for the call that uses
 it, never past the connection (or the pool lease) it came from.

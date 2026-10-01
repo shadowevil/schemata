@@ -751,6 +751,79 @@ inline void a_small_full_cache_keeps_half_at_most(const OpenFn& open) {
     CHECK_EQ(kp_rows(*full.db), full.next - 1);
 }
 
+/// How many partial statements are kept is the cache's option,
+/// `max_partial_bulk_statements`: raised, as many row counts as it says are
+/// kept at once; never more than half the cache whatever it says; lowered or
+/// raised on a live connection, it holds from the next write; at zero none
+/// is kept, and a full statement still is. One binding more than 4,096
+/// parameters is not kept under any of them.
+inline void the_partial_statements_kept_follow_the_option(const OpenFn& open) {
+    auto db = open();
+    db->execute("CREATE TABLE kp (id BIGINT PRIMARY KEY, v BIGINT)");
+    std::int64_t next = 1;
+    const std::vector<std::string> columns{"id", "v"};
+    const auto set = [&](std::size_t statements, std::size_t partial) {
+        schemata::driver::StatementCacheOptions cache;
+        cache.max_statements              = statements;
+        cache.max_partial_bulk_statements = partial;
+        db->set_statement_cache(cache);
+    };
+    const auto send = [&](std::size_t rows, const schemata::BulkOptions& options = {}) {
+        CHECK_EQ(schemata::insert_rows(*db, "kp", columns, pairs(next, rows), options),
+                 static_cast<std::int64_t>(rows));
+        return db->cached_statements();
+    };
+
+    // 128 in a cache of 256: ninety-nine row counts, ninety-nine kept, and
+    // still there the second time round.
+    set(256, 128);
+    for (std::size_t rows = 1; rows <= 99; ++rows) {
+        CHECK_EQ(send(rows), rows);
+    }
+    for (std::size_t rows = 1; rows <= 99; ++rows) {
+        CHECK_EQ(send(rows), std::size_t{99});
+    }
+
+    // More than 4,096 parameters in one statement: not kept, whatever the
+    // bound. (Where the engine binds fewer to a statement, there is no such
+    // statement to send.)
+    if (db->max_parameters() >= 4200) {
+        schemata::BulkOptions whole;
+        whole.max_rows_per_statement = 65535;
+        CHECK_EQ(send(2100, whole), std::size_t{99});
+    }
+
+    // 128 in a cache of 20: half the cache, ten.
+    set(20, 128);
+    CHECK_EQ(db->cached_statements(), std::size_t{20});
+    for (std::size_t rows = 101; rows <= 110; ++rows) {
+        CHECK_EQ(send(rows), std::size_t{10});
+    }
+
+    // Lowered on the live connection: four from the next write.
+    set(20, 4);
+    CHECK_EQ(db->cached_statements(), std::size_t{10});
+    CHECK_EQ(send(111), std::size_t{4});
+    CHECK_EQ(send(111), std::size_t{4});
+
+    // Raised: more are kept from then on, up to the new bound.
+    set(20, 8);
+    for (std::size_t rows = 112; rows <= 115; ++rows) {
+        CHECK_EQ(send(rows), 4 + (rows - 111));
+    }
+    CHECK_EQ(send(116), std::size_t{8});
+
+    // Zero: none kept, the ones there closed; a full statement is kept as
+    // any statement is.
+    set(20, 0);
+    CHECK_EQ(send(121), std::size_t{0});
+    CHECK_EQ(send(121), std::size_t{0});
+    schemata::BulkOptions threes;
+    threes.max_rows_per_statement = 3;
+    CHECK_EQ(send(6, threes), std::size_t{1});
+    CHECK_EQ(kp_rows(*db), next - 1);
+}
+
 /// A call of several statements joins a transaction the server has open and
 /// the connection did not begin -- one opened as raw SQL -- as it joins the
 /// caller's own: under a savepoint, committing nothing. The caller's ROLLBACK

@@ -4953,8 +4953,29 @@ SQLITE_BULK_TEST(the_short_statements_kept_are_bounded)
 SQLITE_BULK_TEST(a_repeated_write_earns_its_place_in_a_full_cache)
 SQLITE_BULK_TEST(a_write_that_never_repeats_displaces_nothing)
 SQLITE_BULK_TEST(a_small_full_cache_keeps_half_at_most)
+SQLITE_BULK_TEST(the_partial_statements_kept_follow_the_option)
 SQLITE_BULK_TEST(a_call_joins_a_transaction_begun_as_raw_sql)
 SQLITE_BULK_TEST(a_kept_statement_that_fails_is_closed)
+
+// The bound on partial statements reaches a pool's connections through its
+// options, like the rest of the statement cache's.
+TEST(sqlite, a_pool_hands_its_connections_the_partial_statement_bound) {
+    namespace bulk = sch_test::bulk_roundtrip;
+    schemata::PoolOptions options;
+    options.max_size                                    = 1;
+    options.statement_cache.max_statements              = 8;
+    options.statement_cache.max_partial_bulk_statements = 2;
+    schemata::ConnectionPool pool([] { return schemata::sqlite(":memory:"); }, options);
+
+    auto lease = pool.acquire();
+    lease->execute("CREATE TABLE kp (id BIGINT PRIMARY KEY, v BIGINT)");
+    std::int64_t next = 1;
+    for (std::size_t rows = 1; rows <= 5; ++rows) {
+        CHECK_EQ(schemata::insert_rows(*lease, "kp", {"id", "v"}, bulk::pairs(next, rows)),
+                 static_cast<std::int64_t>(rows));
+        CHECK_EQ(lease->cached_statements(), std::min<std::size_t>(rows, 2));
+    }
+}
 
 // SQLite prepares in the process, so a call is not cut to the 4,096
 // parameters a MySQL-family statement binds by default: 5,000 rows of two

@@ -3,6 +3,72 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## v0.1.0-rc.16 -- unreleased
+
+What the pilot measured on rc.15 (SCH-0028): its saves send a multi-row write
+at every row count from 2 to 100, and a connection kept at most 16 of those
+statements prepared, so five calls in six prepared and closed one. The 16 is
+now an option of the statement cache, and stays its default.
+
+### Upgrading from rc.15
+
+- **Nothing changes for a caller who sets nothing.**
+  `StatementCacheOptions::max_partial_bulk_statements` is 16 by default,
+  which is rc.15's rule under a name: the same statements are kept, and the
+  same commands sent.
+- **`StatementCacheOptions` gains a member, at the end.** What initialises
+  it by position or by name compiles and means what it did. Code that
+  depends on its size or on its number of members -- a structured binding
+  -- does not.
+
+### The partial statements kept are an option (SCH-0028)
+
+- **`StatementCacheOptions::max_partial_bulk_statements`** is the most
+  statements short of a full one that `insert_many()`, `upsert_many()`,
+  `insert_rows()` and `upsert_rows()` keep prepared on a connection at once.
+  Each row count is a statement of its own, so it is the number of row counts
+  a connection can repeat without preparing: past it, one that is kept takes
+  the place of the least recently sent of the others. Set it where the rest
+  of the cache's options are set: `Connection::set_statement_cache()` for one
+  connection, `PoolOptions::statement_cache` for every connection a pool
+  opens.
+- **Still bounded by half the cache.** Whatever is asked, no more than half
+  of `max_statements` are kept, so 128 asks for a cache of 256; and one
+  binding more than 4,096 parameters is not kept, as before. Each one kept is
+  a prepared statement on the server, counted against its
+  `max_prepared_stmt_count` like any the cache holds.
+- **Zero keeps none.** Every partial statement is then prepared and closed on
+  its own, as in rc.14, and full statements are still kept.
+- **Changed on a live connection, it holds from the next multi-row write.**
+  `set_statement_cache()` closes nothing for it: at the connection's next
+  write with a partial statement, a lowered number closes the least recently
+  sent beyond it, and a raised one lets more be kept from then on.
+- **What is remembered grows with it.** In a full cache a partial statement
+  is kept the second time it is sent, which takes the connection remembering
+  it between. It remembered the last 64 not kept; it now remembers twice as
+  many as it may keep where that is more, so that ninety-nine row counts sent
+  in turn through a full cache are each still remembered when they come back.
+  A hash each, eight bytes.
+- **Measured** (Release, MSVC, MySQL 8.4.8 on loopback; 1,000 calls of
+  begin, `upsert_rows` of N rows, commit, N uniform in 2 to 100 in a fixed
+  sequence that takes all ninety-nine values, a table of eleven BIGINT
+  columns, statement cache of 256; least, median and most of nine runs after
+  a first one, two series of each; nearly all of a call here is the commit):
+
+  | `max_partial_bulk_statements` | ms for 1,000 calls | commands a call |
+  |---|---|---|
+  | 16, the default | 2623 / 2699 / 2806 and 2743 / 2773 / 2878 | 4.66 (begin, Execute, commit; a Prepare and a Close on 830 calls of 1,000) |
+  | 128 | 2128 / 2223 / 2345 and 2206 / 2283 / 2404 | 3.00 (begin, Execute, commit) |
+  | statements prepared by hand, one a row count | 2122 / 2215 / 2314 | 3.00 |
+
+  Commands were counted in `performance_schema` from a second connection. In
+  the tests, on the wire: ninety-nine row counts a round are 99 Prepares and
+  99 Closes every round at 16, and at 128 are 99 Prepares in the first round
+  and none after; in a cache already full of 256 other statements, none from
+  the third round.
+- **Not covered:** every statement here was run on MySQL 8.4 and SQLite.
+  MariaDB shares the code and the tests, and none was run against one.
+
 ## v0.1.0-rc.15 -- 2026-09-30
 
 What the pilot asked for after rc.14 (SCH-0011): a migration file deleted

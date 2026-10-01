@@ -22,6 +22,11 @@
 namespace schemata {
 namespace {
 
+// `bulk_kept_shorts` is the option's default under the name the tests and
+// the comments here have for it.
+static_assert(driver::StatementCacheOptions{}.max_partial_bulk_statements ==
+              detail::bulk_kept_shorts);
+
 /// The savepoint a call that joins the caller's transaction runs under:
 /// `schemata_bulk_` and a number no other call in the process has had. MySQL
 /// replaces a savepoint of the same name, so a fixed one would have taken the
@@ -424,21 +429,36 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
 /// - with the cache full, one not seen before is not kept, and is remembered;
 ///   one remembered -- sent a second time -- is kept as any statement is, and
 ///   the cache lets its least recently used go;
-/// - never more than `bulk_kept_shorts` of them at once, nor more than half
-///   of what the cache may hold -- none, in a cache of one: past that the
-///   one kept takes the place of the least recently sent of the others.
+/// - never more than `StatementCacheOptions::max_partial_bulk_statements`
+///   of them at once (16 unless set), nor more than half of what the cache
+///   may hold -- none, in a cache of one: past that the one kept takes the
+///   place of the least recently sent of the others.
 ///
 /// So a shape that never comes back takes no statement's place, and one that
 /// does costs a full cache one Prepare more than an empty one. Nor is one
 /// kept that binds more than `bulk_default_parameters`: the bound is on how
 /// many are kept, and one of 60,000 parameters is not one of 16.
 ///
+/// What is remembered of the ones not kept is sized from the bound, twice it
+/// and never fewer than `bulk_remembered_shorts`: a caller whose row counts
+/// fit the bound sends no more than that many others between two sendings of
+/// one, so each is still remembered when it comes back.
+///
 /// \returns false where it is not to be kept, and is prepared and closed on
 ///          its own as every short statement once was.
 [[nodiscard]] bool keep_short(driver::Connection& connection, const std::string& text,
                               std::size_t parameters) {
     const auto capacity = detail::statement_cache_capacity(connection);
-    const auto most     = std::min(capacity / 2, detail::bulk_kept_shorts);
+    const auto most     = detail::partial_statement_capacity(connection);
+    auto&      facts    = detail::session_facts(connection);
+    auto&      kept     = facts.short_statements;
+
+    // The bound lowered since -- `set_statement_cache()` on a live connection
+    // -- takes the least recently sent beyond it now, whatever this one is.
+    while (kept.size() > most) {
+        detail::drop_cached_statement(connection, kept.front());
+        kept.erase(kept.begin());
+    }
     if (most == 0 || parameters > detail::bulk_default_parameters) {
         return false;
     }
@@ -446,8 +466,6 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
     // is asked for: a place about to come free is a free place.
     connection.evict_idle_statements();
 
-    auto& facts = detail::session_facts(connection);
-    auto& kept  = facts.short_statements;
     try {
         if (const auto found = std::find(kept.begin(), kept.end(), text);
             found != kept.end()) {
@@ -468,7 +486,8 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
             const auto shape = std::hash<std::string_view>{}(text);
             const auto again = std::find(seen.begin(), seen.end(), shape);
             if (again == seen.end()) {
-                if (seen.size() >= detail::bulk_remembered_shorts) {
+                const auto remembered = std::max(detail::bulk_remembered_shorts, 2 * most);
+                while (seen.size() >= remembered) {
                     seen.erase(seen.begin());
                 }
                 seen.push_back(shape);

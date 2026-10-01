@@ -79,12 +79,16 @@ namespace schemata {
 ///     prepared and closed on its own, and remembered; sent a second time it
 ///     is kept as any statement is, and the cache's least recently used
 ///     statement goes for it. The connection remembers the last 64 it sent
-///     and did not keep;
-///   - a connection keeps no more than 16 of them at once, and no more than
-///     half of what its cache may hold
-///     (`StatementCacheOptions::max_statements`) -- one in a cache of two or
-///     three, none in a cache of one. Past that, one that is kept takes the
-///     place of the least recently sent of the others;
+///     and did not keep, or twice as many as it may keep where that is more;
+///   - a connection keeps no more than
+///     `StatementCacheOptions::max_partial_bulk_statements` of them at once
+///     -- 16 unless set, and none at zero -- and no more than half of what
+///     its cache may hold (`StatementCacheOptions::max_statements`): one in
+///     a cache of two or three, none in a cache of one. Past that, one that
+///     is kept takes the place of the least recently sent of the others, so
+///     a caller whose calls take more row counts than that prepares and
+///     closes on most of them: raise it to the number that repeat, in a
+///     cache of at least twice as many;
 ///   - one that binds more than 4,096 parameters is not kept.
 ///
 /// So a caller whose row count never repeats takes no statement's place in a
@@ -226,14 +230,17 @@ struct BulkUpsert {
 inline constexpr std::size_t bulk_default_parameters = 4096;
 
 /// The statements cut short a connection keeps in its statement cache at
-/// most, where half the cache's `max_statements` is not fewer.
+/// most unless told otherwise: the default of
+/// `StatementCacheOptions::max_partial_bulk_statements`, which is what
+/// bounds them, with half the cache's `max_statements`.
 inline constexpr std::size_t bulk_kept_shorts = 16;
 
 /// How many statements cut short a connection remembers having sent and not
-/// kept, its cache being full, so as to keep one that is sent again. A hash
-/// each. Sized past the 47 calls of the save this was written for, so that a
-/// shape sent once a save is still remembered at the next however many
-/// other shapes the save sends between.
+/// kept, its cache being full, so as to keep one that is sent again, at the
+/// least: it remembers twice as many as it may keep where that is more. A
+/// hash each. Sized past the 47 calls of the save this was written for, so
+/// that a shape sent once a save is still remembered at the next however
+/// many other shapes the save sends between.
 inline constexpr std::size_t bulk_remembered_shorts = 64;
 
 /// What a multi-row write is cut to fit.
