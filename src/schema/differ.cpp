@@ -2353,6 +2353,170 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
     }
 }
 
+/// Whether an index over `columns` leads with a foreign key's columns, which
+/// is all InnoDB asks of the index a key rests on.
+[[nodiscard]] bool leads_with_key(const std::vector<std::string>& columns,
+                                  const std::vector<std::string>& key) {
+    return !key.empty() && key.size() <= columns.size() &&
+           std::equal(key.begin(), key.end(), columns.begin(),
+                      [](const std::string& a, const std::string& b) {
+                          return same_name(a, b);
+                      });
+}
+
+/// Whether the model covers a foreign key: its primary key or one of the
+/// indexes it declares leads with the key's columns. InnoDB rests the key on
+/// that one and makes none of its own, so a fresh build has no index under
+/// the key's name.
+[[nodiscard]] bool model_covers(const Table& wanted, const std::vector<Index>& indexes,
+                                const std::vector<std::string>& key) {
+    std::vector<std::string> primary;
+    for (const Column* column : wanted.key_columns()) {
+        primary.push_back(column->name);
+    }
+    return leads_with_key(primary, key) ||
+           std::any_of(indexes.begin(), indexes.end(),
+                       [&](const Index& i) { return leads_with_key(i.columns, key); });
+}
+
+/// The index standing under a foreign key's name that the model has made
+/// redundant, and what takes the key over from it.
+struct CoveredBackingIndex {
+    const SnapshotIndex* own = nullptr;
+
+    /// The declared index the key rests on from here on. Empty for the
+    /// primary key.
+    std::string cover;
+
+    /// Where the cover comes from, which decides the statement the index
+    /// goes in: one already there lets it go at once, and one this run makes
+    /// -- a declared index it creates, or the primary key it moves -- takes
+    /// it away in the statement that makes it.
+    enum class From { live, created, primary_moved };
+    From from = From::live;
+};
+
+/// MySQL family. The index under the name of live key `live_name`, which
+/// model key `fk` is or is being renamed from, where the model covers the
+/// key -- or nothing, and the index is the key's own, left alone.
+///
+/// InnoDB makes that index only while nothing else leads with the key's
+/// columns, and removes it by itself the moment something does: the statement
+/// that creates the declared index takes InnoDB's away. So a plan that then
+/// renamed it with the key named an index that was gone (1176), and the first
+/// run of a model that both covered a key and renamed it failed. Not always:
+/// a schema restored from a dump has the same index as an ordinary `KEY`,
+/// which stays -- beside the declared one, for ever, since it is read as the
+/// constraint's own and compared with nothing. Nothing the server reports
+/// tells the two apart, so one rule serves both: once the model covers the
+/// key, the index under its name is neither renamed nor kept.
+///
+/// Only an index of the shape InnoDB makes -- not unique, over exactly the
+/// key's columns -- and only where the model declares none under that name.
+/// Anything else under a key's name is somebody's own, and stays hidden.
+///
+/// Which cover matters to the order, and they are asked in the order the
+/// plan runs them. One already live lets the index go at once, with the other
+/// index drops. Failing that, a primary key this run moves to lead with the
+/// key's columns: `DROP PRIMARY KEY, ADD PRIMARY KEY` takes InnoDB's index
+/// away exactly as a CREATE INDEX does, and leaves a dump's standing, so the
+/// index goes in that statement. Failing that, a declared index this run
+/// creates, which comes after the key has moved: in the creating statement.
+///
+/// A live cover has to be one InnoDB can rest a key on. An index over a
+/// prefix of a column matches a declared index of its name and columns, and
+/// backs no key: counted as the cover, it had the drop refused (1553) on
+/// every run.
+[[nodiscard]] std::optional<CoveredBackingIndex> covered_backing_index(
+    const Table& wanted, const SnapshotTable& actual, const ForeignKey& fk,
+    std::string_view live_name) {
+    const SnapshotIndex* own = actual.find_index(live_name);
+    if (own == nullptr || !own->constraint_backed || own->primary || own->unique ||
+        !modellable_index(*own, actual) || !same_names(own->columns, fk.columns)) {
+        return std::nullopt;
+    }
+    const auto declared = desired_indexes(wanted);
+    if (std::any_of(declared.begin(), declared.end(),
+                    [&](const Index& d) { return same_name(d.name, own->name); })) {
+        return std::nullopt;
+    }
+
+    // The primary key as the server has it, in the key's own column order,
+    // and only where the model keeps it as it is.
+    const auto primary = std::find_if(actual.indexes.begin(), actual.indexes.end(),
+                                      [](const SnapshotIndex& i) { return i.primary; });
+    const auto kept    = wanted.key_columns();
+    const bool same_primary =
+        primary != actual.indexes.end() && kept.size() == primary->columns.size() &&
+        std::all_of(kept.begin(), kept.end(), [&](const Column* column) {
+            return std::any_of(primary->columns.begin(), primary->columns.end(),
+                               [&](const std::string& name) {
+                                   return same_name(name, column->name);
+                               });
+        });
+    using From = CoveredBackingIndex::From;
+    if (same_primary && modellable_index(*primary, actual) &&
+        leads_with_key(primary->columns, fk.columns)) {
+        return CoveredBackingIndex{own, {}, From::live};
+    }
+
+    // Matched means what diff_indexes means by it: there under the model's
+    // name and matching it, so nothing is proposed for it. Standing is that,
+    // and an index a key can rest on.
+    const auto matched = [&](const Index& d) {
+        const SnapshotIndex* there = actual.find_index(d.name);
+        return there != nullptr && index_matches(d, *there);
+    };
+    const auto standing = [&](const Index& d) {
+        return matched(d) && modellable_index(*actual.find_index(d.name), actual);
+    };
+    for (const auto& d : declared) {
+        if (leads_with_key(d.columns, fk.columns) && standing(d)) {
+            return CoveredBackingIndex{own, d.name, From::live};
+        }
+    }
+
+    // The key the run moves the primary key to, in the order the ALTER
+    // writes it: the model's columns as they stand in the table.
+    if (!same_primary && model_covers(wanted, {}, fk.columns)) {
+        return CoveredBackingIndex{own, {}, From::primary_moved};
+    }
+
+    for (const auto& d : declared) {
+        if (!leads_with_key(d.columns, fk.columns) || matched(d)) {
+            continue;
+        }
+        if (actual.find_index(d.name) == nullptr &&
+            constraint_already_enforcing(actual, d) != nullptr) {
+            continue;  // diff_indexes creates nothing for this one
+        }
+        return CoveredBackingIndex{own, d.name, From::created};
+    }
+    return std::nullopt;
+}
+
+/// Add a clause to the statement that creates a declared index, MySQL
+/// family: `CREATE INDEX i ON t (...)` becomes `ALTER TABLE t ADD INDEX i
+/// (...), <clause>`, and one already in that form takes the clause after the
+/// others. For an index that has to go the moment this one is there, and not
+/// a statement sooner or later.
+void fold_into_create(SchemaOperation& create, const Table& wanted, const Index& index,
+                      Dialect dialect, std::string_view clause) {
+    const std::string head =
+        std::format("ALTER TABLE {} ", quote_identifier(wanted.name, dialect));
+    if (create.statements.size() != 1 || !create.statements.front().starts_with(head)) {
+        std::string columns;
+        for (const auto& column : index.columns) {
+            columns += columns.empty() ? "" : ", ";
+            columns += quote_identifier(column, dialect);
+        }
+        create.statements = {std::format("{}ADD {}INDEX {} ({})", head,
+                                         index.unique ? "UNIQUE " : "",
+                                         quote_identifier(index.name, dialect), columns)};
+    }
+    create.statements.front() += std::format(", {}", clause);
+}
+
 void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
                   Dialect dialect) {
     const auto indexes = desired_indexes(wanted);
@@ -2414,7 +2578,9 @@ void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
         // Neither the primary key's index nor one an engine created to back
         // a constraint is a separate object. Both are reported like ordinary
         // indexes, appear in no model, and cannot be dropped while what they
-        // back still stands.
+        // back still stands -- or, for a foreign key's, until the model
+        // covers the key: see `drop_covered_backing_indexes`, which runs
+        // once the keys have been matched.
         if (live.primary || live.constraint_backed || !modellable_index(live, actual)) {
             continue;
         }
@@ -2434,20 +2600,7 @@ void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
         // index then, InnoDB resting the key on the declared one, and one
         // standing there is redundant however it is named.
         const auto covered = [&](const std::vector<std::string>& key) {
-            const auto leads = [&](const std::vector<std::string>& columns) {
-                return !key.empty() && key.size() <= columns.size() &&
-                       std::equal(key.begin(), key.end(), columns.begin(),
-                                  [](const std::string& a, const std::string& b) {
-                                      return same_name(a, b);
-                                  });
-            };
-            std::vector<std::string> primary;
-            for (const Column* column : wanted.key_columns()) {
-                primary.push_back(column->name);
-            }
-            return leads(primary) ||
-                   std::any_of(indexes.begin(), indexes.end(),
-                               [&](const Index& i) { return leads(i.columns); });
+            return model_covers(wanted, indexes, key);
         };
         const bool keys_own =
             is_mysql_family(dialect) && !live.unique &&
@@ -2490,8 +2643,44 @@ void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
 /// Only where nothing else still covers the key. An index that merely leads
 /// with the same columns is dropped plainly when another index stays behind to
 /// do the job, and a key that is itself coming off needs nothing at all.
-void rest_foreign_keys_on_replacements(SchemaDiff& table_diff, const SnapshotTable& live,
-                                       Dialect dialect) {
+///
+/// And not where this run creates a declared index that covers the key. The
+/// replacement would stand beside it afterwards under the key's name -- the
+/// redundant index `covered_backing_index` exists to take away, made by the
+/// plan itself, and reported as drift by the verify that followed a clean
+/// ensure. The key goes straight from the one index to the other instead:
+/// `ADD INDEX <declared> (...), DROP INDEX x` in the creating statement, the
+/// drop's own operation folded into the create with its severity and its
+/// reason. That holds the drop back until after the table's column work, so
+/// it is done only where nothing in that work touches the index's columns
+/// and no key from elsewhere references the table, whose refusals are judged
+/// from the drop as an operation. Nor where the run creates another index
+/// under the dropped one's name, which cannot be created while the dropped
+/// one still holds the name (1061). Otherwise the replacement is made as
+/// before, for the column work to run under, and goes in the creating
+/// statement in its turn -- or in the statement that moves the primary key,
+/// where that is what arrives to cover the key.
+///
+/// A replacement that stays is named for the key as the model has it. A key
+/// the same run renames is renamed by a statement that names no index, there
+/// being none under its old name; a replacement made under that old name was
+/// left under a name no key carried, read as an index nobody declared, and
+/// proposed for a destructive drop the server then refused (1553). Under the
+/// new name it is the key's own from the moment the rename runs, and should
+/// the run stop between the two it is the index left by a key of the model's,
+/// which `diff_indexes` already leaves alone. One that goes again in the same
+/// run keeps the live name: stopped halfway it is then still read as the
+/// live key's own, and taken away as one.
+[[nodiscard]] const SnapshotForeignKey* renamed_foreign_key(const ForeignKey&     fk,
+                                                            const Table&          wanted,
+                                                            const SnapshotTable&  actual,
+                                                            const SchemaSnapshot& snapshot,
+                                                            Dialect               dialect,
+                                                            std::string* ambiguous = nullptr);
+
+void rest_foreign_keys_on_replacements(SchemaDiff& table_diff, const Table& wanted,
+                                       const SnapshotTable& live,
+                                       const SchemaSnapshot& snapshot, Dialect dialect) {
     if (!is_mysql_family(dialect)) {
         return;  // SQLite needs no index behind a foreign key
     }
@@ -2535,6 +2724,87 @@ void rest_foreign_keys_on_replacements(SchemaDiff& table_diff, const SnapshotTab
                            });
     };
 
+    // The declared indexes this run creates, and whether the drop of an
+    // index can wait for one: see above.
+    const auto declared = desired_indexes(wanted);
+    const auto arriving = [&](const std::vector<std::string>& key) -> const Index* {
+        for (const auto& candidate : table_diff.operations) {
+            if (candidate.kind != OperationKind::create_index) {
+                continue;
+            }
+            const auto it =
+                std::find_if(declared.begin(), declared.end(), [&](const Index& d) {
+                    return same_name(d.name, candidate.object);
+                });
+            if (it != declared.end() && leads_with(it->columns, key)) {
+                return &*it;
+            }
+        }
+        return nullptr;
+    };
+    const auto create_of = [&](const Index& index) {
+        return std::find_if(table_diff.operations.begin(), table_diff.operations.end(),
+                            [&](const SchemaOperation& candidate) {
+                                return candidate.kind == OperationKind::create_index &&
+                                       same_name(candidate.object, index.name);
+                            });
+    };
+    const auto can_wait = [&](const SnapshotIndex& index, const Index& cover) {
+        if (!live.referenced_from.empty()) {
+            return false;
+        }
+        return std::none_of(
+            table_diff.operations.begin(), table_diff.operations.end(),
+            [&](const SchemaOperation& other) {
+                if (other.kind == OperationKind::alter_primary_key) {
+                    return true;  // it carries column work of its own
+                }
+                if (other.kind == OperationKind::create_index &&
+                    same_name(other.object, index.name) &&
+                    !same_name(other.object, cover.name)) {
+                    return true;  // the name has to be free before that create
+                }
+                const bool column_work = other.kind == OperationKind::add_column ||
+                                         other.kind == OperationKind::alter_column ||
+                                         other.kind == OperationKind::drop_column;
+                return column_work &&
+                       std::any_of(index.columns.begin(), index.columns.end(),
+                                   [&](const std::string& column) {
+                                       return same_name(column, other.object);
+                                   });
+            });
+    };
+
+    // The statement moving the primary key, where it moves to lead with a
+    // key's columns: the other cover a run can make.
+    const auto primary_move =
+        std::find_if(table_diff.operations.begin(), table_diff.operations.end(),
+                     [](const SchemaOperation& candidate) {
+                         return candidate.kind == OperationKind::alter_primary_key &&
+                                candidate.statements.size() == 1;
+                     });
+    const auto primary_arrives = [&](const std::vector<std::string>& key) {
+        return primary_move != table_diff.operations.end() && model_covers(wanted, {}, key);
+    };
+
+    // What a replacement that stays is called: the model's name for the key
+    // where the run renames it, and nothing else holds or takes that name.
+    const auto lasting_name = [&](const SnapshotForeignKey& key, const SnapshotIndex& going) {
+        for (const auto& fk : wanted.foreign_keys) {
+            if (renamed_foreign_key(fk, wanted, live, snapshot, dialect) != &key) {
+                continue;
+            }
+            const SnapshotIndex* held = live.find_index(fk.name);
+            const bool taken =
+                (held != nullptr && held != &going) ||
+                std::any_of(declared.begin(), declared.end(),
+                            [&](const Index& d) { return same_name(d.name, fk.name); });
+            return taken ? key.name : fk.name;
+        }
+        return key.name;
+    };
+
+    std::vector<std::string> folded;  // folded names of the drops a create took
     for (auto& op : table_diff.operations) {
         if (op.kind != OperationKind::drop_index) {
             continue;
@@ -2564,21 +2834,63 @@ void rest_foreign_keys_on_replacements(SchemaDiff& table_diff, const SnapshotTab
                              return a->columns.size() > b->columns.size();
                          });
 
+        // The widest key a declared index is arriving for takes the narrower
+        // ones with it: each leads the index being dropped, so each leads
+        // whatever leads the widest.
+        if (const Index* cover = arriving(resting.front()->columns);
+            cover != nullptr && can_wait(*index, *cover)) {
+            const auto create = create_of(*cover);
+            fold_into_create(
+                *create, wanted, *cover, dialect,
+                std::format("DROP INDEX {}", quote_identifier(index->name, dialect)));
+            create->severity = worst(create->severity, op.severity);
+            create->description += std::format(
+                "; {} -- in the same statement, since foreign key '{}' rests on it until "
+                "this one is there",
+                op.description, resting.front()->name);
+            folded.push_back(ascii_lower(op.object));
+            continue;
+        }
+
         std::string additions;
         std::string names;
         for (const SnapshotForeignKey* fk : resting) {
             if (covered(fk->columns)) {
                 continue;
             }
+            std::string name = fk->name;
+            if (primary_arrives(fk->columns)) {
+                // Made for the key to rest on until the primary key has
+                // moved, which runs before any create, and gone with it.
+                primary_move->statements.front() +=
+                    std::format(", DROP INDEX {}", quote_identifier(name, dialect));
+                primary_move->description += std::format(
+                    "; with index '{}' dropped in the same statement: it was made to keep "
+                    "foreign key '{}' enforced until the primary key is there",
+                    name, fk->name);
+            } else if (const Index* cover = arriving(fk->columns)) {
+                // Made for the column work to run under, and gone again the
+                // moment the declared index is there to take the key.
+                const auto create = create_of(*cover);
+                fold_into_create(
+                    *create, wanted, *cover, dialect,
+                    std::format("DROP INDEX {}", quote_identifier(name, dialect)));
+                create->description += std::format(
+                    " -- with index '{}' dropped in the same statement: it was made to "
+                    "keep foreign key '{}' enforced until this one is there",
+                    name, fk->name);
+            } else {
+                name = lasting_name(*fk, *index);
+            }
             std::string columns;
             for (const auto& column : fk->columns) {
                 columns += columns.empty() ? "" : ", ";
                 columns += quote_identifier(column, dialect);
             }
-            additions += std::format(", ADD INDEX {} ({})", quote_identifier(fk->name, dialect),
-                                     columns);
+            additions +=
+                std::format(", ADD INDEX {} ({})", quote_identifier(name, dialect), columns);
             names += names.empty() ? "" : "', '";
-            names += fk->name;
+            names += name;
             standing.push_back(fk->columns);
         }
 
@@ -2590,6 +2902,11 @@ void rest_foreign_keys_on_replacements(SchemaDiff& table_diff, const SnapshotTab
             "which InnoDB needs in order to go on enforcing it",
             names);
     }
+
+    std::erase_if(table_diff.operations, [&](const SchemaOperation& op) {
+        return op.kind == OperationKind::drop_index &&
+               std::find(folded.begin(), folded.end(), ascii_lower(op.object)) != folded.end();
+    });
 }
 
 /// Create, replace or drop the trigger standing in for `on_update_now` on
@@ -2864,7 +3181,7 @@ void diff_triggers(SchemaDiff& diff, const Table& wanted, const SnapshotTable& a
                                                             const SnapshotTable&  actual,
                                                             const SchemaSnapshot& snapshot,
                                                             Dialect               dialect,
-                                                            std::string* ambiguous = nullptr) {
+                                                            std::string*          ambiguous) {
     if (!is_mysql_family(dialect) || fk.referenced_table.empty() ||
         find_live_foreign_key(fk, actual, snapshot, dialect) != nullptr) {
         return nullptr;
@@ -2908,24 +3225,146 @@ void diff_triggers(SchemaDiff& diff, const Table& wanted, const SnapshotTable& a
     return nullptr;
 }
 
-/// The index to rename with a key renamed from `from`: InnoDB's own for it,
-/// under the key's old name, where the model declares no index of that name
-/// and none already has the new one. Empty where there is nothing to rename.
+/// The index to rename with key `fk`, renamed from `from`: InnoDB's own for
+/// it, under the key's old name, where the model declares no index of that
+/// name and none already has the new one. Empty where there is nothing to
+/// rename -- and where the model covers the key, since that index does not
+/// live to be renamed: see `covered_backing_index`.
 [[nodiscard]] std::string backing_index_to_rename(const Table&         wanted,
                                                   const SnapshotTable& actual,
-                                                  std::string_view from, std::string_view to) {
+                                                  const ForeignKey&    fk,
+                                                  std::string_view     from) {
     const SnapshotIndex* own = actual.find_index(from);
     if (own == nullptr || !own->constraint_backed || own->primary ||
-        actual.find_index(to) != nullptr) {
+        actual.find_index(fk.name) != nullptr) {
         return {};
     }
     const auto declared = desired_indexes(wanted);
     if (std::any_of(declared.begin(), declared.end(), [&](const Index& d) {
-            return same_name(d.name, from) || same_name(d.name, to);
+            return same_name(d.name, from) || same_name(d.name, fk.name);
         })) {
         return {};
     }
+    if (covered_backing_index(wanted, actual, fk, from)) {
+        return {};
+    }
     return own->name;
+}
+
+/// Take away the index under a foreign key's name once the model covers the
+/// key. MySQL family; see `covered_backing_index` for which index, and why.
+///
+/// Where the cover is live, a plain `DROP INDEX`: the server lets it go, the
+/// key resting on the other. Where this run creates the cover, `ADD INDEX
+/// <declared>, DROP INDEX <key's name>` in one ALTER, in place of the CREATE
+/// INDEX -- the mirror of `rest_foreign_keys_on_replacements`. The index is
+/// there when that statement starts, whether InnoDB made it or a dump wrote
+/// it out, and the key is covered when it ends; a CREATE INDEX on its own
+/// leaves one of the two gone and the other standing, and the plan cannot
+/// know which. Where the cover is the primary key this run moves, the same
+/// clause on the statement that moves it, for the same reason.
+///
+/// Run once the table's primary key change has its operation, which is what
+/// the last of those rewrites.
+///
+/// The plain drop is widening, not destructive, though it is a drop. No row,
+/// constraint or query result rests on the index: the key stays enforced on
+/// the declared one, which serves every lookup this one did, and a fresh
+/// build never had it. So `ensure_schema()` brings an upgraded schema to the
+/// fresh shape without being asked to destroy anything, and `verify_schema()`
+/// reports the index until it has. A folded drop is no operation of its own:
+/// it goes at the severity of the operation it rides. Either way a query that
+/// names the index (`FORCE INDEX`, `USE INDEX`) fails once it is gone.
+void drop_covered_backing_indexes(SchemaDiff& diff, const Table& wanted,
+                                  const SnapshotTable& actual, const SchemaSnapshot& snapshot,
+                                  Dialect dialect) {
+    if (!is_mysql_family(dialect)) {
+        return;  // SQLite keeps no index for a foreign key
+    }
+
+    const auto            declared = desired_indexes(wanted);
+    std::set<std::string> gone;  // folded names of the indexes dealt with
+    for (const auto& fk : wanted.foreign_keys) {
+        if (fk.referenced_table.empty()) {
+            continue;  // unresolved; Model::validate reports it
+        }
+        // The live key this one is, or is being renamed from. One being
+        // recreated under its own name counts: its index outlives the DROP
+        // FOREIGN KEY, and is as redundant after the ADD as before.
+        const SnapshotForeignKey* live = find_live_foreign_key(fk, actual, snapshot, dialect);
+        if (live == nullptr) {
+            live = renamed_foreign_key(fk, wanted, actual, snapshot, dialect);
+        }
+        if (live == nullptr) {
+            continue;
+        }
+        const auto covered = covered_backing_index(wanted, actual, fk, live->name);
+        if (!covered || !gone.insert(ascii_lower(covered->own->name)).second) {
+            continue;
+        }
+        const std::string& own = covered->own->name;
+
+        using From = CoveredBackingIndex::From;
+        if (covered->from == From::live) {
+            SchemaOperation op;
+            op.kind     = OperationKind::drop_index;
+            op.severity = Severity::widening;
+            op.table    = wanted.name;
+            op.object   = own;
+            op.statements.push_back(drop_index_sql(wanted.name, own, dialect));
+            op.description = std::format(
+                "drop index '{}' on '{}', which stands under the name of foreign key '{}' "
+                "as InnoDB's own for it: {} covers the key, so nothing rests on it and a "
+                "fresh build has none",
+                own, wanted.name, live->name,
+                covered->cover.empty() ? std::string("the primary key")
+                                       : std::format("index '{}'", covered->cover));
+            diff.operations.push_back(std::move(op));
+            continue;
+        }
+
+        if (covered->from == From::primary_moved) {
+            // The one statement `alter_primary_key` wrote for this table.
+            const auto move =
+                std::find_if(diff.operations.begin(), diff.operations.end(),
+                             [](const SchemaOperation& op) {
+                                 return op.kind == OperationKind::alter_primary_key;
+                             });
+            if (move == diff.operations.end() || move->statements.size() != 1) {
+                continue;
+            }
+            move->statements.front() +=
+                std::format(", DROP INDEX {}", quote_identifier(own, dialect));
+            move->description += std::format(
+                "; with index '{}' dropped in the same statement: it stands under the name "
+                "of foreign key '{}' as InnoDB's own for it, and the key rests on the "
+                "primary key from here on",
+                own, live->name);
+            continue;
+        }
+
+        // diff_indexes proposes a create for every index covered_backing_index
+        // names as arriving: the two ask the same questions of it.
+        const auto create =
+            std::find_if(diff.operations.begin(), diff.operations.end(),
+                         [&](const SchemaOperation& op) {
+                             return op.kind == OperationKind::create_index &&
+                                    same_name(op.object, covered->cover);
+                         });
+        const auto index = std::find_if(declared.begin(), declared.end(), [&](const Index& d) {
+            return same_name(d.name, covered->cover);
+        });
+        if (create == diff.operations.end() || index == declared.end()) {
+            continue;
+        }
+        fold_into_create(*create, wanted, *index, dialect,
+                         std::format("DROP INDEX {}", quote_identifier(own, dialect)));
+        create->description += std::format(
+            " -- with index '{}' dropped in the same statement: it stands under the name of "
+            "foreign key '{}' as InnoDB's own for it, and the key rests on this one from "
+            "here on",
+            own, live->name);
+    }
 }
 
 void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
@@ -2954,7 +3393,7 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
             op.suspends_foreign_keys = true;
             op.statements.push_back(rename_foreign_key_sql(
                 wanted.name, from->name, fk, dialect,
-                backing_index_to_rename(wanted, actual, from->name, fk.name)));
+                backing_index_to_rename(wanted, actual, fk, from->name)));
             op.description = std::format("rename foreign key '{}' on '{}' to '{}'", from->name,
                                          wanted.name, fk.name);
             diff.operations.push_back(std::move(op));
@@ -4335,7 +4774,7 @@ void lift_foreign_keys_around_retyped_columns(SchemaDiff& diff, std::vector<int>
                         // would have renamed it in place, under the column
                         // work that cannot run while it stands, is dropped.
                         lifts.back().index_from =
-                            backing_index_to_rename(table, *holder, live->name, fk.name);
+                            backing_index_to_rename(table, *holder, fk, live->name);
                         for (std::size_t i = 0; i < diff.operations.size(); ++i) {
                             const auto& op = diff.operations[i];
                             if (op.kind == OperationKind::add_foreign_key &&
@@ -4744,7 +5183,8 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
                     alter_primary_key(table_diff, table, *live, *key_change, dialect);
                 }
             }
-            rest_foreign_keys_on_replacements(table_diff, *live, dialect);
+            drop_covered_backing_indexes(table_diff, table, *live, actual, dialect);
+            rest_foreign_keys_on_replacements(table_diff, table, *live, actual, dialect);
             for (auto& op : table_diff.operations) {
                 ranks.push_back(diff_rank_for_existing(op.kind));
                 diff.operations.push_back(std::move(op));

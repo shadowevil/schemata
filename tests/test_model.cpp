@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <schemata/sql/ddl.h>
@@ -571,16 +572,26 @@ TEST(core, a_sqlite_model_of_the_types_each_set_hashes_under_hashes_as_it_did) {
     // Each set of types SQLite cannot tell apart hashes under the member most
     // models already use: int64, uint64, real, timestamp. So a model of those
     // alone -- no mapping, nothing STRICT, no timestamp digits, no blob
-    // length or padding -- fingerprints on SQLite exactly as it does on
-    // MySQL, which is untouched by the SQLite gates and which such a model
-    // reaches no other way. That is the hash rc.13 recorded, and such a
-    // database is not read again for this release.
-    const auto columns = {ColumnType::int64,   ColumnType::uint64,    ColumnType::real,
-                          ColumnType::decimal, ColumnType::timestamp, ColumnType::text,
-                          ColumnType::blob,    ColumnType::boolean};
-    for (const ColumnType type : columns) {
+    // length or padding -- fingerprints on SQLite exactly as rc.13 recorded
+    // it, and such a database is not read again for rc.14 or since.
+    //
+    // Until v0.1.0-rc.15 this was said as "the same as on MySQL", which is
+    // untouched by the SQLite gates. rc.15 moved the MySQL family to rules 4
+    // and left SQLite at 3, so the two no longer agree and each value is
+    // pinned instead: what this tree printed for SQLite before that change,
+    // when it still equalled the MySQL one for every type here.
+    const std::pair<ColumnType, std::string_view> recorded[] = {
+        {ColumnType::int64, "6d7a32298d9524b9"},     {ColumnType::uint64, "2bfe0b566b2aa122"},
+        {ColumnType::real, "02ba6bf0f5e06bd8"},      {ColumnType::decimal, "8e247820be34116d"},
+        {ColumnType::timestamp, "4e5b8551d617711c"}, {ColumnType::text, "e6e0a87abb1d853d"},
+        {ColumnType::blob, "880871ee376b2db1"},      {ColumnType::boolean, "fa7ab3f9f4095458"},
+    };
+    for (const auto& [type, hash] : recorded) {
         const auto m = one_column_model(typed(type));
-        CHECK_EQ(m.fingerprint(Dialect::sqlite), m.fingerprint(Dialect::mysql));
+        CHECK_EQ(m.fingerprint(Dialect::sqlite), std::string(hash));
+        // And the MySQL family has moved, both servers alike.
+        CHECK(m.fingerprint(Dialect::mysql) != std::string(hash));
+        CHECK_EQ(m.fingerprint(Dialect::mysql), m.fingerprint(Dialect::mariadb));
     }
 
     // One that uses another member moves on SQLite, once: the upgrade note
@@ -603,16 +614,32 @@ TEST(core, a_model_that_asks_for_nothing_new_hashes_as_it_did) {
     //
     // v0.1.0-rc.14's hash per dialect left it alone, as it had to: this model
     // marks nothing STRICT and maps its alias for MySQL alone, so on MySQL
-    // nothing it gates is here to gate.
+    // nothing it gates is here to gate. It stood at 6586a89704d4664b from
+    // rc.7 to rc.14.
+    //
+    // v0.1.0-rc.15 moved it on purpose, on the MySQL family alone: rules 4
+    // compares an index standing under a foreign key's name where the model
+    // covers the key (SCH-0013), which rc.14 hid, so a database rc.14 found
+    // in line is read once more and loses that index where it has one.
     shaped_variant = 0;
     Model m;
     m.add<Shaped>();
     m.collation("ci", Dialect::mysql, "utf8mb4_bin");
     const auto fingerprint = m.fingerprint(Dialect::mysql);
-    if (fingerprint != "6586a89704d4664b") {
+    if (fingerprint != "7806ca82349b8104") {
         sch_test::fail(__FILE__, __LINE__,
                        "the fingerprint is " + fingerprint +
-                           ", and v0.1.0-rc.7 made it 6586a89704d4664b");
+                           ", and v0.1.0-rc.15 made it 7806ca82349b8104");
+    }
+
+    // SQLite did not move: rules 3 still, and the value this tree gave before
+    // rc.15's change. It never equalled the MySQL one for this model, which
+    // maps its alias for MySQL alone.
+    const auto sqlite = m.fingerprint(Dialect::sqlite);
+    if (sqlite != "862b098754f61a43") {
+        sch_test::fail(__FILE__, __LINE__,
+                       "the SQLite fingerprint is " + sqlite +
+                           ", and rc.14 left it 862b098754f61a43");
     }
 }
 

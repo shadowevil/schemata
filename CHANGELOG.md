@@ -12,6 +12,14 @@ out is exactly what a baseline looks like, and `migrate()` accepts that by
 design. The check is opt-in, and tells the two apart by the one thing that
 does: whether a file still names the id.
 
+And two faults the pilot met in one model change, on the MySQL family
+(SCH-0014, SCH-0013): declaring an index over a foreign key's columns while
+renaming the key failed the first `ensure_schema()` with the server's 1176,
+and on a schema restored from a dump left a second index over the same
+columns that nothing reported. Both come from the index standing under the
+key's name, and one rule ends both: once the model covers a key, that index
+is neither renamed nor kept.
+
 ### Upgrading from rc.14
 
 - **Nothing changes for a caller who sets nothing.** `MigrateOptions::
@@ -26,6 +34,41 @@ does: whether a file still names the id.
   where the compiler checks that. Add the case or a `default`.
 - **`MigrateOptions` gains two members at its end,** `refuse_missing` and
   `known_ids`. Designated initializers and member assignment are unaffected.
+- **`verify_schema()` can report an index it used to pass over** (MySQL
+  family). An index named after a foreign key, not unique and over exactly the
+  key's columns, was hidden from every comparison. Where the model's primary
+  key or a declared index leads with those columns it is now reported, as a
+  widening `drop_index`, until it is gone -- so a deploy gate on
+  `verify_schema()` can fail on a schema rc.14 attested, until
+  `ensure_schema()` has run. A schema the server built from the start, never
+  dumped and restored, has no such index and sees no difference. A key nothing
+  declared covers keeps its index, unreported, as before.
+- **Every MySQL and MariaDB schema takes one full read on its first rc.15
+  run.** The fingerprint's rules number moved from 3 to 4 on the MySQL family,
+  because an index is compared now that was hidden, so no fingerprint rc.14
+  recorded there matches and the first `ensure_schema()` reads the live schema
+  instead of trusting the record. That read applies the drop where such an
+  index exists, without `allow_destructive`; where none does it applies
+  nothing, and either way it records the new fingerprint and every run after
+  takes the fast path. It is a full read like any other: a schema changed out
+  of band since its last one is found and handled as on any read.
+- **SQLite fingerprints do not move.** SQLite keeps no index for a foreign
+  key, is read and compared as it was, and stays at rules 3: no SQLite
+  database is read again for this release.
+- **A `create_index` operation's statement can be an `ALTER TABLE`** (MySQL
+  family): `ALTER TABLE t ADD INDEX i (...), DROP INDEX <key's name>` where
+  the index covers a foreign key that has one under its own name. The
+  operation's kind, object and severity are what they were. Code that reads
+  `SchemaOperation::statements` and expects `CREATE INDEX` there meets the
+  other spelling.
+- **A `drop_index` operation can be missing from a diff that drops an index,
+  and a `create_index` can be destructive for a reason other than
+  uniqueness** (MySQL family). Where the model drops the index a foreign key
+  rests on and declares another over the key's columns, the two are one
+  statement and one operation: the `create_index`, which takes the drop's
+  severity -- destructive, for an index nobody declares -- and says both
+  reasons in its description. Code that filters drift by kind, or counts
+  drops, sees one operation where rc.14 gave two.
 
 ### A deleted migration file is noticed (SCH-0011)
 
@@ -97,6 +140,95 @@ does: whether a file still names the id.
 - **No added round trip for a list that is not empty.** The check reads the
   history rows `migrate()` has already read. An empty list reads the history,
   which it otherwise would not.
+
+### The index under a covered key's name goes (SCH-0014, SCH-0013)
+
+MySQL family. InnoDB makes an index for a foreign key whose columns nothing
+else leads with, and names it after the constraint. The reader takes any index
+named as a key on its table for that one, and the differ hid it from every
+comparison.
+
+- **A key covered and renamed in one change failed the first run
+  (SCH-0014).** The plan created the declared index, then renamed the key with
+  `RENAME INDEX <old key name> TO <new key name>` to carry InnoDB's index
+  along (R36, the rename in place). But InnoDB takes its own index away the
+  moment another leads with the key's columns, so the rename named an index
+  the statement before it had removed: `Key '...' doesn't exist in table`
+  (MySQL 1176), the schema refused, the boot failed. A second run passed. Any
+  schema the server had built itself met it.
+- **On a dump-restored schema the same change left two indexes (SCH-0013).**
+  `mysqldump` writes InnoDB's index out as an ordinary `KEY`, and restored it
+  is one: it survives the `CREATE INDEX`, is renamed with the key, and stands
+  beside the declared index for ever, hidden. An upgraded schema then carried
+  an index a fresh build never has, and `verify_schema()` said they matched.
+- **Nothing the server reports tells the two apart.** `SHOW CREATE TABLE`,
+  `information_schema.STATISTICS` and `INNODB_INDEXES` give the same rows for
+  both (measured on 8.4.8), so a plan made from one read cannot know which it
+  has. It does not need to: **once the model covers a key -- its primary key
+  or a declared index leads with the key's columns -- the index under the
+  key's name is neither renamed nor kept.**
+- **Where this run creates the covering index, the other goes in the same
+  statement:** `ALTER TABLE t ADD INDEX <declared> (...), DROP INDEX <key's
+  name>`, in place of the `CREATE INDEX`. The index is there when the
+  statement starts, whichever kind it is, and the key is covered when it
+  ends. The operation is still the `create_index`, at its own severity, and
+  its description names the index that goes with it. The key's rename, later
+  in the plan, then carries no `RENAME INDEX`.
+- **Where the covering index is already live, a plain `DROP INDEX`,** as a
+  `drop_index` operation of severity **widening**. No row, constraint or query
+  result rests on the index: the key stays enforced on the declared one, which
+  serves every lookup the other did. So `ensure_schema()` applies it without
+  `allow_destructive`, and `verify_schema()` reports it until it is gone. This
+  is the state rc.14 left a dump-restored schema in.
+- **Where the run moves the primary key to lead with the key's columns, the
+  index goes in that statement:** `ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY
+  KEY (...), DROP INDEX <key's name>`. Moving the primary key there makes
+  InnoDB take its own index away exactly as a `CREATE INDEX` does, so a key
+  renamed in the same change met the same 1176, with the primary key already
+  moved. It rides the `alter_primary_key` operation, which is destructive as
+  it always was.
+- **A query that names the index stops working.** `FORCE INDEX (<key's name>)`
+  or `USE INDEX` naming an index that is gone is an error (MySQL 1176). The
+  optimizer needs no telling -- the declared index serves the same lookups --
+  but a hint written against the old name has to name the declared index
+  instead. On a schema the server built, InnoDB removes that index by itself
+  when the declared one is created, with or without this library.
+- **An index the model drops from under a key, while declaring another over
+  the key's columns, no longer leaves a third.** Dropping an index a key rests
+  on is one statement that also adds an index under the key's name, so the key
+  is never uncovered. With a declared index arriving for the same key,
+  that left the replacement beside it -- the same redundant index, made by the
+  plan. Now the key goes straight across, `ALTER TABLE t ADD INDEX <declared>
+  (...), DROP INDEX <dropped>`, as the one `create_index` operation, which
+  takes the drop's severity and says both reasons. Where the same run changes
+  or drops a column the dropped index names, moves the primary key, or creates
+  another index under the dropped one's name, or another schema holds a key
+  onto the table, the replacement is still made first, and goes in the
+  creating statement in its turn. Where what arrives to cover the key is the
+  primary key, moved to lead with its columns, the replacement goes in the
+  statement that moves it.
+- **A replacement index is named for the key as the model has it
+  (SCH-0025).** Where the model drops the index a key rests on and renames the
+  key in the same run, and nothing arrives to cover it, the replacement was
+  made under the key's old name. The rename names no index -- none stood under
+  the old name when the plan was made -- so the replacement was left under a
+  name no key carried: `verify_schema()` reported a destructive drop straight
+  after a successful run, the server refused that drop (MySQL 1553), and the
+  next changed model was refused until a run with `allow_destructive`
+  replaced it. It is made under the model's name for the key, and is the
+  key's own from the moment the rename runs; a run stopped between the two
+  statements has only the rename left to do.
+- **A prefix index is not a cover.** An index over the first characters of a
+  column, under a declared index's name, matches it and backs no key; the
+  key's own index beside it is left alone.
+- **Only an index of the shape InnoDB makes:** not unique, over exactly the
+  key's columns, and one the model declares no index under the name of.
+  Anything else under a key's name stays hidden, as it was.
+- **Unchanged:** a key nothing declared covers keeps its index, unreported; a
+  key renamed with no covering index is still renamed with InnoDB's index in
+  one statement; SQLite, which keeps no index for a key, is untouched.
+- **Not covered:** every statement here was run on MySQL 8.4 alone. MariaDB
+  is planned the same statements, and none was run against one.
 
 ## v0.1.0-rc.14 -- 2026-09-30
 

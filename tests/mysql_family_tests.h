@@ -30,6 +30,7 @@
 #include "driver/session_facts.h"
 #include "schema/target_schema.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -5591,8 +5592,11 @@ inline void a_key_added_as_its_columns_move_is_asked_under_the_new_collation(
 /// `rn_parent (id)`, `rn_pair (a, b)` and `rn_child (id, pid, pa, pb)`, the
 /// child holding a key onto each -- `single` over `pid`, `pair` over `(pa, pb)`
 /// -- both cascading on delete. With `wide`, `rn_parent.id` and `pid` are
-/// BIGINT where they are INT.
-inline schemata::Model rename_model(std::string single, std::string pair, bool wide = false) {
+/// BIGINT where they are INT. With `covered`, the child declares
+/// `IX_rn_child_pair (pa, pb)`, an index leading with the pair key's columns;
+/// with `single_covered`, `IX_rn_child_parent (pid)` for the single key's.
+inline schemata::Model rename_model(std::string single, std::string pair, bool wide = false,
+                                    bool covered = false, bool single_covered = false) {
     const auto integer = [](std::string name, bool key, bool big) {
         schemata::Column c;
         c.name        = std::move(name);
@@ -5627,6 +5631,12 @@ inline schemata::Model rename_model(std::string single, std::string pair, bool w
     to_pair.referenced_columns = {"a", "b"};
     to_pair.on_delete          = schemata::ReferentialAction::cascade;
     child.foreign_keys         = {to_parent, to_pair};
+    if (covered) {
+        child.indexes.push_back(schemata::Index{"IX_rn_child_pair", {"pa", "pb"}, false});
+    }
+    if (single_covered) {
+        child.indexes.push_back(schemata::Index{"IX_rn_child_parent", {"pid"}, false});
+    }
 
     schemata::Model model;
     model.add_table(std::move(parent));
@@ -5808,6 +5818,744 @@ inline void a_key_renamed_while_its_columns_widen_goes_back_under_its_new_name(
     CHECK_EQ(child_names(db, true), std::string("FK_rn_child_pair,FK_rn_child_parent"));
     CHECK(schemata::verify_schema(db, model).empty());
     CHECK(schemata::ensure_schema(db, model, again).diff.empty());
+}
+
+// ---------------------------------------------------------------------------
+// The index under a key's name goes once the model covers the key
+// (SCH-0014, SCH-0013)
+// ---------------------------------------------------------------------------
+
+/// Put the pair key's index there as a dump restore leaves it: an ordinary
+/// `KEY` under the constraint's name, written out before the constraint.
+/// Nothing the server reports tells it from the one InnoDB makes; what it
+/// does when another index arrives over the same columns does.
+inline void make_the_pair_keys_index_explicit(schemata::driver::Connection& db) {
+    db.execute("ALTER TABLE rn_child DROP FOREIGN KEY fk_old_pair");
+    db.execute("ALTER TABLE rn_child DROP INDEX fk_old_pair");
+    db.execute("ALTER TABLE rn_child ADD KEY fk_old_pair (pa, pb)");
+    db.execute("ALTER TABLE rn_child ADD CONSTRAINT fk_old_pair FOREIGN KEY (pa, pb) "
+               "REFERENCES rn_pair (a, b) ON DELETE CASCADE");
+}
+
+/// What every one of these runs has to end as: the pair key resting on the
+/// declared index and on nothing else, the single key -- which nothing the
+/// model declares covers -- still on InnoDB's own, unreported, and a second
+/// run with nothing to do.
+inline void check_the_pair_key_rests_on_the_declared_index(schemata::driver::Connection& db,
+                                                           const schemata::Model&        model,
+                                                           std::string_view              keys,
+                                                           std::string_view indexes) {
+    CHECK_EQ(child_names(db, false), std::string(keys));
+    CHECK_EQ(child_names(db, true), std::string(indexes));
+    CHECK_EQ(session_int(db, "SELECT COUNT(DISTINCT INDEX_NAME) FROM "
+                             "information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() "
+                             "AND TABLE_NAME = 'rn_child' AND COLUMN_NAME = 'pa'"),
+             std::int64_t{1});
+
+    // Still enforced, on the index that is left.
+    CHECK_THROWS_AS(db.execute("INSERT INTO rn_child (id, pa, pb) VALUES (3, 1, 9)"),
+                    schemata::constraint_violation);
+
+    CHECK(schemata::verify_schema(db, model).empty());
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    const auto second        = schemata::ensure_schema(db, model, again);
+    CHECK(second.diff.empty());
+    CHECK_EQ(second.applied, std::size_t{0});
+}
+
+/// SCH-0014, the pilot's. One model change declares an index over a key's
+/// columns and renames the key. The CREATE INDEX made InnoDB take its own
+/// index for the key away, and the rename that followed still renamed it:
+/// 1176, "Key ... doesn't exist", and a first boot refused. The index now
+/// goes in the statement that creates the declared one, and the rename names
+/// no index. One run, nothing destructive asked for.
+inline void a_key_covered_and_renamed_in_one_change_takes_one_run(std::string_view p,
+                                                                  std::uint16_t    port,
+                                                                  const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    build_with_old_key_names(db);
+    CHECK_EQ(child_names(db, true), std::string("fk_old_pair,fk_old_single"));
+
+    const auto model  = rename_model("FK_rn_child_parent", "FK_rn_child_pair", false, true);
+    const auto drift  = schemata::verify_schema(db, model);
+    const auto report = drift.report();
+    CHECK_EQ(drift.operations.size(), std::size_t{3});
+    if (drift.has_destructive()) {
+        ::sch_test::fail(__FILE__, __LINE__, report);
+    }
+
+    // The run first, so that what it fails with is what the server said.
+    schemata::DiffOptions once;
+    once.ignore_fingerprint = true;
+    try {
+        const auto applied = schemata::ensure_schema(db, model, once);
+        CHECK_EQ(applied.applied, std::size_t{3});
+    } catch (const std::exception& e) {
+        ::sch_test::fail(__FILE__, __LINE__, e.what());
+    }
+    CHECK_EQ(session_int(db, "SELECT @@SESSION.foreign_key_checks"), std::int64_t{1});
+
+    CHECK(report.find("create index 'IX_rn_child_pair' on 'rn_child' -- with index "
+                      "'fk_old_pair' dropped in the same statement") != std::string::npos);
+    CHECK(report.find("rename foreign key 'fk_old_pair' on 'rn_child' to "
+                      "'FK_rn_child_pair'") != std::string::npos);
+    for (const auto& op : drift.operations) {
+        for (const auto& statement : op.statements) {
+            // The single key's index is still renamed with it; the pair's is not.
+            CHECK(statement.find("RENAME INDEX `fk_old_pair`") == std::string::npos);
+        }
+    }
+    check_the_pair_key_rests_on_the_declared_index(db, model,
+                                                   "FK_rn_child_pair,FK_rn_child_parent",
+                                                   "FK_rn_child_parent,IX_rn_child_pair");
+}
+
+/// The same change on a schema restored from a dump, where the index under
+/// the key's name is an ordinary `KEY` and a CREATE INDEX leaves it alone.
+/// The same statement, and the same end.
+inline void a_dump_restored_key_covered_and_renamed_takes_one_run(std::string_view p,
+                                                                  std::uint16_t    port,
+                                                                  const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    build_with_old_key_names(db);
+    make_the_pair_keys_index_explicit(db);
+    CHECK_EQ(child_names(db, true), std::string("fk_old_pair,fk_old_single"));
+
+    const auto model = rename_model("FK_rn_child_parent", "FK_rn_child_pair", false, true);
+    const auto drift = schemata::verify_schema(db, model);
+    CHECK_EQ(drift.operations.size(), std::size_t{3});
+    if (drift.has_destructive()) {
+        ::sch_test::fail(__FILE__, __LINE__, drift.report());
+    }
+
+    schemata::DiffOptions once;
+    once.ignore_fingerprint = true;
+    try {
+        const auto applied = schemata::ensure_schema(db, model, once);
+        CHECK_EQ(applied.applied, std::size_t{3});
+    } catch (const std::exception& e) {
+        ::sch_test::fail(__FILE__, __LINE__, e.what());
+    }
+    check_the_pair_key_rests_on_the_declared_index(db, model,
+                                                   "FK_rn_child_pair,FK_rn_child_parent",
+                                                   "FK_rn_child_parent,IX_rn_child_pair");
+}
+
+/// SCH-0013, as the pilot reported it. The declared index and an explicit
+/// one under the key's name both stand, the second read as the constraint's
+/// own and compared with nothing -- so an upgraded schema carried an index a
+/// fresh one never has, and nothing said so. It is reported now, and dropped
+/// as a widening: no row, constraint or query result rests on it.
+inline void an_index_left_under_a_covered_keys_name_is_reported_and_dropped(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    build_with_old_key_names(db);
+    make_the_pair_keys_index_explicit(db);
+    db.execute("CREATE INDEX IX_rn_child_pair ON rn_child (pa, pb)");
+    // Both stand, which is what makes the first one explicit: InnoDB's own
+    // would have gone with that CREATE INDEX.
+    CHECK_EQ(child_names(db, true), std::string("fk_old_pair,fk_old_single,IX_rn_child_pair"));
+
+    const auto model  = rename_model("fk_old_single", "fk_old_pair", false, true);
+    const auto drift  = schemata::verify_schema(db, model);
+    const auto report = drift.report();
+    CHECK_EQ(drift.operations.size(), std::size_t{1});
+    CHECK(report.find("drop index 'fk_old_pair' on 'rn_child', which stands under the name of "
+                      "foreign key 'fk_old_pair'") != std::string::npos);
+    CHECK(report.find("index 'IX_rn_child_pair' covers the key") != std::string::npos);
+    if (!drift.operations.empty()) {
+        CHECK(drift.operations.front().severity == schemata::Severity::widening);
+        CHECK_EQ(drift.operations.front().statements.front(),
+                 std::string("DROP INDEX `fk_old_pair` ON `rn_child`"));
+    }
+    if (drift.has_destructive()) {
+        ::sch_test::fail(__FILE__, __LINE__, report);
+    }
+
+    schemata::DiffOptions once;
+    once.ignore_fingerprint = true;
+    try {
+        const auto applied = schemata::ensure_schema(db, model, once);
+        CHECK_EQ(applied.applied, std::size_t{1});
+    } catch (const std::exception& e) {
+        ::sch_test::fail(__FILE__, __LINE__, e.what());
+    }
+    check_the_pair_key_rests_on_the_declared_index(db, model, "fk_old_pair,fk_old_single",
+                                                   "fk_old_single,IX_rn_child_pair");
+}
+
+/// The model only declares the index, the key keeping its name: one
+/// operation, one run, one index -- whether the index under the key's name
+/// was InnoDB's, which the server would have taken away itself, or a dump's,
+/// which it would have left.
+inline void a_key_covered_without_a_rename_ends_with_one_index(std::string_view p,
+                                                               std::uint16_t    port,
+                                                               const ConnectFn& c) {
+    for (const bool explicit_index : {false, true}) {
+        auto  s  = scratch(p, port, c);
+        auto& db = s.db();
+        build_with_old_key_names(db);
+        if (explicit_index) {
+            make_the_pair_keys_index_explicit(db);
+        }
+
+        const auto model = rename_model("fk_old_single", "fk_old_pair", false, true);
+        const auto drift = schemata::verify_schema(db, model);
+        CHECK_EQ(drift.operations.size(), std::size_t{1});
+        if (!drift.operations.empty()) {
+            CHECK(drift.operations.front().kind == schemata::OperationKind::create_index);
+            CHECK(drift.operations.front().severity == schemata::Severity::additive);
+            CHECK_EQ(drift.operations.front().statements.front(),
+                     std::string("ALTER TABLE `rn_child` ADD INDEX `IX_rn_child_pair` "
+                                 "(`pa`, `pb`), DROP INDEX `fk_old_pair`"));
+        }
+
+        schemata::DiffOptions once;
+        once.ignore_fingerprint = true;
+        try {
+            const auto applied = schemata::ensure_schema(db, model, once);
+            CHECK_EQ(applied.applied, std::size_t{1});
+        } catch (const std::exception& e) {
+            ::sch_test::fail(__FILE__, __LINE__, e.what());
+        }
+        check_the_pair_key_rests_on_the_declared_index(db, model, "fk_old_pair,fk_old_single",
+                                                       "fk_old_single,IX_rn_child_pair");
+    }
+}
+
+/// A database rc.14 found in line and recorded, carrying the index of
+/// SCH-0013. The model has not changed, so under rc.14's rules number the
+/// record would still match and a default `ensure_schema()` would skip the
+/// very drift `verify_schema()` reports. The MySQL family's rules number
+/// moved to 4 for that: the first run reads the schema, drops the index, and
+/// records the new fingerprint, which the next run trusts.
+inline void an_index_under_a_covered_keys_name_recorded_by_rc14_is_dropped(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    build_with_old_key_names(db);
+    make_the_pair_keys_index_explicit(db);
+    db.execute("CREATE INDEX IX_rn_child_pair ON rn_child (pa, pb)");
+
+    // What v0.1.0-rc.14 recorded for this model, on MySQL and on MariaDB
+    // alike: its fingerprint under "rules 3", printed by this tree before
+    // model.cpp moved the MySQL family to "rules 4". The test passes with any
+    // constant that is not the new fingerprint, so it is only as right as
+    // that check was.
+    const auto        model = rename_model("fk_old_single", "fk_old_pair", false, true);
+    const std::string rc14  = "84a91784e9b725a7";
+    db.execute(std::format("UPDATE __schemata_meta SET `value` = '{}'"
+                           " WHERE `key` = 'model_fingerprint'",
+                           rc14));
+    CHECK(model.fingerprint(db.dialect()) != rc14);
+
+    const auto healed = schemata::ensure_schema(db, model);
+    CHECK(!healed.skipped_by_fingerprint);
+    CHECK_EQ(healed.applied, std::size_t{1});
+    CHECK_EQ(healed.diff.operations.size(), std::size_t{1});
+    if (!healed.diff.operations.empty()) {
+        CHECK(healed.diff.operations.front().kind == schemata::OperationKind::drop_index);
+        CHECK(healed.diff.operations.front().severity == schemata::Severity::widening);
+    }
+    CHECK_EQ(child_names(db, true), std::string("fk_old_single,IX_rn_child_pair"));
+
+    CHECK(schemata::ensure_schema(db, model).skipped_by_fingerprint);
+    CHECK(schemata::verify_schema(db, model).empty());
+}
+
+/// A covered key over a column the same run retypes. The key is lifted
+/// around the column work and goes back under its new name; the index under
+/// its old one, which outlives the DROP FOREIGN KEY, goes in the statement
+/// that creates the declared index, and the key going back names no index.
+/// It renamed that index before: 1176, with the key off and the column moved.
+inline void a_covered_key_lifted_around_its_column_goes_back_on_the_declared_index(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    build_with_old_key_names(db);
+
+    const auto model =
+        rename_model("FK_rn_child_parent", "FK_rn_child_pair", true, false, true);
+    const auto drift  = schemata::verify_schema(db, model);
+    const auto report = drift.report();
+    CHECK(report.find("lift foreign key 'fk_old_single' on 'rn_child' around the change to") !=
+          std::string::npos);
+    if (drift.has_destructive()) {
+        ::sch_test::fail(__FILE__, __LINE__, report);
+    }
+
+    schemata::DiffOptions once;
+    once.ignore_fingerprint = true;
+    try {
+        (void)schemata::ensure_schema(db, model, once);
+    } catch (const std::exception& e) {
+        ::sch_test::fail(__FILE__, __LINE__, e.what());
+    }
+    CHECK(report.find("create index 'IX_rn_child_parent' on 'rn_child' -- with index "
+                      "'fk_old_single' dropped in the same statement") != std::string::npos);
+    for (const auto& op : drift.operations) {
+        for (const auto& statement : op.statements) {
+            CHECK(statement.find("RENAME INDEX `fk_old_single`") == std::string::npos);
+        }
+    }
+    CHECK_EQ(child_names(db, false), std::string("FK_rn_child_pair,FK_rn_child_parent"));
+    // The pair key, which nothing declared covers, keeps InnoDB's index.
+    CHECK_EQ(child_names(db, true), std::string("FK_rn_child_pair,IX_rn_child_parent"));
+    CHECK_THROWS_AS(db.execute("INSERT INTO rn_child (id, pid) VALUES (3, 99)"),
+                    schemata::constraint_violation);
+    CHECK(schemata::verify_schema(db, model).empty());
+    CHECK(schemata::ensure_schema(db, model, once).diff.empty());
+}
+
+/// The declared index is live under its name over another column, so the run
+/// recreates it: the old definition off with the teardown, the new one in
+/// the build-up -- and the index under the key's name with the new one, as
+/// for an index created outright.
+inline void a_covering_index_recreated_in_the_run_takes_the_keys_own_index(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    for (const bool explicit_index : {false, true}) {
+        auto  s  = scratch(p, port, c);
+        auto& db = s.db();
+        build_with_old_key_names(db);
+        if (explicit_index) {
+            make_the_pair_keys_index_explicit(db);
+        }
+        db.execute("CREATE INDEX IX_rn_child_pair ON rn_child (pb)");
+
+        const auto model = rename_model("fk_old_single", "fk_old_pair", false, true);
+        const auto drift = schemata::verify_schema(db, model);
+        CHECK_EQ(drift.operations.size(), std::size_t{2});
+        if (drift.has_destructive()) {
+            ::sch_test::fail(__FILE__, __LINE__, drift.report());
+        }
+
+        schemata::DiffOptions once;
+        once.ignore_fingerprint = true;
+        try {
+            const auto applied = schemata::ensure_schema(db, model, once);
+            CHECK_EQ(applied.applied, std::size_t{2});
+        } catch (const std::exception& e) {
+            ::sch_test::fail(__FILE__, __LINE__, e.what());
+        }
+        check_the_pair_key_rests_on_the_declared_index(db, model, "fk_old_pair,fk_old_single",
+                                                       "fk_old_single,IX_rn_child_pair");
+    }
+}
+
+/// What `covering_model` varies.
+struct CoveringShape {
+    /// The child's primary key columns, in the order they stand in the table.
+    std::vector<std::string> primary = {"id"};
+    std::string              pair    = "fk_cv_pair";  // the key over (a, b)
+    std::string              one;                     // a key over (a) alone, if named
+    std::vector<schemata::Index> indexes;
+    bool                         with_c = true;
+};
+
+/// `cv_parent (a, b)`, `cv_solo (a)` and `cv_child (a, b, id, c)`, the child
+/// holding a key over `(a, b)` onto the first and, where `one` is named, a
+/// key over `a` onto the second.
+inline schemata::Model covering_model(const CoveringShape& shape) {
+    const auto integer = [](std::string name, bool key, bool big) {
+        schemata::Column c;
+        c.name        = std::move(name);
+        c.type        = big ? schemata::ColumnType::int64 : schemata::ColumnType::int32;
+        c.primary_key = key;
+        c.nullable    = false;
+        return c;
+    };
+    const auto keyed = [&](std::string_view name) {
+        return std::find(shape.primary.begin(), shape.primary.end(), name) !=
+               shape.primary.end();
+    };
+    schemata::Table parent;
+    parent.name    = "cv_parent";
+    parent.columns = {integer("a", true, false), integer("b", true, false)};
+    schemata::Table solo;
+    solo.name    = "cv_solo";
+    solo.columns = {integer("a", true, false)};
+
+    schemata::Table child;
+    child.name    = "cv_child";
+    child.columns = {integer("a", keyed("a"), false), integer("b", keyed("b"), false),
+                     integer("id", keyed("id"), true)};
+    if (shape.with_c) {
+        child.columns.push_back(integer("c", false, false));
+    }
+    schemata::ForeignKey pair;
+    pair.name               = shape.pair;
+    pair.columns            = {"a", "b"};
+    pair.referenced_table   = "cv_parent";
+    pair.referenced_columns = {"a", "b"};
+    child.foreign_keys.push_back(pair);
+    if (!shape.one.empty()) {
+        schemata::ForeignKey one;
+        one.name               = shape.one;
+        one.columns            = {"a"};
+        one.referenced_table   = "cv_solo";
+        one.referenced_columns = {"a"};
+        child.foreign_keys.push_back(one);
+    }
+    child.indexes = shape.indexes;
+
+    schemata::Model model;
+    model.add_table(std::move(parent));
+    model.add_table(std::move(solo));
+    model.add_table(std::move(child));
+    return model;
+}
+
+/// The names of `cv_child`'s foreign keys, or of its indexes other than the
+/// primary key, sorted and joined by `,`.
+inline std::string covering_names(schemata::driver::Connection& db, bool indexes) {
+    auto stmt = db.prepare(
+        indexes ? "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS "
+                  "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'cv_child' "
+                  "AND INDEX_NAME <> 'PRIMARY' ORDER BY INDEX_NAME"
+                : "SELECT CONSTRAINT_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS "
+                  "WHERE CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME = 'cv_child' "
+                  "ORDER BY CONSTRAINT_NAME");
+    std::string out;
+    while (stmt->step()) {
+        out += (out.empty() ? "" : ",") + stmt->get_string(0);
+    }
+    return out;
+}
+
+/// Build `shape` and put a row under each key.
+inline void build_covering(schemata::driver::Connection& db, const CoveringShape& shape) {
+    (void)schemata::ensure_schema(db, covering_model(shape));
+    db.execute("INSERT INTO cv_parent (a, b) VALUES (1, 2)");
+    db.execute("INSERT INTO cv_solo (a) VALUES (1)");
+    db.execute(shape.with_c ? "INSERT INTO cv_child (a, b, id, c) VALUES (1, 2, 1, 0)"
+                            : "INSERT INTO cv_child (a, b, id) VALUES (1, 2, 1)");
+}
+
+/// The pair key's index as a dump restore leaves it, as for `rn_child`.
+inline void make_the_covering_keys_index_explicit(schemata::driver::Connection& db,
+                                                  std::string_view              key) {
+    db.execute(std::format("ALTER TABLE cv_child DROP FOREIGN KEY {}", key));
+    db.execute(std::format("ALTER TABLE cv_child DROP INDEX {}", key));
+    db.execute(std::format("ALTER TABLE cv_child ADD KEY {} (a, b)", key));
+    db.execute(std::format("ALTER TABLE cv_child ADD CONSTRAINT {} FOREIGN KEY (a, b) "
+                           "REFERENCES cv_parent (a, b)",
+                           key));
+}
+
+/// One run of `model`, which has to leave `keys` and `indexes` on `cv_child`,
+/// the pair key enforced, and nothing for a second run or a verify to find.
+inline void check_one_run_reaches(schemata::driver::Connection& db,
+                                  const schemata::Model& model, bool destructive,
+                                  std::string_view keys, std::string_view indexes) {
+    schemata::DiffOptions once;
+    once.ignore_fingerprint = true;
+    once.allow_destructive  = destructive;
+    try {
+        (void)schemata::ensure_schema(db, model, once);
+    } catch (const std::exception& e) {
+        ::sch_test::fail(__FILE__, __LINE__, e.what());
+    }
+    CHECK_EQ(covering_names(db, false), std::string(keys));
+    CHECK_EQ(covering_names(db, true), std::string(indexes));
+    CHECK_THROWS_AS(db.execute("INSERT INTO cv_child (a, b, id) VALUES (7, 7, 9)"),
+                    schemata::constraint_violation);
+    CHECK(schemata::verify_schema(db, model).empty());
+    const auto second = schemata::ensure_schema(db, model, once);
+    CHECK(second.diff.empty());
+    CHECK_EQ(second.applied, std::size_t{0});
+}
+
+/// The primary key leads with the key's columns, so it is what the key
+/// rests on; an index under the key's name beside it -- a dump's, since
+/// InnoDB makes none here -- is reported and dropped as a widening.
+inline void the_primary_key_covering_a_key_takes_its_own_index_away(std::string_view p,
+                                                                    std::uint16_t    port,
+                                                                    const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    CoveringShape shape;
+    shape.primary = {"a", "b", "id"};
+    build_covering(db, shape);
+    CHECK_EQ(covering_names(db, true), std::string{});
+    db.execute("ALTER TABLE cv_child ADD KEY fk_cv_pair (a, b)");
+
+    const auto model = covering_model(shape);
+    const auto drift = schemata::verify_schema(db, model);
+    CHECK_EQ(drift.operations.size(), std::size_t{1});
+    CHECK(drift.report().find("drop index 'fk_cv_pair' on 'cv_child'") != std::string::npos);
+    CHECK(drift.report().find("the primary key covers the key") != std::string::npos);
+    if (!drift.operations.empty()) {
+        CHECK(drift.operations.front().severity == schemata::Severity::widening);
+    }
+    check_one_run_reaches(db, model, false, "fk_cv_pair", "");
+}
+
+/// The run moves the primary key to lead with a key's columns and renames
+/// the key. `DROP PRIMARY KEY, ADD PRIMARY KEY` made InnoDB take its own
+/// index for the key away, and the rename that followed renamed it: 1176,
+/// with the primary key already moved. The index goes in the statement that
+/// moves the key, InnoDB's or a dump's, and the rename names none.
+inline void a_primary_key_moved_onto_a_renamed_key_takes_one_run(std::string_view p,
+                                                                 std::uint16_t    port,
+                                                                 const ConnectFn& c) {
+    for (const bool explicit_index : {false, true}) {
+        auto  s  = scratch(p, port, c);
+        auto& db = s.db();
+        CoveringShape built;
+        built.pair = "fk_cv_old";
+        build_covering(db, built);
+        if (explicit_index) {
+            make_the_covering_keys_index_explicit(db, "fk_cv_old");
+        }
+        CHECK_EQ(covering_names(db, true), std::string("fk_cv_old"));
+
+        CoveringShape moved;
+        moved.primary    = {"a", "b"};
+        moved.pair       = "FK_cv_new";
+        const auto model = covering_model(moved);
+        const auto drift = schemata::verify_schema(db, model);
+        CHECK(drift.report().find("with index 'fk_cv_old' dropped in the same statement") !=
+              std::string::npos);
+        check_one_run_reaches(db, model, true, "FK_cv_new", "");
+        CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM cv_child"), std::int64_t{1});
+    }
+}
+
+/// Two keys leading with the same column share the one index InnoDB made,
+/// under the wider key's name. The model declares an index over the wider
+/// key's columns and renames both: the declared index takes both keys, the
+/// shared one goes in the creating statement, and neither rename names it.
+inline void two_covered_keys_sharing_an_index_end_on_the_declared_one(std::string_view p,
+                                                                      std::uint16_t    port,
+                                                                      const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    CoveringShape built;
+    built.pair = "fk_cv_old";
+    built.one  = "fk_cv_one_old";
+    build_covering(db, built);
+    // However many InnoDB made for the two, each is under its key's name.
+    const auto before = covering_names(db, true);
+    CHECK(before == "fk_cv_old" || before == "fk_cv_old,fk_cv_one_old" ||
+          before == "fk_cv_one_old,fk_cv_old");
+
+    CoveringShape covered;
+    covered.pair       = "FK_cv_new";
+    covered.one        = "FK_cv_one_new";
+    covered.indexes    = {schemata::Index{"IX_cv_child_pair", {"a", "b"}, false}};
+    const auto model   = covering_model(covered);
+    const auto drift   = schemata::verify_schema(db, model);
+    if (drift.has_destructive()) {
+        ::sch_test::fail(__FILE__, __LINE__, drift.report());
+    }
+    check_one_run_reaches(db, model, false, "FK_cv_new,FK_cv_one_new", "IX_cv_child_pair");
+    CHECK_THROWS_AS(db.execute("INSERT INTO cv_child (a, b, id) VALUES (9, 2, 9)"),
+                    schemata::constraint_violation);
+}
+
+/// The reviewer's F1. A key rests on `x3`, an index the model then drops
+/// while declaring `d3` over the same columns. The drop was rewritten to
+/// leave an index under the key's name for the key to rest on, and the
+/// CREATE INDEX then put `d3` beside it: the redundant index of SCH-0013,
+/// made by the plan. The key goes straight from `x3` to `d3` in one
+/// statement -- or, where the same run drops a column `x3` names, by way of
+/// an index under its own name that goes as `d3` arrives.
+inline void a_key_moves_from_a_dropped_index_to_the_declared_one_in_one_run(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    for (const bool column_work : {false, true}) {
+        auto  s  = scratch(p, port, c);
+        auto& db = s.db();
+        CoveringShape built;
+        built.indexes = {schemata::Index{
+            "x3", column_work ? std::vector<std::string>{"a", "b", "c"}
+                              : std::vector<std::string>{"a", "b"},
+            false}};
+        build_covering(db, built);
+        CHECK_EQ(covering_names(db, true), std::string("x3"));  // and the key rests on it
+
+        CoveringShape wanted;
+        wanted.indexes   = {schemata::Index{"d3", {"a", "b"}, false}};
+        wanted.with_c    = !column_work;
+        const auto model = covering_model(wanted);
+        const auto drift = schemata::verify_schema(db, model);
+        const auto report = drift.report();
+        if (column_work) {
+            CHECK(report.find("replaced in the same statement by an index named after "
+                              "foreign key 'fk_cv_pair'") != std::string::npos);
+            CHECK(report.find("create index 'd3' on 'cv_child' -- with index 'fk_cv_pair' "
+                              "dropped in the same statement") != std::string::npos);
+        } else {
+            CHECK_EQ(drift.operations.size(), std::size_t{1});
+            if (!drift.operations.empty()) {
+                CHECK_EQ(drift.operations.front().statements.front(),
+                         std::string("ALTER TABLE `cv_child` ADD INDEX `d3` (`a`, `b`), "
+                                     "DROP INDEX `x3`"));
+            }
+        }
+        CHECK(drift.has_destructive());  // an index nobody declares is dropped
+        check_one_run_reaches(db, model, true, "fk_cv_pair", "d3");
+    }
+}
+
+/// The key rests on `ix`, which the model then declares over another column
+/// while declaring `d` over the key's columns, after it. The drop of `ix` was
+/// held for `d`'s statement, and the new `ix` was created while the old one
+/// still held the name: 1061, on every run. The old one comes off first,
+/// replaced for the meantime, and the replacement goes as `d` arrives.
+inline void a_dropped_index_whose_name_the_run_reuses_takes_one_run(std::string_view p,
+                                                                    std::uint16_t    port,
+                                                                    const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    CoveringShape built;
+    built.indexes = {schemata::Index{"ix", {"a", "b"}, false}};
+    build_covering(db, built);
+    CHECK_EQ(covering_names(db, true), std::string("ix"));
+
+    CoveringShape wanted;
+    wanted.indexes   = {schemata::Index{"ix", {"c"}, false},
+                        schemata::Index{"d", {"a", "b"}, false}};
+    const auto model = covering_model(wanted);
+    const auto drift = schemata::verify_schema(db, model);
+    if (drift.has_destructive()) {
+        ::sch_test::fail(__FILE__, __LINE__, drift.report());
+    }
+    check_one_run_reaches(db, model, false, "fk_cv_pair", "d,ix");
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM information_schema.STATISTICS "
+                             "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'cv_child' "
+                             "AND INDEX_NAME = 'ix' AND COLUMN_NAME = 'c'"),
+             std::int64_t{1});
+}
+
+/// The model drops the index a key rests on, declares none, and moves the
+/// primary key to lead with the key's columns. The index made for the key to
+/// rest on meanwhile stayed beside the primary key, and the verify after the
+/// run reported it. It goes in the statement that moves the key.
+inline void a_replacement_goes_as_the_primary_key_arrives(std::string_view p,
+                                                          std::uint16_t    port,
+                                                          const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    CoveringShape built;
+    built.indexes = {schemata::Index{"x3", {"a", "b"}, false}};
+    build_covering(db, built);
+
+    CoveringShape moved;
+    moved.primary = {"a", "b"};
+    check_one_run_reaches(db, covering_model(moved), true, "fk_cv_pair", "");
+}
+
+/// SCH-0025. The model drops the index a key rests on and renames the key,
+/// and nothing arrives to cover it. The replacement was made under the key's
+/// old name and left there by the rename: read next as an index nobody
+/// declared, proposed for a destructive drop, and refused by the server
+/// (1553). It is made under the model's name for the key -- and a run stopped
+/// between the two statements leaves only the rename to do.
+inline void a_replacement_for_a_renamed_key_is_named_as_the_model_names_it(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    for (const bool stopped : {false, true}) {
+        auto  s  = scratch(p, port, c);
+        auto& db = s.db();
+        CoveringShape built;
+        built.pair    = "fk_cv_old";
+        built.indexes = {schemata::Index{"x3", {"a", "b"}, false}};
+        build_covering(db, built);
+
+        CoveringShape wanted;
+        wanted.pair      = "FK_cv_new";
+        const auto model = covering_model(wanted);
+        if (stopped) {
+            // The first statement of the plan, and nothing after it.
+            db.execute("ALTER TABLE cv_child DROP INDEX x3, ADD INDEX FK_cv_new (a, b)");
+            const auto rest = schemata::verify_schema(db, model);
+            CHECK_EQ(rest.operations.size(), std::size_t{1});
+            if (rest.has_destructive()) {
+                ::sch_test::fail(__FILE__, __LINE__, rest.report());
+            }
+        } else {
+            const auto drift = schemata::verify_schema(db, model);
+            CHECK(drift.report().find("named after foreign key 'FK_cv_new'") !=
+                  std::string::npos);
+        }
+        check_one_run_reaches(db, model, !stopped, "FK_cv_new", "FK_cv_new");
+    }
+}
+
+/// `px_parent (code)` and `px_child (id, code)` with a key over `code`; with
+/// `indexed`, the child declares `IX_px_code (code)`.
+inline schemata::Model prefix_model(bool indexed) {
+    schemata::Column code;
+    code.name        = "code";
+    code.type        = schemata::ColumnType::text;
+    code.max_length  = 40;
+    code.primary_key = true;
+    code.nullable    = false;
+    schemata::Table parent;
+    parent.name    = "px_parent";
+    parent.columns = {code};
+
+    schemata::Column id;
+    id.name        = "id";
+    id.type        = schemata::ColumnType::int64;
+    id.primary_key = true;
+    id.nullable    = false;
+    code.primary_key = false;
+    schemata::Table child;
+    child.name    = "px_child";
+    child.columns = {id, code};
+    schemata::ForeignKey fk;
+    fk.name               = "fk_px";
+    fk.columns            = {"code"};
+    fk.referenced_table   = "px_parent";
+    fk.referenced_columns = {"code"};
+    child.foreign_keys.push_back(fk);
+    if (indexed) {
+        child.indexes.push_back(schemata::Index{"IX_px_code", {"code"}, false});
+    }
+
+    schemata::Model model;
+    model.add_table(std::move(parent));
+    model.add_table(std::move(child));
+    return model;
+}
+
+/// The reviewer's F2. An index over the first characters of a column, under
+/// the declared index's name, matches it -- and InnoDB rests no key on it, so
+/// its own index for the key stays the only thing the key has. Taken for a
+/// live cover, it had that index dropped: 1553, on every run. It is no
+/// cover, and the key's index stays, unreported.
+inline void a_prefix_index_under_the_declared_name_covers_no_key(std::string_view p,
+                                                                 std::uint16_t    port,
+                                                                 const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    (void)schemata::ensure_schema(db, prefix_model(false));
+    db.execute("CREATE INDEX IX_px_code ON px_child (code(8))");
+    CHECK_EQ(session_int(db, "SELECT COUNT(DISTINCT INDEX_NAME) FROM "
+                             "information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() "
+                             "AND TABLE_NAME = 'px_child' AND INDEX_NAME <> 'PRIMARY'"),
+             std::int64_t{2});  // InnoDB's own stays: the prefix index backs nothing
+
+    const auto model = prefix_model(true);
+    const auto drift = schemata::verify_schema(db, model);
+    if (!drift.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__, drift.report());
+    }
+    schemata::DiffOptions once;
+    once.ignore_fingerprint = true;
+    try {
+        CHECK_EQ(schemata::ensure_schema(db, model, once).applied, std::size_t{0});
+    } catch (const std::exception& e) {
+        ::sch_test::fail(__FILE__, __LINE__, e.what());
+    }
+    CHECK_EQ(session_int(db, "SELECT COUNT(*) FROM information_schema.STATISTICS "
+                             "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'px_child' "
+                             "AND INDEX_NAME = 'fk_px'"),
+             std::int64_t{1});
 }
 
 // ---------------------------------------------------------------------------

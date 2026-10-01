@@ -354,12 +354,18 @@ std::string Model::fingerprint(Dialect dialect) const {
     // 3: a foreign key is compared on the schema it references as well as the
     // table, so a key into `world.items` no longer matches a model's `items`.
     //
+    // 4, on the MySQL family alone: an index standing under a foreign key's
+    // name is compared where the model covers the key, so one a dump-restored
+    // schema carries beside the declared index no longer passes as the
+    // constraint's own. SQLite keeps no index for a key, reads and compares
+    // as it did, and stays at 3: its fingerprints do not move.
+    //
     // Not bumped for hashing per dialect (v0.1.0-rc.14): that changed what is
     // hashed, not how a schema is read or compared. What it gates below is
     // each left out only where its engine emits nothing, so a model using
     // none of it hashes exactly as it did, and only a database whose model
     // does use some is read once more.
-    h.add("rules 3");
+    h.add(is_mysql_family(dialect) ? "rules 4" : "rules 3");
 
     for (const Table* table : ordered) {
         h.add("T");

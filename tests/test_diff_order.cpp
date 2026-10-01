@@ -19,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <schemata/model/entity.h>
@@ -1887,4 +1888,525 @@ TEST(diff_order, a_left_key_index_is_the_keys_own_only_where_nothing_declared_co
         const int dropped = position_of(diff, OperationKind::drop_index, "FK_ko_child_parent");
         CHECK_EQ(dropped >= 0, declared);
     }
+}
+
+namespace {
+
+/// `cb_parent (id)` and `cb_child (id, parent_id)` with a key over
+/// `parent_id`, live under `live_key` with the index InnoDB names after it.
+/// The model calls the key `model_key`, and with `declared` has
+/// `IX_cb_child_parent (parent_id)`; with `standing` that index is live too.
+struct CoveredKey {
+    Table          parent;
+    Table          child;
+    SchemaSnapshot live;
+
+    /// The live child table, for a test to hang more on.
+    [[nodiscard]] SnapshotTable& live_child() { return live.tables[1]; }
+
+    [[nodiscard]] Model model() const {
+        Model m;
+        m.add_table(parent);
+        m.add_table(child);
+        return m;
+    }
+};
+
+CoveredKey covered_key(Dialect dialect, std::string live_key, std::string model_key,
+                       bool declared, bool standing, bool unique_own = false) {
+    CoveredKey out;
+    out.live.dialect = dialect;
+    SnapshotTable parent;
+    parent.name = "cb_parent";
+    parent.columns.push_back(snap_key());
+    out.live.tables.push_back(parent);
+    SnapshotTable child;
+    child.name = "cb_child";
+    child.columns.push_back(snap_key());
+    child.columns.push_back(snap_column("parent_id", ColumnType::int64, false));
+    SnapshotIndex own;
+    own.name              = live_key;
+    own.columns           = {"parent_id"};
+    own.unique            = unique_own;
+    own.constraint_backed = true;
+    child.indexes.push_back(own);
+    if (standing) {
+        SnapshotIndex index;
+        index.name    = "IX_cb_child_parent";
+        index.columns = {"parent_id"};
+        child.indexes.push_back(index);
+    }
+    SnapshotForeignKey key;
+    key.name               = live_key;
+    key.columns            = {"parent_id"};
+    key.referenced_table   = "cb_parent";
+    key.referenced_columns = {"id"};
+    child.foreign_keys.push_back(key);
+    out.live.tables.push_back(child);
+
+    Column id;
+    id.name        = "id";
+    id.type        = ColumnType::int64;
+    id.primary_key = true;
+    id.identity    = true;
+    id.nullable    = false;
+    Column parent_id;
+    parent_id.name     = "parent_id";
+    parent_id.type     = ColumnType::int64;
+    parent_id.nullable = false;
+    Table model_parent;
+    model_parent.name    = "cb_parent";
+    model_parent.columns = {id};
+    Table model_child;
+    model_child.name    = "cb_child";
+    model_child.columns = {id, parent_id};
+    ForeignKey fk;
+    fk.name               = std::move(model_key);
+    fk.columns            = {"parent_id"};
+    fk.referenced_table   = "cb_parent";
+    fk.referenced_columns = {"id"};
+    model_child.foreign_keys.push_back(fk);
+    if (declared) {
+        model_child.indexes.push_back(Index{"IX_cb_child_parent", {"parent_id"}, false});
+    }
+    out.parent = model_parent;
+    out.child  = model_child;
+    return out;
+}
+
+[[nodiscard]] bool any_statement_says(const SchemaDiff& diff, std::string_view text) {
+    for (const auto& op : diff.operations) {
+        for (const auto& statement : op.statements) {
+            if (statement.find(text) != std::string::npos) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+TEST(diff_order, a_covering_index_takes_the_keys_own_index_away_in_its_own_statement) {
+    // SCH-0014. InnoDB takes the index it made for a key away the moment
+    // another index leads with the key's columns, so a CREATE INDEX followed
+    // by a rename that renames that index names one that is gone (1176). A
+    // dump-restored schema has the same index as an ordinary KEY, which stays
+    // -- and nothing read tells the two apart. One ALTER that adds the
+    // declared index and drops the one under the key's name is right for
+    // both, and the rename after it names no index.
+    for (const Dialect dialect : {Dialect::mysql, Dialect::mariadb}) {
+        for (const bool renamed : {true, false}) {
+            const auto c    = covered_key(dialect, "fk_old", renamed ? "FK_new" : "fk_old",
+                                          true, false);
+            const auto diff = diff_schema(c.model(), c.live, dialect, DiffOptions{});
+
+            CHECK_EQ(diff.operations.size(), std::size_t{renamed ? 2u : 1u});
+            const int create =
+                position_of(diff, OperationKind::create_index, "IX_cb_child_parent");
+            CHECK(create >= 0);
+            if (create < 0) {
+                continue;
+            }
+            const auto& op = diff.operations[static_cast<std::size_t>(create)];
+            CHECK(op.severity == Severity::additive);
+            CHECK_EQ(op.statements.size(), std::size_t{1});
+            CHECK_EQ(op.statements.front(),
+                     std::string("ALTER TABLE `cb_child` ADD INDEX `IX_cb_child_parent` "
+                                 "(`parent_id`), DROP INDEX `fk_old`"));
+            CHECK(op.description.find("'fk_old' dropped in the same statement") !=
+                  std::string::npos);
+            CHECK_EQ(count_of(diff, OperationKind::drop_index), std::size_t{0});
+            CHECK(!any_statement_says(diff, "RENAME INDEX"));
+            CHECK(!diff.has_destructive());
+
+            const int rename = position_of(diff, OperationKind::add_foreign_key, "FK_new");
+            CHECK_EQ(rename >= 0, renamed);
+            if (rename >= 0) {
+                CHECK(create < rename);
+                CHECK(any_statement_says(diff, "DROP FOREIGN KEY `fk_old`, ADD CONSTRAINT "
+                                               "`FK_new`"));
+            }
+        }
+    }
+}
+
+TEST(diff_order, an_index_under_a_covered_keys_name_is_dropped_as_a_widening) {
+    // SCH-0013. The declared index is live already, and an index under the
+    // key's name stands beside it: redundant, and a fresh build has none. It
+    // goes plainly -- the server lets it, the key resting on the other -- and
+    // as a widening, since nothing rests on it. Before the rename, which then
+    // names no index.
+    for (const bool renamed : {false, true}) {
+        const auto c =
+            covered_key(Dialect::mysql, "fk_old", renamed ? "FK_new" : "fk_old", true, true);
+        const auto diff = diff_schema(c.model(), c.live, Dialect::mysql, DiffOptions{});
+
+        CHECK_EQ(diff.operations.size(), std::size_t{renamed ? 2u : 1u});
+        const int drop = position_of(diff, OperationKind::drop_index, "fk_old");
+        CHECK(drop >= 0);
+        if (drop < 0) {
+            continue;
+        }
+        const auto& op = diff.operations[static_cast<std::size_t>(drop)];
+        CHECK(op.severity == Severity::widening);
+        CHECK_EQ(op.statements.front(), std::string("DROP INDEX `fk_old` ON `cb_child`"));
+        CHECK(op.description.find("index 'IX_cb_child_parent' covers the key") !=
+              std::string::npos);
+        CHECK(!diff.has_destructive());
+        CHECK(!any_statement_says(diff, "RENAME INDEX"));
+        const int rename = position_of(diff, OperationKind::add_foreign_key, "FK_new");
+        CHECK_EQ(rename >= 0, renamed);
+        CHECK(rename < 0 || drop < rename);
+    }
+
+    // An index of another shape under a key's name is not the one InnoDB
+    // makes: somebody's own, hidden as it was.
+    const auto unique = covered_key(Dialect::mysql, "fk_old", "fk_old", true, true, true);
+    CHECK(diff_schema(unique.model(), unique.live, Dialect::mysql, DiffOptions{}).empty());
+}
+
+TEST(diff_order, a_key_nothing_declared_covers_keeps_its_own_index) {
+    // Unchanged by the above. With no declared index leading with the key's
+    // columns the index under its name is the one the key rests on: hidden
+    // where the key keeps its name, renamed with it where it does not (R36).
+    const auto kept = covered_key(Dialect::mysql, "fk_old", "fk_old", false, false);
+    CHECK(diff_schema(kept.model(), kept.live, Dialect::mysql, DiffOptions{}).empty());
+
+    const auto renamed = covered_key(Dialect::mysql, "fk_old", "FK_new", false, false);
+    const auto diff =
+        diff_schema(renamed.model(), renamed.live, Dialect::mysql, DiffOptions{});
+    CHECK_EQ(diff.operations.size(), std::size_t{1});
+    CHECK(any_statement_says(diff, "RENAME INDEX `fk_old` TO `FK_new`"));
+    CHECK_EQ(count_of(diff, OperationKind::drop_index), std::size_t{0});
+    CHECK_EQ(count_of(diff, OperationKind::create_index), std::size_t{0});
+}
+
+TEST(diff_order, a_prefix_index_under_the_declared_name_is_no_cover) {
+    // An index over the first characters of a column matches a declared
+    // index of its name and columns -- nothing the model says tells them
+    // apart -- and InnoDB rests no key on it. Taken for the live cover, it
+    // had the index under the key's name dropped, which the server refuses
+    // (1553) while the key stands, on every run. It covers nothing: the index
+    // stays the key's own, hidden, and is renamed with the key as before.
+    for (const bool renamed : {false, true}) {
+        auto c =
+            covered_key(Dialect::mysql, "fk_old", renamed ? "FK_new" : "fk_old", true, true);
+        c.live_child().indexes.back().prefix = true;
+        const auto diff = diff_schema(c.model(), c.live, Dialect::mysql, DiffOptions{});
+        CHECK_EQ(count_of(diff, OperationKind::drop_index), std::size_t{0});
+        CHECK_EQ(count_of(diff, OperationKind::create_index), std::size_t{0});
+        CHECK_EQ(diff.operations.size(), std::size_t{renamed ? 1u : 0u});
+        CHECK_EQ(any_statement_says(diff, "RENAME INDEX `fk_old` TO `FK_new`"), renamed);
+    }
+}
+
+TEST(diff_order, the_primary_key_covering_a_key_takes_its_own_index_away) {
+    // The primary key leads with the key's columns, as the server has it and
+    // as the model keeps it: the cover is live, and an index under the key's
+    // name beside it goes plainly, as a widening.
+    auto c = covered_key(Dialect::mysql, "fk_old", "fk_old", false, false);
+    // Keyed (parent_id, id) on both sides, in that column order.
+    c.child.columns[0].identity    = false;
+    c.child.columns[1].primary_key = true;
+    std::swap(c.child.columns[0], c.child.columns[1]);
+    c.live_child().columns[0].identity    = false;
+    c.live_child().columns[1].primary_key = true;
+    std::swap(c.live_child().columns[0], c.live_child().columns[1]);
+    SnapshotIndex primary;
+    primary.name    = "PRIMARY";
+    primary.columns = {"parent_id", "id"};
+    primary.unique  = true;
+    primary.primary = true;
+    c.live_child().indexes.push_back(primary);
+
+    const auto diff = diff_schema(c.model(), c.live, Dialect::mysql, DiffOptions{});
+    CHECK_EQ(diff.operations.size(), std::size_t{1});
+    const int drop = position_of(diff, OperationKind::drop_index, "fk_old");
+    CHECK(drop >= 0);
+    if (drop >= 0) {
+        const auto& op = diff.operations[static_cast<std::size_t>(drop)];
+        CHECK(op.severity == Severity::widening);
+        CHECK_EQ(op.statements.front(), std::string("DROP INDEX `fk_old` ON `cb_child`"));
+        CHECK(op.description.find("the primary key covers the key") != std::string::npos);
+    }
+
+    // A primary key over a prefix of the column is no more a cover than any
+    // other prefix index.
+    c.live_child().indexes.back().prefix = true;
+    CHECK(diff_schema(c.model(), c.live, Dialect::mysql, DiffOptions{}).empty());
+}
+
+TEST(diff_order, a_primary_key_moved_onto_a_key_takes_its_own_index_in_that_statement) {
+    // `DROP PRIMARY KEY, ADD PRIMARY KEY` onto the key's columns makes
+    // InnoDB take its own index for the key away, exactly as a CREATE INDEX
+    // does, and leaves a dump's standing. The rename that followed renamed
+    // it: 1176 on a schema the server built, with the key already moved. The
+    // index goes in the statement that moves the key, whichever kind it is,
+    // and the rename names none -- also where a declared index arrives to
+    // cover the key as well, since the primary key gets there first.
+    for (const bool declared : {false, true}) {
+        auto c = covered_key(Dialect::mysql, "fk_old", "FK_new", declared, false);
+        // The model keys the child on parent_id alone; live, it is on id.
+        c.child.columns[0].primary_key = false;
+        c.child.columns[0].identity    = false;
+        c.child.columns[1].primary_key = true;
+        c.live_child().columns[0].identity = false;
+        SnapshotIndex primary;
+        primary.name    = "PRIMARY";
+        primary.columns = {"id"};
+        primary.unique  = true;
+        primary.primary = true;
+        c.live_child().indexes.push_back(primary);
+
+        const auto diff = diff_schema(c.model(), c.live, Dialect::mysql, DiffOptions{});
+        const int  move = position_of(diff, OperationKind::alter_primary_key);
+        CHECK(move >= 0);
+        if (move < 0) {
+            continue;
+        }
+        const auto& op = diff.operations[static_cast<std::size_t>(move)];
+        CHECK_EQ(op.statements.size(), std::size_t{1});
+        CHECK_EQ(op.statements.front(),
+                 std::string("ALTER TABLE `cb_child` DROP PRIMARY KEY, ADD PRIMARY KEY "
+                             "(`parent_id`), DROP INDEX `fk_old`"));
+        CHECK(op.description.find("with index 'fk_old' dropped in the same statement") !=
+              std::string::npos);
+        CHECK(!any_statement_says(diff, "RENAME INDEX"));
+        CHECK_EQ(count_of(diff, OperationKind::drop_index), std::size_t{0});
+
+        const int create = position_of(diff, OperationKind::create_index);
+        CHECK_EQ(create >= 0, declared);
+        if (create >= 0) {
+            // A plain CREATE INDEX: the index under the key's name is gone.
+            CHECK(move < create);
+            CHECK(!any_statement_says(diff, "ADD INDEX"));
+        }
+        const int rename = position_of(diff, OperationKind::add_foreign_key, "FK_new");
+        CHECK(rename > move);
+    }
+}
+
+namespace {
+
+/// `covered_key` with the key resting on `x3`, an index nobody declares,
+/// in place of one under its own name: over `parent_id`, and with `wide`
+/// over `(parent_id, tag)`, `tag` being a live column the model drops.
+CoveredKey a_key_on_an_undeclared_index(bool wide) {
+    auto c = covered_key(Dialect::mysql, "fk_old", "fk_old", true, false);
+    c.live_child().indexes.clear();
+    SnapshotIndex x3;
+    x3.name    = "x3";
+    x3.columns = {"parent_id"};
+    if (wide) {
+        x3.columns.push_back("tag");
+        c.live_child().columns.push_back(snap_column("tag", ColumnType::int64, false));
+    }
+    c.live_child().indexes.push_back(x3);
+    return c;
+}
+
+} // namespace
+
+TEST(diff_order, a_key_goes_straight_from_a_dropped_index_to_the_one_arriving) {
+    // The model drops the index a key rests on and declares another over the
+    // key's columns. Replacing the dropped one with an index under the key's
+    // name, as for a key nothing else will cover, left that replacement
+    // standing beside the declared index: the redundant index of SCH-0013,
+    // made by the plan itself. The drop goes in the creating statement
+    // instead, as one operation with the drop's severity and both reasons.
+    auto       c    = a_key_on_an_undeclared_index(false);
+    const auto diff = diff_schema(c.model(), c.live, Dialect::mysql, DiffOptions{});
+    CHECK_EQ(diff.operations.size(), std::size_t{1});
+    CHECK_EQ(count_of(diff, OperationKind::drop_index), std::size_t{0});
+    const int create = position_of(diff, OperationKind::create_index, "IX_cb_child_parent");
+    CHECK(create >= 0);
+    if (create >= 0) {
+        const auto& op = diff.operations[static_cast<std::size_t>(create)];
+        CHECK(op.severity == Severity::destructive);  // the drop of an undeclared index
+        CHECK_EQ(op.statements.size(), std::size_t{1});
+        CHECK_EQ(op.statements.front(),
+                 std::string("ALTER TABLE `cb_child` ADD INDEX `IX_cb_child_parent` "
+                             "(`parent_id`), DROP INDEX `x3`"));
+        CHECK(op.description.find("drop index 'x3' on 'cb_child' (not in the model)") !=
+              std::string::npos);
+        CHECK(op.description.find("foreign key 'fk_old' rests on it") != std::string::npos);
+    }
+    CHECK(!any_statement_says(diff, "ADD INDEX `fk_old`"));
+
+    // SQLite keeps no index for a key: two plain operations, as before.
+    c.live.dialect    = Dialect::sqlite;
+    const auto sqlite = diff_schema(c.model(), c.live, Dialect::sqlite, DiffOptions{});
+    CHECK_EQ(count_of(sqlite, OperationKind::drop_index), std::size_t{1});
+    CHECK_EQ(count_of(sqlite, OperationKind::create_index), std::size_t{1});
+    CHECK(!any_statement_says(sqlite, "ALTER TABLE"));
+}
+
+TEST(diff_order, a_dropped_index_the_column_work_touches_is_replaced_meanwhile) {
+    // Holding the drop back for the creating statement holds it past the
+    // table's column work, and here that work drops a column the index
+    // names. So the index comes off first, as it always did, replaced by one
+    // under the key's name for the key to rest on meanwhile -- and that one
+    // goes in the creating statement, so nothing is left beside the declared
+    // index.
+    auto       c    = a_key_on_an_undeclared_index(true);
+    const auto diff = diff_schema(c.model(), c.live, Dialect::mysql, DiffOptions{});
+
+    const int drop   = position_of(diff, OperationKind::drop_index, "x3");
+    const int column = position_of(diff, OperationKind::drop_column, "tag");
+    const int create = position_of(diff, OperationKind::create_index, "IX_cb_child_parent");
+    CHECK(drop >= 0);
+    CHECK(column > drop);
+    CHECK(create > column);
+    if (drop >= 0) {
+        CHECK_EQ(diff.operations[static_cast<std::size_t>(drop)].statements.front(),
+                 std::string("ALTER TABLE `cb_child` DROP INDEX `x3`, "
+                             "ADD INDEX `fk_old` (`parent_id`)"));
+    }
+    if (create >= 0) {
+        const auto& op = diff.operations[static_cast<std::size_t>(create)];
+        CHECK(op.severity == Severity::additive);
+        CHECK_EQ(op.statements.front(),
+                 std::string("ALTER TABLE `cb_child` ADD INDEX `IX_cb_child_parent` "
+                             "(`parent_id`), DROP INDEX `fk_old`"));
+    }
+}
+
+TEST(diff_order, a_dropped_index_whose_name_the_run_reuses_comes_off_first) {
+    // The key rests on `ix`, which the model redefines over another column
+    // while declaring `d` over the key's columns. Holding the drop of `ix`
+    // for `d`'s statement left the old `ix` standing when the new one was
+    // created: 1061, duplicate key name, on every run where `ix` is declared
+    // first. The name has to be free, so the old definition comes off with
+    // the teardown, replaced for the meantime, whichever order they are
+    // declared in.
+    for (const bool cover_first : {false, true}) {
+        auto c = covered_key(Dialect::mysql, "fk_old", "fk_old", false, false);
+        c.live_child().indexes.clear();
+        SnapshotIndex ix;
+        ix.name    = "ix";
+        ix.columns = {"parent_id"};
+        c.live_child().indexes.push_back(ix);
+        c.live_child().columns.push_back(snap_column("c", ColumnType::int64, false));
+        Column extra;
+        extra.name     = "c";
+        extra.type     = ColumnType::int64;
+        extra.nullable = false;
+        c.child.columns.push_back(extra);
+        const Index moved{"ix", {"c"}, false};
+        const Index cover{"d", {"parent_id"}, false};
+        c.child.indexes = cover_first ? std::vector<Index>{cover, moved}
+                                      : std::vector<Index>{moved, cover};
+
+        const auto diff = diff_schema(c.model(), c.live, Dialect::mysql, DiffOptions{});
+        CHECK(!diff.has_destructive());
+        const int drop  = position_of(diff, OperationKind::drop_index, "ix");
+        const int again = position_of(diff, OperationKind::create_index, "ix");
+        const int made  = position_of(diff, OperationKind::create_index, "d");
+        CHECK(drop >= 0);
+        CHECK(again > drop);
+        CHECK(made > drop);
+        if (drop < 0 || again < 0 || made < 0) {
+            continue;
+        }
+        CHECK_EQ(diff.operations[static_cast<std::size_t>(drop)].statements.front(),
+                 std::string("ALTER TABLE `cb_child` DROP INDEX `ix`, "
+                             "ADD INDEX `fk_old` (`parent_id`)"));
+        CHECK_EQ(diff.operations[static_cast<std::size_t>(again)].statements.front(),
+                 std::string("CREATE INDEX `ix` ON `cb_child` (`c`)"));
+        CHECK_EQ(diff.operations[static_cast<std::size_t>(made)].statements.front(),
+                 std::string("ALTER TABLE `cb_child` ADD INDEX `d` (`parent_id`), "
+                             "DROP INDEX `fk_old`"));
+    }
+}
+
+TEST(diff_order, a_replacement_goes_as_the_primary_key_arrives_to_cover_the_key) {
+    // The model drops the index a key rests on, declares none, and moves the
+    // primary key to lead with the key's columns. The replacement made for
+    // the meantime stayed beside the primary key, reported by the verify that
+    // followed the run. It goes in the statement that moves the key.
+    auto c = a_key_on_an_undeclared_index(false);
+    c.child.indexes.clear();
+    c.child.columns[0].primary_key = false;
+    c.child.columns[0].identity    = false;
+    c.child.columns[1].primary_key = true;
+    c.live_child().columns[0].identity = false;
+
+    const auto diff = diff_schema(c.model(), c.live, Dialect::mysql, DiffOptions{});
+    const int  drop = position_of(diff, OperationKind::drop_index, "x3");
+    const int  move = position_of(diff, OperationKind::alter_primary_key);
+    CHECK(drop >= 0);
+    CHECK(move > drop);
+    if (drop >= 0 && move >= 0) {
+        CHECK_EQ(diff.operations[static_cast<std::size_t>(drop)].statements.front(),
+                 std::string("ALTER TABLE `cb_child` DROP INDEX `x3`, "
+                             "ADD INDEX `fk_old` (`parent_id`)"));
+        CHECK_EQ(diff.operations[static_cast<std::size_t>(move)].statements.front(),
+                 std::string("ALTER TABLE `cb_child` DROP PRIMARY KEY, ADD PRIMARY KEY "
+                             "(`parent_id`), DROP INDEX `fk_old`"));
+    }
+    CHECK_EQ(count_of(diff, OperationKind::create_index), std::size_t{0});
+}
+
+TEST(diff_order, a_replacement_that_stays_is_named_for_the_key_as_the_model_has_it) {
+    // SCH-0025. The model drops the index a key rests on and renames the key,
+    // and nothing arrives to cover it. The replacement was made under the
+    // key's live name, and the rename -- which finds no index under that name
+    // to carry along -- left it under a name no key had: an index nobody
+    // declared, on the next read, and a destructive drop the server refuses.
+    // Made under the model's name, it is the key's own once the rename runs.
+    auto c = a_key_on_an_undeclared_index(false);
+    c.child.indexes.clear();
+    c.child.foreign_keys.front().name = "FK_new";
+
+    const auto diff   = diff_schema(c.model(), c.live, Dialect::mysql, DiffOptions{});
+    const int  drop   = position_of(diff, OperationKind::drop_index, "x3");
+    const int  rename = position_of(diff, OperationKind::add_foreign_key, "FK_new");
+    CHECK_EQ(diff.operations.size(), std::size_t{2});
+    CHECK(drop >= 0);
+    CHECK(rename > drop);
+    if (drop >= 0) {
+        const auto& op = diff.operations[static_cast<std::size_t>(drop)];
+        CHECK_EQ(op.statements.front(),
+                 std::string("ALTER TABLE `cb_child` DROP INDEX `x3`, "
+                             "ADD INDEX `FK_new` (`parent_id`)"));
+        CHECK(op.description.find("named after foreign key 'FK_new'") != std::string::npos);
+    }
+    CHECK(!any_statement_says(diff, "RENAME INDEX"));
+
+    // Stopped between the two statements: the index is there under the
+    // model's name, the key still under its old one. It is the index a key
+    // of the model's left, hidden, and the rename is all that remains.
+    auto stopped = c;
+    stopped.live_child().indexes.front().name = "FK_new";
+    const auto rest = diff_schema(stopped.model(), stopped.live, Dialect::mysql, DiffOptions{});
+    CHECK_EQ(rest.operations.size(), std::size_t{1});
+    CHECK(position_of(rest, OperationKind::add_foreign_key, "FK_new") >= 0);
+    CHECK(!any_statement_says(rest, "RENAME INDEX"));
+    CHECK(!rest.has_destructive());
+
+    // And after both, as the reader has it then: nothing.
+    auto done = stopped;
+    done.live_child().foreign_keys.front().name          = "FK_new";
+    done.live_child().indexes.front().constraint_backed = true;
+    CHECK(diff_schema(done.model(), done.live, Dialect::mysql, DiffOptions{}).empty());
+
+    // A key that keeps its name is replaced under it, as it always was.
+    auto same = a_key_on_an_undeclared_index(false);
+    same.child.indexes.clear();
+    const auto kept = diff_schema(same.model(), same.live, Dialect::mysql, DiffOptions{});
+    CHECK(any_statement_says(kept, "DROP INDEX `x3`, ADD INDEX `fk_old` (`parent_id`)"));
+
+    // Where the model declares an index under the key's new name, that name
+    // is not the replacement's to take.
+    auto taken = c;
+    taken.live_child().columns.push_back(snap_column("c", ColumnType::int64, false));
+    Column extra;
+    extra.name     = "c";
+    extra.type     = ColumnType::int64;
+    extra.nullable = false;
+    taken.child.columns.push_back(extra);
+    taken.child.indexes = {Index{"FK_new", {"c"}, false}};
+    const auto held = diff_schema(taken.model(), taken.live, Dialect::mysql, DiffOptions{});
+    CHECK(any_statement_says(held, "DROP INDEX `x3`, ADD INDEX `fk_old` (`parent_id`)"));
 }

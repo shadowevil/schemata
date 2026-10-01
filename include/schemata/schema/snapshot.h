@@ -128,6 +128,19 @@ struct SnapshotIndex {
     /// constraint stands, and diffing it would propose a destructive drop
     /// on every run -- which makes ensure_schema refuse the whole diff,
     /// legitimate operations included.
+    ///
+    /// On the MySQL family the flag is read off the name alone: an index
+    /// named as a foreign key on its table is. Nothing the server reports
+    /// tells the index InnoDB made from an ordinary `KEY` of that name, which
+    /// is what a dump writes InnoDB's out as and a restore creates.
+    ///
+    /// And the server refuses the drop (1553) only while nothing else leads
+    /// with the key's columns. Once another index does, InnoDB takes its own
+    /// away by itself and lets an explicit one be dropped -- so where the
+    /// model's primary key or one of its declared indexes covers the key,
+    /// the differ stops hiding an index of InnoDB's shape (not unique, over
+    /// exactly the key's columns) and drops it, as a widening: a fresh build
+    /// has no such index, and nothing rests on this one.
     bool constraint_backed = false;
 };
 

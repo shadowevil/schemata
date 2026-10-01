@@ -1,0 +1,24 @@
+{
+  "id": "SCH-0026",
+  "summary": "A replacement FK index keeps the key's old name when the model's key name is already held by another index",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "schema",
+  "target_patch": "next",
+  "tags": [
+    "bug",
+    "mysql",
+    "diff"
+  ],
+  "author": "pm",
+  "created": "2026-10-01T02:04:15Z",
+  "updated": "2026-10-01T02:04:15Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "SCH-0025"
+    ]
+  },
+  "body": "SCH-0025 names a replacement index after the model key a live key is renamed to. `lasting_name` in `rest_foreign_keys_on_replacements()` (`src/schema/differ.cpp`, as of 2026-09-30) falls back to the live key's name when the model's key name is already held: by a declared index of that name over other columns, or by a hidden live index (a prefix or expression index). The replacement is then left under no key after the rename, which is rc.14's behaviour.\n\nBy reading only, not measured: the healing run would plan `DROP INDEX <old>, ADD INDEX <new>` while an index named `<new>` exists, which is error 1061. Also unchanged from rc.14. Reaching it needs a deliberate name collision between an index and a foreign key. Only the declared-index branch of the fallback has a unit test; the other-live-index branch has none.\n\n**Done when:** the collision is either planned so that no index is left under a name no key carries, or refused with a message naming the collision; both fallback branches have tests; the 1061 is measured or ruled out.\n\nSource: SCH-0014 round-3 review (N1, N2), 2026-09-30.\n"
+}

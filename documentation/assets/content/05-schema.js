@@ -449,7 +449,17 @@ explicitly would then never match.</p>
       one for an inline <code>UNIQUE</code>. The model never declares these, the server refuses
       to drop them while the constraint stands, and diffing them would propose a destructive
       drop on <em>every run</em> &mdash; which makes <code>ensure_schema</code> refuse the
-      whole diff, legitimate operations included.</li>
+      whole diff, legitimate operations included. One exception, on the MySQL family: where
+      the model's primary key or a declared index leads with a foreign key's columns, an index
+      under the key's name is redundant &mdash; InnoDB removes its own once another covers the
+      key, and a dump-restored schema keeps it as an ordinary <code>KEY</code>. Where the
+      cover is already there it is dropped plainly, as a <em>widening</em>
+      <code>drop_index</code> operation, and <code>verify_schema</code> reports it until it
+      is gone. Where this run makes the cover there is no operation of its own: the
+      <code>DROP INDEX</code> rides the statement that creates the declared index
+      (<code>ALTER TABLE t ADD INDEX ..., DROP INDEX ...</code>) or moves the primary key,
+      at that operation's severity. A query naming the index with <code>FORCE INDEX</code>
+      or <code>USE INDEX</code> fails once it is gone.</li>
   <li><strong>Schemata's own bookkeeping tables</strong> and the engines' internal tables are
       excluded from every snapshot.</li>
 </ul>
@@ -993,6 +1003,11 @@ std::println(<span class="tok-str">"{} tables on {}"</span>,
     declares it, the server refuses to drop it while the constraint stands, and diffing it
     would propose a destructive drop on every run &mdash; which makes
     <code>ensure_schema</code> refuse the whole diff, legitimate operations included.</p>
+    <p>On the MySQL family the flag is read off the name: an index named as a foreign key on
+    its table. The server refuses to drop it only while nothing else leads with the key's
+    columns, so once the model covers the key the differ drops an index of InnoDB's shape
+    (not unique, over exactly the key's columns) as a widening operation rather than hiding
+    it.</p>
   </div>
 </div>
 

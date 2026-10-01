@@ -317,6 +317,65 @@ renamed while a column under it is retyped is lifted instead, under its old
 name, and goes back under its new one with its index renamed. SQLite names no
 key and matches by shape alone, as before.
 
+**Once the model covers a key, the index under the key's name goes.** InnoDB
+makes an index for a key only while nothing else leads with the key's columns,
+names it after the constraint, and takes it away by itself the moment something
+does -- so a plan that created a declared index over a key's columns and then
+renamed the key with `RENAME INDEX` named an index its own earlier statement
+had removed (1176), and the first run failed. A schema restored from a dump has
+the same index as an ordinary `KEY`, which stays: beside the declared one,
+renamed with the key, hidden as the constraint's own. Nothing MySQL 8.4 reports
+tells the two apart -- `SHOW CREATE TABLE`, `STATISTICS` and `INNODB_INDEXES`
+are the same for both; MariaDB was not measured -- so the plan does not try to.
+Where the model's primary key or a declared index leads with a key's columns,
+an index under the key's name that has the shape InnoDB gives one -- not
+unique, over exactly those columns, declared by nobody -- is neither renamed
+nor kept. If this run creates the covering index, both happen in one statement,
+`ALTER TABLE t ADD INDEX <declared> (...), DROP INDEX <key's name>`: the index
+is there when it starts, whichever kind it is, and the key is covered when it
+ends. If the covering index is already live, a plain `DROP INDEX`. That drop is
+a widening, not destructive: the key stays enforced on the declared index,
+which serves every lookup the other did, and a fresh build never had it -- so
+an upgraded schema reaches the fresh shape without `allow_destructive`, and
+`verify_schema()` reports the index until it has. Only the plain drop is an
+operation of its own; folded into another statement it goes at that operation's
+severity. A run that moves the primary key to lead with the key's columns is
+the third case: `DROP PRIMARY KEY, ADD PRIMARY KEY` takes InnoDB's index away
+as a `CREATE INDEX` does, so the `DROP INDEX` rides that statement. The covers
+are asked in the order the plan runs them -- one already live, then the moved
+primary key, then a declared index the run creates -- and a live cover has to
+be an index a key can rest on, which one over a prefix of a column is not. What
+it costs: a query that names the index with `FORCE INDEX` or `USE INDEX` fails
+once it is gone, and has to name the declared one.
+
+The same rule runs the other way where the model drops the index a key rests
+on. With nothing else to cover the key, the drop also adds an index under the
+key's name; with a declared index arriving for it, that would leave the two
+side by side, so the drop goes in the creating statement instead and the key
+moves straight across. That holds the drop until after the table's column
+work, so where that work touches a column the index names, where the run moves
+the primary key, where a key from another schema references the table, or
+where the run creates another index under the dropped one's name -- which
+needs the name free first -- the replacement is made as before and goes as the
+declared index arrives. Where what arrives is the primary key, moved to lead
+with the key's columns, the replacement goes in the statement that moves it.
+
+A replacement that stays is named for the key as the model has it. A key the
+same run renames is renamed by a statement that names no index, since none
+stands under its old name; a replacement made under that old name was left
+under a name no key carried, read next as an index nobody declared, and
+proposed for a destructive drop the server refuses (1553). Under the model's
+name it is the key's own once the rename has run, and where the run stops
+between the two statements it is the index a key of the model's left behind,
+which is already left alone. A replacement that goes again in the same run
+keeps the live key's name, so that stopped halfway it is still read as that
+key's own and taken away as one.
+
+Comparing that index is a rules change, on the MySQL family only: its rules
+number is 4 from v0.1.0-rc.15, and SQLite's stays 3. A database rc.14 recorded
+holding such an index would otherwise match its record, and `ensure_schema()`
+would skip what `verify_schema()` reports.
+
 A table the same run creates has no key to lift, and its `CREATE` comes before
 any existing table's column work -- so a key onto a column the run retypes named
 that column as it still was, and the statement was refused (MySQL 3780, MariaDB
@@ -402,10 +461,10 @@ The hash covers the rules as well as the model. A recorded fingerprint says the
 database was found in line with the model by the release that recorded it, and
 a release that reads or compares a schema differently can disagree about the
 same database. So the fingerprint starts with a rules number, bumped with any
-such change: each database pays one live read on the first run of that
-release, and a table the new rules find wanting is reported by
-`ensure_schema()` rather than trusted past. `verify_schema()` never consults
-the fingerprint.
+such change -- per engine family, where the change is one engine's: each
+database pays one live read on the first run of that release, and a table the
+new rules find wanting is reported by `ensure_schema()` rather than trusted
+past. `verify_schema()` never consults the fingerprint.
 
 The hash is taken for one engine, which is why `fingerprint()` takes a
 `Dialect` and `ensure_schema()` hands it the connection's own. Three
@@ -432,13 +491,15 @@ length and padding are `VARCHAR(n)` against `CHAR(n)`. A property left hashed
 where it turns out not to matter costs that engine a needless read at worst,
 never a skipped migration.
 
-That was not a rules change, and the rules number stayed at 3: nothing is
-read or compared differently, only hashed. Each set of SQLite types hashes
-under the member most models already use -- int64, uint64, real, timestamp --
-so a model using none of what is gated hashes exactly as it did, and only a
-database whose model uses some is read again. One model hashes differently on
-two engines, which costs nothing: a fingerprint is only ever compared with the
-record in the database it was computed for.
+That was not a rules change, and the rules number stayed at 3 (it is 4 on
+the MySQL family since v0.1.0-rc.15, for the index under a covered key's name;
+SQLite is still at 3): nothing is read or compared differently, only hashed.
+Each set of SQLite types hashes under the member most models already use --
+int64, uint64, real, timestamp -- so a model using none of what is gated
+hashes exactly as it did, and only a database whose model uses some is read
+again. One model hashes differently on two engines, which costs nothing: a
+fingerprint is only ever compared with the record in the database it was
+computed for.
 
 ### D5 -- Backends are chosen at link time
 
