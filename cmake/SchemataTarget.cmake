@@ -16,24 +16,31 @@ function(schemata_configure_target target)
         endif()
         # Debuggable Debug and Release builds, with the debug information in a
         # PDB rather than in the objects (/Zi, not /Z7). Embedded, it is
-        # copied into every object of an archive -- a quarter more archive,
-        # measured on sch_cored.lib -- where a PDB holds each type once.
+        # copied into every object of an archive -- half as much archive
+        # again, measured on sch_cored.lib -- where a PDB holds each type once.
         #
-        # Release says /Zi itself, as it always has: the default Release flags
-        # carry no debug information under either form of CMP0141.
-        target_compile_options(${target} PRIVATE $<$<CONFIG:Release>:/Zi>)
-        # Debug takes its format from the flags or from the format property,
-        # whichever CMP0141 says -- and CMP0141 is whatever it was at the
+        # The format comes from the flags or from the format property,
+        # whichever CMP0141 said where the language was enabled: at the
         # top-level project(), which is ours only when we are the top level.
+        # CMake leaves CMAKE_MSVC_DEBUG_INFORMATION_FORMAT_DEFAULT set exactly
+        # when that was NEW (and unset before 3.25).
+        #
         # Ours, the property is set and pins a PDB whatever the flags or
         # -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT ask. Vendored, the parent's
         # choice stands where it made one: its CMAKE_MSVC_DEBUG_INFORMATION_FORMAT
-        # under NEW, its CMAKE_CXX_FLAGS_DEBUG under OLD (where the property is
-        # ignored), so a parent that asks for /Z7 gets /Z7. A parent under NEW
-        # that chose nothing gets the PDB.
+        # under NEW, so a parent that asks for Embedded gets /Z7 in every
+        # configuration; its flags under OLD, where the property is ignored. A
+        # parent under NEW that chose nothing gets the PDB.
         if(SCHEMATA_STANDALONE OR NOT DEFINED CMAKE_MSVC_DEBUG_INFORMATION_FORMAT)
             set_target_properties(${target} PROPERTIES MSVC_DEBUG_INFORMATION_FORMAT
                 "$<$<CONFIG:Debug,Release,RelWithDebInfo>:ProgramDatabase>")
+        endif()
+        # Where the property is ignored (OLD), Release says /Zi itself, as it
+        # always has: the default Release flags carry no debug information.
+        # Under NEW it does not, so a parent's own Release format draws no
+        # D9025 from ours; the property above gives Release /Zi when it pins.
+        if(NOT CMAKE_MSVC_DEBUG_INFORMATION_FORMAT_DEFAULT)
+            target_compile_options(${target} PRIVATE $<$<CONFIG:Release>:/Zi>)
         endif()
         get_target_property(_type ${target} TYPE)
         if(_type STREQUAL "STATIC_LIBRARY")

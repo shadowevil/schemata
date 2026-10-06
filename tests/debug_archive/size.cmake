@@ -4,7 +4,10 @@
 #
 # A consumer that vendors the archive keeps every copy of it in its history,
 # and a host such as GitHub refuses a file past 100 MB. sch_cored.lib reached
-# 99 MB in rc.16 and passes 100 MB under /Z7.
+# 99 MB in rc.16; it is 52.4 MB now, and 76.8 MB with /Z7. A wholesale return
+# to calling std::format directly would make it 62.8 MB, which the bound
+# catches with about 2.8 MB to spare; no_direct_std_format.cmake catches one
+# call at a time.
 #
 # INLINE is SCHEMATA_DEBUG_INLINE. Off, the archive is /Ob0 by request and the
 # bound was never meant for it: the check reports itself skipped.
@@ -36,7 +39,8 @@ endif()
 if(_size GREATER LIMIT)
     message(FATAL_ERROR
         "${_name} is ${_size} bytes, over the bound of ${LIMIT}. Look for what put it there "
-        "before raising the bound: debug information embedded in the objects (/Z7) rather "
-        "than in a PDB, /Ob0 on the archives (src/CMakeLists.txt), or std::format called "
-        "in src/ rather than detail::format (src/core/format.h).")
+        "before raising the bound: debug information embedded in the objects (/Z7, 76.8 MB) "
+        "rather than in a PDB, /Ob0 on the archives (src/CMakeLists.txt, 99 MB), or "
+        "std::format called in src/ rather than detail::format (src/core/format.h, 62.8 MB "
+        "if every call went back).")
 endif()

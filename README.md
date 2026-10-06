@@ -1031,7 +1031,7 @@ Suites: `core`, `expr`, `diff_order`, `harness_crash`, `sqlite`, `mysql`,
 `mariadb` and `link_guard`, plus `upgrade_*` and the `hbw_*` real-schema
 checks when those are enabled, and on MSVC in Debug `debug_archive_size` and
 `debug_archive_relocated`, which hold the Debug archive's size and debug it
-from a copy. Only the engine suites need a server, and they
+from a copy, and everywhere `no_direct_std_format`. Only the engine suites need a server, and they
 read credentials from the environment and **skip** rather than fail when
 unconfigured, so the suite stays green on a machine with no database. See
 [tests/README.md](tests/README.md).

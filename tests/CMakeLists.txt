@@ -209,11 +209,12 @@ endif()
 # object, and its debug information in the objects was under a third. /Ob1 on
 # the Debug archives (src/CMakeLists.txt) took it to 63 MB, and compiling
 # std::format once (src/core/format.h) to 52.4 MB. The bound is that and 15%
-# to grow; it catches /Ob0 (99 MB), embedded debug information (/Z7, 124 MB)
-# or std::format called directly again coming back. GitHub refuses a file
-# over 100 MB. With
-# SCHEMATA_DEBUG_INLINE off the archive is /Ob0 by request, and the check
-# reports itself skipped.
+# to grow. It catches /Ob0 coming back (99 MB), and debug information embedded
+# in the objects (/Z7: 76.8 MB at /Ob1). It catches a wholesale return to
+# calling std::format directly (62.8 MB) with only about 2.8 MB to spare, so
+# no_direct_std_format, below, watches for that call by name. GitHub refuses
+# a file over 100 MB. With SCHEMATA_DEBUG_INLINE off the archive is /Ob0 by
+# request, and the check reports itself skipped.
 #
 # debug_archive_relocated copies the installed archive and its PDB somewhere
 # the build never was, and links and debugs a program against the copy: see
@@ -232,8 +233,11 @@ if(MSVC)
     if(_multi_config)
         set(_debug_archive_tests ON)
         set(_debug_only CONFIGURATIONS Debug)
-    elseif(CMAKE_BUILD_TYPE STREQUAL "Debug")
-        set(_debug_archive_tests ON)
+    else()
+        string(TOUPPER "${CMAKE_BUILD_TYPE}" _build_type)
+        if(_build_type STREQUAL "DEBUG")
+            set(_debug_archive_tests ON)
+        endif()
     endif()
 endif()
 
@@ -271,6 +275,15 @@ if(_debug_archive_tests)
     # It compiles sch_core in full; nothing else should be competing.
     set_tests_properties(debug_archive_relocated PROPERTIES RUN_SERIAL TRUE)
 endif()
+
+# Code in src/ formats through detail::format (src/core/format.h), which
+# compiles std::format's machinery once; a direct std::format call compiles
+# it again into its object. The size bound would see them all come back, but
+# not a few, so this looks for the call by name, on every platform and in
+# every configuration: debug_archive/no_direct_std_format.cmake.
+add_test(NAME no_direct_std_format
+    COMMAND "${CMAKE_COMMAND}" "-DSOURCE=${PROJECT_SOURCE_DIR}/src"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/debug_archive/no_direct_std_format.cmake")
 
 # Included rather than added as a subdirectory, so the upgrade tests get the
 # skip code and the client libraries' loader path below like every other.

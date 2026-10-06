@@ -41,7 +41,8 @@ debug record. The linker keeps one copy of each; an archive keeps all 29.
 
   `sch_cored.pdb` is 6,983,680 bytes (7,131,136 in rc.16), and the Release
   `sch_core.pdb` 6,737,920 (6,885,376). `sqlite3_amalgamationd.lib` is C and
-  unchanged.- **What `/Ob1` costs in the debugger.** A function that is not inlined --
+  unchanged.
+- **What `/Ob1` costs in the debugger.** A function that is not inlined --
   every function a `.cpp` defines out of class, and whatever the compiler
   declines to inline -- keeps its frame, locals, lines and breakpoints as
   before. One that is inlined loses its line records altogether, because MSVC
@@ -65,15 +66,17 @@ debug record. The linker keeps one copy of each; an archive keeps all 29.
 - **Built on its own, Schemata pins the format to a PDB** (`/Zi`) for Debug,
   Release and RelWithDebInfo, by the `MSVC_DEBUG_INFORMATION_FORMAT` property
   under policy CMP0141, so neither the flags nor
-  `-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT` embed it in the objects (`/Z7` made
-  `sch_cored.lib` 124 MB). **Added to a parent project** (`add_subdirectory`,
-  `FetchContent`) **the parent decides**, because CMP0141 is fixed at the
-  parent's `project()`: under NEW, its `CMAKE_MSVC_DEBUG_INFORMATION_FORMAT`
-  where it sets one (and a PDB where it does not); under OLD -- a parent at
-  `cmake_minimum_required` below 3.25 -- its `CMAKE_CXX_FLAGS_DEBUG`. A parent
-  that asks for `/Z7` gets `/Z7` and the larger archive. Release says `/Zi`
-  itself, as it did in rc.16, so it has its PDB either way. CMake before 3.25
-  reads the format from the flags, as it did.
+  `-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT` embed it in the objects (`/Z7` makes
+  `sch_cored.lib` 76.8 MB rather than 52.4; it made it 124 MB at rc.16's
+  `/Ob0`). **Added to a parent project** (`add_subdirectory`, `FetchContent`)
+  **the parent decides**, because CMP0141 is fixed at the parent's
+  `project()`. Under NEW -- a parent at `cmake_minimum_required` 3.25 or later
+  -- its `CMAKE_MSVC_DEBUG_INFORMATION_FORMAT` decides every configuration
+  where it sets one, and a PDB is pinned where it does not. Under OLD -- below
+  3.25 -- its `CMAKE_CXX_FLAGS_DEBUG` decides Debug, and Release gets `/Zi`
+  from Schemata, as in rc.16. A parent that asks for `/Z7` gets `/Z7` and the
+  larger archive. CMake before 3.25 reads the format from the flags, as it
+  did.
 - **Two tests hold it there**, MSVC and Debug only: registered for Debug in a
   Visual Studio build, and in a Ninja build only when it is a Debug build, where
   a plain `ctest` runs them. `debug_archive_size` fails
@@ -87,6 +90,9 @@ debug record. The linker keeps one copy of each; an archive keeps all 29.
   PDB, the same link has to warn LNK4099, which is what shows the PDB is found
   beside the copy and nowhere else. It runs alone (`RUN_SERIAL`), takes 30 to
   100 seconds, and deletes the 300 MB it builds when it passes.
+- **`no_direct_std_format`**, on every platform and configuration, fails
+  when code in `src/` calls `std::format` rather than `detail::format`,
+  naming the file and line; comments and string literals do not count.
 
 ### Upgrading from rc.16
 
@@ -109,10 +115,13 @@ debug record. The linker keeps one copy of each; an archive keeps all 29.
 - **An install holds the PDBs in `lib/`.** A script that lists what it takes
   from an install, or checks an install's contents, sees `.pdb` files it did
   not see before. A GCC or Clang build on Linux or macOS installs none.
-- **Nothing to rebuild beyond the usual.** The archives' symbols and the
-  runtime library they ask for are unchanged; the Debug ones are compiled
-  `/Ob1` where they were `/Ob0` (with `SCHEMATA_DEBUG_INLINE` on), which a
-  program linking them neither sees nor needs to match.
+- **Nothing to rebuild beyond the usual.** Nothing a consumer can see
+  changes: the public symbols, the headers and the runtime library the
+  archives ask for are as they were. `sch_core` defines one more internal
+  function, `schemata::detail::vformat`, which the other archives call. The
+  Debug archives are compiled `/Ob1` where they were `/Ob0` (with
+  `SCHEMATA_DEBUG_INLINE` on), which a program linking them neither sees nor
+  needs to match.
 
 ## v0.1.0-rc.16 -- 2026-10-01
 

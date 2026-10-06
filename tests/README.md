@@ -61,6 +61,9 @@ must find a Schemata function's source line and parameters in its own PDB; see
 `debug_archive/relocate.cmake`. It takes about 30-100 seconds, runs alone, and
 deletes what it built when it passes. In a Visual Studio build both are
 registered for Debug; in a Ninja build, only when it is a Debug build.
+`no_direct_std_format` runs everywhere: it fails when code in `src/` calls
+`std::format` rather than `detail::format` (`src/core/format.h`), naming the
+file and line.
 
 ## Credentials
 

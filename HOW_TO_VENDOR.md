@@ -260,12 +260,16 @@ They are in `lib/<config>/` of a Visual Studio build (`lib/Debug/`,
 `lib/Release/`), in `lib/` of a Ninja build, and in `lib/` of an install for
 every configuration.
 
-As a subdirectory, the Debug format is your project's: Schemata pins a PDB only
-when it is the top-level project or your project sets no
-`CMAKE_MSVC_DEBUG_INFORMATION_FORMAT`. Ask for `ProgramDatabase` (`/Zi`) --
-or, below CMake 3.25, put `/Zi` in `CMAKE_CXX_FLAGS_DEBUG` -- to get these
-PDBs; `/Z7` embeds the debug information in every object instead, and the
-Debug archive grows by about a quarter.
+As a subdirectory, the debug-information format is your project's where it
+chooses one. Schemata pins a PDB only when it is the top-level project or your
+project leaves `CMAKE_MSVC_DEBUG_INFORMATION_FORMAT` unset. If your project's
+`cmake_minimum_required` is 3.25 or later (policy CMP0141 NEW), set
+`CMAKE_MSVC_DEBUG_INFORMATION_FORMAT` to `ProgramDatabase` (`/Zi`), or leave
+it unset, to get these PDBs. If it is below 3.25 (CMP0141 OLD), Debug follows
+your `CMAKE_CXX_FLAGS_DEBUG`, so put `/Zi` there, and Release gets `/Zi` from
+Schemata. `/Z7` (`Embedded`) puts the debug information in every object
+instead, and the Debug archive grows by half: `sch_cored.lib` is 76.8 MB
+rather than 52.4 MB.
 
 **`SCHEMATA_DEBUG_INLINE`** is `ON` by default: the MSVC Debug archives are
 built `/Ob1`, which takes a third off `sch_cored.lib`. The functions it

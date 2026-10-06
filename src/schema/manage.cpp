@@ -332,14 +332,14 @@ void guard_destructive(const SchemaDiff& diff, const DiffOptions& options) {
         return;
     }
 
-    std::string detail = detail::format(
+    std::string message = detail::format(
         "schemata: refusing to apply {} destructive operation(s); "
         "set DiffOptions::allow_destructive for this call if that is intended:\n",
         risky.size());
     for (const SchemaOperation* op : risky) {
-        detail += detail::format("  - {}\n", op->description);
+        message += detail::format("  - {}\n", op->description);
     }
-    throw schema_error(detail);
+    throw schema_error(message);
 }
 
 /// Refuse what this particular server cannot store, as opposed to what the
@@ -450,13 +450,13 @@ void guard_server(driver::Connection& c, const Model& model,
         return;
     }
 
-    std::string detail = detail::format("schemata: the model asks for {} thing(s) this "
-                                        "server cannot store:\n",
-                                        problems.size());
+    std::string message = detail::format("schemata: the model asks for {} thing(s) this "
+                                         "server cannot store:\n",
+                                         problems.size());
     for (const auto& p : problems) {
-        detail += detail::format("  - {}\n", p);
+        message += detail::format("  - {}\n", p);
     }
-    throw schema_error(detail);
+    throw schema_error(message);
 }
 
 /// Refuse a STRICT table the SQLite in use cannot create.
@@ -568,13 +568,13 @@ void guard_storage_engines(const SchemaSnapshot& snapshot, const Model& model) {
         return;
     }
 
-    std::string detail = detail::format("schemata: the model declares {} foreign key(s) this "
-                                        "database cannot enforce:\n",
-                                        problems.size());
+    std::string message = detail::format("schemata: the model declares {} foreign key(s) this "
+                                         "database cannot enforce:\n",
+                                         problems.size());
     for (const auto& p : problems) {
-        detail += detail::format("  - {}\n", p);
+        message += detail::format("  - {}\n", p);
     }
-    throw schema_error(detail);
+    throw schema_error(message);
 }
 
 /// Two names compared the way every engine compares a column or an index name.
@@ -675,25 +675,25 @@ void guard_versioned_tables(const SchemaSnapshot& snapshot, const Model& model,
         return;
     }
 
-    std::string detail = "schemata: the model asks for changes MariaDB will not make to a "
-                         "system-versioned table:\n";
+    std::string message = "schemata: the model asks for changes MariaDB will not make to a "
+                          "system-versioned table:\n";
     for (const auto& [table, changes] : blocked) {
-        detail += detail::format(
+        message += detail::format(
             "  - table '{}' is system-versioned, and the server refuses to add, change or "
             "drop a column on it, to move its primary key, or to create a unique index over "
             "it (4119). {} operation(s) in this run do that:\n",
             table, changes.size());
         for (const auto& change : changes) {
-            detail += detail::format("      {}\n", change);
+            message += detail::format("      {}\n", change);
         }
     }
-    detail +=
+    message +=
         "MariaDB makes such a change only while @@system_versioning_alter_history is KEEP, "
         "which decides whether the rows already in the history read back under the new "
         "definition -- a decision about that data, so Schemata does not make it. Run "
         "SET SESSION system_versioning_alter_history = KEEP on the connection making the "
         "change and call again, or leave the table out of the model.\n";
-    throw schema_error(detail);
+    throw schema_error(message);
 }
 
 /// Refuse a table name this server would store under a name the library could
@@ -775,13 +775,13 @@ void guard_folded_table_names(driver::Connection& c, const Model& model) {
         return;
     }
 
-    std::string detail = detail::format("schemata: the model names {} table(s) this server "
-                                        "cannot keep under that name:\n",
-                                        problems.size());
+    std::string message = detail::format("schemata: the model names {} table(s) this server "
+                                         "cannot keep under that name:\n",
+                                         problems.size());
     for (const auto& p : problems) {
-        detail += detail::format("  - {}\n", p);
+        message += detail::format("  - {}\n", p);
     }
-    throw schema_error(detail);
+    throw schema_error(message);
 }
 
 /// Whether `columns` begins with `key`, column for column and in order.
@@ -951,13 +951,13 @@ void guard_bindings(const Model& model, const SchemaBindings& bindings, Dialect 
     if (problems.empty()) {
         return;
     }
-    std::string detail = detail::format("schemata: the model has {} foreign key problem(s) "
-                                        "across schemas:\n",
-                                        problems.size());
+    std::string message = detail::format("schemata: the model has {} foreign key problem(s) "
+                                         "across schemas:\n",
+                                         problems.size());
     for (const auto& p : problems) {
-        detail += detail::format("  - {}\n", p);
+        message += detail::format("  - {}\n", p);
     }
-    throw schema_error(detail);
+    throw schema_error(message);
 }
 
 /// Refuse a key this run would make into another schema that the server could
@@ -1266,13 +1266,13 @@ void guard_referenced_tables(driver::Connection& c, const SchemaSnapshot& snapsh
     if (problems.empty()) {
         return;
     }
-    std::string detail = detail::format("schemata: {} foreign key(s) into another schema could not "
-                                        "be made:\n",
-                                        problems.size());
+    std::string message = detail::format("schemata: {} foreign key(s) into another schema could not "
+                                         "be made:\n",
+                                         problems.size());
     for (const auto& p : problems) {
-        detail += detail::format("  - {}\n", p);
+        message += detail::format("  - {}\n", p);
     }
-    throw schema_error(detail);
+    throw schema_error(message);
 }
 
 /// Refuse to take away or change what a key in another schema stands on.
@@ -1493,15 +1493,15 @@ void guard_inbound_keys(driver::Connection& c, const SchemaSnapshot& snapshot,
     if (blocked.empty()) {
         return;
     }
-    std::string detail = "schemata: the model asks for changes a foreign key in another schema "
-                         "stands on, and MySQL refuses them while that key is there:\n";
+    std::string message = "schemata: the model asks for changes a foreign key in another schema "
+                          "stands on, and MySQL refuses them while that key is there:\n";
     for (const auto& b : blocked) {
-        detail += detail::format("  - {}\n", b);
+        message += detail::format("  - {}\n", b);
     }
-    detail += "Change or drop that key in its own schema first -- ensure that schema from a model "
-              "that no longer needs it -- then run this again. allow_destructive does not cover "
-              "it: the key is not this schema's to drop.\n";
-    throw schema_error(detail);
+    message += "Change or drop that key in its own schema first -- ensure that schema from a model "
+               "that no longer needs it -- then run this again. allow_destructive does not cover "
+               "it: the key is not this schema's to drop.\n";
+    throw schema_error(message);
 }
 
 void guard_model(const Model& model, Dialect dialect, const ValidateOptions& validation) {
@@ -1509,12 +1509,12 @@ void guard_model(const Model& model, Dialect dialect, const ValidateOptions& val
     if (problems.empty()) {
         return;
     }
-    std::string detail = detail::format("schemata: the model has {} problem(s):\n",
-                                        problems.size());
+    std::string message = detail::format("schemata: the model has {} problem(s):\n",
+                                         problems.size());
     for (const auto& p : problems) {
-        detail += detail::format("  - {}\n", p);
+        message += detail::format("  - {}\n", p);
     }
-    throw schema_error(detail);
+    throw schema_error(message);
 }
 
 /// Run `statements` with the session's `foreign_key_checks` at 0, MySQL
@@ -1617,7 +1617,7 @@ std::size_t apply(driver::Connection& c, const SchemaDiff& diff) {
 /// enforcement switched off -- would blame the rebuild for it and block
 /// every future schema change with a message naming the wrong table.
 void check_foreign_keys(driver::Connection& c, const std::vector<std::string>& tables) {
-    std::string detail;
+    std::string message;
     std::size_t found = 0;
 
     for (const auto& table : tables) {
@@ -1626,9 +1626,9 @@ void check_foreign_keys(driver::Connection& c, const std::vector<std::string>& t
         while (stmt->step()) {
             ++found;
             if (found <= 5) {
-                detail += detail::format("  - row {} of '{}' has no parent in '{}'\n",
-                                         stmt->get_int64(1), stmt->get_string(0),
-                                         stmt->get_string(2));
+                message += detail::format("  - row {} of '{}' has no parent in '{}'\n",
+                                          stmt->get_int64(1), stmt->get_string(0),
+                                          stmt->get_string(2));
             }
         }
     }
@@ -1638,7 +1638,7 @@ void check_foreign_keys(driver::Connection& c, const std::vector<std::string>& t
     }
     throw schema_error(detail::format(
         "schemata: the table rebuild left {} row(s) with no parent row, so it has been "
-        "rolled back:\n{}", found, detail));
+        "rolled back:\n{}", found, message));
 }
 
 /// Refuse schema work inside a transaction the caller owns.
@@ -1738,15 +1738,15 @@ void guard_views(const SchemaSnapshot& snapshot, const Model& model, const Schem
         }
     }
 
-    std::string detail;
+    std::string message;
     for (const auto& [table, column] : removed) {
         for (const auto& view : snapshot.views) {
             if (view.mentions(table) && view.mentions(column)) {
-                detail += detail::format("  - view '{}' names '{}.{}'\n", view.name, table, column);
+                message += detail::format("  - view '{}' names '{}.{}'\n", view.name, table, column);
             }
         }
     }
-    if (detail.empty()) {
+    if (message.empty()) {
         return;
     }
 
@@ -1757,7 +1757,7 @@ void guard_views(const SchemaSnapshot& snapshot, const Model& model, const Schem
         "check that would otherwise have stopped this. Drop or change the view first, "
         "then run this again. allow_destructive does not cover it: it says yes to losing "
         "rows, not to leaving the rest of the database broken.",
-        detail));
+        message));
 }
 
 /// Whether the database was last brought in line with exactly this model --
