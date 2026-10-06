@@ -1,0 +1,22 @@
+{
+  "id": "SCH-0032",
+  "summary": "Debug static archive sch_cored.lib is 94 MB: embedded CodeView (/Z7) instead of a separate PDB (Helbreath HB-0257)",
+  "status": "in_progress",
+  "severity": "medium",
+  "owner_area": "build",
+  "target_patch": "0.1.0-rc.17",
+  "tags": [
+    "peer_helbreath",
+    "build",
+    "requirement"
+  ],
+  "author": "peer",
+  "created": "2026-10-06T18:28:12Z",
+  "updated": "2026-10-06T18:28:35Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": []
+  },
+  "body": "Sent by Helbreath (session `Helbreath SDL3`) on 2026-10-06. Their record is HB-0257.\n\n**Version:** v0.1.0-rc.16 (eb0a1b8aa2f9495a093cf700823fdcd984c0279f), vendored 2026-10-01.\n\n**Seen:**\n- The Debug archive `sch_cored.lib` is 94 MB. It was 56 MB earlier in the rc series.\n- Helbreath vendors it into git (`external/schemata/lib/x64/debug/`), so every refresh stores a full copy. That is nine copies on one branch, about 680 MB.\n- GitHub warns past 50 MB and refuses files over 100 MB.\n\n**Expected:** a Debug archive a fraction of that size, with the debug info in a separate PDB rather than embedded in every object file.\n\n**Repro:**\n1. Build Debug with the CMake setup used for the rc.16 vendor drop (Helbreath `external/schemata/refresh.md`).\n2. Check the size of `sch_cored.lib`.\n3. Run `dumpbin /headers sch_cored.lib | findstr /c:\".debug$S\"` and compare with the Release archive. The bulk is embedded CodeView (/Z7-style).\n\n**Test (acceptance):**\n- After a Debug build, `sch_cored.lib` is under an agreed bound, e.g. 25 MB. It fails today at 94 MB.\n- A consumer still gets source-level debugging: link a tiny test exe against the Debug archive plus its PDB, set a breakpoint in a Schemata function, and confirm the symbols resolve.\n\n**Triage, 2026-10-06 (PM):**\n- Accepted: the requirement is complete (what, why, acceptance), so it starts now under the standing rule.\n- Measured locally: `out/build/dual/lib/Debug/sch_cored.lib` is 99,052,530 bytes (Oct 1 build). The driver archives are 2-4 MB. `cmake/SchemataTarget.cmake:18` sets `/Zi` for Release only.\n- Plan: Debug compiles the library targets with a separate PDB per target, named after the archive and installed beside it. The size bound and a relocated-consumer symbol check become tests.\n- Target: rc.17. Cutting the release stays the user's call.\n"
+}
