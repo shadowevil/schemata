@@ -2,6 +2,14 @@
 # through; ENVIRONMENT_MODIFICATION in the tests needs 3.22 on its own.
 cmake_minimum_required(VERSION 3.23)
 
+# MSVC's debug-information format as a target property (3.25), so the archives
+# can pin theirs whatever the flags or a parent project ask for: a PDB beside
+# each archive, never CodeView embedded in its objects. Before 3.25 the format
+# comes from the flags, as it always did.
+if(POLICY CMP0141)
+    cmake_policy(SET CMP0141 NEW)
+endif()
+
 project(Schemata
     VERSION      0.1.0
     DESCRIPTION  "Code-first relational mapping and schema management for C++"

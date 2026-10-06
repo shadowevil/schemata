@@ -52,6 +52,14 @@ sch_tests --in-process sqlite
 
 The `harness_crash` suite checks this and runs only when named.
 
+Two checks on MSVC, in Debug only, are about the archive rather than the
+library (SCH-0032). `debug_archive_size` fails when `sch_cored.lib` passes its
+bound in `tests/CMakeLists.txt`. `debug_archive_relocated` builds and installs
+`sch_core` on its own, copies the installed archive and its PDB into a
+directory of their own, and links and runs a program against the copy that
+must find a Schemata function's source line and parameters in its own PDB; see
+`debug_archive/relocate.cmake`. It takes about 45 seconds.
+
 ## Credentials
 
 Live-server suites read connection details from the environment. Nothing is

@@ -1,0 +1,33 @@
+# The Debug archive's size, against a bound (SCH-0032).
+#
+#   cmake -DARCHIVE=<sch_cored.lib> -DLIMIT=<bytes> -P size.cmake
+#
+# A consumer that vendors the archive keeps every copy of it in its history,
+# and a host such as GitHub refuses a file past 100 MB. sch_cored.lib reached
+# 99 MB in rc.16 and passes 100 MB under /Z7.
+
+if(NOT ARCHIVE OR NOT LIMIT)
+    message(FATAL_ERROR "size.cmake: pass -DARCHIVE=<archive> -DLIMIT=<bytes>")
+endif()
+if(NOT EXISTS "${ARCHIVE}")
+    message(FATAL_ERROR "size.cmake: no archive at ${ARCHIVE}")
+endif()
+
+file(SIZE "${ARCHIVE}" _size)
+get_filename_component(_name "${ARCHIVE}" NAME)
+message(STATUS "${_name}: ${_size} bytes, bound ${LIMIT}")
+
+# Its PDB, for the record; the bound is the archive's.
+get_filename_component(_dir "${ARCHIVE}" DIRECTORY)
+get_filename_component(_base "${ARCHIVE}" NAME_WE)
+if(EXISTS "${_dir}/${_base}.pdb")
+    file(SIZE "${_dir}/${_base}.pdb" _pdb)
+    message(STATUS "${_base}.pdb: ${_pdb} bytes")
+endif()
+
+if(_size GREATER LIMIT)
+    message(FATAL_ERROR
+        "${_name} is ${_size} bytes, over the bound of ${LIMIT}. Look for what put it there "
+        "before raising the bound: debug information embedded in the objects (/Z7) rather "
+        "than in a PDB, or /Ob0 on the archives (src/CMakeLists.txt).")
+endif()

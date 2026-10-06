@@ -200,6 +200,48 @@ if(TARGET sch_mysql AND TARGET sch_mariadb)
         PASS_REGULAR_EXPRESSION "schemata_link_error_sch_mysql_and_sch_mariadb_cannot_share_a_binary")
 endif()
 
+# The Debug archive, as a consumer that vendors it gets it (SCH-0032). MSVC
+# only: GCC's archives are a fraction of the size and need no PDB, and these
+# are questions about MSVC's debug information.
+#
+# debug_archive_size holds sch_cored.lib to a bound. It was 99 MB in rc.16:
+# the bulk was every inline function each object calls, emitted into every
+# object, and its debug information in the objects was under a third. /Ob1 on
+# the Debug archives (src/CMakeLists.txt) took it to 63 MB. The bound leaves
+# it room to grow and catches /Ob0 or embedded debug information (/Z7,
+# 124 MB) coming back; GitHub refuses a file over 100 MB.
+#
+# debug_archive_relocated copies the installed archive and its PDB somewhere
+# the build never was, and links and debugs a program against the copy: see
+# debug_archive/relocate.cmake. It builds sch_core again on its own, so it
+# runs in Debug only, like the size check.
+if(MSVC)
+    set(SCHEMATA_DEBUG_ARCHIVE_BOUND 70000000)
+    add_test(NAME debug_archive_size CONFIGURATIONS Debug
+        COMMAND "${CMAKE_COMMAND}"
+                "-DARCHIVE=$<TARGET_FILE:sch_core>"
+                "-DLIMIT=${SCHEMATA_DEBUG_ARCHIVE_BOUND}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/debug_archive/size.cmake")
+
+    set(_relocate_args
+        "-DSOURCE=${PROJECT_SOURCE_DIR}"
+        "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/debug_archive"
+        "-DGENERATOR=${CMAKE_GENERATOR}")
+    if(CMAKE_GENERATOR_PLATFORM)
+        list(APPEND _relocate_args "-DPLATFORM=${CMAKE_GENERATOR_PLATFORM}")
+    endif()
+    if(CMAKE_GENERATOR_TOOLSET)
+        list(APPEND _relocate_args "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}")
+    endif()
+    if(NOT CMAKE_CONFIGURATION_TYPES)
+        list(APPEND _relocate_args
+            "-DCXX=${CMAKE_CXX_COMPILER}" "-DC=${CMAKE_C_COMPILER}")
+    endif()
+    add_test(NAME debug_archive_relocated CONFIGURATIONS Debug
+        COMMAND "${CMAKE_COMMAND}" ${_relocate_args}
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/debug_archive/relocate.cmake")
+endif()
+
 # Included rather than added as a subdirectory, so the upgrade tests get the
 # skip code and the client libraries' loader path below like every other.
 if(SCHEMATA_BUILD_UPGRADE_TESTS)

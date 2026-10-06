@@ -1,4 +1,28 @@
 # ==========================================================================
+# Debug archives inline what is declared inline (MSVC /Ob1).
+#
+# CMake's Debug default is /Ob0, which emits every inline function each
+# object calls -- every std::string, std::vector, std::format and
+# std::variant member, a section, a symbol and a debug record apiece -- into
+# each of the objects that calls it. The linker keeps one copy; an archive
+# keeps them all, and they were most of the 99 MB sch_cored.lib reached in
+# rc.16, where its debug information was less than a third. /Ob1 inlines only
+# what the source marks inline, still with no optimisation (/Od): every
+# function defined in a .cpp keeps its frame, its locals and its breakpoints,
+# and an inline helper or a lambda is stepped through as lines of its caller.
+# It takes 37% off the archive (SCH-0032). Set here rather than per target,
+# because a per-target /Ob1 after the flags' /Ob0 draws warning D9025; and it
+# reaches only the targets below.
+# ==========================================================================
+if(MSVC)
+    if(CMAKE_CXX_FLAGS_DEBUG MATCHES "[/-]Ob0")
+        string(REGEX REPLACE "[/-]Ob0" "/Ob1" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
+    elseif(NOT CMAKE_CXX_FLAGS_DEBUG MATCHES "[/-]Ob[0-9]")
+        string(APPEND CMAKE_CXX_FLAGS_DEBUG " /Ob1")
+    endif()
+endif()
+
+# ==========================================================================
 # sch_core  --  the shared project
 #
 # Model, SQL builder, schema differ, query DSL, change tracker. Pure
@@ -143,6 +167,8 @@ if(SCHEMATA_BUILD_SQLITE)
         set_target_properties(sqlite3_amalgamation PROPERTIES
             FOLDER                    "Schemata/vendor"
             POSITION_INDEPENDENT_CODE ON)
+        # Installed beside sch_sqlite, so its PDB goes with it like ours.
+        schemata_archive_pdb(sqlite3_amalgamation)
         set(_sqlite_dep sqlite3_amalgamation)
         list(APPEND _schemata_vendor_targets sqlite3_amalgamation)
         set(SCHEMATA_SQLITE_STATUS "enabled (amalgamation)" PARENT_SCOPE)
@@ -282,4 +308,10 @@ if(SCHEMATA_STANDALONE)
                 EXPORT  SchemataMariadbTargets
                 ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
     endif()
+
+    # Each archive's PDB beside it (schemata_archive_pdb), so a program that
+    # links an installed archive, or a copy of one, can step into it.
+    foreach(_archive IN LISTS _schemata_targets _schemata_vendor_targets)
+        schemata_install_pdb(${_archive})
+    endforeach()
 endif()

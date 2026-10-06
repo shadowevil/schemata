@@ -966,6 +966,11 @@ Component names are the target names in lower case: `core`, `sqlite`,
 `mysql`, `mariadb`. Naming none asks for every archive the package was built
 with.
 
+On MSVC each archive in `lib/` has its PDB beside it -- `sch_cored.lib` and
+`sch_cored.pdb` -- which holds the archive's debug information. Copying an
+archive somewhere else, copy its `.pdb` into the same directory, or the link
+warns LNK4099 and the program cannot be stepped into Schemata.
+
 **Ask for what you link.** A static archive keeps its private dependencies in
 its link interface, so `Schemata::mysql` names the MySQL client and the
 package must find that client before the target can be used. A plain
@@ -1019,7 +1024,9 @@ ctest --test-dir out/build/vs -C Debug
 
 Suites: `core`, `expr`, `diff_order`, `harness_crash`, `sqlite`, `mysql`,
 `mariadb` and `link_guard`, plus `upgrade_*` and the `hbw_*` real-schema
-checks when those are enabled. Only the engine suites need a server, and they
+checks when those are enabled, and on MSVC in Debug `debug_archive_size` and
+`debug_archive_relocated`, which hold the Debug archive's size and debug it
+from a copy. Only the engine suites need a server, and they
 read credentials from the environment and **skip** rather than fail when
 unconfigured, so the suite stays green on a machine with no database. See
 [tests/README.md](tests/README.md).

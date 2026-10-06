@@ -3,6 +3,84 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## Unreleased
+
+What the pilot reported on rc.16 (SCH-0032): the Debug `sch_cored.lib` it
+vendors into git was 94 MB, up from 56 MB earlier in the series, close to the
+100 MB a host such as GitHub refuses. It took the bulk for debug information
+embedded in the objects. It was not: the archives were already built `/Zi`,
+with that information in a PDB, and measured with the debug information
+removed altogether the archive was still 70 MB. The bulk was the inline
+functions of the standard library -- `std::string`, `std::vector`,
+`std::format`, `std::variant` -- which a Debug build (`/Ob0`) emits out of line
+into every object that calls them, each with a section, its symbols and its
+debug record. The linker keeps one copy of each; an archive keeps all 29.
+
+### The Debug archives are smaller, and their PDBs install beside them
+
+- **The Debug archives inline what the source declares inline (`/Ob1`)**,
+  still with no optimisation (`/Od`). A function defined in a `.cpp` keeps its
+  frame, its locals and its breakpoints; an inline helper or a lambda is
+  stepped through as lines of the function that calls it. Measured on MSVC
+  19.51, Debug, rc.16 against now:
+
+  | archive | rc.16 | now |
+  |---|---|---|
+  | `sch_cored.lib` | 99,052,530 | 62,796,154 |
+  | `sch_mysqld.lib` | 3,605,712 | 2,372,916 |
+  | `sch_mariadbd.lib` | 3,580,966 | 2,342,800 |
+  | `sch_sqlited.lib` | 2,338,686 | 1,496,174 |
+
+  `sch_cored.pdb` is 7,122,944 bytes built clean, as before (7,131,136). The Release
+  archives, already `/Ob2`, are unchanged: `sch_core.lib` is 44,284,708 bytes
+  and its PDB 6,885,376 built clean. `sqlite3_amalgamationd.lib` is C and unchanged.
+- **Not under 25 MB, the bound first asked for.** What is left is the same
+  instantiations, one copy per object, and most of it is their names.
+  Compiling the archive's sources as one unit would keep one copy, measured at
+  34 MB built as three; it needs a dozen file-local helpers that share a name
+  across files renamed first, and is not done here.
+- **Each archive's compiler PDB is named after it and written beside it**:
+  `sch_cored.pdb` beside `sch_cored.lib`, `sch_core.pdb` beside `sch_core.lib`,
+  and so for every engine and for the SQLite amalgamation's archive. A
+  generator chose the name and place before; Visual Studio happened to choose
+  these.
+- **`cmake --install` installs them**, beside the archives in `lib/`. It
+  installed none before.
+- **The format is pinned to a PDB** (`/Zi`) for Debug, Release and
+  RelWithDebInfo, by the `MSVC_DEBUG_INFORMATION_FORMAT` property under policy
+  CMP0141, so neither the flags nor a parent project's
+  `CMAKE_MSVC_DEBUG_INFORMATION_FORMAT` can embed it in the objects (`/Z7`
+  made `sch_cored.lib` 124 MB). CMake before 3.25 has no such policy and reads
+  the format from the flags, as it did.
+- **Two tests hold it there**, MSVC and Debug only. `debug_archive_size` fails
+  when `sch_cored.lib` passes 70,000,000 bytes. `debug_archive_relocated`
+  builds and installs `sch_core` on its own, copies the installed archive and
+  PDB into a directory the build never wrote to, removes the PDB the build
+  wrote, and links a program against the copy with `/DEBUG`: the link must not
+  warn LNK4099, and the program must find `schemata::quote_identifier` in its
+  own PDB with its file, line and parameters. Against the copy without its
+  PDB, the same link has to warn LNK4099, which is what shows the PDB is found
+  beside the copy and nowhere else.
+
+### Upgrading from rc.16
+
+- **If you copy the Debug archives somewhere -- vendor them into your tree --
+  copy each one's `.pdb` with it, into the same directory.** `sch_cored.lib`
+  needs `sch_cored.pdb` beside it, `sch_mysqld.lib` needs `sch_mysqld.pdb`,
+  and so on. The linker looks for it first where the archive was built and
+  then beside the archive, so a copy without its PDB links with warning
+  LNK4099 and the program cannot be stepped into Schemata; that was true of
+  rc.16 as well. The PDB is about 7 MB for `sch_core` and 1 to 1.5 MB for
+  each engine. The Release archives have PDBs too, wanted the same way where
+  a Release build is to be debugged.
+- **An install holds the PDBs in `lib/`.** A script that lists what it takes
+  from an install, or checks an install's contents, sees `.pdb` files it did
+  not see before. A GCC or Clang build on Linux or macOS installs none.
+- **Nothing to rebuild beyond the usual.** The archives' symbols and the
+  runtime library they ask for are unchanged; the Debug ones are compiled
+  `/Ob1` where they were `/Ob0`, which a program linking them neither sees nor
+  needs to match.
+
 ## v0.1.0-rc.16 -- 2026-10-01
 
 What the pilot measured on rc.15 (SCH-0028): its saves send a multi-row write

@@ -236,12 +236,19 @@ an undefined symbol.
 
 ---
 
-## Two settings that catch people out
+## Three things that catch people out
 
 **`CMAKE_DEBUG_POSTFIX` is `d`.** Debug archives are `sch_cored.lib` beside
 release `sch_core.lib`, so both configurations coexist in one install tree. If
 you are naming library files by hand rather than linking the CMake targets,
 that `d` is why the Debug link cannot find them.
+
+**On MSVC an archive's debug information is in a PDB beside it.**
+`sch_cored.lib` comes with `sch_cored.pdb`, in the build's `lib/<config>/` and
+in an install's `lib/`. If you copy the archives into your own tree, copy each
+`.pdb` into the same directory as its `.lib`: the linker looks for it where the
+archive was built and then beside the archive, and without it the link warns
+LNK4099 and your program cannot be stepped into Schemata.
 
 **`SCHEMATA_STATIC_RUNTIME`** switches MSVC to `/MT`. Your application and
 every archive it links must agree about the runtime, so if your project uses
