@@ -72,7 +72,8 @@ debug record. The linker keeps one copy of each; an archive keeps all 29.
   **the parent decides**, because CMP0141 is fixed at the parent's
   `project()`. Under NEW -- a parent at `cmake_minimum_required` 3.25 or later
   -- its `CMAKE_MSVC_DEBUG_INFORMATION_FORMAT` decides every configuration
-  where it sets one, and a PDB is pinned where it does not. Under OLD -- below
+  where it sets one: a configuration it names no format for, Release
+  included, gets none. A PDB is pinned where it sets none. Under OLD -- below
   3.25 -- its `CMAKE_CXX_FLAGS_DEBUG` decides Debug, and Release gets `/Zi`
   from Schemata, as in rc.16. A parent that asks for `/Z7` gets `/Z7` and the
   larger archive. CMake before 3.25 reads the format from the flags, as it

@@ -22,8 +22,8 @@ function(schemata_configure_target target)
         # The format comes from the flags or from the format property,
         # whichever CMP0141 said where the language was enabled: at the
         # top-level project(), which is ours only when we are the top level.
-        # CMake leaves CMAKE_MSVC_DEBUG_INFORMATION_FORMAT_DEFAULT set exactly
-        # when that was NEW (and unset before 3.25).
+        # CMake leaves CMAKE_MSVC_DEBUG_INFORMATION_FORMAT_DEFAULT set and
+        # non-empty exactly when that was NEW (and unset before 3.25).
         #
         # Ours, the property is set and pins a PDB whatever the flags or
         # -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT ask. Vendored, the parent's

@@ -10,7 +10,8 @@
 #
 # Code only: string and character literals, // comments and /* */ comments
 # are taken out of each line before it is searched, so prose that names
-# std::format( is no hit.
+# std::format( is no hit. Raw strings (R"(...)") are not handled; src/ has
+# none.
 
 if(NOT SOURCE OR NOT IS_DIRECTORY "${SOURCE}")
     message(FATAL_ERROR "no_direct_std_format.cmake: pass -DSOURCE=<src directory>")
@@ -40,8 +41,10 @@ foreach(_file IN LISTS _files)
     foreach(_line IN LISTS _lines)
         math(EXPR _number "${_number} + 1")
         # Literals first, so a quote cannot open or close a comment.
-        string(REGEX REPLACE "\"([^\"\\\\]|\\\\.)*\"" "\"\"" _line "${_line}")
-        string(REGEX REPLACE "'([^'\\\\]|\\\\.)*'" "''" _line "${_line}")
+        # One pass for both, so a quote inside the other kind ('"') is
+        # read as part of its literal and cannot hide what follows.
+        string(REGEX REPLACE "\"([^\"\\\\]|\\\\.)*\"|'([^'\\\\]|\\\\.)*'" "\"\"" _line
+               "${_line}")
         set(_code "")
         while(NOT _line STREQUAL "")
             if(_in_block)
