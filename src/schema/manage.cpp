@@ -23,6 +23,8 @@
 #include <schemata/schema/snapshot.h>
 #include <schemata/sql/ddl.h>
 
+#include "core/format.h"
+
 namespace schemata {
 
 namespace detail {
@@ -51,7 +53,7 @@ std::string binding_record(const Model& model, const SchemaBindings& bindings,
     }
     std::string out;
     for (const auto& [alias, name] : used) {
-        out += std::format("{}={}\n", alias, name);
+        out += detail::format("{}={}\n", alias, name);
     }
     return out;
 }
@@ -81,13 +83,13 @@ void create_meta_table(driver::Connection& c) {
     const auto value = quote_identifier("value", c.dialect());
 
     if (is_mysql_family(c.dialect())) {
-        c.execute(std::format(
+        c.execute(detail::format(
             "CREATE TABLE IF NOT EXISTS {} ("
             "{} VARCHAR(64) NOT NULL, {} TEXT NOT NULL, PRIMARY KEY ({})"
             ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
             table, key, value, key));
     } else {
-        c.execute(std::format(
+        c.execute(detail::format(
             "CREATE TABLE IF NOT EXISTS {} ({} TEXT NOT NULL PRIMARY KEY, {} TEXT NOT NULL){}",
             table, key, value, detail::sqlite_strict_suffix(c)));
     }
@@ -103,12 +105,12 @@ void record_value(driver::Connection& c, std::string_view name, const std::strin
 
     const auto sql =
         is_mysql_family(c.dialect())
-            ? std::format("INSERT INTO {} ({}, {}) VALUES (?, ?) "
-                          "ON DUPLICATE KEY UPDATE {} = VALUES({})",
-                          table, key, value, value, value)
-            : std::format("INSERT INTO {} ({}, {}) VALUES (?, ?) "
-                          "ON CONFLICT({}) DO UPDATE SET {} = excluded.{}",
-                          table, key, value, key, value, value);
+            ? detail::format("INSERT INTO {} ({}, {}) VALUES (?, ?) "
+                             "ON DUPLICATE KEY UPDATE {} = VALUES({})",
+                             table, key, value, value, value)
+            : detail::format("INSERT INTO {} ({}, {}) VALUES (?, ?) "
+                             "ON CONFLICT({}) DO UPDATE SET {} = excluded.{}",
+                             table, key, value, key, value, value);
 
     auto stmt = c.prepare(sql);
     stmt->bind(0, name);
@@ -180,7 +182,7 @@ void settle_alignment(driver::Connection& c, const Alignment& wanted) {
         if (byte == '\'') {
             out += "''";
         } else if (byte < 0x20 || byte >= 0x7F) {
-            out += std::format("\\x{:02X}", byte);
+            out += detail::format("\\x{:02X}", byte);
         } else {
             out += value[i];
         }
@@ -237,14 +239,14 @@ void settle_rows(driver::Connection& connection, SchemaDiff& diff, const DiffOpt
         }
     };
     const auto not_asked = [](SchemaOperation& op, const std::string& why) {
-        op.description += std::format(" (the table could not be asked: {})", why);
+        op.description += detail::format(" (the table could not be asked: {})", why);
     };
 
     for (auto& op : diff.operations) {
         if (op.needs_empty_table) {
             bool rows = false;
             try {
-                auto stmt = connection.prepare(std::format(
+                auto stmt = connection.prepare(detail::format(
                     "SELECT 1 FROM {} LIMIT 1", quote_identifier(op.table, dialect)));
                 rows = stmt->step();
             } catch (const query_error& e) {
@@ -258,7 +260,7 @@ void settle_rows(driver::Connection& connection, SchemaDiff& diff, const DiffOpt
             if (!refuse || (is_mysql_family(dialect) && options.allow_destructive)) {
                 continue;
             }
-            refused += std::format("  - {}\n", op.description);
+            refused += detail::format("  - {}\n", op.description);
             continue;
         }
 
@@ -278,7 +280,7 @@ void settle_rows(driver::Connection& connection, SchemaDiff& diff, const DiffOpt
             if (*n == 0) {
                 continue;
             }
-            breaking += std::format(" -- {} row(s) {}", *n, probe.breaks);
+            breaking += detail::format(" -- {} row(s) {}", *n, probe.breaks);
             if (probe.example_sql.empty()) {
                 continue;
             }
@@ -290,7 +292,7 @@ void settle_rows(driver::Connection& connection, SchemaDiff& diff, const DiffOpt
                         values += values.empty() ? "" : ", ";
                         values += shown_value(*stmt, i);
                     }
-                    breaking += std::format(", {} = ({})", probe.example_is, values);
+                    breaking += detail::format(", {} = ({})", probe.example_is, values);
                 }
             } catch (const query_error&) {
                 // The count is what matters; the example only helps.
@@ -308,7 +310,7 @@ void settle_rows(driver::Connection& connection, SchemaDiff& diff, const DiffOpt
     if (refused.empty()) {
         return;
     }
-    throw schema_error(std::format(
+    throw schema_error(detail::format(
         "schemata: the model adds a NOT NULL column with no default to a table that has rows, "
         "and there is nothing to fill them with:\n{}"
         "Give the column a DEFAULT, or carry the rows across in a before_schema migration -- "
@@ -330,12 +332,12 @@ void guard_destructive(const SchemaDiff& diff, const DiffOptions& options) {
         return;
     }
 
-    std::string detail = std::format(
+    std::string detail = detail::format(
         "schemata: refusing to apply {} destructive operation(s); "
         "set DiffOptions::allow_destructive for this call if that is intended:\n",
         risky.size());
     for (const SchemaOperation* op : risky) {
-        detail += std::format("  - {}\n", op->description);
+        detail += detail::format("  - {}\n", op->description);
     }
     throw schema_error(detail);
 }
@@ -400,7 +402,7 @@ void guard_server(driver::Connection& c, const Model& model,
         if (!checks_enforced) {
             for (const auto& column : table.columns) {
                 if (column.check) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "{}.{} declares a CHECK; MySQL parsed and ignored CHECK "
                         "constraints before 8.0.16 and this server reports {}, so the "
                         "rule would be reported as applied and enforce nothing",
@@ -408,7 +410,7 @@ void guard_server(driver::Connection& c, const Model& model,
                 }
             }
             for (const auto& check : table.checks) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "'{}' on {} declares a CHECK; MySQL parsed and ignored CHECK "
                     "constraints before 8.0.16 and this server reports {}, so the "
                     "rule would be reported as applied and enforce nothing",
@@ -432,7 +434,7 @@ void guard_server(driver::Connection& c, const Model& model,
                 (*column.default_sql == "NULL" || *column.default_sql == "null");
 
             if (column.default_sql && !null_default && lob) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "{}.{} declares a default and renders as {}; MariaDB could not "
                     "give one a default before 10.2.1 and this server reports {}. "
                     "Give the column a max_length so it renders as VARCHAR, or drop "
@@ -448,11 +450,11 @@ void guard_server(driver::Connection& c, const Model& model,
         return;
     }
 
-    std::string detail = std::format("schemata: the model asks for {} thing(s) this "
-                                     "server cannot store:\n",
-                                     problems.size());
+    std::string detail = detail::format("schemata: the model asks for {} thing(s) this "
+                                        "server cannot store:\n",
+                                        problems.size());
     for (const auto& p : problems) {
-        detail += std::format("  - {}\n", p);
+        detail += detail::format("  - {}\n", p);
     }
     throw schema_error(detail);
 }
@@ -472,13 +474,13 @@ void guard_strict_tables(driver::Connection& c, const SchemaSnapshot& snapshot,
     std::string names;
     for (const auto& table : model.tables()) {
         if (table.strict) {
-            names += std::format("{}'{}'", names.empty() ? "" : ", ", table.name);
+            names += detail::format("{}'{}'", names.empty() ? "" : ", ", table.name);
         }
     }
     if (names.empty()) {
         return;
     }
-    throw schema_error(std::format(
+    throw schema_error(detail::format(
         "schemata: the model declares {} STRICT, which SQLite added in 3.37.0; this "
         "connection reports SQLite {}",
         names, c.server_version()));
@@ -551,7 +553,7 @@ void guard_storage_engines(const SchemaSnapshot& snapshot, const Model& model) {
                 if (enforces(live->engine)) {
                     continue;
                 }
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "foreign key '{}' on '{}' needs table '{}' to enforce it, and that table is "
                     "on the {} storage engine, which accepts a foreign key and keeps only an "
                     "index. Move the table to InnoDB (ALTER TABLE {} ENGINE=InnoDB), or take the "
@@ -566,11 +568,11 @@ void guard_storage_engines(const SchemaSnapshot& snapshot, const Model& model) {
         return;
     }
 
-    std::string detail = std::format("schemata: the model declares {} foreign key(s) this "
-                                     "database cannot enforce:\n",
-                                     problems.size());
+    std::string detail = detail::format("schemata: the model declares {} foreign key(s) this "
+                                        "database cannot enforce:\n",
+                                        problems.size());
     for (const auto& p : problems) {
-        detail += std::format("  - {}\n", p);
+        detail += detail::format("  - {}\n", p);
     }
     throw schema_error(detail);
 }
@@ -676,13 +678,13 @@ void guard_versioned_tables(const SchemaSnapshot& snapshot, const Model& model,
     std::string detail = "schemata: the model asks for changes MariaDB will not make to a "
                          "system-versioned table:\n";
     for (const auto& [table, changes] : blocked) {
-        detail += std::format(
+        detail += detail::format(
             "  - table '{}' is system-versioned, and the server refuses to add, change or "
             "drop a column on it, to move its primary key, or to create a unique index over "
             "it (4119). {} operation(s) in this run do that:\n",
             table, changes.size());
         for (const auto& change : changes) {
-            detail += std::format("      {}\n", change);
+            detail += detail::format("      {}\n", change);
         }
     }
     detail +=
@@ -760,7 +762,7 @@ void guard_folded_table_names(driver::Connection& c, const Model& model) {
             continue;
         }
 
-        problems.push_back(std::format(
+        problems.push_back(detail::format(
             "table '{}' would be stored as '{}'. This server folds table names "
             "(lower_case_table_names = {}) by its own character set, which lower-cases "
             "more than the ASCII letters Schemata can follow, so the table could never be "
@@ -773,11 +775,11 @@ void guard_folded_table_names(driver::Connection& c, const Model& model) {
         return;
     }
 
-    std::string detail = std::format("schemata: the model names {} table(s) this server "
-                                     "cannot keep under that name:\n",
-                                     problems.size());
+    std::string detail = detail::format("schemata: the model names {} table(s) this server "
+                                        "cannot keep under that name:\n",
+                                        problems.size());
     for (const auto& p : problems) {
-        detail += std::format("  - {}\n", p);
+        detail += detail::format("  - {}\n", p);
     }
     throw schema_error(detail);
 }
@@ -833,12 +835,12 @@ void guard_bindings(const Model& model, const SchemaBindings& bindings, Dialect 
             if (fk.referenced_schema.empty()) {
                 continue;
             }
-            const auto target = std::format("{}.{}", fk.referenced_schema, fk.referenced_table);
+            const auto target = detail::format("{}.{}", fk.referenced_schema, fk.referenced_table);
 
             const auto it = bindings.find(fk.referenced_schema);
             if (it == bindings.end() || it->second.name.empty()) {
                 if (unbound.insert(fk.referenced_schema).second) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "foreign key '{}' on '{}' references {}, and this run binds no schema "
                         "to '{}'. Say where it is in DiffOptions::schema_bindings -- "
                         "{{\"{}\", \"<the schema's name on this server>\"}} -- or pass the same "
@@ -853,7 +855,7 @@ void guard_bindings(const Model& model, const SchemaBindings& bindings, Dialect 
             if (const auto bad = identifier_problem(it->second.name, dialect)) {
                 if (misnamed.insert(fk.referenced_schema).second) {
                     const auto& name = it->second.name;
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "the schema alias '{}' is bound to '{}', which cannot be a schema's "
                         "name: {}",
                         fk.referenced_schema, detail::before_nul(name), *bad));
@@ -867,7 +869,7 @@ void guard_bindings(const Model& model, const SchemaBindings& bindings, Dialect 
             const Model& other  = *it->second.model;
             const Table* parent = other.find_table(fk.referenced_table);
             if (parent == nullptr) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "foreign key '{}' on '{}' references {}, and the model bound to '{}' has no "
                     "table '{}'",
                     fk.name, table.name, target, fk.referenced_schema, fk.referenced_table));
@@ -879,7 +881,7 @@ void guard_bindings(const Model& model, const SchemaBindings& bindings, Dialect 
                 const Column* remote = parent->find_column(fk.referenced_columns[i]);
                 if (remote == nullptr) {
                     complete = false;
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "foreign key '{}' on '{}' references column '{}' of {}, which the model "
                         "bound to '{}' does not map",
                         fk.name, table.name, fk.referenced_columns[i], target,
@@ -898,7 +900,7 @@ void guard_bindings(const Model& model, const SchemaBindings& bindings, Dialect 
                         detail::modelled_collation(*remote, other.collations(), dialect);
                     if (!mine.empty() && !theirs.empty() &&
                         !detail::same_collation(mine, theirs)) {
-                        problems.push_back(std::format(
+                        problems.push_back(detail::format(
                             "foreign key '{}' pairs {}.{}, collated {}, with {}.{}, collated "
                             "{} by the model bound to '{}'; MySQL refuses a key whose two "
                             "sides compare text differently (3780). Give both columns the "
@@ -909,7 +911,7 @@ void guard_bindings(const Model& model, const SchemaBindings& bindings, Dialect 
                 }
                 if (local != nullptr && (is_integer(local->type) || is_integer(remote->type)) &&
                     local->type != remote->type) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "foreign key '{}' pairs {}.{}, a {}, with {}.{}, a {}; MySQL refuses a "
                         "key whose two sides are integers of different widths or signedness "
                         "(3780)",
@@ -935,7 +937,7 @@ void guard_bindings(const Model& model, const SchemaBindings& bindings, Dialect 
                                     same_ascii(column.name, fk.referenced_columns.front()));
             }
             if (!unique) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "foreign key '{}' on '{}' references ({}) of {}, which the model bound to "
                     "'{}' makes neither the primary key nor a unique index. MySQL 8.4 refuses a "
                     "key onto anything else; declare a unique index over exactly those columns "
@@ -949,11 +951,11 @@ void guard_bindings(const Model& model, const SchemaBindings& bindings, Dialect 
     if (problems.empty()) {
         return;
     }
-    std::string detail = std::format("schemata: the model has {} foreign key problem(s) "
-                                     "across schemas:\n",
-                                     problems.size());
+    std::string detail = detail::format("schemata: the model has {} foreign key problem(s) "
+                                        "across schemas:\n",
+                                        problems.size());
     for (const auto& p : problems) {
-        detail += std::format("  - {}\n", p);
+        detail += detail::format("  - {}\n", p);
     }
     throw schema_error(detail);
 }
@@ -1103,8 +1105,8 @@ void guard_referenced_tables(driver::Connection& c, const SchemaSnapshot& snapsh
         const auto quoted = quote_identifier(table, c.dialect());
         return snapshot.schema.empty()
                    ? quoted
-                   : std::format("{}.{}", quote_identifier(snapshot.schema, c.dialect()),
-                                 quoted);
+                   : detail::format("{}.{}", quote_identifier(snapshot.schema, c.dialect()),
+                                    quoted);
     };
 
     std::vector<std::string> problems;
@@ -1125,26 +1127,27 @@ void guard_referenced_tables(driver::Connection& c, const SchemaSnapshot& snapsh
                 continue;
             }
 
-            const auto where = std::format("'{}' (bound to '{}')", name, fk.referenced_schema);
-            const auto what  = std::format("foreign key '{}' on '{}' references {}.{}", fk.name,
+            const auto where =
+                detail::format("'{}' (bound to '{}')", name, fk.referenced_schema);
+            const auto what  = detail::format("foreign key '{}' on '{}' references {}.{}", fk.name,
                                           table.name, fk.referenced_schema, fk.referenced_table);
             const Remote& r = remote(name, fk.referenced_table);
             if (!r.schema) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "{}, and this server has no schema {}. Ensure '{}' first: a key can only be "
                     "made once the table it references exists",
                     what, where, fk.referenced_schema));
                 continue;
             }
             if (!r.table) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "{}, and schema {} has no table '{}'. Ensure '{}' first: a key can only be "
                     "made once the table it references exists",
                     what, where, fk.referenced_table, fk.referenced_schema));
                 continue;
             }
             if (!r.engine.empty() && lower(r.engine) != "innodb") {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "{}, and {}.{} is on the {} storage engine, which keeps no foreign key; "
                     "move it to InnoDB",
                     what, name, fk.referenced_table, r.engine));
@@ -1156,9 +1159,9 @@ void guard_referenced_tables(driver::Connection& c, const SchemaSnapshot& snapsh
                 const auto found = r.columns.find(lower(fk.referenced_columns[i]));
                 if (found == r.columns.end()) {
                     complete = false;
-                    problems.push_back(std::format("{}, and {}.{} has no column '{}'", what, name,
-                                                   fk.referenced_table,
-                                                   fk.referenced_columns[i]));
+                    problems.push_back(detail::format("{}, and {}.{} has no column '{}'", what, name,
+                                                      fk.referenced_table,
+                                                      fk.referenced_columns[i]));
                     continue;
                 }
                 const Column* local =
@@ -1189,7 +1192,7 @@ void guard_referenced_tables(driver::Connection& c, const SchemaSnapshot& snapsh
                     if (!mine.empty() && !detail::same_collation(mine, theirs)) {
                         problems.push_back(
                             moving
-                                ? std::format(
+                                ? detail::format(
                                       "{}, and this run moves {}.{} from {} to {} while "
                                       "{}.{}.{} is collated {}. MySQL cannot add the key back "
                                       "across the two (3780), and would leave it dropped; a "
@@ -1205,7 +1208,7 @@ void guard_referenced_tables(driver::Connection& c, const SchemaSnapshot& snapsh
                                       quote_identifier(fk.name, c.dialect()),
                                       fk.referenced_schema, fk.referenced_table,
                                       fk.referenced_columns[i], mine, table.name, local->name)
-                                : std::format(
+                                : detail::format(
                                       "{}, and pairs {}.{}, collated {}, with {}.{}.{}, "
                                       "collated {}; MySQL refuses a key whose two sides "
                                       "compare text differently (3780)",
@@ -1224,7 +1227,7 @@ void guard_referenced_tables(driver::Connection& c, const SchemaSnapshot& snapsh
                 }
                 const bool remote_unsigned = column_type.find("unsigned") != std::string::npos;
                 if (wanted != data_type || is_unsigned(local->type) != remote_unsigned) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "{}, and pairs {}.{}, a {}, with {}.{}.{}, which is {}; MySQL refuses a "
                         "key whose two sides are integers of different widths or signedness "
                         "(3780)",
@@ -1243,7 +1246,7 @@ void guard_referenced_tables(driver::Connection& c, const SchemaSnapshot& snapsh
                                : leads_with(index.second, fk.referenced_columns);
                 });
             if (!covered && standard_keys_only) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "{}, and ({}), in that order, are neither the primary key of {}.{} nor a "
                     "unique index over exactly those columns. This server refuses a key onto "
                     "anything else (restrict_fk_on_non_standard_key, 6125); give the table such "
@@ -1251,7 +1254,7 @@ void guard_referenced_tables(driver::Connection& c, const SchemaSnapshot& snapsh
                     what, column_list(fk.referenced_columns), name, fk.referenced_table,
                     fk.referenced_schema));
             } else if (!covered) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "{}, and no index of {}.{} begins with ({}) in that order, which MySQL needs "
                     "in order to enforce the key (1822); give the table one in '{}' first",
                     what, name, fk.referenced_table, column_list(fk.referenced_columns),
@@ -1263,11 +1266,11 @@ void guard_referenced_tables(driver::Connection& c, const SchemaSnapshot& snapsh
     if (problems.empty()) {
         return;
     }
-    std::string detail = std::format("schemata: {} foreign key(s) into another schema could not "
-                                     "be made:\n",
-                                     problems.size());
+    std::string detail = detail::format("schemata: {} foreign key(s) into another schema could not "
+                                        "be made:\n",
+                                        problems.size());
     for (const auto& p : problems) {
-        detail += std::format("  - {}\n", p);
+        detail += detail::format("  - {}\n", p);
     }
     throw schema_error(detail);
 }
@@ -1300,7 +1303,7 @@ void guard_inbound_keys(driver::Connection& c, const SchemaSnapshot& snapshot,
     const auto alias_of = [&](const std::string& schema) -> std::string {
         for (const auto& [alias, binding] : bindings) {
             if (snapshot.same_table_name(binding.name, schema)) {
-                return std::format(" (bound here as '{}')", alias);
+                return detail::format(" (bound here as '{}')", alias);
             }
         }
         return {};
@@ -1433,7 +1436,7 @@ void guard_inbound_keys(driver::Connection& c, const SchemaSnapshot& snapshot,
             if (!hit) {
                 continue;
             }
-            blocked.push_back(std::format(
+            blocked.push_back(detail::format(
                 "{}: foreign key '{}' on {}.{}{} references {} ({})", op.description, key.name,
                 key.schema, key.table, alias_of(key.schema), live->name,
                 column_list(key.referenced_columns)));
@@ -1473,7 +1476,7 @@ void guard_inbound_keys(driver::Connection& c, const SchemaSnapshot& snapshot,
             if (holder.empty()) {
                 continue;
             }
-            blocked.back() += std::format(
+            blocked.back() += detail::format(
                 ". {}.{}.{} is collated {}, and MySQL moves neither end of a text key "
                 "alone (3780); a run moves the columns of its own schema only. The order "
                 "that works: take the key off by hand -- ALTER TABLE {}.{} DROP FOREIGN KEY "
@@ -1493,7 +1496,7 @@ void guard_inbound_keys(driver::Connection& c, const SchemaSnapshot& snapshot,
     std::string detail = "schemata: the model asks for changes a foreign key in another schema "
                          "stands on, and MySQL refuses them while that key is there:\n";
     for (const auto& b : blocked) {
-        detail += std::format("  - {}\n", b);
+        detail += detail::format("  - {}\n", b);
     }
     detail += "Change or drop that key in its own schema first -- ensure that schema from a model "
               "that no longer needs it -- then run this again. allow_destructive does not cover "
@@ -1506,10 +1509,10 @@ void guard_model(const Model& model, Dialect dialect, const ValidateOptions& val
     if (problems.empty()) {
         return;
     }
-    std::string detail = std::format("schemata: the model has {} problem(s):\n",
-                                     problems.size());
+    std::string detail = detail::format("schemata: the model has {} problem(s):\n",
+                                        problems.size());
     for (const auto& p : problems) {
-        detail += std::format("  - {}\n", p);
+        detail += detail::format("  - {}\n", p);
     }
     throw schema_error(detail);
 }
@@ -1527,7 +1530,7 @@ void run_unchecked(driver::Connection& c, const std::vector<std::string>& statem
         }
     }
     const auto restore = [&] {
-        c.execute(std::format("SET SESSION foreign_key_checks = {}", was != 0 ? 1 : 0));
+        c.execute(detail::format("SET SESSION foreign_key_checks = {}", was != 0 ? 1 : 0));
     };
 
     c.execute("SET SESSION foreign_key_checks = 0");
@@ -1556,7 +1559,7 @@ std::size_t apply(driver::Connection& c, const SchemaDiff& diff) {
     std::size_t applied = 0;
     for (const auto& op : diff.operations) {
         if (op.statements.empty()) {
-            throw schema_error(std::format(
+            throw schema_error(detail::format(
                 "schemata: operation '{}' on '{}' carries no statements -- {}. "
                 "This is a defect in the differ, not something the schema did.",
                 to_string(op.kind), op.table, op.description));
@@ -1618,14 +1621,14 @@ void check_foreign_keys(driver::Connection& c, const std::vector<std::string>& t
     std::size_t found = 0;
 
     for (const auto& table : tables) {
-        auto stmt = c.prepare(std::format("PRAGMA foreign_key_check({})",
-                                          quote_identifier(table, c.dialect())));
+        auto stmt = c.prepare(detail::format("PRAGMA foreign_key_check({})",
+                                             quote_identifier(table, c.dialect())));
         while (stmt->step()) {
             ++found;
             if (found <= 5) {
-                detail += std::format("  - row {} of '{}' has no parent in '{}'\n",
-                                      stmt->get_int64(1), stmt->get_string(0),
-                                      stmt->get_string(2));
+                detail += detail::format("  - row {} of '{}' has no parent in '{}'\n",
+                                         stmt->get_int64(1), stmt->get_string(0),
+                                         stmt->get_string(2));
             }
         }
     }
@@ -1633,7 +1636,7 @@ void check_foreign_keys(driver::Connection& c, const std::vector<std::string>& t
     if (found == 0) {
         return;
     }
-    throw schema_error(std::format(
+    throw schema_error(detail::format(
         "schemata: the table rebuild left {} row(s) with no parent row, so it has been "
         "rolled back:\n{}", found, detail));
 }
@@ -1655,7 +1658,7 @@ void refuse_inside_a_transaction(const driver::Connection& connection,
     if (!connection.in_transaction()) {
         return;
     }
-    throw schema_error(std::format(
+    throw schema_error(detail::format(
         "schemata: {} cannot run inside a transaction you opened. On MySQL and MariaDB "
         "DDL commits implicitly, so the schema change would end your transaction without "
         "saying so and a later rollback would silently do nothing. Finish the "
@@ -1739,7 +1742,7 @@ void guard_views(const SchemaSnapshot& snapshot, const Model& model, const Schem
     for (const auto& [table, column] : removed) {
         for (const auto& view : snapshot.views) {
             if (view.mentions(table) && view.mentions(column)) {
-                detail += std::format("  - view '{}' names '{}.{}'\n", view.name, table, column);
+                detail += detail::format("  - view '{}' names '{}.{}'\n", view.name, table, column);
             }
         }
     }
@@ -1747,7 +1750,7 @@ void guard_views(const SchemaSnapshot& snapshot, const Model& model, const Schem
         return;
     }
 
-    throw schema_error(std::format(
+    throw schema_error(detail::format(
         "schemata: refusing to remove a column a view still names:\n{}"
         "SQLite does not rewrite a view when a column it reads goes away, so the view "
         "would fail on every read from then on -- and a table rebuild switches off the "
@@ -1808,22 +1811,22 @@ void guard_views(const SchemaSnapshot& snapshot, const Model& model, const Schem
         // To the second, in UTC: `20260930_141503`, which sorts as the time does.
         const auto now =
             std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
-        name = std::format("{}__bk_{:%Y%m%d_%H%M%S}", schema, now);
+        name = detail::format("{}__bk_{:%Y%m%d_%H%M%S}", schema, now);
         // In characters, as identifier_problem() and the server count them:
         // the schema's name is the server's, so it is UTF-8, and a character
         // is every byte that does not continue one.
         const auto characters = static_cast<std::size_t>(std::ranges::count_if(
             name, [](char c) { return (static_cast<unsigned char>(c) & 0xC0) != 0x80; }));
         if (characters > detail::max_schema_name_length) {
-            throw schema_error(std::format(
+            throw schema_error(detail::format(
                 "schemata: DiffOptions::backup would name the copy '{}', {} characters, and a "
                 "schema name has {} at most. Name it in DiffOptions::backup_schema.",
                 name, characters, detail::max_schema_name_length));
         }
     }
     if (const auto bad = identifier_problem(name, dialect)) {
-        throw schema_error(std::format("schemata: DiffOptions::backup_schema '{}': {}",
-                                       detail::before_nul(name), *bad));
+        throw schema_error(detail::format("schemata: DiffOptions::backup_schema '{}': {}",
+                                          detail::before_nul(name), *bad));
     }
     return name;
 }
@@ -1836,7 +1839,7 @@ void make_backup(driver::Connection& connection, const SchemaDiff& diff,
         return;
     }
     if (schema_exists(connection, backup)) {
-        throw schema_error(std::format(
+        throw schema_error(detail::format(
             "schemata: the copy to make before this run's destructive change would be '{}', "
             "and the server already has a schema by that name. Nothing was changed. The copy "
             "is made into a new schema only: drop that one, or name another in "
@@ -2031,10 +2034,10 @@ std::string recorded_value(driver::Connection& c, std::string_view key) {
         // quotes: outside ANSI_QUOTES mode MySQL reads "value" as a string
         // literal, so the query would return that text for every row.
         const auto d   = c.dialect();
-        auto       stmt = c.prepare(std::format("SELECT {} FROM {} WHERE {} = ?",
-                                                quote_identifier("value", d),
-                                                quote_identifier(meta_table, d),
-                                                quote_identifier("key", d)));
+        auto       stmt = c.prepare(detail::format("SELECT {} FROM {} WHERE {} = ?",
+                                                   quote_identifier("value", d),
+                                                   quote_identifier(meta_table, d),
+                                                   quote_identifier("key", d)));
         stmt->bind(0, key);
         if (stmt->step()) {
             return stmt->get_string(0);
@@ -2191,18 +2194,18 @@ EnsureDatabaseResult ensure_database(driver::Connection& connection, std::string
     if (const auto bad = identifier_problem(name, dialect)) {
         // Printed up to a NUL alone, or what() would end there without the reason.
         throw schema_error(
-            std::format("schemata: database '{}': {}", detail::before_nul(name), *bad));
+            detail::format("schemata: database '{}': {}", detail::before_nul(name), *bad));
     }
 
     std::string charset = "utf8mb4";
     if (!collation.empty()) {
         if (const auto bad = collation_problem(collation)) {
             throw schema_error(
-                std::format("schemata: database '{}': {}", detail::before_nul(name), *bad));
+                detail::format("schemata: database '{}': {}", detail::before_nul(name), *bad));
         }
         charset = collation_charset(connection, collation);
         if (charset.empty()) {
-            throw schema_error(std::format(
+            throw schema_error(detail::format(
                 "schemata: database '{}': this server has no collation '{}'", name, collation));
         }
     }
@@ -2220,20 +2223,20 @@ EnsureDatabaseResult ensure_database(driver::Connection& connection, std::string
     }
 
     const auto quoted  = quote_identifier(name, dialect);
-    const auto clauses = collation.empty()
-                             ? std::format("CHARACTER SET {}", charset)
-                             : std::format("CHARACTER SET {} COLLATE {}", charset, collation);
+    const auto clauses =
+        collation.empty() ? detail::format("CHARACTER SET {}", charset)
+                          : detail::format("CHARACTER SET {} COLLATE {}", charset, collation);
 
     EnsureDatabaseResult result;
     if (!exists) {
         // IF NOT EXISTS for a second process creating it between the read and
         // here; either way it is there afterwards.
-        connection.execute(std::format("CREATE DATABASE IF NOT EXISTS {} {}", quoted, clauses));
+        connection.execute(detail::format("CREATE DATABASE IF NOT EXISTS {} {}", quoted, clauses));
         result.created = true;
         return result;
     }
     if (!collation.empty() && !same_column_name(current, collation)) {
-        connection.execute(std::format("ALTER DATABASE {} {}", quoted, clauses));
+        connection.execute(detail::format("ALTER DATABASE {} {}", quoted, clauses));
         result.default_changed = true;
     }
     return result;
@@ -2280,7 +2283,7 @@ bool table_exists(driver::Connection& connection, std::string_view table,
                   std::string_view schema) {
     if (!is_mysql_family(connection.dialect())) {
         if (!schema.empty()) {
-            throw schema_error(std::format(
+            throw schema_error(detail::format(
                 "schemata: table_exists() was given schema '{}', and a schema is a MySQL and "
                 "MariaDB setting -- a SQLite connection is one database",
                 detail::before_nul(schema)));
@@ -2297,7 +2300,7 @@ bool table_exists(driver::Connection& connection, std::string_view table,
     if (in.empty()) {
         auto stmt = connection.prepare("SELECT DATABASE()");
         if (!stmt->step() || stmt->is_null(0)) {
-            throw schema_error(std::format(
+            throw schema_error(detail::format(
                 "schemata: table_exists('{}') was asked on a connection with no default "
                 "schema; name the schema to look in",
                 detail::before_nul(table)));

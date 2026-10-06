@@ -8,6 +8,8 @@
 
 #include <schemata/core/error.h>
 
+#include "core/format.h"
+
 namespace schemata {
 namespace {
 
@@ -35,7 +37,7 @@ namespace {
     // schemata::error never saw.
     const auto result = std::from_chars(first, last, value);
     if (result.ec != std::errc{} || result.ptr != last) {
-        throw conversion_error(std::format(
+        throw conversion_error(detail::format(
             "schemata: '{}' came back from a decimal column and is not a number",
             text));
     }
@@ -56,7 +58,7 @@ namespace {
 
     const auto result = std::from_chars(first, last, value);
     if (result.ec != std::errc{} || result.ptr != last) {
-        throw conversion_error(std::format(
+        throw conversion_error(detail::format(
             "schemata: '{}' came back from a boolean column and is not a number", text));
     }
     return value;
@@ -107,7 +109,7 @@ void read_into(const Table& table, const Column& column, const driver::Statement
         if (said.starts_with(prefix)) {
             said.remove_prefix(prefix.size());
         }
-        return std::format("schemata: reading '{}.{}': {}", table.name, column.name, said);
+        return detail::format("schemata: reading '{}.{}': {}", table.name, column.name, said);
     };
 
     try {
@@ -175,8 +177,8 @@ Value read_column(const driver::Statement& row, int index, ColumnType type) {
             return Value{row.get_blob(index)};
     }
 
-    throw query_build_error(
-        std::format("schemata: column {} has an unknown type; the model is corrupt", index));
+    throw query_build_error(detail::format(
+        "schemata: column {} has an unknown type; the model is corrupt", index));
 }
 
 void materialise(const Table& table, const driver::Statement& row, void* entity) {
@@ -185,7 +187,7 @@ void materialise(const Table& table, const driver::Statement& row, void* entity)
     // NULL, while the MySQL driver throws std::out_of_range -- an unmapped
     // type outside the D11 hierarchy. Neither is a useful answer.
     if (row.column_count() < static_cast<int>(table.columns.size())) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: '{}' has {} mapped column(s) but the result has {}; "
             "the statement does not select what this entity maps",
             table.name, table.columns.size(), row.column_count()));
@@ -197,7 +199,7 @@ void materialise(const Table& table, const driver::Statement& row, void* entity)
             // A column with no setter cannot be read back into an entity.
             // describe() always installs one, so reaching this means the
             // table was assembled by something else.
-            throw query_build_error(std::format(
+            throw query_build_error(detail::format(
                 "schemata: column '{}.{}' has no accessor and cannot be materialised",
                 table.name, column.name));
         }
@@ -216,7 +218,7 @@ void materialise_by_name(const Table& table, const driver::Statement& row, void*
 
     for (const Column& column : table.columns) {
         if (!column.set) {
-            throw query_build_error(std::format(
+            throw query_build_error(detail::format(
                 "schemata: column '{}.{}' has no accessor and cannot be materialised",
                 table.name, column.name));
         }
@@ -244,7 +246,7 @@ void materialise_by_name(const Table& table, const driver::Statement& row, void*
                 }
             }
             if (matches > 1) {
-                throw query_build_error(std::format(
+                throw query_build_error(detail::format(
                     "schemata: the result has {} columns whose names differ from '{}' only "
                     "in case, so which one maps to '{}.{}' is not decidable; alias them "
                     "apart in the SELECT",
@@ -256,7 +258,7 @@ void materialise_by_name(const Table& table, const driver::Statement& row, void*
         }
 
         if (found < 0) {
-            throw query_build_error(std::format(
+            throw query_build_error(detail::format(
                 "schemata: the result has no column named '{}', which '{}' maps; a raw "
                 "SELECT must name every mapped column, aliased to the column's own name "
                 "where it is computed",

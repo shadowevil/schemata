@@ -5,14 +5,16 @@
 #include <schemata/core/error.h>
 #include <schemata/core/identifier.h>
 
+#include "core/format.h"
+
 namespace schemata {
 namespace {
 
 [[nodiscard]] Value value_of(const Column& column, const void* entity) {
     if (!column.get) {
         throw query_build_error(
-            std::format("schemata: column '{}' has no accessor and cannot be written",
-                        column.name));
+            detail::format("schemata: column '{}' has no accessor and cannot be written",
+                           column.name));
     }
     return column.get(entity);
 }
@@ -42,7 +44,7 @@ void append_key_predicate(SqlFragment& out, const Table& table, const std::vecto
     }
 
     if (!any) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: '{}' has no primary key, so a single row cannot be identified",
             table.name));
     }
@@ -50,7 +52,7 @@ void append_key_predicate(SqlFragment& out, const Table& table, const std::vecto
 
 void require_matching_shape(const Table& table, const std::vector<Value>& row) {
     if (row.size() != table.columns.size()) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: the snapshot of '{}' has {} column(s) but the table has {}; "
             "the model changed after the entity was tracked",
             table.name, row.size(), table.columns.size()));
@@ -108,15 +110,15 @@ SqlFragment insert_statement(const Table& table, const void* entity, Dialect dia
         // A table whose only column is its generated key. The two engines
         // spell "insert a row of defaults" differently.
         out.text = is_mysql_family(dialect)
-                       ? std::format("INSERT INTO {} () VALUES ()",
-                                     quote_identifier(table.name, dialect))
-                       : std::format("INSERT INTO {} DEFAULT VALUES",
-                                     quote_identifier(table.name, dialect));
+                       ? detail::format("INSERT INTO {} () VALUES ()",
+                                        quote_identifier(table.name, dialect))
+                       : detail::format("INSERT INTO {} DEFAULT VALUES",
+                                        quote_identifier(table.name, dialect));
         return out;
     }
 
-    out.text = std::format("INSERT INTO {} ({}) VALUES ({})",
-                           quote_identifier(table.name, dialect), columns, placeholders);
+    out.text = detail::format("INSERT INTO {} ({}) VALUES ({})",
+                              quote_identifier(table.name, dialect), columns, placeholders);
     return out;
 }
 
@@ -137,7 +139,7 @@ std::optional<SqlFragment> update_statement(const Table& table, const void* enti
             // rather than update it, and would silently address the wrong
             // one, so it is refused rather than quietly ignored.
             if (!(now == before[i])) {
-                throw query_build_error(std::format(
+                throw query_build_error(detail::format(
                     "schemata: '{}.{}' is part of the primary key and was changed on a "
                     "tracked entity; delete the row and insert the new one instead",
                     table.name, column.name));
@@ -166,8 +168,8 @@ std::optional<SqlFragment> update_statement(const Table& table, const void* enti
         return std::nullopt;
     }
 
-    out.text = std::format("UPDATE {} SET {}", quote_identifier(table.name, dialect),
-                           assignments);
+    out.text = detail::format("UPDATE {} SET {}", quote_identifier(table.name, dialect),
+                              assignments);
     append_key_predicate(out, table, before, dialect);
     return out;
 }
@@ -181,7 +183,7 @@ SqlFragment delete_statement(const Table& table, const std::vector<Value>& befor
     require_matching_shape(table, before);
 
     SqlFragment out;
-    out.text = std::format("DELETE FROM {}", quote_identifier(table.name, dialect));
+    out.text = detail::format("DELETE FROM {}", quote_identifier(table.name, dialect));
     append_key_predicate(out, table, before, dialect);
     return out;
 }

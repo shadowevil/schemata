@@ -4,6 +4,8 @@
 
 #include <schemata/core/error.h>
 
+#include "core/format.h"
+
 namespace schemata {
 namespace {
 
@@ -132,7 +134,7 @@ struct Emitter {
         } else {
             // COUNT is the only aggregate with a starred form. Reaching this
             // means something built a SUM over no column at all.
-            throw schema_error(std::format(
+            throw schema_error(detail::format(
                 "schemata: {} names no column, and only COUNT has a starred form",
                 to_string(node.op)));
         }
@@ -283,7 +285,7 @@ void refuse_unreadable_calendar(const Value& value, ColumnType type, std::string
                                       : std::string_view{};
 
     if (type == ColumnType::date && text.starts_with("0000-00-00")) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: {} the date 0000-00-00, which is not a calendar date and cannot be read "
             "back as one: MySQL refuses it, and MariaDB and SQLite keep it and then fail every "
             "read of the row. It is what a schemata::date holds when nothing set it -- "
@@ -292,13 +294,13 @@ void refuse_unreadable_calendar(const Value& value, ColumnType type, std::string
             subject));
     }
     if (!has_four_digit_year(text)) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: {} '{}', whose year is outside 0000 to 9999. The stored form has four "
             "digits for the year, so MySQL and MariaDB refuse it, and SQLite keeps text that "
             "neither reads back nor sorts as a date.",
             subject, text));
     }
-    throw query_build_error(std::format(
+    throw query_build_error(detail::format(
         "schemata: {} '{}', which is not a calendar date and cannot be read back as one: "
         "MySQL and MariaDB refuse it, and SQLite keeps it and then fails every read of the "
         "row. year_month_day::ok() says whether a date is a real one.",

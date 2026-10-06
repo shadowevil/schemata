@@ -12,6 +12,7 @@
 #include <schemata/core/error.h>
 #include <schemata/core/identifier.h>
 
+#include "core/format.h"
 #include "sql/check_expr.h"
 #include "sql/tokens.h"
 #include "target_schema.h"
@@ -800,8 +801,8 @@ void read_definition(std::string_view ddl, const std::vector<SqlToken>& tokens,
             const auto action = upper(tokens[at + 2].text);
             if (action != "ABORT") {
                 table.conflict_clauses.push_back(
-                    column ? std::format("ON CONFLICT {} on '{}'", action, column_name())
-                           : std::format("ON CONFLICT {} on a table constraint", action));
+                    column ? detail::format("ON CONFLICT {} on '{}'", action, column_name())
+                           : detail::format("ON CONFLICT {} on a table constraint", action));
             }
             at += 3;
             continue;
@@ -1173,8 +1174,8 @@ void read_sqlite_foreign_keys(driver::Connection& c, SnapshotTable& table,
         // same name the emitter would have chosen lets the differ match a key
         // it created rather than proposing to drop and recreate it forever.
         fk.name = generated_identifier(
-            std::format("FK_{}_{}_{}", table.name, fk.referenced_table,
-                        fk.columns.empty() ? "" : fk.columns.front()),
+            detail::format("FK_{}_{}_{}", table.name, fk.referenced_table,
+                           fk.columns.empty() ? "" : fk.columns.front()),
             Dialect::mysql);
 
         // pragma_foreign_key_list does not report DEFERRABLE, so it comes from
@@ -1292,11 +1293,11 @@ void read_sqlite_sequence(driver::Connection& c, SnapshotTable& table) {
     const auto tbl  = quote_identifier(table, Dialect::sqlite);
     const auto col  = quote_identifier(column, Dialect::sqlite);
 
-    return std::format("CREATE TRIGGER {} AFTER UPDATE ON {} FOR EACH ROW "
-                       "WHEN NEW.{} = OLD.{} "
-                       "BEGIN UPDATE {} SET {} = strftime('%Y-%m-%d %H:%M:%f', 'now') "
-                       "WHERE rowid = NEW.rowid; END",
-                       name, tbl, col, col, tbl, col);
+    return detail::format("CREATE TRIGGER {} AFTER UPDATE ON {} FOR EACH ROW "
+                          "WHEN NEW.{} = OLD.{} "
+                          "BEGIN UPDATE {} SET {} = strftime('%Y-%m-%d %H:%M:%f', 'now') "
+                          "WHERE rowid = NEW.rowid; END",
+                          name, tbl, col, col, tbl, col);
 }
 
 /// Every view in the database, with the identifiers each one names.

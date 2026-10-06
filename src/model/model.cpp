@@ -13,6 +13,7 @@
 #include <schemata/core/identifier.h>
 #include <schemata/sql/ddl.h>
 
+#include "core/format.h"
 #include "model/collation_detail.h"
 #include "sql/tokens.h"
 
@@ -85,7 +86,7 @@ namespace {
                 end  = tokens[i + 1].end;
             }
             if (!kind.empty()) {
-                return std::format(
+                return detail::format(
                     "{} is a {} literal, which {} stores in another spelling, so the CHECK "
                     "read back never matches the model's and is proposed again on every "
                     "run; write it as a plain string or number",
@@ -293,8 +294,8 @@ void Model::resolve_references() {
                 // unnamed until the table's own name is certain.
                 if (fk.name.empty()) {
                     fk.name = generated_identifier(
-                        std::format("FK_{}_{}_{}", table.name, fk.referenced_table,
-                                    fk.columns.empty() ? "" : fk.columns.front()),
+                        detail::format("FK_{}_{}_{}", table.name, fk.referenced_table,
+                                       fk.columns.empty() ? "" : fk.columns.front()),
                         Dialect::mysql);
                 }
                 continue;
@@ -319,8 +320,8 @@ void Model::resolve_references() {
                 // Portable by construction: the same limit on every engine,
                 // so the name does not depend on which one this model meets.
                 fk.name = generated_identifier(
-                    std::format("FK_{}_{}_{}", table.name, target->name,
-                                fk.columns.empty() ? "" : fk.columns.front()),
+                    detail::format("FK_{}_{}_{}", table.name, target->name,
+                                   fk.columns.empty() ? "" : fk.columns.front()),
                     Dialect::mysql);
             }
         }
@@ -573,8 +574,8 @@ void Collations::add(std::string_view alias, Dialect dialect, std::string_view n
         // surface: a collation reaches the server as syntax and there is no
         // quoting that both families accept. Refusing at the boundary means
         // nothing downstream has to wonder whether it was checked.
-        throw schema_error(std::format("schemata: collation alias '{}' for {}: {}", alias,
-                                       to_string(dialect), *bad));
+        throw schema_error(detail::format("schemata: collation alias '{}' for {}: {}", alias,
+                                          to_string(dialect), *bad));
     }
 
     for (auto& entry : entries_) {
@@ -749,7 +750,7 @@ void validate_opted(const std::vector<Table>& tables, const ValidateOptions& opt
         if (options.unique_columns_not_null) {
             for (const auto& column : table.columns) {
                 if (column.unique && column.nullable && !column.primary_key) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "table '{}': column '{}' is unique() and nullable, and a unique key "
                         "does not hold where its column is NULL -- any number of rows may "
                         "hold NULL there. Make it NOT NULL (a member that is not "
@@ -770,7 +771,7 @@ void validate_opted(const std::vector<Table>& tables, const ValidateOptions& opt
                     }
                 }
                 if (!nullable.empty()) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "table '{}': unique index '{}' on {} is over nullable column(s) {}, "
                         "and a unique key does not hold for a row holding NULL in one of "
                         "them -- any number of such rows may share the rest. Make them NOT "
@@ -795,7 +796,7 @@ void validate_opted(const std::vector<Table>& tables, const ValidateOptions& opt
                     indexed = indexed || (column.unique && leads(fk.columns, {column.name}));
                 }
                 if (!indexed) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "table '{}': foreign key '{}' on {} is not the leading columns of "
                         "any index the model declares, of the primary key, or of a unique() "
                         "column. InnoDB would make an index for it of its own, which the "
@@ -866,7 +867,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
 
     for (const auto& table : tables_) {
         if (const auto bad = identifier_problem(table.name, dialect)) {
-            problems.push_back(std::format("table '{}': {}", table.name, *bad));
+            problems.push_back(detail::format("table '{}': {}", table.name, *bad));
         }
 
         // Prefixes somebody else owns. SQLite refuses to create a table whose
@@ -877,12 +878,12 @@ std::vector<std::string> Model::validate(Dialect                dialect,
         // dialect, so that a model does not pass on one engine and fail on the
         // next.
         if (const auto lowered = folded(table.name); lowered.starts_with("sqlite_")) {
-            problems.push_back(std::format(
+            problems.push_back(detail::format(
                 "table '{}': the prefix 'sqlite_' is reserved -- SQLite keeps it for its own "
                 "tables and refuses to create one, whatever the case",
                 table.name));
         } else if (lowered.starts_with("__schemata_")) {
-            problems.push_back(std::format(
+            problems.push_back(detail::format(
                 "table '{}': the prefix '__schemata_' is reserved -- Schemata keeps its own "
                 "tables there and never reads such a table back as part of the schema",
                 table.name));
@@ -891,9 +892,9 @@ std::vector<std::string> Model::validate(Dialect                dialect,
             !fresh) {
             if (claimed->second == table.name) {
                 problems.push_back(
-                    std::format("table '{}' is mapped more than once", table.name));
+                    detail::format("table '{}' is mapped more than once", table.name));
             } else {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "tables '{}' and '{}' differ only in case. SQLite compares table names "
                     "without regard to case, and so do MySQL and MariaDB wherever "
                     "lower_case_table_names folds them, so these are one table declared "
@@ -903,7 +904,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
         }
 
         if (table.columns.empty()) {
-            problems.push_back(std::format("table '{}' has no columns", table.name));
+            problems.push_back(detail::format("table '{}' has no columns", table.name));
         }
 
         std::set<std::string> seen_columns;
@@ -911,19 +912,19 @@ std::vector<std::string> Model::validate(Dialect                dialect,
 
         for (const auto& c : table.columns) {
             if (const auto bad = identifier_problem(c.name, dialect)) {
-                problems.push_back(std::format("{}.{}: {}", table.name, c.name, *bad));
+                problems.push_back(detail::format("{}.{}: {}", table.name, c.name, *bad));
             }
             if (c.check) {
                 if (const auto bad = check_expression_problem(*c.check, dialect)) {
                     problems.push_back(
-                        std::format("CHECK on {}.{}: {}", table.name, c.name, *bad));
+                        detail::format("CHECK on {}.{}: {}", table.name, c.name, *bad));
                 }
             }
             if (!seen_columns.insert(folded(c.name)).second) {
                 // Named rather than counted, because the two spellings are
                 // not the same string and the caller has to be told which
                 // pair the server will object to.
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "{}.{} is declared more than once (column names are case-insensitive "
                     "on every engine here, so two that differ only in case are one column)",
                     table.name, c.name));
@@ -932,12 +933,12 @@ std::vector<std::string> Model::validate(Dialect                dialect,
             if (c.identity) {
                 ++identity_count;
                 if (!c.primary_key) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "{}.{} is an identity column but not part of the primary key",
                         table.name, c.name));
                 }
                 if (!is_integer(c.type)) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "{}.{} is an identity column but its type is {}; "
                         "only integers can be generated",
                         table.name, c.name, to_string(c.type)));
@@ -952,7 +953,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                 // needs a NULL key is not portable, and a key that can be
                 // NULL, twice, is not much of a key. The fix is in the
                 // entity: drop the std::optional.
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "{}.{} is part of the primary key but is declared nullable; "
                     "a key column cannot be std::optional",
                     table.name, c.name));
@@ -963,7 +964,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                 // so its name never passes through the checks below.
                 const auto implied = implicit_unique_index_name(table.name, c.name);
                 if (const auto bad = identifier_problem(implied, dialect)) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "{}.{} is unique, and the index name that implies ('{}') {}",
                         table.name, c.name, implied, *bad));
                 }
@@ -993,7 +994,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
 
             if (dialect == Dialect::mysql && c.default_sql && !null_default &&
                 renders_as_lob(c)) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "{}.{} declares a default and renders as {}, which MySQL cannot "
                     "give a default at any version. Give the column a max_length so "
                     "it renders as {}, or drop the default and set the value on "
@@ -1003,18 +1004,18 @@ std::vector<std::string> Model::validate(Dialect                dialect,
             }
 
             if (c.max_length && *c.max_length <= 0) {
-                problems.push_back(std::format("{}.{}: max_length must be positive",
-                                               table.name, c.name));
+                problems.push_back(detail::format("{}.{}: max_length must be positive",
+                                                  table.name, c.name));
             }
             if (c.max_length && c.type != ColumnType::text && c.type != ColumnType::blob) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "{}.{}: max_length applies to text and blob columns, but the type "
                     "is {}",
                     table.name, c.name, to_string(c.type)));
             }
             if (!c.allowed.empty()) {
                 if (c.type != ColumnType::text) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "{}.{}: one_of() lists the values a text column accepts, but "
                         "the type is {}",
                         table.name, c.name, to_string(c.type)));
@@ -1024,7 +1025,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                 std::map<std::string, std::string> seen_folded;
                 for (const auto& value : c.allowed) {
                     if (!seen.insert(value).second) {
-                        problems.push_back(std::format(
+                        problems.push_back(detail::format(
                             "{}.{}: one_of() lists '{}' twice; MySQL numbers an "
                             "enumeration by position, so a repeated value is two "
                             "different stored values that read back the same",
@@ -1037,7 +1038,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                         // equal under it. SQLite's CHECK compares bytes and takes
                         // both. ASCII case is the part of every collation's
                         // equality that can be judged without the collation.
-                        problems.push_back(std::format(
+                        problems.push_back(detail::format(
                             "{}.{}: one_of() lists '{}' and '{}', which MySQL and MariaDB "
                             "compare as one value; they refuse an enumeration holding "
                             "both",
@@ -1052,7 +1053,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                         for (const char ch : value) {
                             shown += ch == '\0' ? std::string("\\0") : std::string(1, ch);
                         }
-                        problems.push_back(std::format(
+                        problems.push_back(detail::format(
                             "{}.{}: one_of() value '{}' contains a NUL character, which "
                             "SQLite cannot keep in a table's definition",
                             table.name, c.name, shown));
@@ -1066,7 +1067,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                         // in the schema metadata rather than in a column, and
                         // these servers describe that in utf8mb3. The value
                         // reads back as '?' and the column drifts for good.
-                        problems.push_back(std::format(
+                        problems.push_back(detail::format(
                             "{}.{}: one_of() value '{}' contains a character outside the "
                             "Basic Multilingual Plane, which MySQL and MariaDB cannot "
                             "describe in their own schema metadata",
@@ -1078,7 +1079,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                         // a backslash as an escape character by default and
                         // SQLite does not, so the same literal would mean two
                         // different things in the two schemas.
-                        problems.push_back(std::format(
+                        problems.push_back(detail::format(
                             "{}.{}: one_of() value '{}' contains a quote or a "
                             "backslash. The engines escape those differently, so the "
                             "column would accept different values on each",
@@ -1088,7 +1089,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
             }
 
             if (c.on_update_now && c.type != ColumnType::timestamp) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "{}.{}: on_update_now() sets the column to the current time, but "
                     "the type is {}",
                     table.name, c.name, to_string(c.type)));
@@ -1103,10 +1104,10 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                 // back and forth between the two tables on every run, each time
                 // leaving one of the columns no longer updating itself.
                 const auto name  = on_update_trigger_name(table.name, c.name);
-                const auto owner = std::format("{}.{}", table.name, c.name);
+                const auto owner = detail::format("{}.{}", table.name, c.name);
                 if (const auto [holder, fresh] = trigger_owners.emplace(folded(name), owner);
                     !fresh) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "{} and {} both declare on_update_now(), and on SQLite each is "
                         "kept by a trigger named '{}'. Trigger names are unique across a "
                         "SQLite database, so only one of the two could exist; rename one "
@@ -1121,7 +1122,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                     // Nothing else here is text: the MySQL family reports no
                     // collation at all for a number or a blob, so a model
                     // that asked for one could never match what it read back.
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "{}.{}: collation() applies to text columns, but the type is {}",
                         table.name, c.name, to_string(c.type)));
                 } else if (collations_.find(c.collation, dialect) == nullptr) {
@@ -1130,7 +1131,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                     // line, so a message per column would bury it.
                     auto& gap = missing_collations[c.collation];
                     if (gap.second == 0) {
-                        gap.first = std::format("{}.{}", table.name, c.name);
+                        gap.first = detail::format("{}.{}", table.name, c.name);
                     }
                     ++gap.second;
                 }
@@ -1141,7 +1142,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                 const int q = c.scale.value_or(0);
 
                 if (p < 1) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "{}.{}: a decimal needs at least one digit of precision",
                         table.name, c.name));
                 } else if (p > max_exact_decimal_digits) {
@@ -1149,7 +1150,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                     // reversible past 15 significant decimal digits. Storing
                     // a wider column would mean writing a number the library
                     // cannot read back, which is worse than refusing it.
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "{}.{} asks for a decimal of {} digits; a double carries {} "
                         "exactly and the value travels through one, so the digits "
                         "beyond that would not come back. Narrow the column, or hold "
@@ -1157,38 +1158,38 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                         table.name, c.name, p, max_exact_decimal_digits));
                 }
                 if (q < 0) {
-                    problems.push_back(std::format("{}.{}: a decimal scale cannot be "
-                                                   "negative",
-                                                   table.name, c.name));
+                    problems.push_back(detail::format("{}.{}: a decimal scale cannot be "
+                                                      "negative",
+                                                      table.name, c.name));
                 } else if (q > p) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "{}.{} asks for a decimal with {} digits after the point out "
                         "of {} in total; the scale cannot exceed the precision",
                         table.name, c.name, q, p));
                 }
             } else if (c.scale) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "{}.{}: a scale applies to a decimal column, but the type is {}",
                     table.name, c.name, to_string(c.type)));
             }
 
             if (c.type == ColumnType::timestamp && c.precision) {
                 if (*c.precision < 0 || *c.precision > default_timestamp_precision) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "{}.{} asks for {} fractional-second digits; the MySQL family "
                         "stores 0 to {} and schemata::timestamp holds {}",
                         table.name, c.name, *c.precision, default_timestamp_precision,
                         default_timestamp_precision));
                 }
             } else if (c.precision && c.type != ColumnType::decimal) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "{}.{}: a precision applies to a decimal or timestamp column, but "
                     "the type is {}",
                     table.name, c.name, to_string(c.type)));
             }
 
             if (c.fixed_length && !c.max_length) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "{}.{} asks for a fixed length and declares no max_length; there "
                     "is no length to pad to. Add max_length, or drop fixed_length",
                     table.name, c.name));
@@ -1199,7 +1200,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                 // cut-over, so CHAR(16383) and BINARY(65532) passed here and
                 // were refused at CREATE TABLE (1074). Silently dropping the
                 // padding instead would be a column that is not what it says.
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "{}.{} asks for a fixed length of {}, and a CHAR or BINARY column "
                     "can be at most {}. Drop fixed_length to have a varying column of "
                     "that length, or shorten it",
@@ -1209,7 +1210,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
 
         // Both engines allow at most one generated column per table.
         if (identity_count > 1) {
-            problems.push_back(std::format(
+            problems.push_back(detail::format(
                 "table '{}' declares {} identity columns; at most one is supported",
                 table.name, identity_count));
         }
@@ -1221,14 +1222,14 @@ std::vector<std::string> Model::validate(Dialect                dialect,
             // single-column key. With a composite key the keyword is simply
             // dropped, the column reads back as not generated, and the
             // resulting diff asks for a table rebuild that SQLite cannot do.
-            problems.push_back(std::format(
+            problems.push_back(detail::format(
                 "table '{}' has an identity column inside a composite primary key, "
                 "which SQLite cannot express",
                 table.name));
         }
 
         if (table.key_columns().empty()) {
-            problems.push_back(std::format(
+            problems.push_back(detail::format(
                 "table '{}' has no primary key; rows could not be updated or deleted "
                 "by identity",
                 table.name));
@@ -1265,17 +1266,17 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                     // already declared sends them looking in the wrong place.
                     const auto what =
                         c->type == ColumnType::blob && c->max_length
-                            ? std::format("a blob of up to {} bytes, which renders as a "
-                                          "BLOB variant rather than VARBINARY",
-                                          *c->max_length)
-                            : std::format("{} with no declared length",
-                                          c->type == ColumnType::blob ? "a blob"
+                            ? detail::format("a blob of up to {} bytes, which renders as a "
+                                             "BLOB variant rather than VARBINARY",
+                                             *c->max_length)
+                            : detail::format("{} with no declared length",
+                                             c->type == ColumnType::blob ? "a blob"
                                                                       : "unbounded text");
-                    const auto fix =
-                        c->type == ColumnType::blob
-                            ? std::format("a max_length of at most {}", max_varbinary_length)
-                            : std::string("a max_length");
-                    problems.push_back(std::format(
+                    const auto fix = c->type == ColumnType::blob
+                                         ? detail::format("a max_length of at most {}",
+                                                          max_varbinary_length)
+                                         : std::string("a max_length");
+                    problems.push_back(detail::format(
                         "index '{}' covers '{}.{}', which is {}; MySQL refuses to index "
                         "one at all and MariaDB silently indexes something else. Give "
                         "the column {}, or leave it out of the index",
@@ -1286,7 +1287,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
             }
 
             if (total > innodb_max_key_bytes) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "index '{}' on '{}' needs {} bytes an entry (four a character for "
                     "text, one a byte for binary), over InnoDB's {}-byte limit; MySQL "
                     "refuses it and MariaDB silently indexes something else. Shorten "
@@ -1315,11 +1316,11 @@ std::vector<std::string> Model::validate(Dialect                dialect,
 
         for (const auto& check : table.checks) {
             if (const auto bad = identifier_problem(check.name, dialect)) {
-                problems.push_back(std::format("CHECK on '{}': {}", table.name, *bad));
+                problems.push_back(detail::format("CHECK on '{}': {}", table.name, *bad));
             }
             if (const auto bad = check_expression_problem(check.expression, dialect)) {
                 problems.push_back(
-                    std::format("CHECK '{}' on '{}': {}", check.name, table.name, *bad));
+                    detail::format("CHECK '{}' on '{}': {}", check.name, table.name, *bad));
             }
         }
 
@@ -1339,7 +1340,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
             if (fresh) {
                 return;
             }
-            problems.push_back(std::format(
+            problems.push_back(detail::format(
                 "{} and {} are both named '{}'; {}. Give the table's CHECK another name, or "
                 "rename the column or table a column's own CHECK is named after "
                 "(CK_<table>_<column>)",
@@ -1359,11 +1360,12 @@ std::vector<std::string> Model::validate(Dialect                dialect,
         for (const auto& c : table.columns) {
             if (c.check && is_mysql_family(dialect)) {
                 claim_check(column_check_name(table.name, c.name),
-                            std::format("the CHECK on {}.{}", table.name, c.name));
+                            detail::format("the CHECK on {}.{}", table.name, c.name));
             }
         }
         for (const auto& check : table.checks) {
-            claim_check(check.name, std::format("CHECK '{}' on '{}'", check.name, table.name));
+            claim_check(check.name,
+                        detail::format("CHECK '{}' on '{}'", check.name, table.name));
         }
 
         // Columns the MySQL family will not let a CHECK name, which it
@@ -1387,12 +1389,13 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                 for (const auto& column : fk.columns) {
                     barred.emplace(
                         folded(column),
-                        std::format("is written by foreign key '{}' {}, and the MySQL family "
-                                    "will not have a CHECK watch a column a referential "
-                                    "action writes to (MySQL 3823, MariaDB 1901). Make the "
-                                    "action RESTRICT or NO ACTION -- ON DELETE CASCADE is "
-                                    "allowed -- or drop the rule",
-                                    fk.name, action));
+                        detail::format(
+                            "is written by foreign key '{}' {}, and the MySQL family "
+                            "will not have a CHECK watch a column a referential "
+                            "action writes to (MySQL 3823, MariaDB 1901). Make the "
+                            "action RESTRICT or NO ACTION -- ON DELETE CASCADE is "
+                            "allowed -- or drop the rule",
+                            fk.name, action));
                 }
             }
 
@@ -1400,21 +1403,21 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                 for (const auto& column : columns_named(expression, table, dialect)) {
                     const auto reason = barred.find(folded(column));
                     if (reason != barred.end()) {
-                        problems.push_back(std::format("{} names '{}', which {}", what,
-                                                       column, reason->second));
+                        problems.push_back(detail::format("{} names '{}', which {}", what,
+                                                          column, reason->second));
                     }
                 }
             };
             if (!barred.empty()) {
                 for (const auto& c : table.columns) {
                     if (c.check) {
-                        refuse_barred(*c.check,
-                                      std::format("the CHECK on {}.{}", table.name, c.name));
+                        refuse_barred(*c.check, detail::format("the CHECK on {}.{}",
+                                                               table.name, c.name));
                     }
                 }
                 for (const auto& check : table.checks) {
-                    refuse_barred(check.expression,
-                                  std::format("CHECK '{}' on '{}'", check.name, table.name));
+                    refuse_barred(check.expression, detail::format("CHECK '{}' on '{}'",
+                                                                   check.name, table.name));
                 }
             }
         }
@@ -1423,7 +1426,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
             check_key_length(index.name, index.columns);
 
             if (const auto bad = identifier_problem(index.name, dialect)) {
-                problems.push_back(std::format("index '{}': {}", index.name, *bad));
+                problems.push_back(detail::format("index '{}': {}", index.name, *bad));
             }
             // SQLite only. Index names are per-database there and per-table
             // on the MySQL family, so `idx_ts` on four tables is ordinary in
@@ -1432,7 +1435,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
             // database could not be applied back to the database it came
             // from, which is too high a price for a portability warning.
             if (dialect == Dialect::sqlite && !seen_indexes.insert(folded(index.name)).second) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "index '{}' on '{}' shares its name with another index; SQLite "
                     "keeps index names unique across the whole database, where the "
                     "MySQL family keeps them unique only within a table. Rename it to "
@@ -1440,11 +1443,11 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                     index.name, table.name, table.name, index.name));
             }
             if (index.columns.empty()) {
-                problems.push_back(std::format("index '{}' names no columns", index.name));
+                problems.push_back(detail::format("index '{}' names no columns", index.name));
             }
             for (const auto& column : index.columns) {
                 if (table.find_column(column) == nullptr) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "index '{}' names column '{}', which {} does not have",
                         index.name, column, table.name));
                 }
@@ -1471,7 +1474,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
             const Table& principal = nav.collection ? table : *target;
 
             if (dependent.find_member(nav.foreign_key) == nullptr) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "the foreign key behind navigation '{}' on '{}' is not mapped as a "
                     "column of '{}'; declare it with prop() first",
                     nav.name, table.name, dependent.name));
@@ -1479,7 +1482,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
             }
 
             if (principal.key_columns().size() != 1) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "navigation '{}' on '{}' matches against '{}', whose primary key is "
                     "{} column(s); include() can only follow a single-column key",
                     nav.name, table.name, principal.name, principal.key_columns().size()));
@@ -1488,14 +1491,14 @@ std::vector<std::string> Model::validate(Dialect                dialect,
 
         for (const auto& fk : table.foreign_keys) {
             if (fk.referenced_table.empty()) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "table '{}' has a foreign key on '{}' whose target entity is not "
                     "registered; add it to the model",
                     table.name, fk.columns.empty() ? "?" : fk.columns.front()));
                 continue;
             }
             if (const auto bad = identifier_problem(fk.name, dialect)) {
-                problems.push_back(std::format("foreign key '{}': {}", fk.name, *bad));
+                problems.push_back(detail::format("foreign key '{}': {}", fk.name, *bad));
             }
             // A constraint name is unique across a whole schema on the MySQL
             // family, not within a table, and the second CREATE naming one is
@@ -1504,7 +1507,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                 if (const auto [holder, fresh] =
                         foreign_key_owners.emplace(folded(fk.name), table.name);
                     !fresh) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "foreign key '{}' on '{}' has the name of one on '{}'; MySQL and "
                         "MariaDB keep a constraint name unique across the schema. Give one "
                         "of them another with constraint_name()",
@@ -1514,7 +1517,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
 
             const bool elsewhere = !fk.referenced_schema.empty();
             const auto target_name =
-                elsewhere ? std::format("{}.{}", fk.referenced_schema, fk.referenced_table)
+                elsewhere ? detail::format("{}.{}", fk.referenced_schema, fk.referenced_table)
                           : fk.referenced_table;
 
             if (elsewhere && dialect != Dialect::mysql) {
@@ -1522,7 +1525,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                 // an unqualified name, and enforces nothing across two files.
                 // MariaDB would take the key; Schemata does not read or compare
                 // one there yet, and a key it cannot compare drifts for ever.
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "foreign key '{}' on '{}' references '{}' in schema '{}'; a key into "
                     "another schema is supported on MySQL only, and this model is being "
                     "checked for {}",
@@ -1532,11 +1535,11 @@ std::vector<std::string> Model::validate(Dialect                dialect,
 
             if (fk.columns.empty()) {
                 problems.push_back(
-                    std::format("foreign key '{}' on '{}' names no columns", fk.name, table.name));
+                    detail::format("foreign key '{}' on '{}' names no columns", fk.name, table.name));
             }
             for (const auto& name : fk.columns) {
                 if (table.find_column(name) == nullptr) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "foreign key '{}' names column '{}', which {} does not have", fk.name,
                         name, table.name));
                 }
@@ -1544,14 +1547,15 @@ std::vector<std::string> Model::validate(Dialect                dialect,
 
             if (fk.referenced_columns.empty()) {
                 problems.push_back(
-                    elsewhere ? std::format("foreign key '{}' references '{}' and names none of "
-                                            "its columns",
-                                            fk.name, target_name)
-                              : std::format("foreign key '{}' references '{}', which has no "
-                                            "primary key",
-                                            fk.name, fk.referenced_table));
+                    elsewhere
+                        ? detail::format("foreign key '{}' references '{}' and names none of "
+                                         "its columns",
+                                         fk.name, target_name)
+                        : detail::format("foreign key '{}' references '{}', which has no "
+                                         "primary key",
+                                         fk.name, fk.referenced_table));
             } else if (fk.columns.size() != fk.referenced_columns.size()) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "foreign key '{}' has {} column(s) but references {} on '{}'; a key "
                     "needs one referenced column for each of its own",
                     fk.name, fk.columns.size(), fk.referenced_columns.size(), target_name));
@@ -1563,7 +1567,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
             // was resolved from the entity and cannot miss.
             if (!elsewhere) {
                 if (const Table* target = find_table(fk.referenced_table); target == nullptr) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "foreign key '{}' on '{}' references table '{}', which this model "
                         "does not map. A key into another schema names it: "
                         "references(columns, \"<schema alias>\", \"{}\", ...)",
@@ -1571,7 +1575,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                 } else {
                     for (const auto& name : fk.referenced_columns) {
                         if (target->find_column(name) == nullptr) {
-                            problems.push_back(std::format(
+                            problems.push_back(detail::format(
                                 "foreign key '{}' references column '{}', which {} does not "
                                 "have",
                                 fk.name, name, target->name));
@@ -1607,7 +1611,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                             detail::same_collation(mine, theirs)) {
                             continue;
                         }
-                        problems.push_back(std::format(
+                        problems.push_back(detail::format(
                             "foreign key '{}' pairs {}.{}, collated {}, with {}.{}, collated "
                             "{}; {} refuses a key whose two sides compare text differently "
                             "({}). Give both columns the same collation()",
@@ -1623,7 +1627,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                  fk.on_update == ReferentialAction::set_default)) {
                 // InnoDB parses SET DEFAULT and then rejects it, so the
                 // CREATE TABLE fails outright. It is legal on SQLite.
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "foreign key '{}' asks for SET DEFAULT, which InnoDB does not "
                     "support",
                     fk.name));
@@ -1636,7 +1640,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                 for (const auto& name : fk.columns) {
                     const Column* c = table.find_column(name);
                     if (c != nullptr && !c->nullable) {
-                        problems.push_back(std::format(
+                        problems.push_back(detail::format(
                             "foreign key '{}' uses SET NULL but {}.{} is not nullable; "
                             "declare the member as std::optional",
                             fk.name, table.name, name));
@@ -1653,12 +1657,12 @@ std::vector<std::string> Model::validate(Dialect                dialect,
         !alias.empty() && is_mysql_family(dialect)) {
         const std::string* name = collations_.find(alias, dialect);
         if (name == nullptr) {
-            problems.push_back(std::format(
+            problems.push_back(detail::format(
                 "the model's default collation '{}' is not mapped for {}. Declare it with "
                 "model.collation(\"{}\", Dialect::{}, \"<the engine's own name>\")",
                 alias, to_string(dialect), alias, to_string(dialect)));
         } else if (!folded(*name).starts_with("utf8mb4_")) {
-            problems.push_back(std::format(
+            problems.push_back(detail::format(
                 "the model's default collation '{}' is '{}' on {}, which is not a utf8mb4 "
                 "collation; every table is created DEFAULT CHARSET=utf8mb4, and the server "
                 "refuses a collation of another character set beside it",
@@ -1672,7 +1676,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
     // can make about someone else's data. One message per alias, naming a
     // column that wants it and the line that would answer it.
     for (const auto& [alias, gap] : missing_collations) {
-        problems.push_back(std::format(
+        problems.push_back(detail::format(
             "collation '{}' is asked for by {} column(s), first {}, and this model does "
             "not map it for {}. Declare it with "
             "model.collation(\"{}\", Dialect::{}, \"<the engine's own name>\") -- "
@@ -1687,12 +1691,12 @@ std::vector<std::string> Model::validate(Dialect                dialect,
     std::map<std::string, std::string> retired;
     for (const auto& name : retired_tables_) {
         if (const auto bad = identifier_problem(name, dialect)) {
-            problems.push_back(std::format("retired table '{}': {}", name, *bad));
+            problems.push_back(detail::format("retired table '{}': {}", name, *bad));
             continue;
         }
         if (const auto lowered = folded(name);
             lowered.starts_with("sqlite_") || lowered.starts_with("__schemata_")) {
-            problems.push_back(std::format(
+            problems.push_back(detail::format(
                 "retired table '{}': the prefixes 'sqlite_' and '__schemata_' are SQLite's "
                 "and Schemata's own, and no table of theirs is a model's to drop",
                 name));
@@ -1701,14 +1705,14 @@ std::vector<std::string> Model::validate(Dialect                dialect,
         if (const auto [claimed, fresh] = retired.emplace(folded(name), name); !fresh) {
             const auto also = claimed->second == name
                                   ? std::string{}
-                                  : std::format(" (as '{}' too)", claimed->second);
+                                  : detail::format(" (as '{}' too)", claimed->second);
             problems.push_back(
-                std::format("table '{}' is retired more than once{}", name, also));
+                detail::format("table '{}' is retired more than once{}", name, also));
             continue;
         }
         if (const auto declared = seen_tables.find(folded(name));
             declared != seen_tables.end()) {
-            problems.push_back(std::format(
+            problems.push_back(detail::format(
                 "table '{}' is retired and declared both: a retired table is dropped, and a "
                 "declared one built. Remove one of the two",
                 declared->second));

@@ -11,6 +11,7 @@
 
 #include <schemata/core/error.h>
 
+#include "core/format.h"
 #include "driver/session_facts.h"
 
 namespace schemata::detail {
@@ -172,7 +173,7 @@ namespace {
 template <typename Slot>
 [[nodiscard]] Slot& view_slot(std::vector<Slot>& slots, int index, int columns) {
     if (index < 0 || index >= columns) {
-        throw std::out_of_range(std::format(
+        throw std::out_of_range(detail::format(
             "schemata: column {} of a statement with {} column(s)", index, columns));
     }
     if (slots.size() != static_cast<std::size_t>(columns)) {
@@ -441,7 +442,7 @@ void Connection::commit() {
         // and said out loud in the error, because the guess that a failed
         // commit changed nothing is the one that quietly loses a write.
         loss_ = TransactionLoss::outcome_unknown;
-        throw connection_error(std::format("{}{}", e.what(), lost_commit_note), e.dialect(),
+        throw connection_error(detail::format("{}{}", e.what(), lost_commit_note), e.dialect(),
                                e.native_code(), e.sqlstate());
     } catch (...) {
         const auto after = server_in_transaction();
@@ -522,7 +523,7 @@ void Connection::require_live_transaction(std::string_view what) const {
     }
     const auto loss =
         loss_ == TransactionLoss::none ? TransactionLoss::outcome_unknown : loss_;
-    throw query_build_error(std::format(
+    throw query_build_error(detail::format(
         "schemata: {} cannot join the transaction open on this connection, because the "
         "server has already ended it. Joining would run every statement on its own, "
         "committed at once, while the code around it still believed it could roll them "
@@ -543,7 +544,7 @@ void Connection::before_statement() {
         // watch its own statements. Nothing says which way it went.
         loss_ = TransactionLoss::outcome_unknown;
     }
-    throw query_build_error(std::format(
+    throw query_build_error(detail::format(
         "schemata: the transaction open on this connection has already ended on the server, "
         "so this statement was not sent. Run now, it would execute outside that transaction "
         "and commit on its own. {}",
@@ -575,7 +576,7 @@ void Connection::after_statement(std::string_view sql) {
     }
     loss_ = TransactionLoss::outcome_unknown;
     throw query_error(
-        std::format(
+        detail::format(
             "schemata: '{}' ended the transaction open on this connection. On MySQL and "
             "MariaDB DDL commits implicitly -- CREATE, ALTER, DROP, TRUNCATE and RENAME among "
             "others -- and a stored procedure can commit or roll back inside itself. Either way "

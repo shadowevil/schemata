@@ -13,6 +13,7 @@
 #include <schemata/query/materialise.h>
 #include <schemata/query/query.h>
 
+#include "core/format.h"
 #include "driver/session_facts.h"
 #include "query/named_table.h"
 #include "schema/target_schema.h"
@@ -163,14 +164,14 @@ using detail::RowFilterPtr;
 /// Refuse a value a comparison could never be true of.
 void require_filter_value(const Value& value, std::string_view column) {
     if (value.is_null()) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: a filter compares '{}' with NULL, which is never true whatever the "
             "operator: SQL compares nothing with NULL. Use where::is_null() or "
             "where::is_not_null() to ask for one.",
             detail::before_nul(column)));
     }
     if (std::holds_alternative<double>(value.storage()) && std::isnan(value.as_real())) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: a filter compares '{}' with NaN, which is unequal to everything, "
             "itself included -- and SQLite binds it as NULL. Compare against the condition "
             "the NaN stands for instead.",
@@ -214,7 +215,7 @@ struct FilterEmitter {
     SqlFragment      out;
 
     [[nodiscard]] std::string column(const std::string& name) const {
-        detail::require_quotable(name, std::format("a column name in {}", subject));
+        detail::require_quotable(name, detail::format("a column name in {}", subject));
         return quote_identifier(name, dialect);
     }
 
@@ -275,7 +276,7 @@ struct FilterEmitter {
 
             case RowFilterOp::starts_with:
                 out.text += column(node.column);
-                out.text += std::format(" LIKE ? ESCAPE '{}'", detail::like_escape);
+                out.text += detail::format(" LIKE ? ESCAPE '{}'", detail::like_escape);
                 out.params.emplace_back(detail::like_prefix(node.values.at(0).as_text()));
                 return;
 
@@ -362,14 +363,14 @@ struct Access : detail::NamedTable {
                             std::string_view call) {
     // A name the caller hands the library to quote, so a name quoting cannot
     // take is the caller's mistake, not the model's defect.
-    detail::require_quotable(table, std::format("{}'s table name", call));
+    detail::require_quotable(table, detail::format("{}'s table name", call));
 
     Access access;
     access.table = std::string(table);
     // Sends nothing. Settled first, so every refusal below names the table as
     // schema.table.
     detail::settle_target(access, connection.dialect(), target);
-    access.call     = std::format("{} on '{}'", call, access.shown);
+    access.call     = detail::format("{} on '{}'", call, access.shown);
     access.modelled = model != nullptr ? model->find_table(table) : nullptr;
     return access;
 }
@@ -378,14 +379,15 @@ struct Access : detail::NamedTable {
 /// model holds the table. The model's column, or null.
 const Column* check_column(const Access& access, std::string_view name,
                            std::string_view what) {
-    detail::require_quotable(name, std::format("{} in {}", what, access.call));
+    detail::require_quotable(name, detail::format("{} in {}", what, access.call));
     if (access.modelled == nullptr) {
         return nullptr;
     }
     const Column* column = detail::mapped_column(*access.modelled, name);
     if (column == nullptr) {
-        throw query_build_error(std::format("schemata: the model maps no column '{}' on '{}'",
-                                            detail::before_nul(name), access.shown));
+        throw query_build_error(
+            detail::format("schemata: the model maps no column '{}' on '{}'",
+                           detail::before_nul(name), access.shown));
     }
     return column;
 }
@@ -400,7 +402,7 @@ void check_filter(const Access& access, const RowFilter& filter) {
 
 void require_condition(const Access& access, const RowFilter& filter) {
     if (filter.empty()) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: {} was given an empty filter. A write refuses one, so a filter that "
             "was built up to nothing does not reach every row by accident: pass where::all() "
             "to mean every row.",
@@ -417,7 +419,7 @@ void require_storable_value(const Access& access, const Value& value, const Colu
     }
     // Tested first, so the message is only formatted for a value refused.
     if (std::holds_alternative<double>(value.storage()) && !std::isfinite(value.as_real())) {
-        detail::require_storable(value, std::format("'{}.{}'", access.shown, name));
+        detail::require_storable(value, detail::format("'{}.{}'", access.shown, name));
     }
 }
 
@@ -429,7 +431,7 @@ void require_parameter_room(const driver::Connection& connection, const Access& 
     if (limit == 0 || sql.params.size() <= limit) {
         return;
     }
-    throw query_build_error(std::format(
+    throw query_build_error(detail::format(
         "schemata: {} binds {} parameters, and one statement on this connection binds at "
         "most {}. Every value an in() list holds is a parameter of its own: split a long "
         "list into several calls, or read the rows in pages.",
@@ -466,7 +468,7 @@ auto on_target(driver::Connection& connection, const Access& access, Body&& body
             said.remove_prefix(10);
         }
         throw conversion_error(
-            std::format("schemata: reading '{}.{}': {}", table, column->name, said));
+            detail::format("schemata: reading '{}.{}': {}", table, column->name, said));
     }
 }
 
@@ -493,7 +495,7 @@ struct Read {
 
     if (columns.empty()) {
         if (access.modelled == nullptr) {
-            throw query_build_error(std::format(
+            throw query_build_error(detail::format(
                 "schemata: {} names no columns. Without a model holding the table there is "
                 "no list to read, and SELECT * would read whatever the table has today, in "
                 "its order, into positions written against the columns it had before. Name "
@@ -622,7 +624,7 @@ SqlFragment select_rows_sql(Dialect dialect, std::string_view schema, std::strin
     }
     sql.text += " FROM ";
     sql.text += qualified_table(schema, table, dialect);
-    append_where(sql, filter, dialect, std::format("the filter on '{}'", table));
+    append_where(sql, filter, dialect, detail::format("the filter on '{}'", table));
 
     for (std::size_t i = 0; i < order_by.size(); ++i) {
         sql.text += i == 0 ? " ORDER BY " : ", ";
@@ -655,16 +657,16 @@ SqlFragment count_rows_sql(Dialect dialect, std::string_view schema, std::string
                            const RowFilter& filter) {
     SqlFragment sql;
     sql.text = "SELECT COUNT(*) FROM " + qualified_table(schema, table, dialect);
-    append_where(sql, filter, dialect, std::format("the filter on '{}'", table));
+    append_where(sql, filter, dialect, detail::format("the filter on '{}'", table));
     return sql;
 }
 
 SqlFragment max_of_sql(Dialect dialect, std::string_view schema, std::string_view table,
                        std::string_view column, const RowFilter& filter) {
     SqlFragment sql;
-    sql.text = std::format("SELECT MAX({}) FROM {}", quote_identifier(column, dialect),
-                           qualified_table(schema, table, dialect));
-    append_where(sql, filter, dialect, std::format("the filter on '{}'", table));
+    sql.text = detail::format("SELECT MAX({}) FROM {}", quote_identifier(column, dialect),
+                              qualified_table(schema, table, dialect));
+    append_where(sql, filter, dialect, detail::format("the filter on '{}'", table));
     return sql;
 }
 
@@ -678,7 +680,7 @@ SqlFragment update_rows_sql(Dialect dialect, std::string_view schema, std::strin
         sql.text += " = ?";
         sql.params.push_back(set[i].second);
     }
-    append_where(sql, filter, dialect, std::format("the filter on '{}'", table));
+    append_where(sql, filter, dialect, detail::format("the filter on '{}'", table));
     return sql;
 }
 
@@ -686,7 +688,7 @@ SqlFragment delete_rows_sql(Dialect dialect, std::string_view schema, std::strin
                             const RowFilter& filter) {
     SqlFragment sql;
     sql.text = "DELETE FROM " + qualified_table(schema, table, dialect);
-    append_where(sql, filter, dialect, std::format("the filter on '{}'", table));
+    append_where(sql, filter, dialect, detail::format("the filter on '{}'", table));
     return sql;
 }
 
@@ -919,7 +921,7 @@ std::optional<std::size_t> RowView::column_index(std::string_view name) const no
 
 int RowView::at(std::size_t index) const {
     if (index >= columns_->size()) {
-        throw std::out_of_range(std::format(
+        throw std::out_of_range(detail::format(
             "schemata: column {} of a row of {} column(s)", index, columns_->size()));
     }
     return static_cast<int>(index);
@@ -1146,7 +1148,7 @@ void send(driver::Connection& connection, const SqlFragment& sql) {
     }
     detail::require_distinct(columns, "the column list", access.shown);
     if (values.size() != columns.size()) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: {} was given {} value(s) for {} column(s)", access.call, values.size(),
             columns.size()));
     }
@@ -1178,7 +1180,7 @@ void send(driver::Connection& connection, const SqlFragment& sql) {
     const Access access = settle(connection, model, table, target, "update_rows()");
     if (set.empty()) {
         throw query_build_error(
-            std::format("schemata: {} assigns no columns", access.call));
+            detail::format("schemata: {} assigns no columns", access.call));
     }
     std::vector<std::string> names;
     for (const auto& [name, value] : set) {

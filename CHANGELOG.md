@@ -19,21 +19,29 @@ debug record. The linker keeps one copy of each; an archive keeps all 29.
 ### The Debug archives are smaller, and their PDBs install beside them
 
 - **The Debug archives inline what the source declares inline (`/Ob1`)**,
-  still with no optimisation (`/Od`). Measured on MSVC 19.51, Debug, rc.16
-  against now:
+  still with no optimisation (`/Od`).
+- **`std::format` is compiled once.** The library's 715 calls to it go
+  through `detail::format` (`src/core/format.h`), which checks the format
+  string against the arguments at compile time as `std::format` does and
+  hands them to one `std::vformat` compiled in `core/format.cpp`. Before, the
+  body of `std::format` -- the parser, a formatter for each argument type, the
+  output buffer -- was compiled into 24 of the 29 objects of `sch_core`, and
+  in Debug and Release alike an archive kept every copy. The text formatted is
+  the same, and nothing public changes.
 
-  | archive | rc.16 | now |
-  |---|---|---|
-  | `sch_cored.lib` | 99,052,530 | 62,796,154 |
-  | `sch_mysqld.lib` | 3,605,712 | 2,372,916 |
-  | `sch_mariadbd.lib` | 3,580,966 | 2,342,800 |
-  | `sch_sqlited.lib` | 2,338,686 | 1,496,174 |
+  Measured on MSVC 19.51, built clean, in bytes:
 
-  `sch_cored.pdb` is 7,122,944 bytes built clean, as before (7,131,136). The
-  Release archives, already `/Ob2`, are unchanged: `sch_core.lib` is
-  44,284,708 bytes and its PDB 6,885,376 built clean.
-  `sqlite3_amalgamationd.lib` is C and unchanged.
-- **What `/Ob1` costs in the debugger.** A function that is not inlined --
+  | archive | rc.16 | with `/Ob1` | now |
+  |---|---|---|---|
+  | `sch_cored.lib` | 99,052,530 | 62,796,154 | 52,425,348 |
+  | `sch_mysqld.lib` | 3,605,712 | 2,372,916 | 1,549,062 |
+  | `sch_mariadbd.lib` | 3,580,966 | 2,342,800 | 1,518,908 |
+  | `sch_sqlited.lib` | 2,338,686 | 1,496,174 | 655,852 |
+  | `sch_core.lib` (Release) | 44,284,708 | 44,284,708 | 33,830,368 |
+
+  `sch_cored.pdb` is 6,983,680 bytes (7,131,136 in rc.16), and the Release
+  `sch_core.pdb` 6,737,920 (6,885,376). `sqlite3_amalgamationd.lib` is C and
+  unchanged.- **What `/Ob1` costs in the debugger.** A function that is not inlined --
   every function a `.cpp` defines out of class, and whatever the compiler
   declines to inline -- keeps its frame, locals, lines and breakpoints as
   before. One that is inlined loses its line records altogether, because MSVC
@@ -41,11 +49,12 @@ debug record. The linker keeps one copy of each; an archive keeps all 29.
   or an in-class member function of the library does not bind, and stepping
   does not enter it. **`SCHEMATA_DEBUG_INLINE=OFF`** (default `ON`) builds the
   Debug archives `/Ob0` again, at the rc.16 size, for when that is needed.
-- **Not under 25 MB, the bound first asked for.** What is left is the same
-  instantiations, one copy per object, and most of it is their names.
-  Compiling the archive's sources as one unit would keep one copy, measured at
-  34 MB built as three; it needs a dozen file-local helpers that share a name
-  across files renamed first, and is not done here.
+- **Not under 25 MB, the bound first asked for.** What is left is mostly the
+  rest of the standard library's instantiations, one copy per object, and
+  most of that is their names. Compiling the archive's sources as one unit
+  would keep one copy -- measured at 34 MB as three units, before the
+  `std::format` change -- but it needs a dozen file-local helpers that share
+  a name across files renamed first, and is not done here.
 - **Each archive's compiler PDB is named after it and written beside it**:
   `sch_cored.pdb` beside `sch_cored.lib`, `sch_core.pdb` beside `sch_core.lib`,
   and so for every engine and for the SQLite amalgamation's archive. A
@@ -68,7 +77,7 @@ debug record. The linker keeps one copy of each; an archive keeps all 29.
 - **Two tests hold it there**, MSVC and Debug only: registered for Debug in a
   Visual Studio build, and in a Ninja build only when it is a Debug build, where
   a plain `ctest` runs them. `debug_archive_size` fails
-  when `sch_cored.lib` passes 70,000,000 bytes, and reports itself skipped
+  when `sch_cored.lib` passes 60,000,000 bytes, and reports itself skipped
   with `SCHEMATA_DEBUG_INLINE` off. `debug_archive_relocated`
   builds and installs `sch_core` on its own, copies the installed archive and
   PDB into a directory the build never wrote to, removes the PDB the build

@@ -207,9 +207,11 @@ endif()
 # debug_archive_size holds sch_cored.lib to a bound. It was 99 MB in rc.16:
 # the bulk was every inline function each object calls, emitted into every
 # object, and its debug information in the objects was under a third. /Ob1 on
-# the Debug archives (src/CMakeLists.txt) took it to 63 MB. The bound leaves
-# it room to grow and catches /Ob0 or embedded debug information (/Z7,
-# 124 MB) coming back; GitHub refuses a file over 100 MB. With
+# the Debug archives (src/CMakeLists.txt) took it to 63 MB, and compiling
+# std::format once (src/core/format.h) to 52.4 MB. The bound is that and 15%
+# to grow; it catches /Ob0 (99 MB), embedded debug information (/Z7, 124 MB)
+# or std::format called directly again coming back. GitHub refuses a file
+# over 100 MB. With
 # SCHEMATA_DEBUG_INLINE off the archive is /Ob0 by request, and the check
 # reports itself skipped.
 #
@@ -236,7 +238,7 @@ if(MSVC)
 endif()
 
 if(_debug_archive_tests)
-    set(SCHEMATA_DEBUG_ARCHIVE_BOUND 70000000)
+    set(SCHEMATA_DEBUG_ARCHIVE_BOUND 60000000)
     add_test(NAME debug_archive_size ${_debug_only}
         COMMAND "${CMAKE_COMMAND}"
                 "-DARCHIVE=$<TARGET_FILE:sch_core>"

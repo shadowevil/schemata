@@ -14,6 +14,8 @@
 
 #include <sqlite3.h>
 
+#include "core/format.h"
+
 namespace schemata {
 namespace {
 
@@ -41,11 +43,11 @@ namespace {
 [[nodiscard]] std::string describe(sqlite3* db, int code, std::string_view context,
                                    std::string_view note = {}) {
     const char* message = db ? sqlite3_errmsg(db) : sqlite3_errstr(code);
-    return std::format("schemata: {}: {} (sqlite {}){}",
-                       context,
-                       message ? message : "unknown error",
-                       code,
-                       note);
+    return detail::format("schemata: {}: {} (sqlite {}){}",
+                          context,
+                          message ? message : "unknown error",
+                          code,
+                          note);
 }
 
 /// Translate a SQLite result code into the matching Schemata exception.
@@ -156,7 +158,7 @@ public:
         // column and hand it back as one. Refusing is the only reading that
         // does not quietly corrupt the row.
         if (value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-            throw query_build_error(std::format(
+            throw query_build_error(detail::format(
                 "schemata: {} does not fit a SQLite INTEGER, which is signed 64-bit. "
                 "Values above {} have no representation in SQLite and would read back "
                 "as negative; store the column as text, or keep it under the limit.",
@@ -402,7 +404,7 @@ private:
             // the two apart: callers that catch database_error to mean
             // "the database said no" must not swallow this.
             throw std::invalid_argument(
-                std::format("schemata: parameter index out of range while {}", context));
+                detail::format("schemata: parameter index out of range while {}", context));
         }
         // Classify on the code this call returned. sqlite3_extended_errcode
         // reports the connection's last error, which is not necessarily this
@@ -465,7 +467,7 @@ public:
                                             &tail);
         if (rc != SQLITE_OK) {
             raise(handle_, sqlite3_extended_errcode(handle_),
-                  std::format("preparing '{}'", sql));
+                  detail::format("preparing '{}'", sql));
         }
 
         // sqlite3_prepare_v2 compiles the first statement and hands back the
@@ -474,7 +476,7 @@ public:
         const std::string_view remainder(tail, sql.data() + sql.size() - tail);
         if (!is_only_trailing_whitespace(remainder)) {
             sqlite3_finalize(stmt);
-            throw std::invalid_argument(std::format(
+            throw std::invalid_argument(detail::format(
                 "schemata: prepare() takes one statement, but '{}' contains more; "
                 "use execute() for a script",
                 sql));
@@ -503,7 +505,7 @@ public:
             // went cannot be told from here.
             const int  code = sqlite3_extended_errcode(handle_);
             const auto note = after_failed_statement(driver::TransactionEnding::unknown);
-            raise(handle_, code, std::format("executing '{}'", sql), note);
+            raise(handle_, code, detail::format("executing '{}'", sql), note);
         }
 
         after_statement(sql);
@@ -547,17 +549,17 @@ public:
 
     void savepoint(std::string_view name) override {
         detail::require_quotable(name, "the savepoint name");
-        execute(std::format("SAVEPOINT {}", quote_identifier(name, Dialect::sqlite)));
+        execute(detail::format("SAVEPOINT {}", quote_identifier(name, Dialect::sqlite)));
     }
 
     void release_savepoint(std::string_view name) override {
         detail::require_quotable(name, "the savepoint name");
-        execute(std::format("RELEASE {}", quote_identifier(name, Dialect::sqlite)));
+        execute(detail::format("RELEASE {}", quote_identifier(name, Dialect::sqlite)));
     }
 
     void rollback_to(std::string_view name) override {
         detail::require_quotable(name, "the savepoint name");
-        execute(std::format("ROLLBACK TO {}", quote_identifier(name, Dialect::sqlite)));
+        execute(detail::format("ROLLBACK TO {}", quote_identifier(name, Dialect::sqlite)));
     }
 
     [[nodiscard]] bool is_alive() override {
@@ -595,7 +597,7 @@ void exec_raw(sqlite3* db, const char* sql) {
     char* message = nullptr;
     if (sqlite3_exec(db, sql, nullptr, nullptr, &message) != SQLITE_OK) {
         sqlite3_free(message);
-        raise_opening(db, sqlite3_extended_errcode(db), std::format("executing '{}'", sql));
+        raise_opening(db, sqlite3_extended_errcode(db), detail::format("executing '{}'", sql));
     }
 }
 
@@ -671,7 +673,7 @@ std::unique_ptr<driver::Connection> sqlite(SqliteOptions options) {
         const int         code   = handle ? sqlite3_extended_errcode(handle) : SQLITE_NOMEM;
         sqlite3_close_v2(handle);
         throw connection_error(
-            std::format("schemata: cannot open '{}': {}", options.path, detail),
+            detail::format("schemata: cannot open '{}': {}", options.path, detail),
             Dialect::sqlite,
             code);
     }

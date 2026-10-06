@@ -37,5 +37,6 @@ if(_size GREATER LIMIT)
     message(FATAL_ERROR
         "${_name} is ${_size} bytes, over the bound of ${LIMIT}. Look for what put it there "
         "before raising the bound: debug information embedded in the objects (/Z7) rather "
-        "than in a PDB, or /Ob0 on the archives (src/CMakeLists.txt).")
+        "than in a PDB, /Ob0 on the archives (src/CMakeLists.txt), or std::format called "
+        "in src/ rather than detail::format (src/core/format.h).")
 endif()

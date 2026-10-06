@@ -7,6 +7,7 @@
 
 #include <schemata/core/error.h>
 
+#include "core/format.h"
 #include "sql/tokens.h"
 
 namespace schemata {
@@ -25,7 +26,7 @@ namespace {
 }
 
 [[noreturn]] void unterminated(std::string_view script, std::size_t at, std::string_view what) {
-    throw query_build_error(std::format(
+    throw query_build_error(detail::format(
         "schemata: the script leaves {} open, from line {} to its end; splitting it could "
         "only guess where the statement stops",
         what, line_of(script, at)));
@@ -129,7 +130,7 @@ struct Directive {
         ++i;
     }
     if (i == begin) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: DELIMITER on line {} names no terminator", line_of(script, at)));
     }
     out.delimiter = std::string(script.substr(begin, i - begin));

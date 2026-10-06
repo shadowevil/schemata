@@ -16,6 +16,7 @@
 #include <schemata/query/query.h>
 #include <schemata/query/rows.h>
 
+#include "core/format.h"
 #include "query/named_table.h"
 
 namespace schemata {
@@ -134,7 +135,7 @@ struct TablePlan {
         while (stmt->step()) {
             const auto type = stmt->get_string(1);
             if (type == "SYSTEM VERSIONED") {
-                throw schema_error(std::format(
+                throw schema_error(detail::format(
                     "schemata: '{}.{}' is system-versioned, and a copy made by inserting its "
                     "rows cannot carry its history: the server writes the row start and end "
                     "itself. Copy it with the server's own tools.",
@@ -145,7 +146,7 @@ struct TablePlan {
             }
             const auto engine = stmt->get_string(2);
             if (!copies_engine(lowered(engine))) {
-                throw schema_error(std::format(
+                throw schema_error(detail::format(
                     "schemata: '{}.{}' is kept by {}, and the copy takes InnoDB, MyISAM, "
                     "Aria, MEMORY and ARCHIVE tables only, refusing every other engine: "
                     "each of those five is one whose CREATE TABLE ... LIKE is a table of "
@@ -155,7 +156,7 @@ struct TablePlan {
                     "Nothing was created.",
                     from, stmt->get_string(0),
                     engine.empty() ? std::string("an unknown engine")
-                                   : std::format("the {} engine", engine)));
+                                   : detail::format("the {} engine", engine)));
             }
             TablePlan plan;
             plan.name   = stmt->get_string(0);
@@ -239,8 +240,8 @@ struct TablePlan {
             KeyColumn column;
             column.name = found->name;
             if (found->type == "decimal") {
-                column.placeholder =
-                    std::format("CAST(? AS DECIMAL({}, {}))", found->precision, found->scale);
+                column.placeholder = detail::format("CAST(? AS DECIMAL({}, {}))",
+                                                    found->precision, found->scale);
             }
             const auto read = std::find(plan.read.begin(), plan.read.end(), found->name);
             if (read == plan.read.end()) {
@@ -272,7 +273,7 @@ struct TablePlan {
         sql += quote_identifier(plan.read[i], dialect);
     }
     for (const auto& column : plan.enums) {
-        sql += std::format(", {} + 0 = 0", quote_identifier(column.name, dialect));
+        sql += detail::format(", {} + 0 = 0", quote_identifier(column.name, dialect));
     }
     sql += " FROM ";
     sql += detail::qualified_table(from, plan.name, dialect);
@@ -286,19 +287,19 @@ struct TablePlan {
         for (std::size_t i = 0; i < plan.keys.size(); ++i) {
             sql += i == 0 ? "(" : " OR (";
             for (std::size_t j = 0; j < i; ++j) {
-                sql += std::format("{} = {} AND ",
-                                   quote_identifier(plan.keys[j].name, dialect),
-                                   plan.keys[j].placeholder);
+                sql += detail::format("{} = {} AND ",
+                                      quote_identifier(plan.keys[j].name, dialect),
+                                      plan.keys[j].placeholder);
             }
-            sql += std::format("{} > {})", quote_identifier(plan.keys[i].name, dialect),
-                               plan.keys[i].placeholder);
+            sql += detail::format("{} > {})", quote_identifier(plan.keys[i].name, dialect),
+                                  plan.keys[i].placeholder);
         }
     }
     for (std::size_t i = 0; i < plan.keys.size(); ++i) {
         sql += i == 0 ? " ORDER BY " : ", ";
         sql += quote_identifier(plan.keys[i].name, dialect);
     }
-    sql += std::format(" LIMIT {}", kPageRows);
+    sql += detail::format(" LIMIT {}", kPageRows);
     return sql;
 }
 
@@ -345,8 +346,8 @@ void write_error_values(driver::Connection& connection, const TablePlan& plan,
     const Dialect dialect = connection.dialect();
     std::string   insert =
         dialect == Dialect::mariadb
-            ? std::format("SET STATEMENT sql_mode = '{}' FOR INSERT INTO ", kLaxMode)
-            : std::format("INSERT /*+ SET_VAR(sql_mode = '{}') */ INTO ", kLaxMode);
+            ? detail::format("SET STATEMENT sql_mode = '{}' FOR INSERT INTO ", kLaxMode)
+            : detail::format("INSERT /*+ SET_VAR(sql_mode = '{}') */ INTO ", kLaxMode);
     insert += detail::qualified_table(to, plan.name, dialect);
     for (std::size_t i = 0; i < plan.written.size(); ++i) {
         insert += i == 0 ? " (" : ", ";
@@ -368,7 +369,7 @@ void write_error_values(driver::Connection& connection, const TablePlan& plan,
     (void)stmt->step();
     const auto warnings = connection.warning_count();
     if (!warnings) {
-        throw schema_error(std::format(
+        throw schema_error(detail::format(
             "schemata: a row of '{}.{}' holds an ENUM's error value, which only a statement "
             "without strict mode writes, and the copy counts that statement's warnings to "
             "know nothing else in the row was changed -- but the driver reports no warning "
@@ -378,15 +379,15 @@ void write_error_values(driver::Connection& connection, const TablePlan& plan,
     const auto drew     = *warnings;
     const auto expected = static_cast<std::int64_t>(columns.size());
     if (drew != expected) {
-        throw schema_error(std::format(
+        throw schema_error(detail::format(
             "schemata: a row of '{}.{}' holds an ENUM's error value -- '', index 0, which a "
             "non-strict insert of a value the ENUM does not list stores -- in {}. No strict "
             "insert takes that value, and the statement that wrote the row without strict "
             "mode drew {} warning(s) where the error values account for {}: something "
             "else in the row was not taken as it was. Nothing was kept.",
             from, plan.name,
-            columns.size() == 1 ? std::format("'{}'", columns.front()->name)
-                                : std::format("{} columns", columns.size()),
+            columns.size() == 1 ? detail::format("'{}'", columns.front()->name)
+                                : detail::format("{} columns", columns.size()),
             drew, expected));
     }
 }
@@ -511,7 +512,7 @@ public:
         // value. UTC: a TIMESTAMP is read and written as UTC text, so the hour
         // a clock change repeats is not written back as the other one.
         connection.execute(
-            std::format("SET SESSION sql_mode = '{}', time_zone = '+00:00'", kStrictMode));
+            detail::format("SET SESSION sql_mode = '{}', time_zone = '+00:00'", kStrictMode));
         set_ = true;
     }
 
@@ -576,18 +577,18 @@ CopySchemaResult copy_schema_rows(driver::Connection& connection, std::string_vi
     const auto    target  = quote_identifier(to, dialect);
     // Not IF NOT EXISTS: a schema of this name made since the caller looked
     // is somebody else's, and is neither written into nor dropped below.
-    connection.execute(std::format(
+    connection.execute(detail::format(
         "CREATE DATABASE {} CHARACTER SET {}{}", target, charset,
-        collation.empty() ? std::string{} : std::format(" COLLATE {}", collation)));
+        collation.empty() ? std::string{} : detail::format(" COLLATE {}", collation)));
 
     CopySchemaResult result;
     try {
         // The shells first: CREATE TABLE commits implicitly, and would end
         // the snapshot's transaction.
         for (const auto& plan : plans) {
-            connection.execute(std::format("CREATE TABLE {} LIKE {}",
-                                           qualified_table(to, plan.name, dialect),
-                                           qualified_table(from, plan.name, dialect)));
+            connection.execute(detail::format("CREATE TABLE {} LIKE {}",
+                                              qualified_table(to, plan.name, dialect),
+                                              qualified_table(from, plan.name, dialect)));
         }
 
         const SessionSettings settings(connection);
@@ -608,7 +609,7 @@ CopySchemaResult copy_schema_rows(driver::Connection& connection, std::string_vi
             const auto innodb = std::find_if(plans.begin(), plans.end(),
                                              [](const TablePlan& p) { return p.innodb; });
             if (innodb != plans.end()) {
-                auto stmt = connection.prepare(std::format(
+                auto stmt = connection.prepare(detail::format(
                     "SELECT 1 FROM {} LIMIT 1", qualified_table(from, innodb->name, dialect)));
                 while (stmt->step()) {
                 }
@@ -631,7 +632,7 @@ CopySchemaResult copy_schema_rows(driver::Connection& connection, std::string_vi
         }
     } catch (...) {
         try {
-            connection.execute(std::format("DROP DATABASE {}", target));
+            connection.execute(detail::format("DROP DATABASE {}", target));
         } catch (...) {
             // Likewise.
         }
@@ -682,17 +683,17 @@ CopySchemaResult copy_schema(driver::Connection& connection, std::string_view fr
     }
     for (const auto name : {from, to}) {
         if (const auto bad = identifier_problem(name, dialect)) {
-            throw schema_error(std::format("schemata: copy_schema(): schema '{}': {}",
-                                           detail::before_nul(name), *bad));
+            throw schema_error(detail::format("schemata: copy_schema(): schema '{}': {}",
+                                              detail::before_nul(name), *bad));
         }
     }
     const auto source = stored_schema_name(connection, from);
     if (!source) {
-        throw schema_error(std::format(
+        throw schema_error(detail::format(
             "schemata: copy_schema(): the server has no schema '{}' to copy", from));
     }
     if (stored_schema_name(connection, to)) {
-        throw schema_error(std::format(
+        throw schema_error(detail::format(
             "schemata: copy_schema(): a schema '{}' is already there. The copy makes a new "
             "schema and writes into nothing that exists: drop it, or name another.",
             to));

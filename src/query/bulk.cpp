@@ -15,6 +15,7 @@
 #include <schemata/query/query.h>
 #include <schemata/sql/expr.h>
 
+#include "core/format.h"
 #include "driver/session_facts.h"
 #include "query/named_table.h"
 #include "schema/target_schema.h"
@@ -33,7 +34,8 @@ static_assert(driver::StatementCacheOptions{}.max_partial_bulk_statements ==
 /// caller's own of that name and then released it.
 [[nodiscard]] std::string bulk_savepoint() {
     static std::atomic<std::uint64_t> calls{0};
-    return std::format("schemata_bulk_{}", calls.fetch_add(1, std::memory_order_relaxed) + 1);
+    return detail::format("schemata_bulk_{}",
+                          calls.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
 using detail::same_name;
@@ -106,7 +108,7 @@ struct Write : detail::NamedTable {
         }
     }
     if (keys.empty()) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: an upsert into '{}' needs BulkOptions::key_columns: {}, so there is "
             "no primary key to key on by default",
             table,
@@ -133,13 +135,13 @@ void plan_upsert(Write& write, const BulkOptions& options) {
     require_distinct(keys, "key_columns", write.shown);
     for (const auto& key : keys) {
         if (write.modelled != nullptr && mapped_column(*write.modelled, key) == nullptr) {
-            throw query_build_error(std::format(
+            throw query_build_error(detail::format(
                 "schemata: the upsert into '{}' keys on '{}', which the model does not map "
                 "as a column of it",
                 write.shown, key));
         }
         if (!contains(write.columns, key)) {
-            throw query_build_error(std::format(
+            throw query_build_error(detail::format(
                 "schemata: the upsert into '{}' keys on '{}', which is not one of the columns "
                 "written. A row's key has to be sent for the engine to find the row it "
                 "collides with.",
@@ -153,13 +155,13 @@ void plan_upsert(Write& write, const BulkOptions& options) {
         require_distinct(updates, "update_columns", write.shown);
         for (const auto& name : updates) {
             if (contains(keys, name)) {
-                throw query_build_error(std::format(
+                throw query_build_error(detail::format(
                     "schemata: update_columns names '{}', a key column of the upsert into "
                     "'{}'. The key is what finds the row, so it is not overwritten.",
                     name, write.shown));
             }
             if (!contains(write.columns, name)) {
-                throw query_build_error(std::format(
+                throw query_build_error(detail::format(
                     "schemata: update_columns names '{}', which is not one of the columns "
                     "written to '{}'. An upsert overwrites a column with the value the row "
                     "was sent with, so it has to be sent.",
@@ -194,7 +196,7 @@ void require_storable_row(const Write& write, const std::vector<Value>& row) {
         if (std::holds_alternative<double>(row[i].storage()) &&
             !std::isfinite(row[i].as_real())) {
             detail::require_storable(row[i],
-                                     std::format("'{}.{}'", write.shown, write.columns[i]));
+                                     detail::format("'{}.{}'", write.shown, write.columns[i]));
         }
     }
 }
@@ -207,14 +209,14 @@ void require_storable_row(const Write& write, const std::vector<Value>& row) {
 void refuse_missing_table(const Write& write, const database_error& e) {
     const int code = e.native_code();
     if (code == 1046) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: the upsert into '{}' found no table to check its key against: the "
             "connection has no default schema, and BulkOptions::schema names none. Name the "
             "table's schema there.",
             write.shown));
     }
     if (code == 1049 && write.target.name.empty()) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: the upsert into '{}' found no table to check its key against. The "
             "connection's default schema is no longer on this server.",
             write.shown));
@@ -222,18 +224,19 @@ void refuse_missing_table(const Write& write, const database_error& e) {
     if (code != 1146 && code != 1109) {
         return;
     }
-    throw query_build_error(std::format(
+    throw query_build_error(detail::format(
         "schemata: the upsert into '{}' found no table of that name in {}, so there is no "
         "unique key to check its key against.{}",
         write.shown,
         write.target.name.empty()
             ? std::string{"the connection's default schema"}
-            : std::format("schema '{}'{}", write.target.name, write.target.alias_note),
+            : detail::format("schema '{}'{}", write.target.name, write.target.alias_note),
         write.target.name.empty() && write.table.find('.') != std::string::npos
-            ? std::format(" A schema-qualified name is not supported: '{}' is quoted as one "
-                          "name, dot and all, not as a schema and a table in it. Name the "
-                          "schema in BulkOptions::schema.",
-                          write.table)
+            ? detail::format(
+                  " A schema-qualified name is not supported: '{}' is quoted as one "
+                  "name, dot and all, not as a schema and a table in it. Name the "
+                  "schema in BulkOptions::schema.",
+                  write.table)
             : std::string{}));
 }
 
@@ -305,7 +308,7 @@ void refuse_missing_table(const Write& write, const database_error& e) {
             }
         }
         if (non_unique < 0 || key_name < 0 || column < 0 || sub_part < 0) {
-            throw query_build_error(std::format(
+            throw query_build_error(detail::format(
                 "schemata: SHOW INDEX FROM '{}' did not report the columns the upsert's key "
                 "is checked against (Non_unique, Key_name, Column_name, Sub_part)",
                 write.shown));
@@ -371,7 +374,7 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
         known += listed(key);
         known += ")";
     }
-    throw query_build_error(std::format(
+    throw query_build_error(detail::format(
         "schemata: the upsert into '{}' keys on ({}), which is neither the primary key nor a "
         "unique index of the table{}. MySQL and MariaDB cannot be told what to key on: ON "
         "DUPLICATE KEY UPDATE fires on a collision with any unique key of the table, so the "
@@ -380,12 +383,13 @@ void require_unique_key(driver::Connection& connection, const Write& write) {
         write.shown, listed(write.plan.keys),
         write.modelled != nullptr ? " as the model has it" : "",
         known.empty()
-            ? std::format("nothing -- it has no unique key, and every row would be inserted{}",
-                          write.modelled != nullptr
-                              ? ""
-                              : " (if it is a view, it has no keys of its own; upsert into "
-                                "its base table)")
-            : std::format("its unique keys, {},", known)));
+            ? detail::format(
+                  "nothing -- it has no unique key, and every row would be inserted{}",
+                  write.modelled != nullptr
+                      ? ""
+                      : " (if it is a view, it has no keys of its own; upsert into "
+                        "its base table)")
+            : detail::format("its unique keys, {},", known)));
 }
 
 /// The server's `max_allowed_packet`, for this session.
@@ -922,7 +926,7 @@ struct ShortPlan {
     if (write.columns.empty()) {
         // An entity whose only column is its generated key: there is nothing to
         // put in a row, and the engines spell a row of defaults differently.
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: '{}' has no column to write but its generated key, so a multi-row "
             "insert has nothing to put in a row. Save such rows one at a time.",
             write.shown));
@@ -932,7 +936,7 @@ struct ShortPlan {
     // bad row late in the list leaves nothing written ahead of it.
     for (std::size_t i = 0; i < rows.size(); ++i) {
         if (rows[i].size() != write.columns.size()) {
-            throw query_build_error(std::format(
+            throw query_build_error(detail::format(
                 "schemata: row {} of the write to '{}' holds {} value(s), and {} column(s) "
                 "are named",
                 i, write.shown, rows[i].size(), write.columns.size()));
@@ -979,11 +983,11 @@ struct ShortPlan {
     settle_target(write, connection.dialect(), options);
     if (columns.empty()) {
         throw query_build_error(
-            std::format("schemata: the write to '{}' names no columns", write.shown));
+            detail::format("schemata: the write to '{}' names no columns", write.shown));
     }
     for (const auto& name : columns) {
         detail::require_quotable(
-            name, std::format("a multi-row write's column name for '{}'", write.shown));
+            name, detail::format("a multi-row write's column name for '{}'", write.shown));
     }
     require_distinct(columns, "the column list", write.shown);
 
@@ -992,7 +996,7 @@ struct ShortPlan {
         for (const auto& name : columns) {
             const Column* column = mapped_column(*write.modelled, name);
             if (column == nullptr) {
-                throw query_build_error(std::format(
+                throw query_build_error(detail::format(
                     "schemata: the model maps no column '{}' on '{}'", name, write.shown));
             }
             write.mapped.push_back(column);
@@ -1126,7 +1130,7 @@ std::size_t bulk_rows_per_statement(const BulkChunkLimits& limits) {
     const std::size_t by_parameters =
         limits.columns == 0 ? limits.max_parameters : limits.max_parameters / limits.columns;
     if (by_parameters == 0) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: a row of {} columns for '{}' needs more parameters than one statement "
             "may bind on this connection ({})",
             limits.columns, limits.table, limits.max_parameters));
@@ -1195,7 +1199,7 @@ std::vector<std::size_t> plan_bulk_chunks(const std::vector<std::vector<Value>>&
                 }
                 if (bytes + row_bytes > limits.packet_budget) {
                     if (count == 0) {
-                        throw query_build_error(std::format(
+                        throw query_build_error(detail::format(
                             "schemata: row {} of the write to '{}' comes to about {} bytes "
                             "with its statement, more than one statement may carry: nine "
                             "tenths of the server's max_allowed_packet is {}. Raise "
@@ -1251,7 +1255,7 @@ std::int64_t bulk_entities(driver::Connection& connection, const Model& model,
         row.reserve(write.mapped.size());
         for (const Column* column : write.mapped) {
             if (!column->get) {
-                throw query_build_error(std::format(
+                throw query_build_error(detail::format(
                     "schemata: column '{}' has no accessor and cannot be written",
                     column->name));
             }

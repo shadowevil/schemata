@@ -17,6 +17,7 @@
 #include <schemata/sql/script.h>
 
 #include "bookkeeping.h"
+#include "core/format.h"
 
 namespace schemata {
 namespace {
@@ -86,7 +87,7 @@ struct MigrationFile {
     for (const char c : text) {
         const auto byte = static_cast<unsigned char>(c);
         if (byte < 0x20 || byte > 0x7E) {
-            out += std::format("\\x{:02X}", byte);
+            out += detail::format("\\x{:02X}", byte);
         } else {
             out += c;
         }
@@ -124,9 +125,9 @@ struct HashFailure {
 [[nodiscard]] migration_error unreadable(std::string_view             what,
                                          const std::filesystem::path& path) {
     return migration_error(
-        std::format("schemata: migrations_from_directory(): cannot {} "
-                    "migration file {}",
-                    what, shown(path)));
+        detail::format("schemata: migrations_from_directory(): cannot {} "
+                       "migration file {}",
+                       what, shown(path)));
 }
 
 /// Every byte of the file, read in binary.
@@ -167,10 +168,10 @@ void read_header(MigrationFile& file, std::string_view note_key, Dialect dialect
     while (std::getline(in, text)) {
         std::string_view line = text;
         if (first && (line.starts_with(utf16_little) || line.starts_with(utf16_big))) {
-            throw refusal(std::format("migration file {} begins with a UTF-16 byte order "
-                                      "mark. A migration file is read as UTF-8: save it as "
-                                      "UTF-8.",
-                                      shown(file.path)),
+            throw refusal(detail::format("migration file {} begins with a UTF-16 byte order "
+                                         "mark. A migration file is read as UTF-8: save it as "
+                                         "UTF-8.",
+                                         shown(file.path)),
                           MigrationRefusal::malformed, file.id);
         }
         if (first && line.starts_with(byte_order_mark)) {
@@ -201,13 +202,13 @@ void read_header(MigrationFile& file, std::string_view note_key, Dialect dialect
                 continue;
             }
             if (spells_directive) {
-                file.unspaced = std::format(
+                file.unspaced = detail::format(
                     "migration file {} gives '{}' with no space after '--'. Put a space after "
                     "'--': MySQL and MariaDB do not read it as a comment, and the line would "
                     "begin the first statement.",
                     shown(file.path), written);
             } else if (is_mysql_family(dialect)) {
-                file.unspaced = std::format(
+                file.unspaced = detail::format(
                     "migration file {} has the line '{}' in its header, with no space after "
                     "'--'. MySQL and MariaDB read '--' as a comment only before a space, a "
                     "tab or the end of the line, so the server would take this one as the "
@@ -218,9 +219,10 @@ void read_header(MigrationFile& file, std::string_view note_key, Dialect dialect
         }
 
         const auto twice = [&](std::string_view directive) {
-            return refusal(std::format("migration file {} gives '-- {}' twice; give it once.",
-                                       shown(file.path), directive),
-                           MigrationRefusal::malformed, file.id);
+            return refusal(
+                detail::format("migration file {} gives '-- {}' twice; give it once.",
+                               shown(file.path), directive),
+                MigrationRefusal::malformed, file.id);
         };
         if (key == "phase") {
             if (file.phase) {
@@ -235,7 +237,7 @@ void read_header(MigrationFile& file, std::string_view note_key, Dialect dialect
                 file.phase = MigrationPhase::after_schema;
             } else {
                 throw refusal(
-                    std::format(
+                    detail::format(
                         "migration file {} declares '-- phase: {}', and a phase is one "
                         "of any, before_schema and after_schema.",
                         shown(file.path), value),
@@ -243,11 +245,12 @@ void read_header(MigrationFile& file, std::string_view note_key, Dialect dialect
             }
         } else if (key == "baseline") {
             if (has_value) {
-                throw refusal(std::format("migration file {} gives '-- baseline' a value, "
-                                          "'{}'. A baseline is marked by '-- baseline' alone, "
-                                          "and a file that is none leaves the line out.",
-                                          shown(file.path), value),
-                              MigrationRefusal::malformed, file.id);
+                throw refusal(
+                    detail::format("migration file {} gives '-- baseline' a value, "
+                                   "'{}'. A baseline is marked by '-- baseline' alone, "
+                                   "and a file that is none leaves the line out.",
+                                   shown(file.path), value),
+                    MigrationRefusal::malformed, file.id);
             }
             if (file.baseline) {
                 throw twice("baseline");
@@ -279,12 +282,12 @@ void read_header(MigrationFile& file, std::string_view note_key, Dialect dialect
         return std::nullopt;
     }
     if (const auto whole = utf8(path); !detail::valid_utf8(whole)) {
-        throw migration_error(
-            std::format("schemata: migrations_from_directory(): migration file {} is not "
-                        "named in UTF-8 (each byte outside printable ASCII shown as \\xHH). "
-                        "Its id, description and origin are recorded and reported as UTF-8 "
-                        "text: rename it, or its directory, in UTF-8.",
-                        escaped(whole)));
+        throw migration_error(detail::format(
+            "schemata: migrations_from_directory(): migration file {} is not "
+            "named in UTF-8 (each byte outside printable ASCII shown as \\xHH). "
+            "Its id, description and origin are recorded and reported as UTF-8 "
+            "text: rename it, or its directory, in UTF-8.",
+            escaped(whole)));
     }
     const auto extension = utf8(path.extension());
     const auto name      = utf8(path.filename());
@@ -298,11 +301,11 @@ void read_header(MigrationFile& file, std::string_view note_key, Dialect dialect
                        stem.find('.') == std::string_view::npos;
     if (!named) {
         throw refusal(
-            std::format("migration file {} is not named as one: digits, an underscore "
-                        "and a name holding no dot, then .sql -- "
-                        "'0004_seed_world_content.sql'. Rename it, or give it "
-                        "another extension to keep it beside the migrations.",
-                        shown(path)),
+            detail::format("migration file {} is not named as one: digits, an underscore "
+                           "and a name holding no dot, then .sql -- "
+                           "'0004_seed_world_content.sql'. Rename it, or give it "
+                           "another extension to keep it beside the migrations.",
+                           shown(path)),
             MigrationRefusal::malformed, std::string(stem));
     }
     MigrationFile file;
@@ -341,7 +344,7 @@ DirectoryListing list_directory(const std::filesystem::path& directory, Dialect 
                                 const DirectoryOptions& options) {
     const auto note_key = lowered(trimmed(options.note_directive));
     if (note_key == "phase" || note_key == "baseline") {
-        throw migration_error(std::format(
+        throw migration_error(detail::format(
             "schemata: migrations_from_directory(): DirectoryOptions::note_directive is "
             "'{}', which is the directive '-- {}' itself. Name the note's directive "
             "something else -- 'release', say.",
@@ -350,9 +353,9 @@ DirectoryListing list_directory(const std::filesystem::path& directory, Dialect 
 
     std::error_code ec;
     if (!std::filesystem::is_directory(directory, ec)) {
-        throw migration_error(std::format(
+        throw migration_error(detail::format(
             "schemata: migrations_from_directory(): {} is not a directory{}", shown(directory),
-            ec ? std::format(" ({})", ec.message()) : std::string{}));
+            ec ? detail::format(" ({})", ec.message()) : std::string{}));
     }
 
     std::vector<MigrationFile> files;
@@ -370,14 +373,14 @@ DirectoryListing list_directory(const std::filesystem::path& directory, Dialect 
             const bool missing = !std::filesystem::exists(it->path(), target) &&
                                  (!target || target == std::errc::no_such_file_or_directory);
             if (it->is_symlink(link) && missing) {
-                throw migration_error(std::format(
+                throw migration_error(detail::format(
                     "schemata: migrations_from_directory(): migration file {} is a symbolic "
                     "link to nothing: its target is not there.",
                     shown(it->path())));
             }
             // Nor is one whose kind cannot be had: it may be a migration.
             if (kind) {
-                throw migration_error(std::format(
+                throw migration_error(detail::format(
                     "schemata: migrations_from_directory(): cannot tell whether migration "
                     "file {} is a file: {}",
                     shown(it->path()), kind.message()));
@@ -390,8 +393,8 @@ DirectoryListing list_directory(const std::filesystem::path& directory, Dialect 
     }
     if (ec) {
         throw migration_error(
-            std::format("schemata: migrations_from_directory(): cannot list {}: {}",
-                        shown(directory), ec.message()));
+            detail::format("schemata: migrations_from_directory(): cannot list {}: {}",
+                           shown(directory), ec.message()));
     }
 
     std::ranges::sort(files, [](const MigrationFile& a, const MigrationFile& b) {
@@ -404,18 +407,20 @@ DirectoryListing list_directory(const std::filesystem::path& directory, Dialect 
         const auto& before = files[i - 1];
         const auto& after  = files[i];
         if (!number_below(before, after)) {
-            throw refusal(std::format("migration files {} and {} share the number {}. Each "
-                                      "file's number is its place in the order: renumber one.",
-                                      shown(before.path), shown(after.path),
-                                      after.number.empty() ? "0" : after.number),
-                          MigrationRefusal::duplicate, after.id);
+            throw refusal(
+                detail::format("migration files {} and {} share the number {}. Each "
+                               "file's number is its place in the order: renumber one.",
+                               shown(before.path), shown(after.path),
+                               after.number.empty() ? "0" : after.number),
+                MigrationRefusal::duplicate, after.id);
         }
         if (!(before.id < after.id)) {
-            throw refusal(std::format("migration files {} and {} are numbered in one order, "
-                                      "and migrate() orders ids as text, which puts '{}' "
-                                      "first. Give the numbers one width -- 0999 and 1000.",
-                                      shown(before.path), shown(after.path), after.id),
-                          MigrationRefusal::malformed, after.id);
+            throw refusal(
+                detail::format("migration files {} and {} are numbered in one order, "
+                               "and migrate() orders ids as text, which puts '{}' "
+                               "first. Give the numbers one width -- 0999 and 1000.",
+                               shown(before.path), shown(after.path), after.id),
+                MigrationRefusal::malformed, after.id);
         }
     }
 
@@ -463,7 +468,7 @@ DirectoryListing list_directory(const std::filesystem::path& directory, Dialect 
                                      options, dialect] {
             const auto content = read_bytes(path);
             if (hash_of(content, options) != expected) {
-                throw migration_error(std::format(
+                throw migration_error(detail::format(
                     "schemata: migration file {} changed on disk since it was listed: its "
                     "bytes no longer hash to {}. List the directory again to run what it "
                     "holds now.",
@@ -490,15 +495,15 @@ DirectoryListing list_migration_directory(const std::filesystem::path& directory
     } catch (const HashFailure& failure) {
         std::rethrow_exception(failure.error);
     } catch (const std::filesystem::filesystem_error& e) {
-        throw migration_error(
-            std::format("schemata: migrations_from_directory(): cannot read {}: {}",
-                        shown(e.path1().empty() ? directory : e.path1()), e.code().message()));
+        throw migration_error(detail::format(
+            "schemata: migrations_from_directory(): cannot read {}: {}",
+            shown(e.path1().empty() ? directory : e.path1()), e.code().message()));
     } catch (const std::system_error& e) {
         // A name the platform cannot convert: a Windows one holding half a
         // surrogate pair, which has no UTF-8.
-        throw migration_error(
-            std::format("schemata: migrations_from_directory(): cannot read a name in {}: {}",
-                        shown(directory), e.code().message()));
+        throw migration_error(detail::format(
+            "schemata: migrations_from_directory(): cannot read a name in {}: {}",
+            shown(directory), e.code().message()));
     }
 }
 

@@ -14,6 +14,8 @@
 #include <set>
 #include <string_view>
 
+#include "core/format.h"
+
 namespace schemata::scaffold {
 namespace {
 
@@ -59,7 +61,7 @@ namespace {
                 if (c < 0x20 || c == 0x7F) {
                     // Exactly three digits, so the character after the escape
                     // cannot be absorbed into it.
-                    out += std::format("\\{:03o}", c);
+                    out += detail::format("\\{:03o}", c);
                 } else {
                     // Anything else, every byte of a UTF-8 sequence included,
                     // is already what it should be.
@@ -469,7 +471,7 @@ struct CodePoint {
             if ((negative && magnitude != 0) || magnitude > ceiling) {
                 return {};
             }
-            literal = std::format("{}u", magnitude);
+            literal = detail::format("{}u", magnitude);
         } else {
             // The most negative value is left alone as well as everything past
             // it: C++ spells it as a negated literal one beyond the positive
@@ -477,14 +479,14 @@ struct CodePoint {
             if (magnitude > (std::uint64_t{1} << (bits - 1)) - 1) {
                 return {};
             }
-            literal = std::format("{}{}", negative && magnitude != 0 ? "-" : "", magnitude);
+            literal = detail::format("{}{}", negative && magnitude != 0 ? "-" : "", magnitude);
         }
 
         if (column.nullable && column.type != ColumnType::int32 &&
             column.type != ColumnType::int64) {
             auto plain     = column;
             plain.nullable = false;
-            return std::format("{}{{{}}}", cpp_type(plain), literal);
+            return detail::format("{}{{{}}}", cpp_type(plain), literal);
         }
         return literal;
     }
@@ -545,7 +547,7 @@ struct CodePoint {
         if (is_mysql_family(dialect) && value.find('\\') != std::string::npos) {
             return {};
         }
-        return std::format("\"{}\"", cpp_literal(value));
+        return detail::format("\"{}\"", cpp_literal(value));
     }
 
     return {};
@@ -572,12 +574,13 @@ struct CodePoint {
                 std::any_of(generated.begin(), generated.end(), [&](const std::string& g) {
                     return folded(g) == folded(name);
                 });
-            return is_generated
-                       ? std::format("it covers '{}', a generated column that is not mapped",
-                                     comment_text(name))
-                       : std::format("it covers '{}', which the table does not list as a "
-                                     "column -- on SQLite, a generated column",
-                                     comment_text(name));
+            return is_generated ? detail::format(
+                                      "it covers '{}', a generated column that is not mapped",
+                                      comment_text(name))
+                                : detail::format(
+                                      "it covers '{}', which the table does not list as a "
+                                      "column -- on SQLite, a generated column",
+                                      comment_text(name));
         }
 
         // The MySQL family indexes TEXT and BLOB only by a prefix, and a model
@@ -590,10 +593,10 @@ struct CodePoint {
              (column->type == ColumnType::blob &&
               (!column->max_length || *column->max_length > max_varbinary_length)));
         if (is_mysql_family(dialect) && lob) {
-            return std::format("it covers '{}', which is {}; the server indexes only a prefix "
-                               "of one, and a model cannot declare a prefix",
-                               comment_text(name),
-                               column->type == ColumnType::text ? "TEXT" : "BLOB");
+            return detail::format(
+                "it covers '{}', which is {}; the server indexes only a prefix "
+                "of one, and a model cannot declare a prefix",
+                comment_text(name), column->type == ColumnType::text ? "TEXT" : "BLOB");
         }
     }
     return {};
@@ -661,12 +664,14 @@ struct Plan {
         if (table.virtual_table || !table.shadow_of.empty()) {
             const auto what =
                 table.virtual_table
-                    ? std::format("'{}' is a virtual table, which a model can neither create "
-                                  "nor change, so it has no entity",
-                                  table_name)
-                    : std::format("'{}' is a shadow table of '{}', written only by that "
-                                  "table's module, so it has no entity",
-                                  table_name, comment_text(table.shadow_of));
+                    ? detail::format(
+                          "'{}' is a virtual table, which a model can neither create "
+                          "nor change, so it has no entity",
+                          table_name)
+                    : detail::format(
+                          "'{}' is a shadow table of '{}', written only by that "
+                          "table's module, so it has no entity",
+                          table_name, comment_text(table.shadow_of));
             plan.context_notes.push_back(what + ".");
             plan.omitted.push_back(what);
             continue;
@@ -686,11 +691,11 @@ struct Plan {
             // -- and a model has no read-only column to map it to. Mapped
             // anyway, no row of the table could be inserted through the entity.
             if (column.generated) {
-                pending.push_back(std::format(
+                pending.push_back(detail::format(
                     "'{}' is a generated column, computed by the server. It cannot be written",
                     name));
                 pending.push_back("and a model has no read-only column, so it is not mapped.");
-                plan.omitted.push_back(std::format(
+                plan.omitted.push_back(detail::format(
                     "'{}.{}' is a generated column, which cannot be written, so it is not mapped",
                     table_name, name));
                 generated.push_back(column.name);
@@ -707,7 +712,7 @@ struct Plan {
             // the table is missing rather than this scaffold refusing to exist.
             if (column.primary_key && column.nullable) {
                 column.nullable = false;
-                said.push_back(std::format(
+                said.push_back(detail::format(
                     "The database accepts NULL in '{}', a key column the model holds to NOT", name));
                 said.push_back("NULL; verify_schema() reports that until the table is rebuilt.");
             }
@@ -731,7 +736,7 @@ struct Plan {
                 // can, and even so it is not what the column holds: a stored
                 // integer reads as its digits and goes back as text.
                 if (untyped || folded(column.declared_type) == "any") {
-                    said.push_back(std::format(
+                    said.push_back(detail::format(
                         "'{}' {}, so SQLite stores whatever is written to it as it was", name,
                         untyped ? "has no declared type" : "is declared ANY"));
                     said.push_back("written. Mapped as text: a stored number reads back as "
@@ -741,7 +746,7 @@ struct Plan {
 
             if (is_mysql_family(dialect) && column.type == ColumnType::boolean &&
                 folded(column.declared_type).starts_with("tinyint(1)")) {
-                said.push_back(std::format(
+                said.push_back(detail::format(
                     "'{}' is TINYINT(1), which holds any number from -128 to 127. Read into", name));
                 said.push_back(
                     "a bool, a row holding anything but 0 or 1 is refused rather than read as true.");
@@ -750,7 +755,7 @@ struct Plan {
             auto start = starting_value(column, dialect);
             if (start.empty() && column.default_sql &&
                 folded(trimmed(*column.default_sql)) != "null") {
-                said.push_back(std::format(
+                said.push_back(detail::format(
                     "'{}' defaults to {} in the database; the scaffold cannot write that as a",
                     name, comment_text(*column.default_sql)));
                 said.push_back("starting value, so this member does not start out holding it.");
@@ -772,10 +777,10 @@ struct Plan {
                 indexes.push_back(std::move(index));
                 continue;
             }
-            describe.push_back(std::format("Index '{}' is not scaffolded: {}.",
-                                           comment_text(index.name), why));
-            plan.omitted.push_back(std::format("index '{}' on '{}' is not scaffolded: {}",
-                                               comment_text(index.name), table_name, why));
+            describe.push_back(detail::format("Index '{}' is not scaffolded: {}.",
+                                              comment_text(index.name), why));
+            plan.omitted.push_back(detail::format("index '{}' on '{}' is not scaffolded: {}",
+                                                  comment_text(index.name), table_name, why));
         }
         table.indexes = std::move(indexes);
 
@@ -790,14 +795,14 @@ struct Plan {
             if (!fk.referenced_schema.empty()) {
                 // The scaffold describes one schema and has no alias to give
                 // another. The key is left for whoever writes the binding.
-                why = std::format(
+                why = detail::format(
                     "it references '{}.{}' in another schema; declare it by hand with "
                     "e.references(), naming that schema by an alias bound in "
                     "DiffOptions::schema_bindings",
                     comment_text(fk.referenced_schema), comment_text(fk.referenced_table));
             } else if (fk.columns.size() == 1 && table.find_column(fk.columns.front()) == nullptr) {
-                why = std::format("its column '{}' is not mapped",
-                                  comment_text(fk.columns.front()));
+                why = detail::format("its column '{}' is not mapped",
+                                     comment_text(fk.columns.front()));
             } else if (fk.columns.size() == 1 &&
                        std::find(entities.begin(), entities.end(),
                                  folded(fk.referenced_table)) == entities.end()) {
@@ -805,19 +810,19 @@ struct Plan {
                 // a comment rather than a refusal: the key is still in the
                 // database, and the generated model simply does not declare
                 // it. Scaffold the parent too and it becomes a relationship.
-                why = std::format("it references '{}', which this scaffold does not map",
-                                  comment_text(fk.referenced_table));
+                why = detail::format("it references '{}', which this scaffold does not map",
+                                     comment_text(fk.referenced_table));
             }
 
             if (why.empty()) {
                 keys.push_back(std::move(fk));
                 continue;
             }
-            describe.push_back(std::format("Foreign key '{}' is not scaffolded: {}.",
-                                           comment_text(fk.name), why));
+            describe.push_back(detail::format("Foreign key '{}' is not scaffolded: {}.",
+                                              comment_text(fk.name), why));
             plan.omitted.push_back(
-                std::format("foreign key '{}' on '{}' is not scaffolded: {}",
-                            comment_text(fk.name), table_name, why));
+                detail::format("foreign key '{}' on '{}' is not scaffolded: {}",
+                               comment_text(fk.name), table_name, why));
         }
         table.foreign_keys = std::move(keys);
 
@@ -843,18 +848,19 @@ void append_members(std::string& out, const Plan& plan, std::size_t t) {
     for (std::size_t i = 0; i < table.columns.size(); ++i) {
         const auto& column = table.columns[i];
         for (const auto& line : plan.member_notes[t][i]) {
-            out += std::format("    // {}\n", line);
+            out += detail::format("    // {}\n", line);
         }
         const auto& start = plan.starting_values[t][i];
         if (start.empty()) {
-            out += std::format("    {} {}{{}};\n", cpp_type(column), identifier(column.name));
+            out +=
+                detail::format("    {} {}{{}};\n", cpp_type(column), identifier(column.name));
         } else {
-            out += std::format("    {} {} = {};\n", cpp_type(column), identifier(column.name),
-                               start);
+            out += detail::format("    {} {} = {};\n", cpp_type(column),
+                                  identifier(column.name), start);
         }
     }
     for (const auto& line : plan.trailing_notes[t]) {
-        out += std::format("    // {}\n", line);
+        out += detail::format("    // {}\n", line);
     }
 }
 
@@ -929,11 +935,11 @@ void append_members(std::string& out, const Plan& plan, std::size_t t) {
             if (!values.empty()) {
                 values += ", ";
             }
-            values += std::format("\"{}\"", cpp_literal(value));
+            values += detail::format("\"{}\"", cpp_literal(value));
         }
-        out += std::format(".one_of({{{}}})", values);
+        out += detail::format(".one_of({{{}}})", values);
     } else if (column.max_length) {
-        out += std::format(".max_length({})", *column.max_length);
+        out += detail::format(".max_length({})", *column.max_length);
         if (column.fixed_length) {
             out += ".fixed_length()";
         }
@@ -942,12 +948,12 @@ void append_members(std::string& out, const Plan& plan, std::size_t t) {
     if (column.type == ColumnType::decimal) {
         // Both parts, always. A bare DECIMAL means (10,0), so emitting only
         // one of them would scaffold a different column from the one read.
-        out += std::format(".decimal({}, {})",
-                           column.precision.value_or(default_decimal_precision),
-                           column.scale.value_or(0));
+        out += detail::format(".decimal({}, {})",
+                              column.precision.value_or(default_decimal_precision),
+                              column.scale.value_or(0));
     } else if (column.type == ColumnType::timestamp && column.precision &&
                *column.precision != default_timestamp_precision) {
-        out += std::format(".precision({})", *column.precision);
+        out += detail::format(".precision({})", *column.precision);
     }
 
     if (column.on_update_now) {
@@ -958,7 +964,7 @@ void append_members(std::string& out, const Plan& plan, std::size_t t) {
     // the database can offer. Rename it to something that means what it is
     // for -- "binary", "ci" -- and the mappings below follow.
     if (const auto collation = deliberate_collation(table, column); !collation.empty()) {
-        out += std::format(".collation(\"{}\")", cpp_literal(collation));
+        out += detail::format(".collation(\"{}\")", cpp_literal(collation));
     }
 
     if (column_is_unique(table, column.name)) {
@@ -968,7 +974,7 @@ void append_members(std::string& out, const Plan& plan, std::size_t t) {
         // A default is schema rather than a value, so it goes out as it
         // came in -- escaped only so the literal survives it, which for a
         // long time was the one place in this file that did.
-        out += std::format(".default_sql(\"{}\")", cpp_literal(*column.default_sql));
+        out += detail::format(".default_sql(\"{}\")", cpp_literal(*column.default_sql));
     }
 
     // A CHECK the database declared beside this column, as it declared it.
@@ -976,7 +982,7 @@ void append_members(std::string& out, const Plan& plan, std::size_t t) {
     // out as table constraints instead, which enforces the same rule.
     for (const auto& check : table.checks) {
         if (check.column == column.name) {
-            out += std::format(".check(\"{}\")", cpp_literal(check.expression));
+            out += detail::format(".check(\"{}\")", cpp_literal(check.expression));
         }
     }
     return out;
@@ -1056,7 +1062,7 @@ void append_members(std::string& out, const Plan& plan, std::size_t t) {
 void check_name(std::vector<std::string>& problems, std::string_view what,
                 std::string_view name, Dialect dialect) {
     if (const auto problem = identifier_problem(name, dialect)) {
-        problems.push_back(std::format("{} '{}': {}", what, name, *problem));
+        problems.push_back(detail::format("{} '{}': {}", what, name, *problem));
     }
 }
 
@@ -1120,7 +1126,7 @@ void check_name(std::vector<std::string>& problems, std::string_view what,
 /// line longer to guard against a namespace nobody should want.
 void guard_option_names(const Options& options, std::vector<std::string>& problems) {
     if (!is_usable_identifier(options.context)) {
-        problems.push_back(std::format(
+        problems.push_back(detail::format(
             "the context name '{}' is not a C++ identifier; it names the generated "
             "context file, its type and its model factory, so it must be a plain "
             "identifier that is not a keyword or a common macro",
@@ -1157,13 +1163,13 @@ void guard_option_names(const Options& options, std::vector<std::string>& proble
     }
 
     if (!valid) {
-        problems.push_back(std::format(
+        problems.push_back(detail::format(
             "the namespace '{}' is not a namespace name; it must be one identifier, or "
             "several joined by '::', each a plain identifier that is not a keyword or a "
             "common macro. Leave it empty to generate at global scope",
             options.name_space));
     } else if (!captures.empty()) {
-        problems.push_back(std::format(
+        problems.push_back(detail::format(
             "the namespace '{}' has a segment named '{}'. The generated headers name std:: "
             "and schemata:: from inside the namespace they open, so a namespace of that "
             "name would capture those names and nothing generated would compile. Choose "
@@ -1298,7 +1304,7 @@ void guard_generatable(const SchemaSnapshot& source, const SchemaSnapshot& plann
         check_name(problems, "table", table.name, dialect);
         for (const auto& column : table.columns) {
             check_name(problems,
-                       std::format("column '{}' of table", column.name).c_str(),
+                       detail::format("column '{}' of table", column.name).c_str(),
                        column.name, dialect);
         }
         for (const auto& index : table.indexes) {
@@ -1327,8 +1333,8 @@ void guard_generatable(const SchemaSnapshot& source, const SchemaSnapshot& plann
                 continue;
             }
             if (const auto problem = collation_problem(collation)) {
-                problems.push_back(std::format("collation of column '{}.{}': {}", table.name,
-                                               column.name, *problem));
+                problems.push_back(detail::format("collation of column '{}.{}': {}",
+                                                  table.name, column.name, *problem));
             }
         }
 
@@ -1338,7 +1344,7 @@ void guard_generatable(const SchemaSnapshot& source, const SchemaSnapshot& plann
             for (const auto& value : column.allowed) {
                 if (value.find('\'') != std::string::npos ||
                     value.find('\\') != std::string::npos) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "column '{}.{}' allows the value '{}', which holds a quote or a "
                         "backslash; the engines escape those differently, so the column "
                         "would accept different values on each",
@@ -1347,7 +1353,7 @@ void guard_generatable(const SchemaSnapshot& source, const SchemaSnapshot& plann
                 if (is_mysql_family(dialect) &&
                     std::any_of(value.begin(), value.end(),
                                 [](unsigned char c) { return c >= 0xF0; })) {
-                    problems.push_back(std::format(
+                    problems.push_back(detail::format(
                         "column '{}.{}' allows the value '{}', which holds a character "
                         "outside the Basic Multilingual Plane; these servers describe an "
                         "enumeration in utf8mb3 and read it back as a question mark",
@@ -1369,12 +1375,12 @@ void guard_generatable(const SchemaSnapshot& source, const SchemaSnapshot& plann
         if (!fresh) {
             const auto& [first_table, first_name] = seen->second;
             if (first_name == name) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "tables '{}' and '{}' both generate the entity '{}', so both would be "
                     "written to '{}.h' and only one would survive",
                     first_table, table.name, name, name));
             } else {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "tables '{}' and '{}' generate the entities '{}' and '{}', which differ "
                     "only in case; '{}.h' and '{}.h' are one file on a case-insensitive "
                     "filesystem -- Windows and macOS by default -- so only one would survive",
@@ -1382,12 +1388,12 @@ void guard_generatable(const SchemaSnapshot& source, const SchemaSnapshot& plann
             }
         }
         if (name == options.context) {
-            problems.push_back(std::format(
+            problems.push_back(detail::format(
                 "table '{}' generates the entity '{}', which is also the context name; "
                 "pass --context to name the context something else",
                 table.name, name));
         } else if (file == context_file) {
-            problems.push_back(std::format(
+            problems.push_back(detail::format(
                 "table '{}' generates the entity '{}' and the context is named '{}'; the two "
                 "differ only in case, so '{}.h' and '{}.h' are one file on a "
                 "case-insensitive filesystem. Pass --context to name the context something "
@@ -1401,7 +1407,7 @@ void guard_generatable(const SchemaSnapshot& source, const SchemaSnapshot& plann
 
             const auto [first, unique] = members.emplace(member, column.name);
             if (!unique) {
-                problems.push_back(std::format(
+                problems.push_back(detail::format(
                     "columns '{}' and '{}' of table '{}' both generate the member '{}'",
                     first->second, column.name, table.name, member));
             }
@@ -1425,12 +1431,12 @@ void guard_generatable(const SchemaSnapshot& source, const SchemaSnapshot& plann
         return;
     }
 
-    std::string detail = std::format(
+    std::string detail = detail::format(
         "schemata: this schema cannot be scaffolded into a model Schemata can use; {} "
         "problem(s):\n",
         problems.size());
     for (const auto& problem : problems) {
-        detail += std::format("  - {}\n", problem);
+        detail += detail::format("  - {}\n", problem);
     }
     throw schema_error(detail);
 }
@@ -1509,7 +1515,7 @@ std::string cpp_type(const SnapshotColumn& column) {
         case ColumnType::timestamp: base = "schemata::timestamp"; break;
         case ColumnType::date:      base = "schemata::date"; break;
     }
-    return column.nullable ? std::format("std::optional<{}>", base) : base;
+    return column.nullable ? detail::format("std::optional<{}>", base) : base;
 }
 
 std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& options) {
@@ -1523,12 +1529,12 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
     std::vector<GeneratedFile> files;
 
     const std::string ns    = options.name_space;
-    const std::string open  = ns.empty() ? "" : std::format("namespace {} {{\n\n", ns);
-    const std::string close = ns.empty() ? "" : std::format("\n}} // namespace {}\n", ns);
+    const std::string open  = ns.empty() ? "" : detail::format("namespace {} {{\n\n", ns);
+    const std::string close = ns.empty() ? "" : detail::format("\n}} // namespace {}\n", ns);
 
     /// `ns::Name`, or just `Name` at global scope.
     const auto qualified = [&ns](std::string_view name) {
-        return ns.empty() ? std::string(name) : std::format("{}::{}", ns, name);
+        return ns.empty() ? std::string(name) : detail::format("{}::{}", ns, name);
     };
 
     // -- one header per entity --------------------------------------------
@@ -1538,8 +1544,8 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
         const auto  name  = entity_name(table.name);
 
         std::string out;
-        out += std::format("// Generated by schemata scaffold from table '{}'.\n",
-                           comment_text(table.name));
+        out += detail::format("// Generated by schemata scaffold from table '{}'.\n",
+                              comment_text(table.name));
         out += "// Re-running the scaffold overwrites this file.\n\n";
         out += "#pragma once\n\n";
         out += "#include <cstdint>\n#include <optional>\n#include <string>\n"
@@ -1560,19 +1566,19 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
                          "/// keys this scaffold could not declare, and why.\n";
         }
 
-        out += std::format("struct {} {{\n", name);
+        out += detail::format("struct {} {{\n", name);
         append_members(out, plan, t);
 
         if (options.custom_hooks) {
-            out += std::format("\n    // Hand-written members go in this file; the\n"
-                               "    // scaffold never touches it.\n"
-                               "#include \"{}.custom.inl\"\n",
-                               name);
+            out += detail::format("\n    // Hand-written members go in this file; the\n"
+                                  "    // scaffold never touches it.\n"
+                                  "#include \"{}.custom.inl\"\n",
+                                  name);
         }
         out += "};\n";
         out += close;
 
-        files.push_back({std::format("{}.h", name), std::move(out)});
+        files.push_back({detail::format("{}.h", name), std::move(out)});
     }
 
     // -- the context header -----------------------------------------------
@@ -1589,14 +1595,14 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
     ctx += "#include <schemata/model/entity.h>\n#include <schemata/model/model.h>\n\n";
 
     for (const auto& table : snapshot.tables) {
-        ctx += std::format("#include \"{}.h\"\n", entity_name(table.name));
+        ctx += detail::format("#include \"{}.h\"\n", entity_name(table.name));
     }
     ctx += "\n";
 
     if (!plan.context_notes.empty()) {
         ctx += "// Not scaffolded:\n";
         for (const auto& note : plan.context_notes) {
-            ctx += std::format("//   {}\n", note);
+            ctx += detail::format("//   {}\n", note);
         }
         ctx += "\n";
     }
@@ -1607,10 +1613,10 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
         const auto  full  = qualified(name);
 
         ctx += "template <>\n";
-        ctx += std::format("struct schemata::Entity<{}> {{\n", full);
-        ctx += std::format("    static void describe(schemata::EntityBuilder<{}>& e) {{\n",
-                           full);
-        ctx += std::format("        e.table(\"{}\");\n", cpp_literal(table.name));
+        ctx += detail::format("struct schemata::Entity<{}> {{\n", full);
+        ctx += detail::format("    static void describe(schemata::EntityBuilder<{}>& e) {{\n",
+                              full);
+        ctx += detail::format("        e.table(\"{}\");\n", cpp_literal(table.name));
         if (table.strict) {
             ctx += "        e.strict();\n";
         }
@@ -1624,17 +1630,17 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
             // name exactly. When sanitising changed it, the explicit call is
             // the only correct spelling.
             if (member == column.name) {
-                ctx += std::format("        SCH_{}(e, {}){};\n",
-                                   column.primary_key ? "KEY" : "PROP", member,
-                                   options_text);
+                ctx += detail::format("        SCH_{}(e, {}){};\n",
+                                      column.primary_key ? "KEY" : "PROP", member,
+                                      options_text);
             } else {
-                ctx += std::format("        e.{}(\"{}\", &{}::{}){};\n", call,
-                                   cpp_literal(column.name), full, member, options_text);
+                ctx += detail::format("        e.{}(\"{}\", &{}::{}){};\n", call,
+                                      cpp_literal(column.name), full, member, options_text);
             }
         }
 
         for (const auto& note : plan.describe_notes[t]) {
-            ctx += std::format("        // {}\n", note);
+            ctx += detail::format("        // {}\n", note);
         }
 
         // Explicit indexes, skipping the ones that back a constraint and the
@@ -1653,8 +1659,8 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
                 ctx += cpp_literal(index.columns[i]);
                 ctx += "\"";
             }
-            ctx += std::format("}}, {}, \"{}\");\n", index.unique ? "true" : "false",
-                               cpp_literal(index.name));
+            ctx += detail::format("}}, {}, \"{}\");\n", index.unique ? "true" : "false",
+                                  cpp_literal(index.name));
         }
 
         int unnamed_check = 0;
@@ -1669,48 +1675,48 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
             const auto constraint_name =
                 check.name.empty()
                     ? generated_identifier(
-                          std::format("CK_{}_{}", table.name, ++unnamed_check),
+                          detail::format("CK_{}_{}", table.name, ++unnamed_check),
                           Dialect::mysql)
                     : check.name;
-            ctx += std::format("        e.check(\"{}\", \"{}\");\n",
-                               cpp_literal(constraint_name),
-                               cpp_literal(check.expression));
+            ctx += detail::format("        e.check(\"{}\", \"{}\");\n",
+                                  cpp_literal(constraint_name),
+                                  cpp_literal(check.expression));
         }
 
         for (const auto& fk : table.foreign_keys) {
             if (fk.columns.size() != 1) {
-                ctx += std::format(
+                ctx += detail::format(
                     "        // Composite foreign key '{}' is not expressible yet; "
                     "declare it by hand.\n",
                     comment_text(fk.name));
                 continue;
             }
             const auto parent = qualified(entity_name(fk.referenced_table));
-            ctx += std::format("        e.belongs_to<{}>(&{}::{})\n", parent, full,
-                               identifier(fk.columns.front()));
-            ctx += std::format("            .on_delete(schemata::ReferentialAction::{})\n",
-                               action_name(fk.on_delete));
-            ctx += std::format("            .on_update(schemata::ReferentialAction::{})\n",
-                               action_name(fk.on_update));
-            ctx += std::format("            .constraint_name(\"{}\");\n",
-                               cpp_literal(fk.name));
+            ctx += detail::format("        e.belongs_to<{}>(&{}::{})\n", parent, full,
+                                  identifier(fk.columns.front()));
+            ctx += detail::format("            .on_delete(schemata::ReferentialAction::{})\n",
+                                  action_name(fk.on_delete));
+            ctx += detail::format("            .on_update(schemata::ReferentialAction::{})\n",
+                                  action_name(fk.on_update));
+            ctx += detail::format("            .constraint_name(\"{}\");\n",
+                                  cpp_literal(fk.name));
         }
 
         ctx += "    }\n};\n\n";
     }
 
-    ctx += std::format("/// Every scaffolded entity, registered.\n"
-                       "inline schemata::Model make_{}_model() {{\n"
-                       "    schemata::Model m;\n",
-                       [&] {
+    ctx += detail::format("/// Every scaffolded entity, registered.\n"
+                          "inline schemata::Model make_{}_model() {{\n"
+                          "    schemata::Model m;\n",
+                          [&] {
                            std::string lowered;
                            for (const char c : options.context) {
                                lowered += lower(c);
                            }
                            return lowered;
-                       }());
+                          }());
     for (const auto& table : snapshot.tables) {
-        ctx += std::format("    m.add<{}>();\n", qualified(entity_name(table.name)));
+        ctx += detail::format("    m.add<{}>();\n", qualified(entity_name(table.name)));
     }
 
     // -- the collations this schema actually uses ---------------------------
@@ -1734,7 +1740,7 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
     }
 
     if (!collations.empty()) {
-        ctx += std::format(
+        ctx += detail::format(
             "\n    // Collations, read from {0}. Each of these columns asked for\n"
             "    // something other than its table's default, which means somebody\n"
             "    // chose it on purpose.\n"
@@ -1753,7 +1759,8 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
         // it. That guard is a rule about collations; this is a rule about
         // literals, and it should not take the other to keep the source whole.
         for (const auto& collation : collations) {
-            ctx += std::format("    m.collation(\"{0}\", schemata::Dialect::{1}, \"{0}\");\n",
+            ctx +=
+                detail::format("    m.collation(\"{0}\", schemata::Dialect::{1}, \"{0}\");\n",
                                cpp_literal(collation), to_string(snapshot.dialect));
         }
         for (const Dialect other : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
@@ -1761,7 +1768,7 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
                 continue;
             }
             for (const auto& collation : collations) {
-                ctx += std::format(
+                ctx += detail::format(
                     "    // m.collation(\"{0}\", schemata::Dialect::{1}, \"?\");\n",
                     cpp_literal(collation), to_string(other));
             }
@@ -1770,7 +1777,7 @@ std::vector<GeneratedFile> emit(const SchemaSnapshot& source, const Options& opt
 
     ctx += "    return m;\n}\n";
 
-    files.push_back({std::format("{}.h", options.context), std::move(ctx)});
+    files.push_back({detail::format("{}.h", options.context), std::move(ctx)});
     return files;
 }
 

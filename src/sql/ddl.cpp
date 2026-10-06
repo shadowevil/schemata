@@ -5,6 +5,7 @@
 #include <schemata/core/error.h>
 #include <schemata/core/identifier.h>
 
+#include "core/format.h"
 #include "sql/tokens.h"
 
 namespace schemata {
@@ -38,7 +39,8 @@ namespace {
     if (fk.referenced_schema.empty()) {
         return quote(fk.referenced_table, d);
     }
-    return std::format("{}.{}", quote(fk.referenced_schema, d), quote(fk.referenced_table, d));
+    return detail::format("{}.{}", quote(fk.referenced_schema, d),
+                          quote(fk.referenced_table, d));
 }
 
 /// Every index a table declares: first the unique ones a column marked
@@ -147,7 +149,7 @@ struct CurrentTimeDefault {
     // The digits have to match the column's own, or the server reports the
     // default back differently from the way it was written.
     const auto digits = now.digits ? now.digits : column.precision;
-    return digits ? std::format("CURRENT_TIMESTAMP({})", *digits)
+    return digits ? detail::format("CURRENT_TIMESTAMP({})", *digits)
                   : "CURRENT_TIMESTAMP";
 }
 
@@ -159,7 +161,7 @@ struct CurrentTimeDefault {
 /// character by default and SQLite does not, so the same literal would mean
 /// two different things.
 [[nodiscard]] std::string enum_literal(std::string_view value) {
-    return std::format("'{}'", value);
+    return detail::format("'{}'", value);
 }
 
 /// The comma-separated literals inside an `ENUM(...)` or an `IN (...)`.
@@ -201,10 +203,10 @@ struct CurrentTimeDefault {
     // statement the server refuses, and compares it as one.
     const int length = *column.max_length;
     if (length <= max_varchar_length) {
-        return std::format("{}({})",
-                           column.fixed_length && length <= max_fixed_length ? "CHAR"
+        return detail::format("{}({})",
+                              column.fixed_length && length <= max_fixed_length ? "CHAR"
                                                                              : "VARCHAR",
-                           length);
+                              length);
     }
     if (length <= max_text_length) {
         return "TEXT";
@@ -240,10 +242,10 @@ struct CurrentTimeDefault {
     // BINARY(n) stops at `max_fixed_length`, as CHAR(n) does.
     const int length = *column.max_length;
     if (length <= max_varbinary_length) {
-        return std::format("{}({})",
-                           column.fixed_length && length <= max_fixed_length ? "BINARY"
+        return detail::format("{}({})",
+                              column.fixed_length && length <= max_fixed_length ? "BINARY"
                                                                              : "VARBINARY",
-                           length);
+                              length);
     }
     if (length <= max_text_length) {
         return "BLOB";
@@ -277,7 +279,7 @@ std::string column_type_sql(const Column& column, Dialect dialect, bool strict) 
                 // which is a different column from one whose scale was simply
                 // left unsaid, and the difference is every digit after the
                 // point.
-                return std::format(
+                return detail::format(
                     "DECIMAL({},{})",
                     column.precision.value_or(default_decimal_precision),
                     column.scale.value_or(0));
@@ -287,12 +289,12 @@ std::string column_type_sql(const Column& column, Dialect dialect, bool strict) 
                 // to whole seconds silently, and a round-trip test passes by
                 // accident. DATETIME rather than TIMESTAMP, which converts to
                 // the session time zone and so is not reproducible.
-                return std::format(
+                return detail::format(
                     "DATETIME({})",
                     column.precision.value_or(default_timestamp_precision));
             case ColumnType::text:
                 if (!column.allowed.empty()) {
-                    return std::format("ENUM({})", enum_values_sql(column.allowed));
+                    return detail::format("ENUM({})", enum_values_sql(column.allowed));
                 }
                 return mysql_text_sql(column);
             case ColumnType::blob:
@@ -348,9 +350,9 @@ std::string column_type_sql(const Column& column, Dialect dialect, bool strict) 
             // so a schema read back by another tool says what it means.
             // SQLite does not enforce it -- it stores an integer where the
             // value is one and a real otherwise -- but it does keep the text.
-            return std::format("DECIMAL({},{})",
-                               column.precision.value_or(default_decimal_precision),
-                               column.scale.value_or(0));
+            return detail::format("DECIMAL({},{})",
+                                  column.precision.value_or(default_decimal_precision),
+                                  column.scale.value_or(0));
         case ColumnType::blob:
             // One blob type, and no declared length to give it: SQLite stores
             // what it is handed. A length on the model still means something
@@ -368,7 +370,7 @@ std::string column_type_sql(const Column& column, Dialect dialect, bool strict) 
                 // Long enough for the longest value it will ever hold. The
                 // CHECK beside it is what does the actual restricting; this
                 // is so the declared type says something true.
-                return std::format("VARCHAR({})", longest_value(column.allowed));
+                return detail::format("VARCHAR({})", longest_value(column.allowed));
             }
             if (!column.max_length) {
                 return "TEXT";
@@ -378,11 +380,11 @@ std::string column_type_sql(const Column& column, Dialect dialect, bool strict) 
             }
             // The same CHAR bound as the MySQL family, so the one model
             // declares one column on both.
-            return std::format("{}({})",
-                               column.fixed_length && *column.max_length <= max_fixed_length
+            return detail::format("{}({})",
+                                  column.fixed_length && *column.max_length <= max_fixed_length
                                    ? "CHAR"
                                    : "VARCHAR",
-                               *column.max_length);
+                                  *column.max_length);
     }
     return "TEXT";
 }
@@ -482,7 +484,7 @@ std::string column_definition_sql(const Column& column, Dialect dialect,
         // A CHECK is a column constraint of its own and may follow: what may
         // not come between PRIMARY KEY and AUTOINCREMENT is anything else.
         if (column.check) {
-            sql += std::format(" CHECK ({})", *column.check);
+            sql += detail::format(" CHECK ({})", *column.check);
         }
         return sql;
     }
@@ -499,10 +501,10 @@ std::string column_definition_sql(const Column& column, Dialect dialect,
         // of a model -- a rewrite carries the database's own collation
         // forward, and nothing downstream of here can quote it.
         if (const auto bad = collation_problem(collation)) {
-            throw schema_error(std::format("schemata: column '{}': {}", column.name, *bad));
+            throw schema_error(detail::format("schemata: column '{}': {}", column.name, *bad));
         }
         // The one clause all three engines spell the same way.
-        sql += std::format(" COLLATE {}", collation);
+        sql += detail::format(" COLLATE {}", collation);
     }
 
     if (!column.nullable) {
@@ -510,15 +512,15 @@ std::string column_definition_sql(const Column& column, Dialect dialect,
     }
 
     if (column.default_sql) {
-        sql += std::format(" DEFAULT {}", default_value_sql(column, dialect));
+        sql += detail::format(" DEFAULT {}", default_value_sql(column, dialect));
     }
 
     if (column.on_update_now && is_mysql_family(dialect)) {
         // The precision has to match the column's own, or the server reports
         // the clause back differently from the way it was written and the
         // differ sees a change that is not one.
-        sql += std::format(" ON UPDATE CURRENT_TIMESTAMP({})",
-                           column.precision.value_or(default_timestamp_precision));
+        sql += detail::format(" ON UPDATE CURRENT_TIMESTAMP({})",
+                              column.precision.value_or(default_timestamp_precision));
     }
 
     if (column.identity && is_mysql_family(dialect)) {
@@ -528,8 +530,8 @@ std::string column_definition_sql(const Column& column, Dialect dialect,
     // SQLite has no enumeration, so the restriction that makes the type mean
     // something is written out beside it. The same values, a different name.
     if (!is_mysql_family(dialect) && !column.allowed.empty()) {
-        sql += std::format(" CHECK ({} IN ({}))", quote_identifier(column.name, dialect),
-                           enum_values_sql(column.allowed));
+        sql += detail::format(" CHECK ({} IN ({}))", quote_identifier(column.name, dialect),
+                              enum_values_sql(column.allowed));
     }
 
     // SQLite has no unsigned integer, so the constraint that makes the type
@@ -538,14 +540,14 @@ std::string column_definition_sql(const Column& column, Dialect dialect,
     // one a uint64 above 2^63 would wrap to, which is exactly the value the
     // driver refuses to send.
     if (!is_mysql_family(dialect) && is_unsigned(column.type)) {
-        sql += std::format(" CHECK ({} >= 0)", quote_identifier(column.name, dialect));
+        sql += detail::format(" CHECK ({} >= 0)", quote_identifier(column.name, dialect));
     }
 
     // The model's own, last, so that it reads after the clauses this library
     // derived. Verbatim: it is SQL the model wrote, and there is no dialect to
     // translate it into -- see `Column::check`.
     if (column.check) {
-        sql += std::format(" CHECK ({})", *column.check);
+        sql += detail::format(" CHECK ({})", *column.check);
     }
 
     return sql;
@@ -556,11 +558,11 @@ std::string column_definition_sql(const Column& column, Dialect dialect,
 // ---------------------------------------------------------------------------
 
 std::string on_update_trigger_name(std::string_view table, std::string_view column) {
-    return std::format("trg_{}_{}_on_update", table, column);
+    return detail::format("trg_{}_{}_on_update", table, column);
 }
 
 std::string drop_trigger_sql(std::string_view name, Dialect dialect) {
-    return std::format("DROP TRIGGER {}", quote(name, dialect));
+    return detail::format("DROP TRIGGER {}", quote(name, dialect));
 }
 
 std::vector<std::string> table_trigger_statements(const Table& table, Dialect dialect) {
@@ -584,7 +586,7 @@ std::vector<std::string> table_trigger_statements(const Table& table, Dialect di
     for (const Column* key : table.key_columns()) {
         const auto k = quote_identifier(key->name, dialect);
         keyed += keyed.empty() ? "" : " AND ";
-        keyed += std::format("{} = NEW.{}", k, k);
+        keyed += detail::format("{} = NEW.{}", k, k);
     }
     if (keyed.empty()) {
         // A rowid table with no declared key: SQLite's own is all there is.
@@ -610,7 +612,7 @@ std::vector<std::string> table_trigger_statements(const Table& table, Dialect di
         // `IS` rather than `=`, because `=` is NULL rather than true when the
         // column holds NULL -- so a maintained timestamp that began empty was
         // never stamped by anything, and stayed empty for the life of the row.
-        statements.push_back(std::format(
+        statements.push_back(detail::format(
             "CREATE TRIGGER {} AFTER UPDATE ON {} FOR EACH ROW "
             "WHEN NEW.{} IS OLD.{} "
             "BEGIN UPDATE {} SET {} = strftime('%Y-%m-%d %H:%M:%f', 'now') "
@@ -626,7 +628,7 @@ std::string create_table_sql(const Table& table, Dialect dialect,
                              bool with_indexes) {
     const bool inline_key = uses_inline_identity_key(table, dialect);
 
-    std::string sql = std::format("CREATE TABLE {} (\n", quote(table.name, dialect));
+    std::string sql = detail::format("CREATE TABLE {} (\n", quote(table.name, dialect));
 
     // On the MySQL family a column's own CHECK is written as a named table
     // constraint, under the name the differ gives one it adds later. Beside
@@ -664,7 +666,7 @@ std::string create_table_sql(const Table& table, Dialect dialect,
             for (const Column* k : keys) {
                 names.push_back(k->name);
             }
-            sql += std::format(",\n  PRIMARY KEY ({})", quote_list(names, dialect));
+            sql += detail::format(",\n  PRIMARY KEY ({})", quote_list(names, dialect));
         }
     }
 
@@ -673,7 +675,8 @@ std::string create_table_sql(const Table& table, Dialect dialect,
     // separate CREATE INDEX left behind too, once it had displaced InnoDB's.
     if (with_indexes && is_mysql_family(dialect)) {
         for (const auto& index : declared_indexes(table)) {
-            sql += std::format(",\n  {}KEY {} ({})", index.unique ? "UNIQUE " : "",
+            sql +=
+                detail::format(",\n  {}KEY {} ({})", index.unique ? "UNIQUE " : "",
                                quote(index.name, dialect), quote_list(index.columns, dialect));
         }
     }
@@ -684,31 +687,31 @@ std::string create_table_sql(const Table& table, Dialect dialect,
     if (named_checks) {
         for (const auto& column : table.columns) {
             if (column.check) {
-                sql += std::format(",\n  CONSTRAINT {} CHECK ({})",
-                                   quote(column_check_name(table.name, column.name), dialect),
-                                   *column.check);
+                sql += detail::format(
+                    ",\n  CONSTRAINT {} CHECK ({})",
+                    quote(column_check_name(table.name, column.name), dialect), *column.check);
             }
         }
     }
     for (const auto& check : table.checks) {
-        sql += std::format(",\n  CONSTRAINT {} CHECK ({})", quote(check.name, dialect),
-                           check.expression);
+        sql += detail::format(",\n  CONSTRAINT {} CHECK ({})", quote(check.name, dialect),
+                              check.expression);
     }
 
     for (const auto& fk : table.foreign_keys) {
         if (fk.referenced_table.empty()) {
             continue;  // unresolved; validate() reports it
         }
-        sql += std::format(",\n  CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
-                           quote(fk.name, dialect),
-                           quote_list(fk.columns, dialect),
-                           referenced_table_sql(fk, dialect),
-                           quote_list(fk.referenced_columns, dialect));
+        sql += detail::format(",\n  CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+                              quote(fk.name, dialect),
+                              quote_list(fk.columns, dialect),
+                              referenced_table_sql(fk, dialect),
+                              quote_list(fk.referenced_columns, dialect));
         if (fk.on_delete != ReferentialAction::no_action) {
-            sql += std::format(" ON DELETE {}", to_sql(fk.on_delete));
+            sql += detail::format(" ON DELETE {}", to_sql(fk.on_delete));
         }
         if (fk.on_update != ReferentialAction::no_action) {
-            sql += std::format(" ON UPDATE {}", to_sql(fk.on_update));
+            sql += detail::format(" ON UPDATE {}", to_sql(fk.on_update));
         }
     }
 
@@ -722,9 +725,9 @@ std::string create_table_sql(const Table& table, Dialect dialect,
         if (const auto collation = collations.table_default(); !collation.empty()) {
             if (const auto bad = collation_problem(collation)) {
                 throw schema_error(
-                    std::format("schemata: table '{}' default collation: {}", table.name, *bad));
+                    detail::format("schemata: table '{}' default collation: {}", table.name, *bad));
             }
-            sql += std::format(" COLLATE={}", collation);
+            sql += detail::format(" COLLATE={}", collation);
         }
     } else if (table.strict) {
         sql += " STRICT";
@@ -734,12 +737,12 @@ std::string create_table_sql(const Table& table, Dialect dialect,
 }
 
 std::string drop_table_sql(std::string_view table, Dialect dialect) {
-    return std::format("DROP TABLE {}", quote(table, dialect));
+    return detail::format("DROP TABLE {}", quote(table, dialect));
 }
 
 std::string rename_table_sql(std::string_view from, std::string_view to, Dialect dialect) {
-    return std::format("ALTER TABLE {} RENAME TO {}", quote(from, dialect),
-                       quote(to, dialect));
+    return detail::format("ALTER TABLE {} RENAME TO {}", quote(from, dialect),
+                          quote(to, dialect));
 }
 
 // ---------------------------------------------------------------------------
@@ -747,29 +750,29 @@ std::string rename_table_sql(std::string_view from, std::string_view to, Dialect
 // ---------------------------------------------------------------------------
 
 std::string implicit_unique_index_name(std::string_view table, std::string_view column) {
-    return generated_identifier(std::format("UX_{}_{}", table, column), Dialect::mysql);
+    return generated_identifier(detail::format("UX_{}_{}", table, column), Dialect::mysql);
 }
 
 std::string column_check_name(std::string_view table, std::string_view column) {
-    return generated_identifier(std::format("CK_{}_{}", table, column), Dialect::mysql);
+    return generated_identifier(detail::format("CK_{}_{}", table, column), Dialect::mysql);
 }
 
 std::string create_index_sql(std::string_view table, const Index& index, Dialect dialect) {
-    return std::format("CREATE {}INDEX {} ON {} ({})",
-                       index.unique ? "UNIQUE " : "",
-                       quote(index.name, dialect),
-                       quote(table, dialect),
-                       quote_list(index.columns, dialect));
+    return detail::format("CREATE {}INDEX {} ON {} ({})",
+                          index.unique ? "UNIQUE " : "",
+                          quote(index.name, dialect),
+                          quote(table, dialect),
+                          quote_list(index.columns, dialect));
 }
 
 std::string drop_index_sql(std::string_view table, std::string_view index, Dialect dialect) {
     // Index names are scoped per table in MySQL and per database in SQLite,
     // so only one of them can name the table when dropping.
     if (is_mysql_family(dialect)) {
-        return std::format("DROP INDEX {} ON {}", quote(index, dialect),
-                           quote(table, dialect));
+        return detail::format("DROP INDEX {} ON {}", quote(index, dialect),
+                              quote(table, dialect));
     }
-    return std::format("DROP INDEX {}", quote(index, dialect));
+    return detail::format("DROP INDEX {}", quote(index, dialect));
 }
 
 std::vector<std::string> table_index_statements(const Table& table, Dialect dialect) {
@@ -790,20 +793,21 @@ std::vector<std::string> table_index_statements(const Table& table, Dialect dial
 
 std::string add_column_sql(std::string_view table, const Column& column, Dialect dialect,
                            std::string_view collation, bool strict) {
-    return std::format("ALTER TABLE {} ADD COLUMN {}", quote(table, dialect),
-                       column_definition_sql(column, dialect, false, collation, {}, strict));
+    return detail::format(
+        "ALTER TABLE {} ADD COLUMN {}", quote(table, dialect),
+        column_definition_sql(column, dialect, false, collation, {}, strict));
 }
 
 std::string drop_column_sql(std::string_view table, std::string_view column,
                             Dialect dialect) {
-    return std::format("ALTER TABLE {} DROP COLUMN {}", quote(table, dialect),
-                       quote(column, dialect));
+    return detail::format("ALTER TABLE {} DROP COLUMN {}", quote(table, dialect),
+                          quote(column, dialect));
 }
 
 std::string modify_column_sql(std::string_view table, const Column& column,
                               Dialect dialect, std::string_view collation) {
     if (!is_mysql_family(dialect)) {
-        throw schema_error(std::format(
+        throw schema_error(detail::format(
             "schemata: SQLite cannot alter column '{}' on '{}' in place; "
             "the change requires a table rebuild",
             column.name, table));
@@ -812,8 +816,8 @@ std::string modify_column_sql(std::string_view table, const Column& column,
     // MODIFY that does not name one resets the column to the table default,
     // which is how a hand-set utf8mb4_bin quietly becomes case-insensitive
     // because a neighbouring column was lengthened.
-    return std::format("ALTER TABLE {} MODIFY COLUMN {}", quote(table, dialect),
-                       column_definition_sql(column, dialect, false, collation));
+    return detail::format("ALTER TABLE {} MODIFY COLUMN {}", quote(table, dialect),
+                          column_definition_sql(column, dialect, false, collation));
 }
 
 // ---------------------------------------------------------------------------
@@ -824,16 +828,16 @@ namespace {
 
 /// `ADD CONSTRAINT <name> FOREIGN KEY (...) REFERENCES ... <actions>`.
 [[nodiscard]] std::string add_foreign_key_clause(const ForeignKey& fk, Dialect dialect) {
-    std::string sql = std::format(
+    std::string sql = detail::format(
         "ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})", quote(fk.name, dialect),
         quote_list(fk.columns, dialect), referenced_table_sql(fk, dialect),
         quote_list(fk.referenced_columns, dialect));
 
     if (fk.on_delete != ReferentialAction::no_action) {
-        sql += std::format(" ON DELETE {}", to_sql(fk.on_delete));
+        sql += detail::format(" ON DELETE {}", to_sql(fk.on_delete));
     }
     if (fk.on_update != ReferentialAction::no_action) {
-        sql += std::format(" ON UPDATE {}", to_sql(fk.on_update));
+        sql += detail::format(" ON UPDATE {}", to_sql(fk.on_update));
     }
     return sql;
 }
@@ -842,24 +846,24 @@ namespace {
 
 std::string add_foreign_key_sql(std::string_view table, const ForeignKey& fk,
                                 Dialect dialect) {
-    return std::format("ALTER TABLE {} {}", quote(table, dialect),
-                       add_foreign_key_clause(fk, dialect));
+    return detail::format("ALTER TABLE {} {}", quote(table, dialect),
+                          add_foreign_key_clause(fk, dialect));
 }
 
 std::string rename_foreign_key_sql(std::string_view table, std::string_view from,
                                    const ForeignKey& fk, Dialect dialect,
                                    std::string_view index_from) {
     if (!is_mysql_family(dialect)) {
-        throw schema_error(std::format(
+        throw schema_error(detail::format(
             "schemata: SQLite cannot rename foreign key '{}' on '{}'; it names none", from,
             table));
     }
     std::string sql =
-        std::format("ALTER TABLE {} DROP FOREIGN KEY {}, {}", quote(table, dialect),
-                    quote(from, dialect), add_foreign_key_clause(fk, dialect));
+        detail::format("ALTER TABLE {} DROP FOREIGN KEY {}, {}", quote(table, dialect),
+                       quote(from, dialect), add_foreign_key_clause(fk, dialect));
     if (!index_from.empty()) {
-        sql += std::format(", RENAME INDEX {} TO {}", quote(index_from, dialect),
-                           quote(fk.name, dialect));
+        sql += detail::format(", RENAME INDEX {} TO {}", quote(index_from, dialect),
+                              quote(fk.name, dialect));
     }
     return sql;
 }
@@ -867,18 +871,18 @@ std::string rename_foreign_key_sql(std::string_view table, std::string_view from
 std::string add_check_sql(std::string_view table, std::string_view name,
                           std::string_view expression, Dialect dialect) {
     if (!is_mysql_family(dialect)) {
-        throw schema_error(std::format(
+        throw schema_error(detail::format(
             "schemata: SQLite cannot add CHECK '{}' to '{}'; "
             "the change requires a table rebuild",
             name, table));
     }
-    return std::format("ALTER TABLE {} ADD CONSTRAINT {} CHECK ({})", quote(table, dialect),
-                       quote(name, dialect), expression);
+    return detail::format("ALTER TABLE {} ADD CONSTRAINT {} CHECK ({})", quote(table, dialect),
+                          quote(name, dialect), expression);
 }
 
 std::string drop_check_sql(std::string_view table, std::string_view name, Dialect dialect) {
     if (!is_mysql_family(dialect)) {
-        throw schema_error(std::format(
+        throw schema_error(detail::format(
             "schemata: SQLite cannot drop CHECK '{}' on '{}'; "
             "the change requires a table rebuild",
             name, table));
@@ -888,21 +892,21 @@ std::string drop_check_sql(std::string_view table, std::string_view name, Dialec
     // MariaDB has had `DROP CONSTRAINT` since 10.2 and does not take
     // `DROP CHECK` for one declared on a column. Each is given the one it has
     // always had rather than the one it grew into.
-    return std::format("ALTER TABLE {} DROP {} {}", quote(table, dialect),
-                       dialect == Dialect::mysql ? "CHECK" : "CONSTRAINT",
-                       quote(name, dialect));
+    return detail::format("ALTER TABLE {} DROP {} {}", quote(table, dialect),
+                          dialect == Dialect::mysql ? "CHECK" : "CONSTRAINT",
+                          quote(name, dialect));
 }
 
 std::string drop_foreign_key_sql(std::string_view table, std::string_view name,
                                  Dialect dialect) {
     if (!is_mysql_family(dialect)) {
-        throw schema_error(std::format(
+        throw schema_error(detail::format(
             "schemata: SQLite cannot drop foreign key '{}' on '{}'; "
             "the change requires a table rebuild",
             name, table));
     }
-    return std::format("ALTER TABLE {} DROP FOREIGN KEY {}", quote(table, dialect),
-                       quote(name, dialect));
+    return detail::format("ALTER TABLE {} DROP FOREIGN KEY {}", quote(table, dialect),
+                          quote(name, dialect));
 }
 
 } // namespace schemata

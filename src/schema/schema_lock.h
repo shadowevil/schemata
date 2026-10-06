@@ -16,6 +16,8 @@
 #include <schemata/driver/driver.h>
 #include <schemata/sql/dialect.h>
 
+#include "core/format.h"
+
 namespace schemata::detail {
 
 /// Hold the schema lock for as long as this object lives.
@@ -69,7 +71,7 @@ public:
         // migration statement that changed it would release a lock nobody
         // holds while the real one stayed with the connection.
         const auto name_of = [&](std::string_view sql) {
-            auto stmt = c.prepare(std::format("SELECT {}", sql));
+            auto stmt = c.prepare(detail::format("SELECT {}", sql));
             (void)stmt->step();
             return stmt->get_string(0);
         };
@@ -89,7 +91,7 @@ public:
         // error. Only 1 is good enough to go on.
         const bool held = stmt->step() && !stmt->is_null(0) && stmt->get_int64(0) == 1;
         if (!held) {
-            throw schema_error(std::format(
+            throw schema_error(detail::format(
                 "schemata: another process is {} this database and did not finish within "
                 "{}s. Schema changes run one at a time, so that two replicas starting "
                 "together cannot both apply the same one.",

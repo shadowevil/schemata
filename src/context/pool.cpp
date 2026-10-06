@@ -11,6 +11,8 @@
 
 #include <schemata/core/error.h>
 
+#include "core/format.h"
+
 namespace schemata {
 
 /// Everything the pool and its outstanding leases share.
@@ -348,11 +350,11 @@ ConnectionPool::Lease ConnectionPool::acquire() {
         if (state->available.wait_until(lock, deadline) == std::cv_status::timeout &&
             state->idle.empty() && state->total >= state->options.max_size) {
             throw connection_error(
-                std::format("schemata: no connection came free within {} ms; the pool is at "
-                            "its limit of {}. Either the work outlives its lease or the "
-                            "pool is too small.",
-                            state->options.checkout_timeout.count(),
-                            state->options.max_size),
+                detail::format(
+                    "schemata: no connection came free within {} ms; the pool is at "
+                    "its limit of {}. Either the work outlives its lease or the "
+                    "pool is too small.",
+                    state->options.checkout_timeout.count(), state->options.max_size),
                 Dialect::sqlite, 0);
         }
     }

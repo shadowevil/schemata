@@ -5,6 +5,7 @@
 #include <schemata/core/error.h>
 #include <schemata/core/identifier.h>
 
+#include "core/format.h"
 #include "driver/session_facts.h"
 
 namespace schemata::detail {
@@ -38,7 +39,7 @@ void require_distinct(const std::vector<std::string>& names, std::string_view wh
     for (std::size_t i = 0; i < names.size(); ++i) {
         for (std::size_t j = i + 1; j < names.size(); ++j) {
             if (same_name(names[i], names[j])) {
-                throw query_build_error(std::format(
+                throw query_build_error(detail::format(
                     "schemata: {} for '{}' names '{}' twice -- as '{}' and '{}', which no "
                     "engine tells apart",
                     what, table, names[j], names[i], names[j]));
@@ -53,7 +54,7 @@ void settle_target(NamedTable& named, Dialect dialect, const TableTarget& target
     }
     named.shown = named.target.name.empty()
                       ? named.table
-                      : std::format("{}.{}", named.target.name, named.table);
+                      : detail::format("{}.{}", named.target.name, named.table);
 }
 
 void require_target(driver::Connection& connection, const NamedTable& named) {

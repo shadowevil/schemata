@@ -13,6 +13,8 @@
 
 #include <schemata/core/identifier.h>
 
+#include "core/format.h"
+
 namespace schemata {
 
 namespace detail {
@@ -22,7 +24,7 @@ void require_no_transaction_control(driver::Connection& connection, std::string_
         driver::statement_kind(sql) != driver::StatementKind::transaction_control) {
         return;
     }
-    throw query_build_error(std::format(
+    throw query_build_error(detail::format(
         "schemata: '{}' was not sent, because a transaction opened through Schemata is open "
         "on this connection and this statement would end or restart it. Nothing here would "
         "see that happen: the connection's count, the change tracker and any RAII guard would "
@@ -174,7 +176,7 @@ std::string group_key(const Value& value) {
                 // The bits, not the digits. std::to_string gives six decimal
                 // places, so two keys a millionth apart would land in the
                 // same group and swap their children.
-                return "d" + std::format("{:016x}", std::bit_cast<std::uint64_t>(v));
+                return "d" + detail::format("{:016x}", std::bit_cast<std::uint64_t>(v));
             } else if constexpr (std::is_same_v<T, std::string>) {
                 return "t" + v;
             } else if constexpr (std::is_same_v<T, Blob>) {
@@ -217,7 +219,7 @@ void load_one(driver::Connection& connection, const Model& model, const Table& t
               const Navigation& nav, const std::vector<void*>& entities) {
     const Table* target = model.find(nav.target);
     if (target == nullptr) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: include('{}') on '{}' needs the related entity registered in the "
             "model; call add<T>() for it",
             nav.name, table.name));
@@ -231,7 +233,7 @@ void load_one(driver::Connection& connection, const Model& model, const Table& t
 
     const Column* foreign_key = dependent.find_member(nav.foreign_key);
     if (foreign_key == nullptr) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: the foreign key behind navigation '{}' on '{}' is not mapped as a "
             "column of '{}'",
             nav.name, table.name, dependent.name));
@@ -239,7 +241,7 @@ void load_one(driver::Connection& connection, const Model& model, const Table& t
 
     const Column* referenced = referenced_column(dependent, principal, *foreign_key);
     if (referenced == nullptr) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: navigation '{}' on '{}' cannot be loaded: '{}' has no single-column "
             "key for '{}.{}' to match against",
             nav.name, table.name, principal.name, dependent.name, foreign_key->name));
@@ -295,7 +297,7 @@ void load_one(driver::Connection& connection, const Model& model, const Table& t
         // interior pointers into this table's columns -- but the cost of
         // being wrong is every related row silently attaching to whichever
         // entity holds column zero, so it is asked rather than assumed.
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: navigation '{}' matches on '{}.{}', which is not one of the "
             "columns being selected; the model is inconsistent",
             nav.name, target->name, remote.name));
@@ -347,7 +349,7 @@ void load_one(driver::Connection& connection, const Model& model, const Table& t
                 // trailing spaces. There is no way to tell which entity the
                 // row belongs to, and guessing would put a child under the
                 // wrong parent -- so it is refused rather than dropped.
-                throw query_build_error(std::format(
+                throw query_build_error(detail::format(
                     "schemata: loading navigation '{}' read a row of '{}' whose '{}' is "
                     "not one of the values the query asked for. The column's collation "
                     "compares values equal that the library does not -- case, accents "
@@ -370,13 +372,13 @@ void load_included(driver::Connection& connection, const Model& model, const Tab
     for (const MemberKey& key : includes) {
         const Navigation* nav = table.find_navigation(key);
         if (nav == nullptr) {
-            throw query_build_error(std::format(
+            throw query_build_error(detail::format(
                 "schemata: include() names a member of '{}' that describe() does not declare "
                 "as a navigation",
                 table.name));
         }
         if (!nav->clear || !nav->attach) {
-            throw query_build_error(std::format(
+            throw query_build_error(detail::format(
                 "schemata: navigation '{}' on '{}' has no accessors and cannot be loaded",
                 nav->name, table.name));
         }

@@ -10,6 +10,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include "core/format.h"
+
 namespace schemata {
 namespace {
 
@@ -47,7 +49,7 @@ std::string quote_identifier(std::string_view name, Dialect d) {
     }
     if (name.find('\0') != std::string_view::npos) {
         throw std::invalid_argument(
-            std::format("schemata: SQL identifier contains a NUL byte: '{}'", name));
+            detail::format("schemata: SQL identifier contains a NUL byte: '{}'", name));
     }
 
     const char delim = identifier_delimiter(d);
@@ -107,13 +109,13 @@ struct Utf8Scan {
             length = 4;
             code   = lead & 0x07;
         } else if ((lead & 0xC0) == 0x80) {
-            out.problem = std::format(
+            out.problem = detail::format(
                 "identifier is not valid UTF-8: byte {} is 0x{:02X}, a continuation byte "
                 "with no character to continue",
                 i, lead);
             return out;
         } else {
-            out.problem = std::format(
+            out.problem = detail::format(
                 "identifier is not valid UTF-8: byte {} is 0x{:02X}, which cannot begin a "
                 "character",
                 i, lead);
@@ -121,7 +123,7 @@ struct Utf8Scan {
         }
 
         if (i + length > text.size()) {
-            out.problem = std::format(
+            out.problem = detail::format(
                 "identifier is not valid UTF-8: the character starting at byte {} needs {} "
                 "bytes and the name ends after {}",
                 i, length, text.size() - i);
@@ -131,7 +133,7 @@ struct Utf8Scan {
         for (std::size_t k = 1; k < length; ++k) {
             const auto next = static_cast<unsigned char>(text[i + k]);
             if ((next & 0xC0) != 0x80) {
-                out.problem = std::format(
+                out.problem = detail::format(
                     "identifier is not valid UTF-8: byte {} is 0x{:02X} where a "
                     "continuation byte was expected",
                     i + k, next);
@@ -145,7 +147,7 @@ struct Utf8Scan {
         // with one, which is reason enough not to have any.
         static constexpr std::int32_t smallest[] = {0, 0x00, 0x80, 0x800, 0x10000};
         if (length > 1 && code < smallest[length]) {
-            out.problem = std::format(
+            out.problem = detail::format(
                 "identifier is not valid UTF-8: the character starting at byte {} is "
                 "written in {} bytes but needs fewer, which no two decoders treat alike",
                 i, length);
@@ -153,7 +155,7 @@ struct Utf8Scan {
         }
 
         if (code >= 0xD800 && code <= 0xDFFF) {
-            out.problem = std::format(
+            out.problem = detail::format(
                 "identifier is not valid UTF-8: the character starting at byte {} is half "
                 "of a surrogate pair, which UTF-8 has no encoding for",
                 i);
@@ -161,7 +163,7 @@ struct Utf8Scan {
         }
 
         if (code > 0x10FFFF) {
-            out.problem = std::format(
+            out.problem = detail::format(
                 "identifier is not valid UTF-8: the character starting at byte {} is past "
                 "the last code point Unicode defines",
                 i);
@@ -209,8 +211,8 @@ std::optional<std::string> identifier_problem(std::string_view name, Dialect d) 
     // model that ensure_schema then would not apply.
     const auto limit = max_identifier_length(d);
     if (scan.characters > limit) {
-        return std::format("identifier is {} characters, limit is {}", scan.characters,
-                           limit);
+        return detail::format("identifier is {} characters, limit is {}", scan.characters,
+                              limit);
     }
 
     if (name.find('\0') != std::string_view::npos) {
@@ -269,9 +271,9 @@ std::optional<std::string> collation_problem(std::string_view name) {
                           (c >= '0' && c <= '9') || c == '_';
         if (!word) {
             // Printed up to a NUL alone, or what() would end there without the reason.
-            return std::format("collation name '{}' is not a bare word; "
-                               "letters, digits and underscores only",
-                               detail::before_nul(name));
+            return detail::format("collation name '{}' is not a bare word; "
+                                  "letters, digits and underscores only",
+                                  detail::before_nul(name));
         }
     }
 
@@ -283,15 +285,15 @@ namespace detail {
 void require_quotable(std::string_view name, std::string_view what) {
     if (name.empty()) {
         throw query_build_error(
-            std::format("schemata: {} is empty, and no identifier on any engine is", what));
+            detail::format("schemata: {} is empty, and no identifier on any engine is", what));
     }
     if (const auto nul = name.find('\0'); nul != std::string_view::npos) {
         if (nul == 0) {
-            throw query_build_error(std::format(
+            throw query_build_error(detail::format(
                 "schemata: {} starts with a NUL byte, and no identifier can", what));
         }
         // Printed up to the NUL alone, so the message stays a C string.
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: {} holds a NUL byte after '{}', and no identifier can", what,
             before_nul(name)));
     }

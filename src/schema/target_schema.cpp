@@ -7,6 +7,8 @@
 #include <schemata/core/error.h>
 #include <schemata/core/identifier.h>
 
+#include "core/format.h"
+
 namespace schemata::detail {
 
 NamedSchema resolve_schema(Dialect dialect, std::string_view schema,
@@ -16,26 +18,26 @@ NamedSchema resolve_schema(Dialect dialect, std::string_view schema,
         if (const auto bound = bindings->find(schema); bound != bindings->end()) {
             out.name       = bound->second.name;
             out.alias_note =
-                std::format(" (the alias '{}' is bound to it)", before_nul(schema));
+                detail::format(" (the alias '{}' is bound to it)", before_nul(schema));
         }
     }
 
     if (!is_mysql_family(dialect)) {
-        throw schema_error(std::format(
+        throw schema_error(detail::format(
             "schemata: schema '{}' was asked for, and a target schema is a MySQL and MariaDB "
             "setting -- a SQLite connection is one database",
             before_nul(out.name)));
     }
     if (const auto bad = identifier_problem(out.name, dialect)) {
         // Printed up to a NUL alone, or what() would end there without the reason.
-        throw schema_error(std::format("schemata: schema '{}'{}: {}", before_nul(out.name),
-                                       out.alias_note, *bad));
+        throw schema_error(detail::format("schemata: schema '{}'{}: {}", before_nul(out.name),
+                                          out.alias_note, *bad));
     }
     return out;
 }
 
 void refuse_missing_schema(const NamedSchema& schema) {
-    throw schema_error(std::format(
+    throw schema_error(detail::format(
         "schemata: there is no schema '{}'{} on this server; ensure_database() creates one",
         schema.name, schema.alias_note));
 }
@@ -74,7 +76,7 @@ TargetSchema::TargetSchema(driver::Connection& connection, std::string_view sche
     require_schema_exists(connection, named);
 
     if (!current) {
-        throw schema_error(std::format(
+        throw schema_error(detail::format(
             "schemata: schema '{}' was asked for on a connection with no default schema. The "
             "call switches to it and back, and MySQL has no way to put a session back to "
             "having none; open the connection with MySqlOptions::database set to any schema.",
@@ -82,7 +84,7 @@ TargetSchema::TargetSchema(driver::Connection& connection, std::string_view sche
     }
 
     try {
-        connection.execute(std::format("USE {}", quote_identifier(name, dialect)));
+        connection.execute(detail::format("USE {}", quote_identifier(name, dialect)));
     } catch (const database_error& e) {
         // information_schema may compare names under its own collation,
         // which on MariaDB ignores accents as well as case, so `cafe` can
@@ -114,7 +116,7 @@ TargetSchema::~TargetSchema() {
     const bool counted = std::exchange(connection_.in_transaction_, false);
     try {
         connection_.execute(
-            std::format("USE {}", quote_identifier(restore_, connection_.dialect())));
+            detail::format("USE {}", quote_identifier(restore_, connection_.dialect())));
     } catch (...) {
         // A connection that can take no statement at all gets here, and
         // reconnects into the schema its options name. So does a restoring

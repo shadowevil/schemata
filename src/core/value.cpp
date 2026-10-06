@@ -5,6 +5,8 @@
 
 #include <schemata/core/error.h>
 
+#include "core/format.h"
+
 namespace schemata {
 namespace {
 
@@ -18,14 +20,14 @@ namespace {
                               std::string_view what) {
     if (pos + count > text.size()) {
         throw conversion_error(
-            std::format("schemata: '{}' is not a valid timestamp: {} is truncated", text, what));
+            detail::format("schemata: '{}' is not a valid timestamp: {} is truncated", text, what));
     }
     int        value = 0;
     const auto first = text.data() + pos;
     const auto result = std::from_chars(first, first + count, value);
     if (result.ec != std::errc{} || result.ptr != first + count) {
         throw conversion_error(
-            std::format("schemata: '{}' is not a valid timestamp: {} is not numeric", text, what));
+            detail::format("schemata: '{}' is not a valid timestamp: {} is not numeric", text, what));
     }
     pos += count;
     return value;
@@ -33,7 +35,7 @@ namespace {
 
 void expect(std::string_view text, std::size_t& pos, char wanted) {
     if (pos >= text.size() || text[pos] != wanted) {
-        throw conversion_error(std::format(
+        throw conversion_error(detail::format(
             "schemata: '{}' is not a valid timestamp: expected '{}' at offset {}",
             text, wanted, pos));
     }
@@ -52,7 +54,7 @@ void expect(std::string_view text, std::size_t& pos, char wanted) {
                                           std::chrono::day{d}};
     if (!ymd.ok()) {
         throw conversion_error(
-            std::format("schemata: '{}' is not a valid date", text));
+            detail::format("schemata: '{}' is not a valid date", text));
     }
     return std::chrono::sys_days{ymd};
 }
@@ -99,21 +101,21 @@ std::string format_timestamp(timestamp value) {
     const auto s = std::chrono::duration_cast<std::chrono::seconds>(rest);
     rest -= s;
 
-    return std::format("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
-                       static_cast<int>(ymd.year()),
-                       static_cast<unsigned>(ymd.month()),
-                       static_cast<unsigned>(ymd.day()),
-                       h.count(),
-                       m.count(),
-                       s.count(),
-                       rest.count());
+    return detail::format("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
+                          static_cast<int>(ymd.year()),
+                          static_cast<unsigned>(ymd.month()),
+                          static_cast<unsigned>(ymd.day()),
+                          h.count(),
+                          m.count(),
+                          s.count(),
+                          rest.count());
 }
 
 std::string format_date(date value) {
-    return std::format("{:04}-{:02}-{:02}",
-                       static_cast<int>(value.year()),
-                       static_cast<unsigned>(value.month()),
-                       static_cast<unsigned>(value.day()));
+    return detail::format("{:04}-{:02}-{:02}",
+                          static_cast<int>(value.year()),
+                          static_cast<unsigned>(value.month()),
+                          static_cast<unsigned>(value.day()));
 }
 
 timestamp parse_timestamp(std::string_view text) {
@@ -132,7 +134,7 @@ timestamp parse_timestamp(std::string_view text) {
     if (text[pos] == ' ' || text[pos] == 'T') {
         ++pos;
     } else {
-        throw conversion_error(std::format(
+        throw conversion_error(detail::format(
             "schemata: '{}' is not a valid timestamp: expected a date/time separator", text));
     }
 
@@ -163,14 +165,14 @@ timestamp parse_timestamp(std::string_view text) {
     }
 
     if (pos != text.size()) {
-        throw conversion_error(std::format(
+        throw conversion_error(detail::format(
             "schemata: '{}' is not a valid timestamp: trailing text at offset {}", text, pos));
     }
 
     if (h > 23 || mi > 59 || s > 60) {
         // 60 is tolerated for a leap second, which some sources emit.
         throw conversion_error(
-            std::format("schemata: '{}' is not a valid time of day", text));
+            detail::format("schemata: '{}' is not a valid time of day", text));
     }
 
     return timestamp{std::chrono::duration_cast<std::chrono::microseconds>(

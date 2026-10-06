@@ -10,6 +10,8 @@
 #include <schemata/schema/differ.h>
 #include <schemata/sql/dml.h>
 
+#include "core/format.h"
+
 namespace schemata {
 namespace {
 
@@ -46,7 +48,7 @@ void run_keyed(driver::Connection& connection, const SqlFragment& fragment, cons
     if (reached <= 1) {
         return;
     }
-    throw schema_error(std::format(
+    throw schema_error(detail::format(
         "schemata: {} one '{}' entity reached {} rows, so the columns the model keys that "
         "table on do not single out a row in the database -- its primary key is not the "
         "model's. Nothing was saved. verify_schema() reports the difference, and "
@@ -62,9 +64,9 @@ void run_keyed(driver::Connection& connection, const SqlFragment& fragment, cons
         case ColumnType::int16:
         case ColumnType::int32:
         case ColumnType::int64:
-            return std::format("{}", value.as_int64());
+            return detail::format("{}", value.as_int64());
         case ColumnType::text:
-            return std::format("'{}'", value.as_text());
+            return detail::format("'{}'", value.as_text());
         default:
             return "that key";
     }
@@ -186,7 +188,7 @@ void ChangeTracker::enter(void* entity, std::type_index type, EntityState state)
                     now[i] == existing.snapshot[i]) {
                     continue;
                 }
-                throw query_build_error(std::format(
+                throw query_build_error(detail::format(
                     "schemata: this '{}' entity is tracked as the row with key {}, and it now "
                     "holds key {}. Either the key was changed on a tracked entity or the object "
                     "was reused for a different row, and the two cannot be told apart from "
@@ -367,7 +369,7 @@ std::vector<bool> ChangeTracker::deletes_before_inserts() const {
             continue;
         }
         if (const Entry* target = pointing_at_early(entry)) {
-            throw query_build_error(std::format(
+            throw query_build_error(detail::format(
                 "schemata: this save deletes the '{}' row with key {} before anything is "
                 "inserted, because it -- or a row it points at -- is removed and added again "
                 "under the same key. A pending update to the '{}' row with key {} still points "
@@ -483,7 +485,7 @@ void ChangeTracker::require_no_stale_foreign_keys() const {
                     !(held == stale.value)) {
                     continue;
                 }
-                throw query_build_error(std::format(
+                throw query_build_error(detail::format(
                     "schemata: '{}.{}' still holds {}, the key of a '{}' row whose insert "
                     "was rolled back. The parent's own key was put back, but a copy taken "
                     "into this entity by hand cannot be reached from here. Writing it now "

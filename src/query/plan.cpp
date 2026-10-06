@@ -7,6 +7,8 @@
 #include <schemata/core/error.h>
 #include <schemata/core/identifier.h>
 
+#include "core/format.h"
+
 namespace schemata {
 QueryPlan::QueryPlan(const Model& model, const Table& table, Dialect dialect)
     : model_(&model), table_(&table), dialect_(dialect) {}
@@ -50,12 +52,12 @@ const Column& QueryPlan::column_in(const Table& scope, const MemberKey& member) 
     }
     const Column* column = owner->find_member(member);
     if (column == nullptr) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: a predicate names a member of '{}' that describe() does not map",
             owner->name));
     }
     if (owner != &scope) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: a predicate names '{}.{}', but the query is over '{}'; "
             "only columns of the queried entity can be filtered on",
             owner->name, column->name, scope.name));
@@ -88,7 +90,7 @@ Predicate QueryPlan::related(const MemberKey& navigation, const Predicate& inner
                              bool negated) const {
     const Navigation* nav = table_->find_navigation(navigation);
     if (nav == nullptr) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: where_any() names a member of '{}' that describe() does not declare "
             "as a navigation; add has_many() or has_one() for it",
             table_->name));
@@ -96,7 +98,7 @@ Predicate QueryPlan::related(const MemberKey& navigation, const Predicate& inner
 
     const Table* target = model_->find(nav->target);
     if (target == nullptr) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: '{}.{}' points at an entity that is not registered in the model; "
             "call add<T>() for it",
             table_->name, nav->name));
@@ -112,7 +114,7 @@ Predicate QueryPlan::related(const MemberKey& navigation, const Predicate& inner
 
     const Column* fk_column = fk_side.find_member(nav->foreign_key);
     if (fk_column == nullptr) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: '{}.{}' names a foreign key that '{}' does not map",
             table_->name, nav->name, fk_side.name));
     }
@@ -134,7 +136,7 @@ Predicate QueryPlan::related(const MemberKey& navigation, const Predicate& inner
         // assembled some other way.
         const auto keys = ref_side.key_columns();
         if (keys.size() != 1) {
-            throw query_build_error(std::format(
+            throw query_build_error(detail::format(
                 "schemata: '{}.{}' cannot be filtered on because '{}' has {} key column(s) "
                 "and the correlation needs exactly one",
                 table_->name, nav->name, ref_side.name, keys.size()));
@@ -191,7 +193,7 @@ void QueryPlan::require_groupable() const {
     // every mapped column, and every one of them would break the rule below.
     // Saying so here is more useful than naming whichever column comes first.
     if (grouped && projection_.empty()) {
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: this query groups '{}' but does not say what to select; "
             "call select() naming the grouped columns and the aggregates over them",
             table_->name));
@@ -206,13 +208,13 @@ void QueryPlan::require_groupable() const {
         }
         const Column& column = column_for(*term.member);
         if (!grouped) {
-            throw query_build_error(std::format(
+            throw query_build_error(detail::format(
                 "schemata: {} names '{}' alongside an aggregate but the query has no "
                 "group_by(), so there is no one row for it to come from. Aggregate it, "
                 "or group by it",
                 where, column.name));
         }
-        throw query_build_error(std::format(
+        throw query_build_error(detail::format(
             "schemata: {} names '{}', which is neither grouped nor aggregated. The MySQL "
             "family refuses this and SQLite answers it from an arbitrary row of the group, "
             "so Schemata refuses it on every engine. Add it to group_by(), or aggregate it",
@@ -437,7 +439,7 @@ SqlFragment QueryPlan::update_sql(const std::vector<Assignment>& assignments) co
             // every child row. Changing a key is a per-row decision with
             // consequences per row, so it goes through a Context where those
             // consequences are visible.
-            throw query_build_error(std::format(
+            throw query_build_error(detail::format(
                 "schemata: update() cannot assign to '{}.{}' because it is part of the "
                 "key; a set-based key rewrite cannot be tracked and would silently orphan "
                 "related rows. Load the row and change it through a Context",
@@ -446,7 +448,7 @@ SqlFragment QueryPlan::update_sql(const std::vector<Assignment>& assignments) co
         if (assignments[i].value.is_null() && !column.nullable) {
             // Caught here rather than at the server, where it arrives as a
             // constraint violation naming the column but not the call.
-            throw query_build_error(std::format(
+            throw query_build_error(detail::format(
                 "schemata: update() sets '{}.{}' to null, but the model declares it NOT "
                 "NULL; make the member std::optional<T> or assign a value",
                 table_->name, column.name));

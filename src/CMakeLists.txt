@@ -40,6 +40,7 @@ endif()
 # ==========================================================================
 add_library(sch_core STATIC
     context/pool.cpp
+    core/format.cpp
     core/identifier.cpp
     core/value.cpp
     core/version.cpp
@@ -198,6 +199,8 @@ if(SCHEMATA_BUILD_SQLITE)
             EXPORT_NAME sqlite)
 
         target_link_libraries(sch_sqlite PUBLIC sch_core PRIVATE ${_sqlite_dep})
+        # For core/format.h, as sch_core has it.
+        target_include_directories(sch_sqlite PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
         schemata_configure_target(sch_sqlite)
         schemata_source_groups(sch_sqlite)
@@ -243,6 +246,7 @@ if(SCHEMATA_BUILD_MYSQL)
 
         target_link_libraries(sch_mysql PUBLIC sch_core PRIVATE MySQL::client)
         target_compile_definitions(sch_mysql PRIVATE SCHEMATA_FLAVOUR_MYSQL)
+        target_include_directories(sch_mysql PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
         schemata_configure_target(sch_mysql)
         schemata_source_groups(sch_mysql)
@@ -269,6 +273,7 @@ if(SCHEMATA_BUILD_MARIADB)
 
         target_link_libraries(sch_mariadb PUBLIC sch_core PRIVATE MariaDB::client)
         target_compile_definitions(sch_mariadb PRIVATE SCHEMATA_FLAVOUR_MARIADB)
+        target_include_directories(sch_mariadb PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
         schemata_configure_target(sch_mariadb)
         schemata_source_groups(sch_mariadb)

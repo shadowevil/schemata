@@ -14,6 +14,7 @@
 #include <schemata/core/identifier.h>
 #include <schemata/sql/ddl.h>
 
+#include "core/format.h"
 #include "differ_detail.h"
 #include "model/collation_detail.h"
 #include "sql/check_expr.h"
@@ -173,7 +174,7 @@ namespace {
         // declare. Reaching here means a diff was asked for without it, and
         // falling back to the engine's default is the one thing this must not
         // do quietly.
-        throw schema_error(std::format(
+        throw schema_error(detail::format(
             "schemata: column '{}' asks for collation '{}', which this model does not "
             "map for {}; declare it with model.collation(\"{}\", Dialect::{}, ...)",
             column.name, column.collation, to_string(dialect), column.collation,
@@ -453,8 +454,8 @@ namespace {
     if (is_mysql_family(dialect) &&
         (wanted.type == ColumnType::text || wanted.type == ColumnType::blob)) {
         if (comparable_length(wanted) != actual.max_length) {
-            words.push_back(std::format("length {} -> {}", said_length(actual.max_length),
-                                        said_length(comparable_length(wanted))));
+            words.push_back(detail::format("length {} -> {}", said_length(actual.max_length),
+                                           said_length(comparable_length(wanted))));
         }
         if (comparable_fixed(wanted) != actual.fixed_length) {
             words.emplace_back(comparable_fixed(wanted) ? "padded to its length"
@@ -466,19 +467,20 @@ namespace {
         (wanted.precision.value_or(default_decimal_precision) !=
              actual.precision.value_or(default_decimal_precision) ||
          wanted.scale.value_or(0) != actual.scale.value_or(0))) {
-        words.push_back(std::format("digits {},{} -> {},{}",
-                                    actual.precision.value_or(default_decimal_precision),
-                                    actual.scale.value_or(0),
-                                    wanted.precision.value_or(default_decimal_precision),
-                                    wanted.scale.value_or(0)));
+        words.push_back(detail::format("digits {},{} -> {},{}",
+                                       actual.precision.value_or(default_decimal_precision),
+                                       actual.scale.value_or(0),
+                                       wanted.precision.value_or(default_decimal_precision),
+                                       wanted.scale.value_or(0)));
     }
 
     if (is_mysql_family(dialect) && wanted.type == ColumnType::timestamp &&
         wanted.precision.value_or(default_timestamp_precision) !=
             actual.precision.value_or(default_timestamp_precision)) {
-        words.push_back(std::format("fractional digits {} -> {}",
-                                    actual.precision.value_or(default_timestamp_precision),
-                                    wanted.precision.value_or(default_timestamp_precision)));
+        words.push_back(
+            detail::format("fractional digits {} -> {}",
+                           actual.precision.value_or(default_timestamp_precision),
+                           wanted.precision.value_or(default_timestamp_precision)));
     }
 
     if (wanted.allowed != actual.allowed) {
@@ -497,11 +499,11 @@ namespace {
         // every value too, and says so.
         const auto from_set = character_set_of(actual.collation);
         const auto to_set   = character_set_of(resolved_collation);
-        words.push_back(std::format(
+        words.push_back(detail::format(
             "collation {} -> {}{}, rebuilding every index over it",
             actual.collation.empty() ? "(none)" : actual.collation, resolved_collation,
             !from_set.empty() && !to_set.empty() && !same_name(from_set, to_set)
-                ? std::format(" and character set {} -> {}", from_set, to_set)
+                ? detail::format(" and character set {} -> {}", from_set, to_set)
                 : std::string{}));
     }
 
@@ -854,8 +856,8 @@ struct RebuildReason {
 
 /// An expression's value as text, to name in a description.
 [[nodiscard]] std::string as_text_sql(std::string_view expression, Dialect dialect) {
-    return std::format("CAST({} AS {})", expression,
-                       is_mysql_family(dialect) ? "CHAR" : "TEXT");
+    return detail::format("CAST({} AS {})", expression,
+                          is_mysql_family(dialect) ? "CHAR" : "TEXT");
 }
 
 /// Each of `columns` of the table aliased `alias`, quoted and joined by `, `,
@@ -865,7 +867,7 @@ struct RebuildReason {
     std::string out;
     for (const auto& column : columns) {
         out += out.empty() ? "" : ", ";
-        out += as_text_sql(std::format("{}.{}", alias, quote_identifier(column, dialect)),
+        out += as_text_sql(detail::format("{}.{}", alias, quote_identifier(column, dialect)),
                            dialect);
     }
     return out;
@@ -882,21 +884,21 @@ struct RebuildReason {
                                    Dialect dialect, std::string_view asked = {},
                                    std::string_view with = {}) {
     const auto table = quote_identifier(wanted.name, dialect);
-    const auto where = std::format("WHERE NOT ({})", asked.empty() ? expression : asked);
+    const auto where = detail::format("WHERE NOT ({})", asked.empty() ? expression : asked);
 
     RowProbe probe;
-    probe.count_sql = std::format("SELECT COUNT(*) FROM {} {}", table, where);
-    probe.breaks    = std::format("break CHECK ({}){}{}", expression,
-                                  with.empty() ? "" : " with ", with);
+    probe.count_sql = detail::format("SELECT COUNT(*) FROM {} {}", table, where);
+    probe.breaks    = detail::format("break CHECK ({}){}{}", expression,
+                                     with.empty() ? "" : " with ", with);
 
     std::vector<std::string> keys;
     for (const Column* key : wanted.key_columns()) {
         keys.push_back(key->name);
     }
     if (!keys.empty()) {
-        probe.example_sql = std::format("SELECT {} FROM {} {} LIMIT 1",
-                                        texts_sql(table, keys, dialect), table, where);
-        probe.example_is  = std::format("the first keyed ({})", comma_list(keys));
+        probe.example_sql = detail::format("SELECT {} FROM {} {} LIMIT 1",
+                                           texts_sql(table, keys, dialect), table, where);
+        probe.example_is  = detail::format("the first keyed ({})", comma_list(keys));
     }
     return probe;
 }
@@ -991,7 +993,7 @@ struct RebuildReason {
     if (is_mysql_family(dialect) || value == "NULL") {
         return value;
     }
-    return std::format("CAST({} AS {})", value, column_type_sql(column, dialect, false));
+    return detail::format("CAST({} AS {})", value, column_type_sql(column, dialect, false));
 }
 
 /// A rule on columns this run adds, said of the operation adding it when the
@@ -999,11 +1001,12 @@ struct RebuildReason {
 [[nodiscard]] std::string arriving_words(const std::vector<std::string>& arriving) {
     std::vector<std::string> named;
     for (const auto& column : arriving) {
-        named.push_back(std::format("'{}'", column));
+        named.push_back(detail::format("'{}'", column));
     }
-    return std::format(", on {} {} this run adds, which the rows already there take a value "
-                       "in that cannot be asked about beforehand",
-                       arriving.size() == 1 ? "column" : "columns", comma_list(named));
+    return detail::format(
+        ", on {} {} this run adds, which the rows already there take a value "
+        "in that cannot be asked about beforehand",
+        arriving.size() == 1 ? "column" : "columns", comma_list(named));
 }
 
 /// What a CHECK naming columns this run adds costs is how many rows are there
@@ -1011,7 +1014,7 @@ struct RebuildReason {
 [[nodiscard]] RowProbe rows_probe(const Table& wanted, Dialect dialect) {
     RowProbe probe;
     probe.count_sql =
-        std::format("SELECT COUNT(*) FROM {}", quote_identifier(wanted.name, dialect));
+        detail::format("SELECT COUNT(*) FROM {}", quote_identifier(wanted.name, dialect));
     probe.breaks = "are already there to take one";
     return probe;
 }
@@ -1068,56 +1071,58 @@ struct RebuildReason {
     std::size_t pairs = 0;
     for (std::size_t i = 0; i < fk.columns.size() && i < fk.referenced_columns.size(); ++i) {
         const auto mine =
-            std::format("{}.{}", child, quote_identifier(fk.columns[i], dialect));
-        auto       theirs =
-            std::format("{}.{}", parent, quote_identifier(fk.referenced_columns[i], dialect));
+            detail::format("{}.{}", child, quote_identifier(fk.columns[i], dialect));
+        auto theirs = detail::format("{}.{}", parent,
+                                     quote_identifier(fk.referenced_columns[i], dialect));
         const std::string_view also  = pairs == 0 ? "" : " AND ";
         const std::string_view comma = pairs == 0 ? "" : ", ";
-        filled += std::format("{}{} IS NOT NULL", also, mine);
-        parent_filled += std::format("{}{} IS NOT NULL", also, theirs);
+        filled += detail::format("{}{} IS NOT NULL", also, mine);
+        parent_filled += detail::format("{}{} IS NOT NULL", also, theirs);
 
         std::string under;
         if (collations != nullptr) {
             if (const auto it = collations->find(ascii_lower(fk.columns[i]));
                 it != collations->end()) {
-                under = std::format(" COLLATE {}", it->second);
+                under = detail::format(" COLLATE {}", it->second);
             }
         }
-        joined += std::format("{}{}{} = {}{}", also, theirs, under, mine, under);
-        mine_list += std::format("{}{}{}", comma, mine, under);
-        theirs_list += std::format("{}{}{}", comma, theirs, under);
+        joined += detail::format("{}{}{} = {}{}", also, theirs, under, mine, under);
+        mine_list += detail::format("{}{}{}", comma, mine, under);
+        theirs_list += detail::format("{}{}{}", comma, theirs, under);
         ++pairs;
     }
 
     const auto referenced =
         fk.referenced_schema.empty()
             ? quote_identifier(fk.referenced_table, dialect)
-            : std::format("{}.{}", quote_identifier(fk.referenced_schema, dialect),
-                          quote_identifier(fk.referenced_table, dialect));
-    const auto from = std::format("{} AS {}", quote_identifier(wanted.name, dialect), child);
+            : detail::format("{}.{}", quote_identifier(fk.referenced_schema, dialect),
+                             quote_identifier(fk.referenced_table, dialect));
+    const auto from =
+        detail::format("{} AS {}", quote_identifier(wanted.name, dialect), child);
     std::string where;
     if (!referenced_exists) {
-        where = std::format("WHERE {}", filled);
+        where = detail::format("WHERE {}", filled);
     } else if (dialect == Dialect::mariadb) {
-        where = std::format("WHERE {} AND {} NOT IN (SELECT {} FROM {} AS {} WHERE {})",
-                            filled, pairs > 1 ? std::format("({})", mine_list) : mine_list,
-                            theirs_list, referenced, parent, parent_filled);
+        where =
+            detail::format("WHERE {} AND {} NOT IN (SELECT {} FROM {} AS {} WHERE {})", filled,
+                           pairs > 1 ? detail::format("({})", mine_list) : mine_list,
+                           theirs_list, referenced, parent, parent_filled);
     } else {
-        where = std::format("WHERE {} AND NOT EXISTS (SELECT 1 FROM {} AS {} WHERE {})",
-                            filled, referenced, parent, joined);
+        where = detail::format("WHERE {} AND NOT EXISTS (SELECT 1 FROM {} AS {} WHERE {})",
+                               filled, referenced, parent, joined);
     }
 
     RowProbe probe;
-    probe.count_sql   = std::format("SELECT COUNT(*) FROM {} {}", from, where);
-    probe.example_sql = std::format("SELECT {} FROM {} {} LIMIT 1",
-                                    texts_sql(child, fk.columns, dialect), from, where);
-    probe.breaks      = std::format("reference no row of '{}' (foreign key '{}')",
-                                    fk.referenced_schema.empty()
+    probe.count_sql   = detail::format("SELECT COUNT(*) FROM {} {}", from, where);
+    probe.example_sql = detail::format("SELECT {} FROM {} {} LIMIT 1",
+                                       texts_sql(child, fk.columns, dialect), from, where);
+    probe.breaks      = detail::format("reference no row of '{}' (foreign key '{}')",
+                                       fk.referenced_schema.empty()
                                         ? fk.referenced_table
-                                        : std::format("{}.{}", fk.referenced_schema,
-                                                      fk.referenced_table),
-                                    fk.name);
-    probe.example_is  = std::format("the first ({})", comma_list(fk.columns));
+                                        : detail::format("{}.{}", fk.referenced_schema,
+                                                         fk.referenced_table),
+                                       fk.name);
+    probe.example_is  = detail::format("the first ({})", comma_list(fk.columns));
     return probe;
 }
 
@@ -1263,12 +1268,12 @@ void diff_table_default(SchemaDiff& diff, const Table& wanted, const SnapshotTab
     op.severity = Severity::additive;
     op.table    = wanted.name;
     op.object   = *name;
-    op.statements.push_back(std::format("ALTER TABLE {} DEFAULT CHARSET=utf8mb4 COLLATE={}",
-                                        quote_identifier(wanted.name, dialect), *name));
+    op.statements.push_back(detail::format("ALTER TABLE {} DEFAULT CHARSET=utf8mb4 COLLATE={}",
+                                           quote_identifier(wanted.name, dialect), *name));
     op.description =
-        std::format("set the default collation of '{}' to {} (it is {}); no column or row "
-                    "changes",
-                    wanted.name, *name, actual.collation);
+        detail::format("set the default collation of '{}' to {} (it is {}); no column or row "
+                       "changes",
+                       wanted.name, *name, actual.collation);
     diff.operations.push_back(std::move(op));
 }
 
@@ -1283,7 +1288,7 @@ void add_create_table(SchemaDiff& diff, const Table& table, Dialect dialect,
     if (const auto& alias = aliases.table_default(); !alias.empty() && is_mysql_family(dialect)) {
         const std::string* name = aliases.find(alias, dialect);
         if (name == nullptr) {
-            throw schema_error(std::format(
+            throw schema_error(detail::format(
                 "schemata: the model's default collation '{}' is not mapped for {}; declare "
                 "it with model.collation(\"{}\", Dialect::{}, ...)",
                 alias, to_string(dialect), alias, to_string(dialect)));
@@ -1295,7 +1300,7 @@ void add_create_table(SchemaDiff& diff, const Table& table, Dialect dialect,
     op.kind        = OperationKind::create_table;
     op.severity    = Severity::additive;
     op.table       = table.name;
-    op.description = std::format("create table '{}'", table.name);
+    op.description = detail::format("create table '{}'", table.name);
 
     // Indexes travel with the table so the two can never be applied apart.
     //
@@ -1498,7 +1503,7 @@ struct Recollated {
                     continue;
                 }
                 out += expression.substr(at, token.begin - at);
-                out += std::format("({})", value->second);
+                out += detail::format("({})", value->second);
                 at = token.end;
                 continue;
             }
@@ -1524,8 +1529,8 @@ struct Recollated {
             continue;
         }
         out += expression.substr(at, token.begin - at);
-        out += std::format("({} COLLATE {})", quote_identifier(token.text, dialect),
-                           found->second);
+        out += detail::format("({} COLLATE {})", quote_identifier(token.text, dialect),
+                              found->second);
         at = token.end;
     }
     out += expression.substr(at);
@@ -1575,7 +1580,7 @@ struct Recollated {
 [[nodiscard]] std::string apart_words(std::string_view said, const Recollated& rewritten,
                                       Dialect dialect) {
     const auto& [moving, collation] = rewritten.moved[rewritten.apart_of];
-    return std::format(
+    return detail::format(
         "{} compares '{}' with '{}', which is under {} {}: {} refuses to compare two "
         "columns under different collations (1267) unless one is a _bin collation, the "
         "change itself included, and the rule cannot be asked beforehand whether a row "
@@ -1662,7 +1667,7 @@ void ask_about_collation_moves(SchemaDiff& diff, const std::vector<CollationMove
             keys.push_back(column.name);
         }
         if (column.generated) {
-            generated.push_back(std::format("'{}'", column.name));
+            generated.push_back(detail::format("'{}'", column.name));
         }
     }
     for (const auto& move : moves) {
@@ -1671,11 +1676,11 @@ void ask_about_collation_moves(SchemaDiff& diff, const std::vector<CollationMove
         bool       unaskable = false;
         if (!generated.empty()) {
             op.severity = Severity::destructive;
-            op.description +=
-                std::format(" -- the table has generated column(s) {}, whose expressions are "
-                            "not read: one over the column can have the MODIFY refused, or "
-                            "keep a value computed under the old collation",
-                            comma_list(generated));
+            op.description += detail::format(
+                " -- the table has generated column(s) {}, whose expressions are "
+                "not read: one over the column can have the MODIFY refused, or "
+                "keep a value computed under the old collation",
+                comma_list(generated));
             continue;
         }
         for (const auto& index : actual.indexes) {
@@ -1690,28 +1695,28 @@ void ask_about_collation_moves(SchemaDiff& diff, const std::vector<CollationMove
                 op.probes.clear();
                 op.severity = Severity::destructive;
                 op.description +=
-                    std::format(" -- unique index '{}' holds part of it or an expression "
-                                "over it, which cannot be asked whether the new collation "
-                                "calls two of its rows equal",
-                                index.name);
+                    detail::format(" -- unique index '{}' holds part of it or an expression "
+                                   "over it, which cannot be asked whether the new collation "
+                                   "calls two of its rows equal",
+                                   index.name);
                 unaskable = true;
                 break;
             }
             std::vector<std::string> moving;
             for (const auto& column : index.columns) {
                 if (moving_to(column) != nullptr) {
-                    moving.push_back(std::format("'{}'", column));
+                    moving.push_back(detail::format("'{}'", column));
                 }
             }
             if (moving.size() > 1) {
                 op.probes.clear();
                 op.severity = Severity::destructive;
-                op.description += std::format(
+                op.description += detail::format(
                     " -- {} holds {}, which this run moves each in an ALTER of its own: "
                     "between them it compares its rows under old and new collations at once, "
                     "and cannot be asked beforehand whether two of them collide",
                     index.primary ? std::string("the primary key")
-                                  : std::format("unique index '{}'", index.name),
+                                  : detail::format("unique index '{}'", index.name),
                     comma_list(moving));
                 unaskable = true;
                 break;
@@ -1722,24 +1727,24 @@ void ask_about_collation_moves(SchemaDiff& diff, const std::vector<CollationMove
             for (const auto& column : index.columns) {
                 const auto quoted = quote_identifier(column, dialect);
                 filled +=
-                    std::format("{}{} IS NOT NULL", filled.empty() ? "" : " AND ", quoted);
+                    detail::format("{}{} IS NOT NULL", filled.empty() ? "" : " AND ", quoted);
                 grouped += grouped.empty() ? "" : ", ";
                 grouped += quoted;
                 if (const std::string* collation = moving_to(column)) {
-                    grouped += std::format(" COLLATE {}", *collation);
+                    grouped += detail::format(" COLLATE {}", *collation);
                 }
             }
 
             RowProbe probe;
-            probe.count_sql = std::format(
+            probe.count_sql = detail::format(
                 "SELECT COALESCE(SUM(schemata_equal), 0) FROM (SELECT COUNT(*) AS "
                 "schemata_equal FROM {} WHERE {} GROUP BY {} HAVING COUNT(*) > 1) AS "
                 "schemata_groups",
                 table, filled, grouped);
-            probe.breaks = std::format("hold a value another row holds under {}, in {} '{}'",
-                                       move.collation,
-                                       index.primary ? "the primary key" : "unique index",
-                                       index.primary ? std::string("PRIMARY") : index.name);
+            probe.breaks = detail::format(
+                "hold a value another row holds under {}, in {} '{}'", move.collation,
+                index.primary ? "the primary key" : "unique index",
+                index.primary ? std::string("PRIMARY") : index.name);
             op.probes.push_back(std::move(probe));
         }
 
@@ -1757,31 +1762,32 @@ void ask_about_collation_moves(SchemaDiff& diff, const std::vector<CollationMove
             if (!rewritten.names_it) {
                 continue;
             }
-            const auto said = std::format("CHECK {}({})",
-                                          check.name.empty()
+            const auto said = detail::format("CHECK {}({})",
+                                             check.name.empty()
                                               ? std::string{}
-                                              : std::format("'{}' ", check.name),
-                                          check.expression);
+                                              : detail::format("'{}' ", check.name),
+                                             check.expression);
             if (!rewritten.sql) {
                 op.probes.clear();
                 op.severity = Severity::destructive;
                 op.description +=
                     rewritten.apart.empty()
-                        ? std::format(" -- {} names it other than by its name alone, and "
-                                      "cannot be asked whether a row breaks it under {}",
-                                      said, move.collation)
-                        : std::format(" -- {}", apart_words(said, rewritten, dialect));
+                        ? detail::format(" -- {} names it other than by its name alone, and "
+                                         "cannot be asked whether a row breaks it under {}",
+                                         said, move.collation)
+                        : detail::format(" -- {}", apart_words(said, rewritten, dialect));
                 unaskable = true;
                 break;
             }
-            const auto where = std::format("WHERE NOT ({})", *rewritten.sql);
+            const auto where = detail::format("WHERE NOT ({})", *rewritten.sql);
             RowProbe   probe;
-            probe.count_sql = std::format("SELECT COUNT(*) FROM {} {}", table, where);
-            probe.breaks    = std::format("break {} under {}", said, move.collation);
+            probe.count_sql = detail::format("SELECT COUNT(*) FROM {} {}", table, where);
+            probe.breaks    = detail::format("break {} under {}", said, move.collation);
             if (!keys.empty()) {
-                probe.example_sql = std::format("SELECT {} FROM {} {} LIMIT 1",
-                                                texts_sql(table, keys, dialect), table, where);
-                probe.example_is  = std::format("the first keyed ({})", comma_list(keys));
+                probe.example_sql =
+                    detail::format("SELECT {} FROM {} {} LIMIT 1",
+                                   texts_sql(table, keys, dialect), table, where);
+                probe.example_is  = detail::format("the first keyed ({})", comma_list(keys));
             }
             op.probes.push_back(std::move(probe));
         }
@@ -1862,9 +1868,9 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
             if (rebuild != nullptr && column.default_sql &&
                 !constant_default(*column.default_sql)) {
                 rebuild->push_back(RebuildReason{
-                    std::format("add column '{}.{}', whose default is not a constant, so "
-                                "SQLite cannot add it to a table that has rows",
-                                wanted.name, column.name),
+                    detail::format("add column '{}.{}', whose default is not a constant, so "
+                                   "SQLite cannot add it to a table that has rows",
+                                   wanted.name, column.name),
                     Severity::widening});  // the rows are copied, and keep every value
                 continue;
             }
@@ -1879,9 +1885,10 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
             const bool unfillable = !column.nullable && !column.default_sql && !column.identity;
             if (rebuild != nullptr && unfillable) {
                 rebuild->push_back(RebuildReason{
-                    std::format("add column '{}.{}', NOT NULL with no default, which SQLite "
-                                "can add only by a rebuild and only to an empty table",
-                                wanted.name, column.name),
+                    detail::format(
+                        "add column '{}.{}', NOT NULL with no default, which SQLite "
+                        "can add only by a rebuild and only to an empty table",
+                        wanted.name, column.name),
                     Severity::destructive, true});
                 continue;
             }
@@ -1900,7 +1907,7 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
             op.statements.push_back(add_column_sql(
                 wanted.name, as_redefined(column, actual, dialect, retired, session_escapes),
                 dialect, collation, actual.strict));
-            op.description = std::format("add column '{}.{}'", wanted.name, column.name);
+            op.description = detail::format("add column '{}.{}'", wanted.name, column.name);
             diff.operations.push_back(std::move(op));
             continue;
         }
@@ -1922,12 +1929,12 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
         // of what was compared says so itself.
         const auto words = column_change_words(column, *live, dialect, collation);
 
-        op.description = std::format("alter column '{}.{}': ", wanted.name, column.name);
+        op.description = detail::format("alter column '{}.{}': ", wanted.name, column.name);
         if (to_string(live->type) != to_string(column.type) || words.empty()) {
             op.description +=
-                std::format("{} -> {}", to_string(live->type), to_string(column.type));
+                detail::format("{} -> {}", to_string(live->type), to_string(column.type));
             for (const auto& word : words) {
-                op.description += std::format(" ({})", word);
+                op.description += detail::format(" ({})", word);
             }
         } else {
             for (std::size_t i = 0; i < words.size(); ++i) {
@@ -1973,7 +1980,7 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
         // Always reported so verify_schema() shows the drift; whether it is
         // applied is decided by the caller's opt-in, not here.
         auto description =
-            std::format("drop column '{}.{}' (not in the model)", wanted.name, live.name);
+            detail::format("drop column '{}.{}' (not in the model)", wanted.name, live.name);
 
         if (rebuild != nullptr && !drops_in_place) {
             // An SQLite without DROP COLUMN. The rebuild leaves behind every
@@ -2172,8 +2179,8 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
     const bool escapes = model_escapes(dialect, session_escapes);
     const auto retired = retired_live_checks(wanted, actual, dialect, session_escapes);
     for (const SnapshotCheck* live : retired) {
-        auto description = std::format("drop retired CHECK ({}) from '{}'", live->expression,
-                                       wanted.name);
+        auto description =
+            detail::format("drop retired CHECK ({}) from '{}'", live->expression, wanted.name);
         if (rebuild != nullptr) {
             rebuild->push_back(RebuildReason{std::move(description), Severity::widening});
             continue;
@@ -2219,7 +2226,7 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
         // breaks costs nothing, and one some row breaks is a decision, not a
         // detail, and says how many.
         auto description =
-            std::format("add CHECK ({}) to '{}'", check.expression, wanted.name);
+            detail::format("add CHECK ({}) to '{}'", check.expression, wanted.name);
 
         // A column the same run adds is not there to be asked about, but
         // every row already there takes one value in it: NULL, or its
@@ -2240,7 +2247,7 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
                 valued = false;
                 break;
             }
-            given.push_back(std::format("'{}' = {}", column, *value));
+            given.push_back(detail::format("'{}' = {}", column, *value));
             values.emplace(ascii_lower(column), arriving_sql(*declared, *value, dialect));
         }
         // A column's own CHECK that does not name its column is not asked
@@ -2287,10 +2294,10 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
                 if (now != nullptr && !now->collation.empty() &&
                     !same_name(character_set_of(now->collation),
                                character_set_of(collation))) {
-                    recharset = std::format("'{}', which this run moves to another character "
-                                            "set ({} -> {})",
-                                            name, character_set_of(now->collation),
-                                            character_set_of(collation));
+                    recharset = detail::format(
+                        "'{}', which this run moves to another character "
+                        "set ({} -> {})",
+                        name, character_set_of(now->collation), character_set_of(collation));
                     break;
                 }
             }
@@ -2299,27 +2306,28 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
         std::vector<RowProbe> probes;
         if (!held_already) {
             if (!recharset.empty()) {
-                description += std::format(" -- it names {}, and cannot be asked beforehand "
-                                           "whether a row breaks it once the column has moved",
-                                           recharset);
+                description += detail::format(
+                    " -- it names {}, and cannot be asked beforehand "
+                    "whether a row breaks it once the column has moved",
+                    recharset);
             } else if (asked && asked->sql) {
                 for (const auto& [name, collation] : asked->moved) {
-                    given.push_back(std::format("'{}' under {}", name, collation));
+                    given.push_back(detail::format("'{}' under {}", name, collation));
                 }
                 if (!arriving.empty()) {
                     std::vector<std::string> named;
                     for (const auto& column : arriving) {
-                        named.push_back(std::format("'{}'", column));
+                        named.push_back(detail::format("'{}'", column));
                     }
                     description +=
-                        std::format(", on {} {} this run adds",
-                                    arriving.size() == 1 ? "column" : "columns",
-                                    comma_list(named));
+                        detail::format(", on {} {} this run adds",
+                                       arriving.size() == 1 ? "column" : "columns",
+                                       comma_list(named));
                 }
                 probes.push_back(check_probe(wanted, check.expression, dialect, *asked->sql,
                                              comma_list(given)));
             } else if (asked && !asked->apart.empty()) {
-                description += std::format(" -- {}", apart_words("it", *asked, dialect));
+                description += detail::format(" -- {}", apart_words("it", *asked, dialect));
             } else if (arriving.empty()) {
                 description +=
                     " -- it names a column this run moves to another collation qualified by "
@@ -2503,18 +2511,18 @@ struct CoveredBackingIndex {
 void fold_into_create(SchemaOperation& create, const Table& wanted, const Index& index,
                       Dialect dialect, std::string_view clause) {
     const std::string head =
-        std::format("ALTER TABLE {} ", quote_identifier(wanted.name, dialect));
+        detail::format("ALTER TABLE {} ", quote_identifier(wanted.name, dialect));
     if (create.statements.size() != 1 || !create.statements.front().starts_with(head)) {
         std::string columns;
         for (const auto& column : index.columns) {
             columns += columns.empty() ? "" : ", ";
             columns += quote_identifier(column, dialect);
         }
-        create.statements = {std::format("{}ADD {}INDEX {} ({})", head,
-                                         index.unique ? "UNIQUE " : "",
-                                         quote_identifier(index.name, dialect), columns)};
+        create.statements = {detail::format("{}ADD {}INDEX {} ({})", head,
+                                            index.unique ? "UNIQUE " : "",
+                                            quote_identifier(index.name, dialect), columns)};
     }
-    create.statements.front() += std::format(", {}", clause);
+    create.statements.front() += detail::format(", {}", clause);
 }
 
 void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
@@ -2554,7 +2562,7 @@ void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
             drop.table    = wanted.name;
             drop.object   = live->name;
             drop.statements.push_back(drop_index_sql(wanted.name, live->name, dialect));
-            drop.description = std::format(
+            drop.description = detail::format(
                 "recreate index '{}' on '{}': drop the old definition", index.name,
                 wanted.name);
             diff.operations.push_back(std::move(drop));
@@ -2568,9 +2576,9 @@ void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
         op.statements.push_back(create_index_sql(wanted.name, index, dialect));
         op.description =
             live != nullptr
-                ? std::format("recreate index '{}' on '{}': create the new definition",
-                              index.name, wanted.name)
-                : std::format("create index '{}' on '{}'", index.name, wanted.name);
+                ? detail::format("recreate index '{}' on '{}': create the new definition",
+                                 index.name, wanted.name)
+                : detail::format("create index '{}' on '{}'", index.name, wanted.name);
         diff.operations.push_back(std::move(op));
     }
 
@@ -2620,8 +2628,8 @@ void diff_indexes(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
         op.table    = wanted.name;
         op.object   = live.name;
         op.statements.push_back(drop_index_sql(wanted.name, live.name, dialect));
-        op.description =
-            std::format("drop index '{}' on '{}' (not in the model)", live.name, wanted.name);
+        op.description = detail::format("drop index '{}' on '{}' (not in the model)",
+                                        live.name, wanted.name);
         diff.operations.push_back(std::move(op));
     }
 }
@@ -2842,9 +2850,9 @@ void rest_foreign_keys_on_replacements(SchemaDiff& table_diff, const Table& want
             const auto create = create_of(*cover);
             fold_into_create(
                 *create, wanted, *cover, dialect,
-                std::format("DROP INDEX {}", quote_identifier(index->name, dialect)));
+                detail::format("DROP INDEX {}", quote_identifier(index->name, dialect)));
             create->severity = worst(create->severity, op.severity);
-            create->description += std::format(
+            create->description += detail::format(
                 "; {} -- in the same statement, since foreign key '{}' rests on it until "
                 "this one is there",
                 op.description, resting.front()->name);
@@ -2863,8 +2871,8 @@ void rest_foreign_keys_on_replacements(SchemaDiff& table_diff, const Table& want
                 // Made for the key to rest on until the primary key has
                 // moved, which runs before any create, and gone with it.
                 primary_move->statements.front() +=
-                    std::format(", DROP INDEX {}", quote_identifier(name, dialect));
-                primary_move->description += std::format(
+                    detail::format(", DROP INDEX {}", quote_identifier(name, dialect));
+                primary_move->description += detail::format(
                     "; with index '{}' dropped in the same statement: it was made to keep "
                     "foreign key '{}' enforced until the primary key is there",
                     name, fk->name);
@@ -2874,8 +2882,8 @@ void rest_foreign_keys_on_replacements(SchemaDiff& table_diff, const Table& want
                 const auto create = create_of(*cover);
                 fold_into_create(
                     *create, wanted, *cover, dialect,
-                    std::format("DROP INDEX {}", quote_identifier(name, dialect)));
-                create->description += std::format(
+                    detail::format("DROP INDEX {}", quote_identifier(name, dialect)));
+                create->description += detail::format(
                     " -- with index '{}' dropped in the same statement: it was made to "
                     "keep foreign key '{}' enforced until this one is there",
                     name, fk->name);
@@ -2887,17 +2895,17 @@ void rest_foreign_keys_on_replacements(SchemaDiff& table_diff, const Table& want
                 columns += columns.empty() ? "" : ", ";
                 columns += quote_identifier(column, dialect);
             }
-            additions +=
-                std::format(", ADD INDEX {} ({})", quote_identifier(name, dialect), columns);
+            additions += detail::format(", ADD INDEX {} ({})", quote_identifier(name, dialect),
+                                        columns);
             names += names.empty() ? "" : "', '";
             names += name;
             standing.push_back(fk->columns);
         }
 
-        op.statements = {std::format("ALTER TABLE {} DROP INDEX {}{}",
-                                     quote_identifier(op.table, dialect),
-                                     quote_identifier(index->name, dialect), additions)};
-        op.description += std::format(
+        op.statements = {detail::format("ALTER TABLE {} DROP INDEX {}{}",
+                                        quote_identifier(op.table, dialect),
+                                        quote_identifier(index->name, dialect), additions)};
+        op.description += detail::format(
             " -- replaced in the same statement by an index named after foreign key '{}', "
             "which InnoDB needs in order to go on enforcing it",
             names);
@@ -3001,14 +3009,15 @@ void diff_triggers(SchemaDiff& diff, const Table& wanted, const SnapshotTable& a
             // keyed on the primary key instead of on rowid -- so it must not
             // need the destructive opt-in, or the databases that need healing
             // are exactly the ones that never get it.
-            drop(name,
-                 std::format("replace trigger '{}' on '{}': an older release wrote it keyed "
-                             "on rowid, so it left a column holding NULL alone and failed "
-                             "outright on a table without a rowid",
-                             name, wanted.name),
-                 Severity::additive);
+            drop(
+                name,
+                detail::format("replace trigger '{}' on '{}': an older release wrote it keyed "
+                               "on rowid, so it left a column holding NULL alone and failed "
+                               "outright on a table without a rowid",
+                               name, wanted.name),
+                Severity::additive);
         } else if (held != nullptr) {
-            drop(name, std::format(
+            drop(name, detail::format(
                            "drop trigger '{}' on '{}': it has the name the model's "
                            "on_update_now uses and a body that does something else, so "
                            "the column was not updating itself",
@@ -3022,15 +3031,15 @@ void diff_triggers(SchemaDiff& diff, const Table& wanted, const SnapshotTable& a
         op.object   = name;
         op.description =
             held == nullptr
-                ? std::format("create trigger '{}' so '{}.{}' updates itself", name,
-                              wanted.name, column.name)
+                ? detail::format("create trigger '{}' so '{}.{}' updates itself", name,
+                                 wanted.name, column.name)
             : held->outdated
-                ? std::format("create trigger '{}' so '{}.{}' updates itself, in this "
-                              "release's text",
-                              name, wanted.name, column.name)
-                : std::format("create trigger '{}' so '{}.{}' updates itself, replacing "
-                              "the one that held its name",
-                              name, wanted.name, column.name);
+                ? detail::format("create trigger '{}' so '{}.{}' updates itself, in this "
+                                 "release's text",
+                                 name, wanted.name, column.name)
+                : detail::format("create trigger '{}' so '{}.{}' updates itself, replacing "
+                                 "the one that held its name",
+                                 name, wanted.name, column.name);
 
         // The trigger stamps its row by primary key, so the statement is
         // generated from a table carrying the key columns as well -- as the
@@ -3115,8 +3124,8 @@ void diff_triggers(SchemaDiff& diff, const Table& wanted, const SnapshotTable& a
         if (declared.contains(folded)) {
             continue;
         }
-        drop(name, std::format("drop trigger '{}' on '{}' (not in the model)", name,
-                               wanted.name));
+        drop(name, detail::format("drop trigger '{}' on '{}' (not in the model)", name,
+                                  wanted.name));
     }
 }
 
@@ -3218,7 +3227,7 @@ void diff_triggers(SchemaDiff& diff, const Table& wanted, const SnapshotTable& a
     if (ambiguous != nullptr) {
         std::vector<std::string> names;
         for (const auto* live : shaped) {
-            names.push_back(std::format("'{}'", live->name));
+            names.push_back(detail::format("'{}'", live->name));
         }
         *ambiguous = comma_list(names);
     }
@@ -3312,13 +3321,13 @@ void drop_covered_backing_indexes(SchemaDiff& diff, const Table& wanted,
             op.table    = wanted.name;
             op.object   = own;
             op.statements.push_back(drop_index_sql(wanted.name, own, dialect));
-            op.description = std::format(
+            op.description = detail::format(
                 "drop index '{}' on '{}', which stands under the name of foreign key '{}' "
                 "as InnoDB's own for it: {} covers the key, so nothing rests on it and a "
                 "fresh build has none",
                 own, wanted.name, live->name,
                 covered->cover.empty() ? std::string("the primary key")
-                                       : std::format("index '{}'", covered->cover));
+                                       : detail::format("index '{}'", covered->cover));
             diff.operations.push_back(std::move(op));
             continue;
         }
@@ -3334,8 +3343,8 @@ void drop_covered_backing_indexes(SchemaDiff& diff, const Table& wanted,
                 continue;
             }
             move->statements.front() +=
-                std::format(", DROP INDEX {}", quote_identifier(own, dialect));
-            move->description += std::format(
+                detail::format(", DROP INDEX {}", quote_identifier(own, dialect));
+            move->description += detail::format(
                 "; with index '{}' dropped in the same statement: it stands under the name "
                 "of foreign key '{}' as InnoDB's own for it, and the key rests on the "
                 "primary key from here on",
@@ -3358,8 +3367,8 @@ void drop_covered_backing_indexes(SchemaDiff& diff, const Table& wanted,
             continue;
         }
         fold_into_create(*create, wanted, *index, dialect,
-                         std::format("DROP INDEX {}", quote_identifier(own, dialect)));
-        create->description += std::format(
+                         detail::format("DROP INDEX {}", quote_identifier(own, dialect)));
+        create->description += detail::format(
             " -- with index '{}' dropped in the same statement: it stands under the name of "
             "foreign key '{}' as InnoDB's own for it, and the key rests on this one from "
             "here on",
@@ -3394,8 +3403,8 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
             op.statements.push_back(rename_foreign_key_sql(
                 wanted.name, from->name, fk, dialect,
                 backing_index_to_rename(wanted, actual, fk, from->name)));
-            op.description = std::format("rename foreign key '{}' on '{}' to '{}'", from->name,
-                                         wanted.name, fk.name);
+            op.description = detail::format("rename foreign key '{}' on '{}' to '{}'",
+                                            from->name, wanted.name, fk.name);
             diff.operations.push_back(std::move(op));
             continue;
         }
@@ -3438,8 +3447,8 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         if (rebuild != nullptr) {
             // SQLite cannot add or drop a constraint on an existing table.
             rebuild->push_back(RebuildReason{
-                std::format("{} foreign key '{}'{}", live != nullptr ? "change" : "add",
-                            fk.name, arriving_note),
+                detail::format("{} foreign key '{}'{}", live != nullptr ? "change" : "add",
+                               fk.name, arriving_note),
                 severity, false, std::move(probes)});
             continue;
         }
@@ -3457,7 +3466,7 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
             drop.table    = wanted.name;
             drop.object   = live->name;
             drop.statements.push_back(drop_foreign_key_sql(wanted.name, live->name, dialect));
-            drop.description = std::format(
+            drop.description = detail::format(
                 "recreate foreign key '{}' on '{}': drop the old definition", fk.name,
                 wanted.name);
             diff.operations.push_back(std::move(drop));
@@ -3472,12 +3481,12 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         op.statements.push_back(add_foreign_key_sql(wanted.name, fk, dialect));
         op.description =
             live != nullptr
-                ? std::format("recreate foreign key '{}' on '{}': add the new definition",
-                              fk.name, wanted.name)
-                : std::format("add foreign key '{}' on '{}'{}", fk.name, wanted.name,
-                              arriving_note);
+                ? detail::format("recreate foreign key '{}' on '{}': add the new definition",
+                                 fk.name, wanted.name)
+                : detail::format("add foreign key '{}' on '{}'{}", fk.name, wanted.name,
+                                 arriving_note);
         if (!ambiguous.empty()) {
-            op.description += std::format(
+            op.description += detail::format(
                 " (not taken for a rename: live keys {} all have its shape, and which one "
                 "it was cannot be told)",
                 ambiguous);
@@ -3533,7 +3542,7 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
 
         if (rebuild != nullptr) {
             rebuild->push_back(RebuildReason{
-                std::format("drop foreign key '{}' (not in the model)", live.name),
+                detail::format("drop foreign key '{}' (not in the model)", live.name),
                 Severity::destructive});
             continue;
         }
@@ -3544,8 +3553,8 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         op.table    = wanted.name;
         op.object   = live.name;
         op.statements.push_back(drop_foreign_key_sql(wanted.name, live.name, dialect));
-        op.description = std::format("drop foreign key '{}' on '{}' (not in the model)",
-                                     live.name, wanted.name);
+        op.description = detail::format("drop foreign key '{}' on '{}' (not in the model)",
+                                        live.name, wanted.name);
         diff.operations.push_back(std::move(op));
 
         // The index InnoDB made for the key outlives it: DROP FOREIGN KEY
@@ -3571,7 +3580,7 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         index.table    = wanted.name;
         index.object   = own->name;
         index.statements.push_back(drop_index_sql(wanted.name, own->name, dialect));
-        index.description = std::format(
+        index.description = detail::format(
             "drop index '{}' on '{}', which InnoDB made for foreign key '{}' and which "
             "outlives it",
             own->name, wanted.name, live.name);
@@ -3617,11 +3626,11 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
             return declared.contains(t);
         });
         if (!kept) {
-            lost.push_back(std::format("CHECK ({})", check.expression));
+            lost.push_back(detail::format("CHECK ({})", check.expression));
         }
     }
     for (const auto& column : actual.generated_columns) {
-        lost.push_back(std::format("generated column '{}'", column));
+        lost.push_back(detail::format("generated column '{}'", column));
     }
     for (const auto& clause : actual.conflict_clauses) {
         lost.push_back(clause);
@@ -3634,9 +3643,9 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
     }
     for (const auto& fk : actual.foreign_keys) {
         if (fk.deferred) {
-            lost.push_back(std::format("DEFERRABLE INITIALLY DEFERRED on the foreign key "
-                                       "over ({})",
-                                       comma_list(fk.columns)));
+            lost.push_back(detail::format("DEFERRABLE INITIALLY DEFERRED on the foreign key "
+                                          "over ({})",
+                                          comma_list(fk.columns)));
         }
     }
 
@@ -3655,17 +3664,17 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
                     return index.unique && same_names(index.columns, live.columns);
                 });
             if (!replaced) {
-                lost.push_back(std::format("UNIQUE ({})", comma_list(live.columns)));
+                lost.push_back(detail::format("UNIQUE ({})", comma_list(live.columns)));
             }
             continue;
         }
         if (modellable_index(live, actual)) {
             continue;  // an ordinary index: in the model, or dropped in the open
         }
-        lost.push_back(live.expression ? std::format("expression index '{}'", live.name)
-                       : live.partial  ? std::format("partial index '{}'", live.name)
-                                       : std::format("index '{}' over a generated column",
-                                                     live.name));
+        lost.push_back(live.expression ? detail::format("expression index '{}'", live.name)
+                       : live.partial  ? detail::format("partial index '{}'", live.name)
+                                       : detail::format("index '{}' over a generated column",
+                                                        live.name));
     }
 
     return lost;
@@ -3694,10 +3703,10 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
             i < live.collations.size() ? live.collations[i] : std::string{};
         if (!collation.empty()) {
             if (const auto bad = collation_problem(collation)) {
-                throw schema_error(std::format("schemata: index '{}' on '{}': {}", index.name,
-                                               table, *bad));
+                throw schema_error(detail::format("schemata: index '{}' on '{}': {}",
+                                                  index.name, table, *bad));
             }
-            columns += std::format(" COLLATE {}", collation);
+            columns += detail::format(" COLLATE {}", collation);
         }
 
         if (i < live.descending.size() && live.descending[i]) {
@@ -3705,9 +3714,9 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         }
     }
 
-    return std::format("CREATE {}INDEX {} ON {} ({})", index.unique ? "UNIQUE " : "",
-                       quote_identifier(index.name, dialect), quote_identifier(table, dialect),
-                       columns);
+    return detail::format("CREATE {}INDEX {} ON {} ({})", index.unique ? "UNIQUE " : "",
+                          quote_identifier(index.name, dialect),
+                          quote_identifier(table, dialect), columns);
 }
 
 /// The twelve-step table rebuild, as the statements it is made of.
@@ -3763,7 +3772,7 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         when_clean  = worst(when_clean, other.severity);
         detail += "; " + other.description;
     }
-    op.description = std::format("rebuild table '{}' ({})", wanted.name, detail);
+    op.description = detail::format("rebuild table '{}' ({})", wanted.name, detail);
 
     // What the regenerated statement could not say. Destructive even when
     // every reason above was widening: the rows survive and a rule the
@@ -3775,22 +3784,22 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         op.severity            = Severity::destructive;
         op.severity_when_empty = Severity::destructive;
         op.severity_when_clean = Severity::destructive;
-        op.description += std::format(" -- it would lose what the model cannot declare: {}",
-                                      comma_list(lost));
+        op.description += detail::format(" -- it would lose what the model cannot declare: {}",
+                                         comma_list(lost));
     }
 
     // A name in Schemata's reserved space, so it cannot collide with anything
     // a user schema contains and the leftovers of a rebuild that died halfway
     // are recognisable for what they are.
-    const std::string staging = std::format("{}rebuild_{}", internal_table_prefix,
-                                            wanted.name);
+    const std::string staging = detail::format("{}rebuild_{}", internal_table_prefix,
+                                               wanted.name);
 
     // Leftovers are rare -- the whole rebuild is one transaction -- but they
     // are invisible to the snapshot, which filters the internal prefix out,
     // so without this a crashed rebuild would leave the next one failing on
     // a bare "table already exists" with nothing able to see why.
-    op.statements.push_back(std::format("DROP TABLE IF EXISTS {}",
-                                        quote_identifier(staging, dialect)));
+    op.statements.push_back(detail::format("DROP TABLE IF EXISTS {}",
+                                           quote_identifier(staging, dialect)));
 
     Table staged = wanted;
     staged.name  = staging;
@@ -3851,10 +3860,10 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         carried += quote_identifier(column.name, dialect);
     }
     if (!carried.empty()) {
-        op.statements.push_back(std::format("INSERT INTO {} ({}) SELECT {} FROM {}",
-                                            quote_identifier(staging, dialect), carried,
-                                            carried,
-                                            quote_identifier(wanted.name, dialect)));
+        op.statements.push_back(detail::format("INSERT INTO {} ({}) SELECT {} FROM {}",
+                                               quote_identifier(staging, dialect), carried,
+                                               carried,
+                                               quote_identifier(wanted.name, dialect)));
     } else if (!actual.columns.empty()) {
         // Nothing in common, so there is nothing to bring across and the
         // table comes back empty. Said out loud rather than left for the
@@ -3875,11 +3884,11 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
     // because the row exists only if something was copied.
     if (actual.identity_sequence) {
         const auto name = sql_literal(wanted.name);
-        op.statements.push_back(std::format(
+        op.statements.push_back(detail::format(
             "INSERT INTO sqlite_sequence (name, seq) SELECT {}, {} "
             "WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = {})",
             name, *actual.identity_sequence, name));
-        op.statements.push_back(std::format(
+        op.statements.push_back(detail::format(
             "UPDATE sqlite_sequence SET seq = {} WHERE name = {} AND seq < {}",
             *actual.identity_sequence, name, *actual.identity_sequence));
     }
@@ -3986,15 +3995,15 @@ std::string SchemaDiff::report() const {
         return "schema matches the model\n";
     }
 
-    std::string out = std::format("{} difference(s) between the model and the database:\n",
-                                  operations.size());
+    std::string out = detail::format("{} difference(s) between the model and the database:\n",
+                                     operations.size());
     for (const auto& op : operations) {
-        out += std::format("  [{:>11}] {}\n", to_string(op.severity), op.description);
+        out += detail::format("  [{:>11}] {}\n", to_string(op.severity), op.description);
     }
 
     const auto risky = destructive();
     if (!risky.empty()) {
-        out += std::format(
+        out += detail::format(
             "\n{} of these are destructive and will not be applied without an explicit "
             "opt-in.\n",
             risky.size());
@@ -4249,7 +4258,7 @@ void refuse_keys_into_retired(const Model& desired, const SchemaSnapshot& actual
             // made up: such a key is named by its columns.
             std::string key;
             if (is_mysql_family(actual.dialect) && !fk.name.empty()) {
-                key = std::format("foreign key '{}'", fk.name);
+                key = detail::format("foreign key '{}'", fk.name);
             } else {
                 key = fk.name.empty() ? "an unnamed foreign key (" : "the foreign key (";
                 for (std::size_t i = 0; i < fk.columns.size(); ++i) {
@@ -4257,12 +4266,12 @@ void refuse_keys_into_retired(const Model& desired, const SchemaSnapshot& actual
                 }
                 key += ")";
             }
-            held += std::format("  - {} on '{}', onto '{}'\n", key, live.name,
-                                fk.referenced_table);
+            held += detail::format("  - {} on '{}', onto '{}'\n", key, live.name,
+                                   fk.referenced_table);
         }
     }
     if (!held.empty()) {
-        throw schema_error(std::format(
+        throw schema_error(detail::format(
             "schemata: the model retires a table that a table it does not declare still "
             "references, and dropping it would fail partway through the run:\n{}"
             "Those keys are not the model's to drop. Drop them first, or declare or retire "
@@ -4497,15 +4506,15 @@ struct KeyChange {
 void alter_primary_key(SchemaDiff& table_diff, const Table& wanted, const SnapshotTable& actual,
                        const KeyChange& change, Dialect dialect) {
     const std::string prefix =
-        std::format("ALTER TABLE {} ", quote_identifier(wanted.name, dialect));
+        detail::format("ALTER TABLE {} ", quote_identifier(wanted.name, dialect));
 
     SchemaOperation op;
     op.kind        = OperationKind::alter_primary_key;
     op.severity    = Severity::destructive;
     op.table       = wanted.name;
     op.object      = "PRIMARY";
-    op.description = std::format("change primary key of '{}' from {} to {}", wanted.name,
-                                 key_list(change.from), key_list(change.to));
+    op.description = detail::format("change primary key of '{}' from {} to {}", wanted.name,
+                                    key_list(change.from), key_list(change.to));
 
     std::vector<std::string>     clauses;
     std::set<std::string>        carried;
@@ -4541,9 +4550,9 @@ void alter_primary_key(SchemaDiff& table_diff, const Table& wanted, const Snapsh
     for (const SnapshotColumn* live : actual.key_columns()) {
         if (live->identity && !names_hold(change.to, live->name) &&
             !carried.contains(ascii_lower(live->name))) {
-            clauses.push_back(std::format("MODIFY COLUMN {} {} NOT NULL",
-                                          quote_identifier(live->name, dialect),
-                                          live->declared_type));
+            clauses.push_back(detail::format("MODIFY COLUMN {} {} NOT NULL",
+                                             quote_identifier(live->name, dialect),
+                                             live->declared_type));
         }
     }
 
@@ -4556,7 +4565,7 @@ void alter_primary_key(SchemaDiff& table_diff, const Table& wanted, const Snapsh
             columns += columns.empty() ? "" : ", ";
             columns += quote_identifier(name, dialect);
         }
-        clauses.push_back(std::format("ADD PRIMARY KEY ({})", columns));
+        clauses.push_back(detail::format("ADD PRIMARY KEY ({})", columns));
     }
 
     std::string statement = prefix;
@@ -4732,7 +4741,7 @@ void lift_foreign_keys_around_retyped_columns(SchemaDiff& diff, std::vector<int>
     };
 
     for (const auto& change : retyped) {
-        const std::string what = std::format("{}.{}", change.table, change.column);
+        const std::string what = detail::format("{}.{}", change.table, change.column);
 
         for (const auto& table : desired.tables()) {
             const SnapshotTable* holder = actual.find(table.name);
@@ -4824,8 +4833,8 @@ void lift_foreign_keys_around_retyped_columns(SchemaDiff& diff, std::vector<int>
         drop.object   = lift.live->name;
         drop.statements.push_back(drop_foreign_key_sql(lift.holder->name, lift.live->name, dialect));
         drop.description =
-            std::format("lift foreign key '{}' on '{}' around the change to '{}': drop it",
-                        lift.live->name, lift.holder->name, lift.because);
+            detail::format("lift foreign key '{}' on '{}' around the change to '{}': drop it",
+                           lift.live->name, lift.holder->name, lift.because);
         diff.operations.push_back(std::move(drop));
         ranks.push_back(diff_rank_for_existing(OperationKind::drop_foreign_key));
 
@@ -4838,16 +4847,16 @@ void lift_foreign_keys_around_retyped_columns(SchemaDiff& diff, std::vector<int>
         add.object   = lift.declared->name;
         auto sql = add_foreign_key_sql(lift.holder->name, *lift.declared, dialect);
         if (!lift.index_from.empty()) {
-            sql += std::format(", RENAME INDEX {} TO {}",
-                               quote_identifier(lift.index_from, dialect),
-                               quote_identifier(lift.declared->name, dialect));
+            sql += detail::format(", RENAME INDEX {} TO {}",
+                                  quote_identifier(lift.index_from, dialect),
+                                  quote_identifier(lift.declared->name, dialect));
         }
         add.statements.push_back(std::move(sql));
-        add.description =
-            std::format("lift foreign key '{}' on '{}' around the change to '{}': add it back",
-                        lift.live->name, lift.holder->name, lift.because);
+        add.description = detail::format(
+            "lift foreign key '{}' on '{}' around the change to '{}': add it back",
+            lift.live->name, lift.holder->name, lift.because);
         if (lift.live->name != lift.declared->name) {
-            add.description += std::format(" as '{}'", lift.declared->name);
+            add.description += detail::format(" as '{}'", lift.declared->name);
         }
         diff.operations.push_back(std::move(add));
         ranks.push_back(diff_rank_for_existing(OperationKind::add_foreign_key));
@@ -4989,8 +4998,8 @@ namespace {
             }
             const auto it = bindings.find(fk.referenced_schema);
             if (it == bindings.end() || it->second.name.empty()) {
-                unbound += std::format("  - '{}', named by foreign key '{}' on '{}'\n",
-                                       fk.referenced_schema, fk.name, table.name);
+                unbound += detail::format("  - '{}', named by foreign key '{}' on '{}'\n",
+                                          fk.referenced_schema, fk.name, table.name);
                 continue;
             }
             const bool here =
@@ -5000,7 +5009,7 @@ namespace {
         bound.add_table(std::move(table));
     }
     if (!unbound.empty()) {
-        throw schema_error(std::format(
+        throw schema_error(detail::format(
             "schemata: the model's foreign keys name schema aliases this run does not bind:\n"
             "{}Bind each to the schema's name on this server in "
             "DiffOptions::schema_bindings, e.g. {{\"world\", \"hb_dev_world\"}}",
@@ -5060,7 +5069,7 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
         op.severity    = Severity::destructive;
         op.table       = holder;
         op.object      = name;
-        op.description = std::format(
+        op.description = detail::format(
             "drop trigger '{}' on '{}', which is holding the name the model needs for a "
             "trigger on another table (trigger names are database-wide on SQLite)",
             name, holder);
@@ -5110,7 +5119,7 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
             op.table    = table->name;
             op.object   = fk.name;
             op.statements.push_back(add_foreign_key_sql(table->name, fk, dialect));
-            op.description = std::format(
+            op.description = detail::format(
                 "add foreign key '{}' on '{}' (deferred: {})", fk.name, table->name,
                 cycle ? "dependency cycle"
                       : "it references a column this run changes");
@@ -5158,8 +5167,8 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
             // SQLite cannot move a key in place. The rebuild creates the table
             // keyed the way the model says, and carries the rows across.
             reasons.push_back(RebuildReason{
-                std::format("change primary key from {} to {}", key_list(key_change->from),
-                            key_list(key_change->to)),
+                detail::format("change primary key from {} to {}", key_list(key_change->from),
+                               key_list(key_change->to)),
                 Severity::destructive});
         }
 
@@ -5220,7 +5229,7 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
                 op.table    = holder->name;
                 op.object   = fk->name;
                 op.statements.push_back(drop_foreign_key_sql(holder->name, fk->name, dialect));
-                op.description = std::format(
+                op.description = detail::format(
                     "drop foreign key '{}' on '{}' ({}), which ties it into a reference cycle "
                     "with another table being dropped",
                     fk->name, holder->name,
@@ -5259,8 +5268,8 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
             op.severity = Severity::destructive;
             op.table    = live->name;
             op.statements.push_back(drop_table_sql(live->name, dialect));
-            op.description = std::format("drop table '{}' ({})", live->name,
-                                         model_retires(desired, actual, live->name)
+            op.description = detail::format("drop table '{}' ({})", live->name,
+                                            model_retires(desired, actual, live->name)
                                              ? "retired by the model"
                                              : "not in the model");
 

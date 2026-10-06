@@ -34,6 +34,8 @@
 
 #include <mysql.h>
 
+#include "core/format.h"
+
 namespace schemata {
 namespace {
 
@@ -84,12 +86,12 @@ constexpr unsigned kConnectionKilled     = 1927;  // MariaDB ER_CONNECTION_KILLE
                         std::string_view message,
                         std::string_view context,
                         std::string_view note = {}) {
-    const auto what = std::format("schemata: {}: {} ({} {}){}",
-                                  context,
-                                  message,
-                                  to_string(dialect),
-                                  code,
-                                  note);
+    const auto what = detail::format("schemata: {}: {} ({} {}){}",
+                                     context,
+                                     message,
+                                     to_string(dialect),
+                                     code,
+                                     note);
     const std::string state(sqlstate);
     const int         native = static_cast<int>(code);
 
@@ -367,10 +369,11 @@ constexpr double kInt64Bound = 9223372036854775808.0;
                                           std::string_view column,
                                           std::string_view text,
                                           std::string_view wanted) {
-    throw query_error(std::format("schemata: reading column '{}': the server sent '{}', which "
-                                  "does not fit {}",
-                                  column, text, wanted),
-                      dialect, 0);
+    throw query_error(
+        detail::format("schemata: reading column '{}': the server sent '{}', which "
+                       "does not fit {}",
+                       column, text, wanted),
+        dialect, 0);
 }
 
 /// How a fetched column is held in its Slot.
@@ -638,7 +641,8 @@ public:
                 // double, so the bound is exact; a NaN fails it as well.
                 if (!(slot.real >= -kInt64Bound && slot.real < kInt64Bound)) {
                     raise_unreadable_number(dialect_, column_names_.at(i),
-                                            std::format("{}", slot.real), "a 64-bit integer");
+                                            detail::format("{}", slot.real),
+                                            "a 64-bit integer");
                 }
                 return static_cast<std::int64_t>(slot.real);
             case Storage::bits:
@@ -687,11 +691,11 @@ public:
         const auto  i    = static_cast<std::size_t>(index);
         const auto& slot = result_slots_.at(i);
         switch (storage_.at(i)) {
-            case Storage::integer: return std::format("{}", slot.integer);
-            case Storage::real:    return std::format("{}", slot.real);
+            case Storage::integer: return detail::format("{}", slot.integer);
+            case Storage::real:    return detail::format("{}", slot.real);
             // As a number rather than as its bytes: BIT holds no text, and a
             // caller asking for the string form of one means its value.
-            case Storage::bits:    return std::format("{}", bits_of(i));
+            case Storage::bits:    return detail::format("{}", bits_of(i));
             case Storage::text:    break;
         }
         return std::string(slot.buffer.data(), slot.buffer.size());
@@ -803,9 +807,9 @@ private:
             // database_error wholesale to mean "no meta table yet", so a
             // query_error here would be swallowed and every startup would
             // silently re-read the entire live schema.
-            throw std::invalid_argument(
-                std::format("schemata: parameter index {} out of range (statement takes {})",
-                            index, param_slots_.size()));
+            throw std::invalid_argument(detail::format(
+                "schemata: parameter index {} out of range (statement takes {})", index,
+                param_slots_.size()));
         }
         return {param_slots_[i], param_binds_[i]};
     }
@@ -856,13 +860,13 @@ private:
             // Only a SELECT is one to send again as it stands; anything else
             // has already done whatever it does, once.
             throw query_error(
-                std::format("schemata: '{}' could not be prepared again after the server ran "
-                            "it and its result changed shape, and cannot be run through this "
-                            "statement; {}",
-                            sql_,
-                            driver::is_select(sql_)
-                                ? "prepare it afresh"
-                                : "check what it did before preparing it afresh"),
+                detail::format(
+                    "schemata: '{}' could not be prepared again after the server ran "
+                    "it and its result changed shape, and cannot be run through this "
+                    "statement; {}",
+                    sql_,
+                    driver::is_select(sql_) ? "prepare it afresh"
+                                            : "check what it did before preparing it afresh"),
                 dialect_, 0);
         }
         before_statement(*owner_);
@@ -938,8 +942,8 @@ private:
             const auto returned = mysql_stmt_field_count(stmt_);
             abandon_result();
             throw query_error(
-                std::format("schemata: '{}' returned {} columns, and {} could be described",
-                            sql_, returned, result_binds_.size()),
+                detail::format("schemata: '{}' returned {} columns, and {} could be described",
+                               sql_, returned, result_binds_.size()),
                 dialect_, 0);
         }
 
@@ -1035,9 +1039,9 @@ private:
             const auto failure = Failure::of(fresh);
             mysql_stmt_close(fresh);
             raise_failure(failure,
-                          std::format("preparing '{}' again, after {} and its result was "
-                                      "refused for a changed shape ({}){}",
-                                      sql_, ran, refused.message, advice));
+                          detail::format("preparing '{}' again, after {} and its result was "
+                                         "refused for a changed shape ({}){}",
+                                         sql_, ran, refused.message, advice));
         }
         stmt_ = fresh;
     }
@@ -1196,7 +1200,7 @@ private:
             bind.buffer_length = slot.length;
 
             if (mysql_stmt_fetch_column(stmt_, &bind, static_cast<unsigned>(i), 0) != 0) {
-                raise_stmt(stmt_, dialect_, std::format("fetching column {}", i));
+                raise_stmt(stmt_, dialect_, detail::format("fetching column {}", i));
             }
 
             // Restore the no-buffer state so the next row re-reports its
@@ -1296,9 +1300,9 @@ public:
                 execute(sql);
             } catch (const database_error& e) {
                 throw connection_error(
-                    std::format("schemata: the session statement '{}' failed, so the "
-                                "connection is not the one asked for: {}",
-                                sql, e.what()),
+                    detail::format("schemata: the session statement '{}' failed, so the "
+                                   "connection is not the one asked for: {}",
+                                   sql, e.what()),
                     dialect_, e.native_code(), e.sqlstate());
             }
         }
@@ -1327,7 +1331,7 @@ public:
             const auto state   = std::string(mysql_stmt_sqlstate(stmt));
             const auto message = std::string(mysql_stmt_error(stmt));
             mysql_stmt_close(stmt);
-            raise(dialect_, code, state, message, std::format("preparing '{}'", sql));
+            raise(dialect_, code, state, message, detail::format("preparing '{}'", sql));
         }
         return std::make_unique<MySqlStatement>(handle_, stmt, dialect_, &counts_, *this,
                                                 &status_, std::string(sql));
@@ -1349,7 +1353,7 @@ public:
 
             status_.note_error();
             const auto note = after_failed_statement(failure_ending(code, sql));
-            raise(dialect_, code, state, message, std::format("executing '{}'", sql), note);
+            raise(dialect_, code, state, message, detail::format("executing '{}'", sql), note);
         }
 
         // Even a statement expected to return nothing must have its results
@@ -1365,7 +1369,7 @@ public:
             mysql_free_result(result);
         } else if (mysql_errno(handle_) != 0) {
             status_.note_error();
-            raise_conn(handle_, dialect_, std::format("reading the result of '{}'", sql));
+            raise_conn(handle_, dialect_, detail::format("reading the result of '{}'", sql));
         }
 
         // Read the count before draining any further: mysql_next_result
@@ -1377,13 +1381,14 @@ public:
             if (mysql_next_result(handle_) > 0) {
                 status_.note_error();
                 raise_conn(handle_, dialect_,
-                           std::format("reading the next result of '{}'", sql));
+                           detail::format("reading the next result of '{}'", sql));
             }
             if (MYSQL_RES* result = mysql_store_result(handle_)) {
                 mysql_free_result(result);
             } else if (mysql_errno(handle_) != 0) {
                 status_.note_error();
-                raise_conn(handle_, dialect_, std::format("reading the result of '{}'", sql));
+                raise_conn(handle_, dialect_,
+                           detail::format("reading the result of '{}'", sql));
             }
         }
 
@@ -1485,17 +1490,17 @@ public:
 
     void savepoint(std::string_view name) override {
         detail::require_quotable(name, "the savepoint name");
-        execute(std::format("SAVEPOINT {}", quote_identifier(name, dialect_)));
+        execute(detail::format("SAVEPOINT {}", quote_identifier(name, dialect_)));
     }
 
     void release_savepoint(std::string_view name) override {
         detail::require_quotable(name, "the savepoint name");
-        execute(std::format("RELEASE SAVEPOINT {}", quote_identifier(name, dialect_)));
+        execute(detail::format("RELEASE SAVEPOINT {}", quote_identifier(name, dialect_)));
     }
 
     void rollback_to(std::string_view name) override {
         detail::require_quotable(name, "the savepoint name");
-        execute(std::format("ROLLBACK TO SAVEPOINT {}", quote_identifier(name, dialect_)));
+        execute(detail::format("ROLLBACK TO SAVEPOINT {}", quote_identifier(name, dialect_)));
     }
 
     [[nodiscard]] bool is_alive() override {
@@ -1579,11 +1584,11 @@ void guard_options(const MySqlOptions& options) {
         if (driver::statement_kind(sql) == driver::StatementKind::transaction_control ||
             sets_completion_type(sql)) {
             throw connection_error(
-                std::format("schemata: the session statement '{}' opens, ends or changes "
-                            "the handling of a transaction. The connection keeps count of "
-                            "its transactions and would stop being right about them; begin "
-                            "and end transactions through the connection instead.",
-                            sql),
+                detail::format("schemata: the session statement '{}' opens, ends or changes "
+                               "the handling of a transaction. The connection keeps count of "
+                               "its transactions and would stop being right about them; begin "
+                               "and end transactions through the connection instead.",
+                               sql),
                 connect_time_dialect, 0);
         }
     }
@@ -1682,15 +1687,15 @@ void set_ssl(MYSQL* handle, const MySqlOptions& options) {
         // Name whichever endpoint was actually used, or the message points
         // at a host and port that were never contacted.
         const auto endpoint = options.socket.empty()
-                                  ? std::format("{}:{}", options.host, options.port)
-                                  : std::format("socket '{}'", options.socket);
+                                  ? detail::format("{}:{}", options.host, options.port)
+                                  : detail::format("socket '{}'", options.socket);
         // Whatever the code, a connection that was never made is a
         // connection_error. raise() maps by code and would have called a
         // failed TLS handshake (2026) or an unknown auth plugin (2059) a
         // query_error, though no query was ever sent.
         throw connection_error(
-            std::format("schemata: connecting to {} as '{}': {} ({} {})", endpoint,
-                        options.user, message, to_string(connect_time_dialect), code),
+            detail::format("schemata: connecting to {} as '{}': {} ({} {})", endpoint,
+                           options.user, message, to_string(connect_time_dialect), code),
             connect_time_dialect, static_cast<int>(code), state);
     }
 
