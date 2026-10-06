@@ -1,11 +1,17 @@
 # A vendored copy of the Debug archive can still be debugged into (SCH-0032).
 #
 #   cmake -DSOURCE=<repo root> -DWORK=<scratch dir> -DGENERATOR=<generator>
-#         [-DPLATFORM=<-A>] [-DTOOLSET=<-T>] [-DCXX=<compiler>] [-DC=<compiler>]
+#         [-DPLATFORM=<-A>] [-DTOOLSET=<-T>] [-DINSTANCE=<VS instance>]
+#         [-DMAKE_PROGRAM=<make program>] [-DCXX=<compiler>] [-DC=<compiler>]
 #         -P relocate.cmake
 #
-# CXX and C only for a single-configuration generator (Ninja), which also
-# gets CMAKE_BUILD_TYPE=Debug; a Visual Studio generator needs neither.
+# The generator's settings are the calling build's, so the builds here use
+# the same Visual Studio, or the same ninja. CXX and C only for a
+# single-configuration generator (Ninja), which also gets
+# CMAKE_BUILD_TYPE=Debug; a Visual Studio generator needs neither.
+#
+# What WORK holds is deleted when the test passes: the build is over 300 MB. A
+# failure leaves it to look at.
 #
 # What Helbreath does with the archives: copy sch_cored.lib out of a build
 # into its own tree and link it from there, on machines that never had the
@@ -42,6 +48,12 @@ if(PLATFORM)
 endif()
 if(TOOLSET)
     list(APPEND _generator -T "${TOOLSET}")
+endif()
+if(INSTANCE)
+    list(APPEND _generator "-DCMAKE_GENERATOR_INSTANCE=${INSTANCE}")
+endif()
+if(MAKE_PROGRAM)
+    list(APPEND _generator "-DCMAKE_MAKE_PROGRAM=${MAKE_PROGRAM}")
 endif()
 # A single-configuration generator is told the configuration and compiler;
 # a Visual Studio one finds its own.
@@ -102,7 +114,8 @@ file(REMOVE ${_written})
 function(link_consumer name libdir)
     file(REMOVE_RECURSE "${WORK}/consumer_${name}")
     run("configuring the consumer against ${name}"
-        "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_LIST_DIR}/consumer" -B "${WORK}/consumer_${name}"
+        "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_LIST_DIR}/consumer"
+        -B "${WORK}/consumer_${name}"
         ${_generator} ${_toolchain}
         "-DSCHEMATA_LIB_DIR=${libdir}" "-DSCHEMATA_INCLUDE_DIR=${WORK}/install/include")
     run("building the consumer against ${name}"
@@ -131,8 +144,15 @@ if(NOT _exe)
     message(FATAL_ERROR "relocate.cmake: no pdb_consumer.exe was built")
 endif()
 list(GET _exe 0 _exe)
-execute_process(COMMAND "${_exe}" RESULT_VARIABLE _result OUTPUT_VARIABLE _out ERROR_VARIABLE _out)
+execute_process(COMMAND "${_exe}"
+    RESULT_VARIABLE _result OUTPUT_VARIABLE _out ERROR_VARIABLE _out)
 message(STATUS "pdb_consumer:\n${_out}")
 if(NOT _result EQUAL 0)
     message(FATAL_ERROR "relocate.cmake: pdb_consumer could not resolve Schemata from its PDB")
 endif()
+
+# Passed: nothing here is wanted again, and the next run builds clean anyway.
+# Only what this script made, by name.
+foreach(_made build install bare vendored consumer_bare consumer_vendored)
+    file(REMOVE_RECURSE "${WORK}/${_made}")
+endforeach()

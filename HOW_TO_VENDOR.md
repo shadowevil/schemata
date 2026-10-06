@@ -236,7 +236,7 @@ an undefined symbol.
 
 ---
 
-## Three things that catch people out
+## Four things that catch people out
 
 **`CMAKE_DEBUG_POSTFIX` is `d`.** Debug archives are `sch_cored.lib` beside
 release `sch_core.lib`, so both configurations coexist in one install tree. If
@@ -244,11 +244,34 @@ you are naming library files by hand rather than linking the CMake targets,
 that `d` is why the Debug link cannot find them.
 
 **On MSVC an archive's debug information is in a PDB beside it.**
-`sch_cored.lib` comes with `sch_cored.pdb`, in the build's `lib/<config>/` and
-in an install's `lib/`. If you copy the archives into your own tree, copy each
-`.pdb` into the same directory as its `.lib`: the linker looks for it where the
-archive was built and then beside the archive, and without it the link warns
-LNK4099 and your program cannot be stepped into Schemata.
+`sch_cored.lib` comes with `sch_cored.pdb`. If you copy the archives into your
+own tree, copy each `.pdb` into the same directory as its `.lib`: the linker
+looks for it where the archive was built and then beside the archive, and
+without it the link warns LNK4099 and your program cannot be stepped into
+Schemata. The files, each `.lib` with the `.pdb` of the same name:
+
+| | Debug | Release |
+|---|---|---|
+| core | `sch_cored` | `sch_core` |
+| an engine | `sch_sqlited`, `sch_mysqld`, `sch_mariadbd` | `sch_sqlite`, `sch_mysql`, `sch_mariadb` |
+| the SQLite amalgamation, when built | `sqlite3_amalgamationd` | `sqlite3_amalgamation.lib` only: no PDB |
+
+They are in `lib/<config>/` of a Visual Studio build (`lib/Debug/`,
+`lib/Release/`), in `lib/` of a Ninja build, and in `lib/` of an install for
+every configuration.
+
+As a subdirectory, the Debug format is your project's: Schemata pins a PDB only
+when it is the top-level project or your project sets no
+`CMAKE_MSVC_DEBUG_INFORMATION_FORMAT`. Ask for `ProgramDatabase` (`/Zi`) --
+or, below CMake 3.25, put `/Zi` in `CMAKE_CXX_FLAGS_DEBUG` -- to get these
+PDBs; `/Z7` embeds the debug information in every object instead, and the
+Debug archive grows by about a quarter.
+
+**`SCHEMATA_DEBUG_INLINE`** is `ON` by default: the MSVC Debug archives are
+built `/Ob1`, which takes a third off `sch_cored.lib`. The functions it
+inlines -- lambdas and in-class members -- lose their line records, so a
+breakpoint inside one does not bind. Set it `OFF` to build them `/Ob0` when
+you need to break there.
 
 **`SCHEMATA_STATIC_RUNTIME`** switches MSVC to `/MT`. Your application and
 every archive it links must agree about the runtime, so if your project uses

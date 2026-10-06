@@ -58,7 +58,9 @@ bound in `tests/CMakeLists.txt`. `debug_archive_relocated` builds and installs
 `sch_core` on its own, copies the installed archive and its PDB into a
 directory of their own, and links and runs a program against the copy that
 must find a Schemata function's source line and parameters in its own PDB; see
-`debug_archive/relocate.cmake`. It takes about 45 seconds.
+`debug_archive/relocate.cmake`. It takes about 30-100 seconds, runs alone, and
+deletes what it built when it passes. In a Visual Studio build both are
+registered for Debug; in a Ninja build, only when it is a Debug build.
 
 ## Credentials
 

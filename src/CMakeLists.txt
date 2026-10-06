@@ -7,14 +7,22 @@
 # each of the objects that calls it. The linker keeps one copy; an archive
 # keeps them all, and they were most of the 99 MB sch_cored.lib reached in
 # rc.16, where its debug information was less than a third. /Ob1 inlines only
-# what the source marks inline, still with no optimisation (/Od): every
-# function defined in a .cpp keeps its frame, its locals and its breakpoints,
-# and an inline helper or a lambda is stepped through as lines of its caller.
-# It takes 37% off the archive (SCH-0032). Set here rather than per target,
-# because a per-target /Ob1 after the flags' /Ob0 draws warning D9025; and it
-# reaches only the targets below.
+# what the source marks inline, still with no optimisation (/Od). It takes 37%
+# off the archive (SCH-0032).
+#
+# What it costs. A function that is not inlined -- every function a .cpp
+# defines out of class, and whatever the compiler declines to inline -- keeps
+# its frame, its locals, its lines and its breakpoints. One that is inlined
+# loses its line records altogether: MSVC writes no inline-site records at
+# /Od, so its lines are in no line table. A breakpoint inside a small lambda
+# or an in-class member function does not bind, and stepping does not enter
+# it; its code runs as part of the caller's line. SCHEMATA_DEBUG_INLINE=OFF
+# builds the archives /Ob0 again, at the old size, for when that is needed.
+#
+# Set here rather than per target, because a per-target /Ob1 after the flags'
+# /Ob0 draws warning D9025; and it reaches only the targets below.
 # ==========================================================================
-if(MSVC)
+if(MSVC AND SCHEMATA_DEBUG_INLINE)
     if(CMAKE_CXX_FLAGS_DEBUG MATCHES "[/-]Ob0")
         string(REGEX REPLACE "[/-]Ob0" "/Ob1" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
     elseif(NOT CMAKE_CXX_FLAGS_DEBUG MATCHES "[/-]Ob[0-9]")

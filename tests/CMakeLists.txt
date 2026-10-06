@@ -209,37 +209,65 @@ endif()
 # object, and its debug information in the objects was under a third. /Ob1 on
 # the Debug archives (src/CMakeLists.txt) took it to 63 MB. The bound leaves
 # it room to grow and catches /Ob0 or embedded debug information (/Z7,
-# 124 MB) coming back; GitHub refuses a file over 100 MB.
+# 124 MB) coming back; GitHub refuses a file over 100 MB. With
+# SCHEMATA_DEBUG_INLINE off the archive is /Ob0 by request, and the check
+# reports itself skipped.
 #
 # debug_archive_relocated copies the installed archive and its PDB somewhere
 # the build never was, and links and debugs a program against the copy: see
 # debug_archive/relocate.cmake. It builds sch_core again on its own, so it
-# runs in Debug only, like the size check.
+# runs alone, in Debug only like the size check.
+#
+# Debug only, two ways. A multi-config build registers both for Debug
+# (CONFIGURATIONS), so `-C Release` leaves them out. A single-config build
+# (Ninja) registers them only when it is a Debug build, and then with no
+# CONFIGURATIONS, so a plain `ctest` runs them; a Release tree has no Debug
+# archive to hold to the bound and does not register them at all.
+set(_debug_archive_tests OFF)
+set(_debug_only "")
 if(MSVC)
+    get_property(_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if(_multi_config)
+        set(_debug_archive_tests ON)
+        set(_debug_only CONFIGURATIONS Debug)
+    elseif(CMAKE_BUILD_TYPE STREQUAL "Debug")
+        set(_debug_archive_tests ON)
+    endif()
+endif()
+
+if(_debug_archive_tests)
     set(SCHEMATA_DEBUG_ARCHIVE_BOUND 70000000)
-    add_test(NAME debug_archive_size CONFIGURATIONS Debug
+    add_test(NAME debug_archive_size ${_debug_only}
         COMMAND "${CMAKE_COMMAND}"
                 "-DARCHIVE=$<TARGET_FILE:sch_core>"
                 "-DLIMIT=${SCHEMATA_DEBUG_ARCHIVE_BOUND}"
+                "-DINLINE=${SCHEMATA_DEBUG_INLINE}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/debug_archive/size.cmake")
+    set_tests_properties(debug_archive_size PROPERTIES
+        SKIP_REGULAR_EXPRESSION "debug_archive_size: skipped")
 
     set(_relocate_args
         "-DSOURCE=${PROJECT_SOURCE_DIR}"
         "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/debug_archive"
         "-DGENERATOR=${CMAKE_GENERATOR}")
-    if(CMAKE_GENERATOR_PLATFORM)
-        list(APPEND _relocate_args "-DPLATFORM=${CMAKE_GENERATOR_PLATFORM}")
-    endif()
-    if(CMAKE_GENERATOR_TOOLSET)
-        list(APPEND _relocate_args "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}")
-    endif()
-    if(NOT CMAKE_CONFIGURATION_TYPES)
+    foreach(_pass PLATFORM:CMAKE_GENERATOR_PLATFORM TOOLSET:CMAKE_GENERATOR_TOOLSET
+                  INSTANCE:CMAKE_GENERATOR_INSTANCE MAKE_PROGRAM:CMAKE_MAKE_PROGRAM)
+        string(REPLACE ":" ";" _pass "${_pass}")
+        list(GET _pass 0 _arg)
+        list(GET _pass 1 _var)
+        if(${_var})
+            list(APPEND _relocate_args "-D${_arg}=${${_var}}")
+        endif()
+    endforeach()
+    if(NOT _multi_config)
         list(APPEND _relocate_args
             "-DCXX=${CMAKE_CXX_COMPILER}" "-DC=${CMAKE_C_COMPILER}")
     endif()
-    add_test(NAME debug_archive_relocated CONFIGURATIONS Debug
+    add_test(NAME debug_archive_relocated ${_debug_only}
         COMMAND "${CMAKE_COMMAND}" ${_relocate_args}
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/debug_archive/relocate.cmake")
+    # It compiles sch_core in full; nothing else should be competing.
+    set_tests_properties(debug_archive_relocated PROPERTIES RUN_SERIAL TRUE)
 endif()
 
 # Included rather than added as a subdirectory, so the upgrade tests get the

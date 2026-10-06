@@ -1,10 +1,18 @@
 # The Debug archive's size, against a bound (SCH-0032).
 #
-#   cmake -DARCHIVE=<sch_cored.lib> -DLIMIT=<bytes> -P size.cmake
+#   cmake -DARCHIVE=<sch_cored.lib> -DLIMIT=<bytes> [-DINLINE=OFF] -P size.cmake
 #
 # A consumer that vendors the archive keeps every copy of it in its history,
 # and a host such as GitHub refuses a file past 100 MB. sch_cored.lib reached
 # 99 MB in rc.16 and passes 100 MB under /Z7.
+#
+# INLINE is SCHEMATA_DEBUG_INLINE. Off, the archive is /Ob0 by request and the
+# bound was never meant for it: the check reports itself skipped.
+
+if(DEFINED INLINE AND NOT INLINE)
+    message(STATUS "debug_archive_size: skipped, SCHEMATA_DEBUG_INLINE is OFF (/Ob0)")
+    return()
+endif()
 
 if(NOT ARCHIVE OR NOT LIMIT)
     message(FATAL_ERROR "size.cmake: pass -DARCHIVE=<archive> -DLIMIT=<bytes>")

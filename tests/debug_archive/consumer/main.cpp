@@ -29,7 +29,8 @@ bool ends_with_path(std::string path, std::string_view tail) {
             c = static_cast<char>(c - 'A' + 'a');
         }
     }
-    return path.size() >= tail.size() && path.compare(path.size() - tail.size(), tail.size(), tail) == 0;
+    return path.size() >= tail.size() &&
+           path.compare(path.size() - tail.size(), tail.size(), tail) == 0;
 }
 
 BOOL CALLBACK collect_name(PSYMBOL_INFO symbol, ULONG, PVOID names) {
@@ -59,7 +60,8 @@ int main() {
     symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
     symbol->MaxNameLen   = MAX_SYM_NAME;
     if (!SymFromName(process, "schemata::quote_identifier", symbol)) {
-        std::printf("FAIL: schemata::quote_identifier is not in this program's PDB (error %lu)\n",
+        std::printf("FAIL: schemata::quote_identifier is not in this program's PDB "
+                    "(error %lu)\n",
                     GetLastError());
         SymCleanup(process);
         return 1;
@@ -84,12 +86,14 @@ int main() {
     DWORD displacement   = 0;
     if (SymGetLineFromAddr64(process, symbol->Address, &displacement, &line)) {
         std::printf("line: %s:%lu\n", line.FileName, line.LineNumber);
-        if (!ends_with_path(line.FileName, "\\src\\core\\identifier.cpp") || line.LineNumber == 0) {
+        if (!ends_with_path(line.FileName, "\\src\\core\\identifier.cpp") ||
+            line.LineNumber == 0) {
             std::printf("FAIL: expected a line of src/core/identifier.cpp\n");
             ++failures;
         }
     } else {
-        std::printf("FAIL: no source line for schemata::quote_identifier (error %lu)\n", GetLastError());
+        std::printf("FAIL: no source line for schemata::quote_identifier (error %lu)\n",
+                    GetLastError());
         ++failures;
     }
 
@@ -119,7 +123,8 @@ int main() {
 
     SymCleanup(process);
     if (failures == 0) {
-        std::printf("Schemata resolves from this program's PDB: symbol, source line and parameters\n");
+        std::printf("Schemata resolves from this program's PDB: symbol, source line and "
+                    "parameters\n");
     }
     return failures == 0 ? 0 : 1;
 }

@@ -15,15 +15,25 @@ function(schemata_configure_target target)
             target_compile_options(${target} PRIVATE /WX)
         endif()
         # Debuggable Debug and Release builds, with the debug information in a
-        # PDB rather than in the objects (/Zi, never /Z7). Embedded, it is
+        # PDB rather than in the objects (/Zi, not /Z7). Embedded, it is
         # copied into every object of an archive -- a quarter more archive,
         # measured on sch_cored.lib -- where a PDB holds each type once.
-        set_target_properties(${target} PROPERTIES MSVC_DEBUG_INFORMATION_FORMAT
-            "$<$<CONFIG:Debug,Release,RelWithDebInfo>:ProgramDatabase>")
-        if(NOT POLICY CMP0141)
-            # CMake before 3.25 ignores the property. Debug has /Zi in its
-            # default flags there; Release needs it said.
-            target_compile_options(${target} PRIVATE $<$<CONFIG:Release>:/Zi>)
+        #
+        # Release says /Zi itself, as it always has: the default Release flags
+        # carry no debug information under either form of CMP0141.
+        target_compile_options(${target} PRIVATE $<$<CONFIG:Release>:/Zi>)
+        # Debug takes its format from the flags or from the format property,
+        # whichever CMP0141 says -- and CMP0141 is whatever it was at the
+        # top-level project(), which is ours only when we are the top level.
+        # Ours, the property is set and pins a PDB whatever the flags or
+        # -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT ask. Vendored, the parent's
+        # choice stands where it made one: its CMAKE_MSVC_DEBUG_INFORMATION_FORMAT
+        # under NEW, its CMAKE_CXX_FLAGS_DEBUG under OLD (where the property is
+        # ignored), so a parent that asks for /Z7 gets /Z7. A parent under NEW
+        # that chose nothing gets the PDB.
+        if(SCHEMATA_STANDALONE OR NOT DEFINED CMAKE_MSVC_DEBUG_INFORMATION_FORMAT)
+            set_target_properties(${target} PROPERTIES MSVC_DEBUG_INFORMATION_FORMAT
+                "$<$<CONFIG:Debug,Release,RelWithDebInfo>:ProgramDatabase>")
         endif()
         get_target_property(_type ${target} TYPE)
         if(_type STREQUAL "STATIC_LIBRARY")
@@ -83,6 +93,12 @@ endfunction()
 # from beside the archive. Without it the link warns LNK4099 and the program
 # cannot be stepped into Schemata. Left unnamed, the PDB took a generator's
 # default name and place, and nothing installed it.
+#
+# The archive's name and directories are read when this is called, so set
+# them first: OUTPUT_NAME and ARCHIVE_OUTPUT_DIRECTORY, and per configuration
+# OUTPUT_NAME_<CONFIG>, <CONFIG>_POSTFIX and ARCHIVE_OUTPUT_DIRECTORY_<CONFIG>
+# for every configuration this build knows of (CMAKE_CONFIGURATION_TYPES or
+# CMAKE_BUILD_TYPE).
 function(schemata_archive_pdb target)
     if(NOT MSVC)
         return()
@@ -90,10 +106,6 @@ function(schemata_archive_pdb target)
     get_target_property(_name ${target} OUTPUT_NAME)
     if(NOT _name)
         set(_name ${target})
-    endif()
-    get_target_property(_postfix ${target} DEBUG_POSTFIX)
-    if(NOT _postfix)
-        set(_postfix "")
     endif()
     # Where the archive goes. A multi-config generator appends the
     # configuration to both alike.
@@ -103,8 +115,33 @@ function(schemata_archive_pdb target)
     endif()
     set_target_properties(${target} PROPERTIES
         COMPILE_PDB_NAME             "${_name}"
-        COMPILE_PDB_NAME_DEBUG       "${_name}${_postfix}"
         COMPILE_PDB_OUTPUT_DIRECTORY "${_dir}")
+
+    # And per configuration: the postfix (Debug's `d`), and a name or a
+    # directory given for that configuration alone. A per-configuration
+    # directory has no configuration appended, for the archive or the PDB.
+    set(_configs ${CMAKE_CONFIGURATION_TYPES} ${CMAKE_BUILD_TYPE})
+    if(_configs)
+        list(REMOVE_DUPLICATES _configs)
+    endif()
+    foreach(_config IN LISTS _configs)
+        string(TOUPPER "${_config}" _upper)
+        get_target_property(_config_name ${target} OUTPUT_NAME_${_upper})
+        if(NOT _config_name)
+            set(_config_name "${_name}")
+        endif()
+        get_target_property(_postfix ${target} ${_upper}_POSTFIX)
+        if(NOT _postfix)
+            set(_postfix "")
+        endif()
+        set_target_properties(${target} PROPERTIES
+            COMPILE_PDB_NAME_${_upper} "${_config_name}${_postfix}")
+        get_target_property(_config_dir ${target} ARCHIVE_OUTPUT_DIRECTORY_${_upper})
+        if(_config_dir)
+            set_target_properties(${target} PROPERTIES
+                COMPILE_PDB_OUTPUT_DIRECTORY_${_upper} "${_config_dir}")
+        endif()
+    endforeach()
 endfunction()
 
 # Install an archive's PDB beside the archive. OPTIONAL, because a

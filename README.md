@@ -969,7 +969,12 @@ with.
 On MSVC each archive in `lib/` has its PDB beside it -- `sch_cored.lib` and
 `sch_cored.pdb` -- which holds the archive's debug information. Copying an
 archive somewhere else, copy its `.pdb` into the same directory, or the link
-warns LNK4099 and the program cannot be stepped into Schemata.
+warns LNK4099 and the program cannot be stepped into Schemata. The MSVC Debug
+archives are built `/Ob1`, a third smaller than `/Ob0`; the lambdas and
+in-class members it inlines have no line records, so a breakpoint inside one
+does not bind. Configure with `-DSCHEMATA_DEBUG_INLINE=OFF` to build them
+`/Ob0` when you need one to. [HOW_TO_VENDOR.md](HOW_TO_VENDOR.md) lists the
+files to copy.
 
 **Ask for what you link.** A static archive keeps its private dependencies in
 its link interface, so `Schemata::mysql` names the MySQL client and the

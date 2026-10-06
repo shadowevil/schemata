@@ -2,10 +2,12 @@
 # through; ENVIRONMENT_MODIFICATION in the tests needs 3.22 on its own.
 cmake_minimum_required(VERSION 3.23)
 
-# MSVC's debug-information format as a target property (3.25), so the archives
-# can pin theirs whatever the flags or a parent project ask for: a PDB beside
-# each archive, never CodeView embedded in its objects. Before 3.25 the format
-# comes from the flags, as it always did.
+# MSVC's debug-information format as a target property (3.25), so that built
+# on its own Schemata can pin its archives' format whatever the flags ask for:
+# a PDB beside each archive, not CodeView embedded in its objects. The policy
+# takes hold at the top-level project(), so as a subdirectory this changes
+# nothing and the parent's setting decides (cmake/SchemataTarget.cmake).
+# Before 3.25 the format comes from the flags, as it always did.
 if(POLICY CMP0141)
     cmake_policy(SET CMP0141 NEW)
 endif()
@@ -42,6 +44,12 @@ option(SCHEMATA_BUILD_TESTS     "Build the test suite"                   ${SCHEM
 option(SCHEMATA_BUILD_EXAMPLES  "Build the examples"                     OFF)
 option(SCHEMATA_WERROR          "Treat compiler warnings as errors"      OFF)
 option(SCHEMATA_STATIC_RUNTIME  "Link the MSVC static runtime (/MT)"     OFF)
+
+# MSVC Debug archives inline what is declared inline (/Ob1), which takes a
+# third off sch_cored.lib and the line records of every lambda and in-class
+# member it inlines with it. OFF builds them /Ob0, to break inside those.
+# See src/CMakeLists.txt.
+option(SCHEMATA_DEBUG_INLINE    "MSVC Debug archives use /Ob1, not /Ob0" ON)
 
 # Builds the older commits in SCHEMATA_UPGRADE_BASELINES and tests that this
 # build takes over the databases they leave behind. Off by default: it builds
