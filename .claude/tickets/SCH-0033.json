@@ -1,0 +1,23 @@
+{
+  "id": "SCH-0033",
+  "summary": "A changed CHECK (same name, new expression) is upgraded with ADD only -> MySQL 3822 duplicate check constraint name (Helbreath HB-0451)",
+  "status": "in_progress",
+  "severity": "high",
+  "owner_area": "schema",
+  "target_patch": "0.1.0-rc.17",
+  "tags": [
+    "peer_helbreath",
+    "bug",
+    "diff",
+    "mysql"
+  ],
+  "author": "peer",
+  "created": "2026-10-11T11:34:44Z",
+  "updated": "2026-10-11T11:35:13Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": []
+  },
+  "body": "Sent by Helbreath (session `Helbreath SDL3`) on 2026-10-11 as HB-0451. It is blocking the Helbreath dev boot.\n\n**Seen:** a model CHECK keeps its name but gets a new expression. On upgrade, Schemata emits only\n`ALTER TABLE appearance_colors ADD CONSTRAINT CK_appearance_colors_usage CHECK (usage BETWEEN 1 AND 6)`\nwithout dropping the old constraint, and MySQL fails with error 3822 \"Duplicate check constraint name\". A fresh schema builds fine; only the upgrade path of a changed CHECK fails.\n\n**Expected:** the old CHECK is replaced, by drop-then-add or a diff-aware replace. Their raw MySQL baseline is `ALTER TABLE t DROP CHECK name, ADD CONSTRAINT name CHECK (...)` in one statement.\n\n**Version:** not stated. Helbreath vendors rc.16 (eb0a1b8).\n\n**Triage (PM):** accepted and started at once. It blocks the peer, and the requirement is complete. The fix needs a live MySQL test that changes a named CHECK's expression across two model versions and upgrades with ensure_schema. Release: rc.17, which the user cuts.\n\n**Peer resend, 2026-10-11:** the same request arrived again over the local route, with three additions:\n- the exact statement: ALTER TABLE `appearance_colors` ADD CONSTRAINT `CK_appearance_colors_usage` CHECK (`usage` BETWEEN 1 AND 6), where the old expression was BETWEEN 1 AND 5;\n- `usage` is a reserved word, and it is already backticked correctly;\n- a request to notify the Helbreath PM session when a release is ready, and to say how to pick it up.\n"
+}
