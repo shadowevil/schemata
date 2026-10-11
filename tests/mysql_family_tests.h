@@ -2743,9 +2743,12 @@ inline void a_check_the_server_prints_another_way_is_not_replaced(std::string_vi
 /// The server is asked how it prints a rule whatever the session's settings
 /// say about tables: the temporary table leads with a key of its own, for
 /// MySQL's `sql_require_primary_key` (3750), and is InnoDB, where a MEMORY
-/// `default_tmp_storage_engine` takes no TEXT column (1163). Where it cannot
-/// be asked at all -- a MySQL transaction started READ ONLY (1792) -- the rule
-/// is compared as the model writes it, and the report says so.
+/// `default_tmp_storage_engine` takes no TEXT column (1163). The key is named
+/// apart from a model column that takes its name in another case (1060), and
+/// where MariaDB's `enforce_storage_engine` refuses InnoDB (1290) the table is
+/// made in the engine the server picks. Where it cannot be asked at all -- a
+/// transaction started READ ONLY (1792), on either server -- the rule is
+/// compared as the model writes it, and the report says so.
 inline void a_rule_is_printed_by_the_server_whatever_the_session_says(std::string_view p,
                                                                       std::uint16_t    port,
                                                                       const ConnectFn& c) {
@@ -2771,9 +2774,15 @@ inline void a_rule_is_printed_by_the_server_whatever_the_session_says(std::strin
     notes.name     = "notes";
     notes.type     = schemata::ColumnType::text;
     notes.nullable = true;
+    // The temporary table's own key is `__schemata_k`; a model column under
+    // that name, in another case, moves it aside.
+    schemata::Column clash;
+    clash.name     = "__Schemata_K";
+    clash.type     = schemata::ColumnType::int32;
+    clash.nullable = true;
     schemata::Table table;
     table.name    = "ck_printed";
-    table.columns = {id, a, text, notes};
+    table.columns = {id, a, text, notes, clash};
     table.checks.push_back(schemata::TableCheck{
         "CK_ck_printed_rule", mysql ? "CAST(a AS CHAR) <> 'x'" : "LENGTH(s) < 10"});
     schemata::Model model;
@@ -2792,23 +2801,33 @@ inline void a_rule_is_printed_by_the_server_whatever_the_session_says(std::strin
     clean("default_tmp_storage_engine = MEMORY");
     db.execute("SET SESSION default_tmp_storage_engine = InnoDB");
 
+    db.execute("START TRANSACTION READ ONLY");
+    const auto unasked = schemata::verify_schema(db, model);
+    db.execute("ROLLBACK");
+    const auto refused = mysql ? "(mysql 1792)), so it is compared as written"
+                               : "(mariadb 1792)), so it is compared as written";
+    if (unasked.report().find("the server could not print the model's rule (") ==
+            std::string::npos ||
+        unasked.report().find(refused) == std::string::npos) {
+        ::sch_test::fail(__FILE__, __LINE__, "read only: " + unasked.report());
+    }
+    clean("after the read-only transaction");
+
     if (!mysql) {
+        // A server held to one engine, as one is set up: its default engines
+        // are that engine, and an ENGINE= naming another is refused.
+        db.execute("SET SESSION default_storage_engine = MyISAM");
+        db.execute("SET SESSION default_tmp_storage_engine = MyISAM");
+        db.execute("SET SESSION enforce_storage_engine = MyISAM");
+        clean("enforce_storage_engine = MyISAM");
+        db.execute("SET SESSION enforce_storage_engine = DEFAULT");
+        db.execute("SET SESSION default_tmp_storage_engine = DEFAULT");
+        db.execute("SET SESSION default_storage_engine = DEFAULT");
         return;
     }
     db.execute("SET SESSION sql_require_primary_key = 1");
     clean("sql_require_primary_key = 1");
     db.execute("SET SESSION sql_require_primary_key = 0");
-
-    db.execute("START TRANSACTION READ ONLY");
-    const auto unasked = schemata::verify_schema(db, model);
-    db.execute("ROLLBACK");
-    if (unasked.report().find("the server could not print the model's rule (") ==
-            std::string::npos ||
-        unasked.report().find("(mysql 1792)), so it is compared as written") ==
-            std::string::npos) {
-        ::sch_test::fail(__FILE__, __LINE__, "read only: " + unasked.report());
-    }
-    clean("after the read-only transaction");
 }
 
 /// A compound CHECK split in two under its name and a new one, and joined back:

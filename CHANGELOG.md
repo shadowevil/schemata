@@ -142,9 +142,11 @@ its name and took a new expression, `CK_appearance_colors_usage` going from
   a character set (`cast(a as char charset utf8mb4)`).
 - **For those, the server is asked how it prints the rule.** Where a model
   CHECK under a live one's name still reads as another rule, the rule is
-  built on a temporary table (`__schemata_check_print`, InnoDB, led by a key
-  column of its own so that MySQL's `sql_require_primary_key` takes it) and
-  read back with `SHOW CREATE TABLE`, and that print is compared. Such a
+  built on a temporary table (`__schemata_check_print`, InnoDB -- or the
+  server's own engine where MariaDB's `enforce_storage_engine` refuses that
+  (1290) -- led by a key column of its own, named apart from the table's
+  columns, so that MySQL's `sql_require_primary_key` takes it) and read back
+  with `SHOW CREATE TABLE`, and that print is compared. Such a
   CHECK costs four statements -- about a millisecond on a local server -- on
   every `ensure_schema()` that diffs in full and every `verify_schema()`, for
   as long as the model spells it so; one that reads as itself costs nothing.
@@ -168,7 +170,8 @@ its name and took a new expression, `CK_appearance_colors_usage` going from
   `a_check_the_server_prints_another_way_is_not_replaced` (thirteen
   spellings), `a_rule_is_printed_by_the_server_whatever_the_session_says`
   (a MEMORY `default_tmp_storage_engine`, MySQL's `sql_require_primary_key`,
-  and a MySQL `READ ONLY` transaction reported as such),
+  MariaDB's `enforce_storage_engine`, a model column named as the key is, and
+  a transaction started `READ ONLY` on either server, reported as such),
   `a_check_split_or_joined_under_its_name_is_replaced_once`,
   `a_check_redefined_under_its_name_in_another_case_is_replaced`,
   `a_check_redefined_as_its_column_goes_is_dropped_first` and
@@ -216,12 +219,13 @@ its name and took a new expression, `CK_appearance_colors_usage` going from
 - **`verify_schema()` and `ensure_schema()` may make a temporary table** on
   the MySQL family, `__schemata_check_print`, and drop it in the same call,
   where a model CHECK under a live one's name reads as another rule. It
-  needs the CREATE TEMPORARY TABLES privilege, and a MySQL transaction
-  started `READ ONLY` refuses it (1792). Without it, a CHECK the model spells
-  in a shape only the server knows -- MariaDB's `LENGTH`, MySQL's `CAST` --
-  is reported as drift that is not there, and `ensure_schema()` replaces it
-  on every run that diffs in full; the report says the server could not
-  print the rule, and why. Nothing is refused for it.
+  needs the CREATE TEMPORARY TABLES privilege, and a transaction started
+  `READ ONLY` (1792) refuses it on both servers. Without it, a CHECK the
+  model spells in a shape only the server knows -- MariaDB's `LENGTH`,
+  MySQL's `CAST` -- is reported as drift that is not there, and
+  `ensure_schema()` replaces it on every run that diffs in full; the report
+  says the server could not print the rule, and why. Nothing is refused for
+  it.
 - **`diff_schema()` called on a `read_schema()` snapshot asks no server.** A
   caller doing its own diff gets no server print, and such a CHECK reads as
   redefined there; `ensure_schema()` and `verify_schema()` are the calls

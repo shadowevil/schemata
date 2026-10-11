@@ -218,6 +218,32 @@ void settle_alignment(driver::Connection& c, const Alignment& wanted) {
     return std::nullopt;
 }
 
+/// The key column of the temporary table `print_checks` builds for `table`:
+/// `__schemata_k`, or `__schemata_k<n>` with the first `n` from 1 up where a
+/// model column takes that name, compared without regard to case as the
+/// servers compare column names (1060).
+[[nodiscard]] std::string print_key_name(const Table& table) {
+    const auto fold = [](std::string_view name) {
+        std::string out(name);
+        for (auto& ch : out) {
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<char>(ch - 'A' + 'a');
+            }
+        }
+        return out;
+    };
+    const auto taken = [&](const std::string& name) {
+        return std::any_of(table.columns.begin(), table.columns.end(),
+                           [&](const Column& c) { return fold(c.name) == name; });
+    };
+    const auto  base = detail::format("{}k", internal_table_prefix);
+    std::string name = base;
+    for (std::size_t n = 1; taken(name); ++n) {
+        name = detail::format("{}{}", base, n);
+    }
+    return name;
+}
+
 /// Ask the server how it prints each model CHECK the differ would otherwise
 /// take for a redefinition (`detail::checks_to_print`), and keep the print in
 /// the snapshot (`SnapshotTable::canonical_checks`) for the differ to compare.
@@ -228,15 +254,19 @@ void settle_alignment(driver::Connection& c, const Alignment& wanted) {
 /// the table dropped. A temporary table is the session's alone: no other
 /// session sees it, it commits nothing, it is not in the catalog, and both
 /// servers keep a CHECK on one under any name. It leads with a key column of
-/// its own, which the rule cannot name, for MySQL's `sql_require_primary_key`
-/// (3750), and is InnoDB whatever `default_tmp_storage_engine` says: MEMORY
-/// takes no TEXT column (1163).
+/// its own, under a name no model column on the table has (`print_key_name`)
+/// and which the rule therefore cannot name, for MySQL's
+/// `sql_require_primary_key` (3750), and is InnoDB whatever
+/// `default_tmp_storage_engine` says: MEMORY takes no TEXT column (1163).
+/// Where the server refuses `ENGINE=InnoDB` -- MariaDB's
+/// `enforce_storage_engine` set to another engine (1290) -- the table is made
+/// once more without it, in the engine the server picks.
 ///
 /// Only a CHECK that reads as redefined pays for it, four statements each, on
 /// every full diff. Where the server cannot be asked -- a session without
-/// CREATE TEMPORARY TABLES, a MySQL transaction started READ ONLY (1792), a
-/// rule the server refuses there -- the CHECK is compared as the model writes
-/// it, and the server's reason is kept for the differ to give.
+/// CREATE TEMPORARY TABLES, a transaction started READ ONLY (1792) on either
+/// server, a rule the server refuses there -- the CHECK is compared as the
+/// model writes it, and the server's reason is kept for the differ to give.
 void print_checks(driver::Connection& connection, const Model& model,
                   SchemaSnapshot& snapshot) {
     const auto dialect = connection.dialect();
@@ -246,7 +276,6 @@ void print_checks(driver::Connection& connection, const Model& model,
     }
     const auto table = quote_identifier(
         detail::format("{}check_print", internal_table_prefix), dialect);
-    const auto key   = quote_identifier(detail::format("{}k", internal_table_prefix), dialect);
     const auto rule  = detail::format("{}rule", internal_table_prefix);
     const auto drop  = detail::format("DROP TEMPORARY TABLE IF EXISTS {}", table);
     for (const auto& ask : asks) {
@@ -256,6 +285,7 @@ void print_checks(driver::Connection& connection, const Model& model,
         if (live == snapshot.tables.end()) {
             continue;
         }
+        const auto  key     = quote_identifier(print_key_name(*ask.table), dialect);
         std::string columns = detail::format("{} INT NOT NULL PRIMARY KEY", key);
         for (const auto& column : ask.table->columns) {
             Column bare        = column;
@@ -272,24 +302,40 @@ void print_checks(driver::Connection& connection, const Model& model,
             columns += column_definition_sql(bare, dialect, false,
                                              now != nullptr ? now->collation : std::string{});
         }
-        const auto create_sql = detail::format(
-            "CREATE TEMPORARY TABLE {} ({}, CONSTRAINT {} CHECK ({})) ENGINE=InnoDB", table,
-            columns, quote_identifier(rule, dialect), ask.expression);
-        const auto show_sql = detail::format("SHOW CREATE TABLE {}", table);
+        const auto plain_sql =
+            detail::format("CREATE TEMPORARY TABLE {} ({}, CONSTRAINT {} CHECK ({}))", table,
+                           columns, quote_identifier(rule, dialect), ask.expression);
+        const auto create_sql = detail::format("{} ENGINE=InnoDB", plain_sql);
+        const auto show_sql   = detail::format("SHOW CREATE TABLE {}", table);
 
         // The server's own words, without the statement the driver quotes.
         std::string_view sent;
         const auto       why = [&](const database_error& e) {
-            std::string said   = e.what();
-            const auto  prefix = detail::format("schemata: executing '{}': ", sent);
-            return said.starts_with(prefix) ? said.substr(prefix.size()) : said;
+            std::string said = e.what();
+            for (const auto* doing : {"executing", "preparing"}) {
+                const auto prefix = detail::format("schemata: {} '{}': ", doing, sent);
+                if (said.starts_with(prefix)) {
+                    return said.substr(prefix.size());
+                }
+            }
+            return said;
         };
         SnapshotCheckPrint print{ask.expression, {}, {}};
         try {
             sent = drop;
             connection.execute(drop);
             sent = create_sql;
-            connection.execute(create_sql);
+            try {
+                connection.execute(create_sql);
+            } catch (const connection_error&) {
+                throw;
+            } catch (const database_error&) {
+                // Refused InnoDB, perhaps (MariaDB's enforce_storage_engine,
+                // 1290): once more in the engine the server picks. Refused
+                // again, the second refusal is the one given.
+                sent = plain_sql;
+                connection.execute(plain_sql);
+            }
             sent = show_sql;
             std::string create;
             {

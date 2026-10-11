@@ -261,8 +261,9 @@ struct SnapshotCheckPrint {
     std::string printed;
 
     /// Why the server could not be asked, in its own words -- a session that
-    /// may not make a temporary table, a read-only transaction (MySQL 1792), a
-    /// rule it refuses there. Empty where it printed the rule.
+    /// may not make a temporary table, a transaction started READ ONLY (1792)
+    /// on either server, a rule it refuses there. Empty where it printed the
+    /// rule.
     std::string unprinted{};
 };
 
