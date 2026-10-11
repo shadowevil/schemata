@@ -1,0 +1,22 @@
+{
+  "id": "SCH-0035",
+  "summary": "SQLite: a column CHECK like code IN ('a','b') on a VARCHAR rebuilds the table on every run",
+  "status": "open",
+  "severity": "medium",
+  "owner_area": "schema",
+  "target_patch": "backlog",
+  "tags": [
+    "sqlite",
+    "diff",
+    "bug"
+  ],
+  "author": "pm",
+  "created": "2026-10-11T12:56:16Z",
+  "updated": "2026-10-11T12:56:16Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": []
+  },
+  "body": "Found by the SCH-0033 reviewer on 2026-10-11, out of that ticket's scope.\n\nOn SQLite, a column CHECK `code IN ('a', 'b')` on a `VARCHAR(20)` column rebuilds the table on every run. The reader reports no CHECK, and the rebuild reason is \"the values it allows change\".\n\n**Done when:** a rerun applies nothing and verify comes back empty for that model, shown by a test.\n"
+}

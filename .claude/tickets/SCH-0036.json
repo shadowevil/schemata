@@ -1,0 +1,22 @@
+{
+  "id": "SCH-0036",
+  "summary": "MySQL: a column CHECK the server named <table>_chk_N (tables built before rc.12) is not matched when the model redefines it",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "schema",
+  "target_patch": "backlog",
+  "tags": [
+    "mysql",
+    "diff",
+    "bug"
+  ],
+  "author": "pm",
+  "created": "2026-10-11T12:56:17Z",
+  "updated": "2026-10-11T12:56:17Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": []
+  },
+  "body": "Found by the SCH-0033 reviewer on 2026-10-11 (N1).\n\nBefore rc.12, Schemata let MySQL name a column's CHECK (`p_chk_1`). Loosening that CHECK in the model now adds `CK_p_tier` beside the old one. The old, stricter rule keeps refusing values, and verify reports nothing. Probed on MySQL 8.4.\n\nThe MariaDB variant, where a column-level CHECK is named after its column, is handled in SCH-0033. This ticket covers the MySQL auto-name case, which can't be matched safely by name alone.\n\n**Done when:** such a CHECK is recognised as the model's (for example, one auto-named CHECK that references only that column) and replaced, or the limitation is documented in Upgrading. Covered by a test.\n"
+}
