@@ -3,7 +3,7 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## Unreleased
+## v0.1.0-rc.17 -- 2026-10-11
 
 What the pilot reported on rc.16 (SCH-0032): the Debug `sch_cored.lib` it
 vendors into git was 94 MB, up from 56 MB earlier in the series, close to the
@@ -225,17 +225,22 @@ its name and took a new expression, `CK_appearance_colors_usage` going from
   MySQL's `CAST` -- is reported as drift that is not there, and
   `ensure_schema()` replaces it on every run that diffs in full; the report
   says the server could not print the rule, and why. Nothing is refused for
-  it.
+  it. Where it can be asked, each such CHECK costs four statements -- drop,
+  create, `SHOW CREATE TABLE`, drop -- on every `ensure_schema()` that diffs
+  in full and every `verify_schema()`, for as long as the model spells it so;
+  spell it as the server prints it to pay nothing.
 - **`diff_schema()` called on a `read_schema()` snapshot asks no server.** A
   caller doing its own diff gets no server print, and such a CHECK reads as
   redefined there; `ensure_schema()` and `verify_schema()` are the calls
   that ask.
 - **Nothing to rebuild beyond the usual.** The runtime library the archives
   ask for is as it was. `sch_core` defines one more internal function,
-  `schemata::detail::vformat`, which the other archives call. The Debug
-  archives are compiled `/Ob1` where they were `/Ob0` (with
-  `SCHEMATA_DEBUG_INLINE` on), which a program linking them neither sees nor
-  needs to match.
+  `schemata::detail::vformat`, which the other archives call. It and
+  `detail::format` (`src/core/format.h`, which is not installed) are internal:
+  nothing in the public headers uses them, and a program has no reason to
+  call them. The Debug archives are compiled `/Ob1` where they were `/Ob0`
+  (with `SCHEMATA_DEBUG_INLINE` on), which a program linking them neither
+  sees nor needs to match.
 - **New public API (SCH-0033):** `SnapshotTable::canonical_checks`, a vector
   of the new `SnapshotCheckPrint` (`expression`, `printed`, `unprinted`), last
   among `SnapshotTable`'s members, so an initialiser written before it still
