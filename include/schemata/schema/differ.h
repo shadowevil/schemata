@@ -402,6 +402,16 @@ struct DiffOptions {
 /// WITHOUT ROWID, STRICT. A rebuild that would lose any of them is
 /// `destructive` whatever its reasons were, and its description names each
 /// one.
+///
+/// A CHECK is compared as the model writes it and the snapshot holds it, each
+/// reduced to a canonical form, and replaced where one under the model's name
+/// says another rule. `ensure_schema()` and `verify_schema()` also ask the
+/// server how it prints a rule that reads as redefined, and compare that
+/// (`SnapshotTable::canonical_checks`). A caller going through the public
+/// `read_schema()` and then this gets no such print: a spelling the
+/// normaliser does not know the server's print of -- MariaDB's `LENGTH`,
+/// MySQL's `CAST` -- reads as a redefined CHECK and is proposed for
+/// replacement.
 [[nodiscard]] SchemaDiff diff_schema(const Model&          desired,
                                      const SchemaSnapshot& actual,
                                      Dialect               dialect,

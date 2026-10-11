@@ -4,7 +4,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #include <schemata/core/types.h>
@@ -251,6 +250,22 @@ struct SnapshotCheck {
     bool column_level = false;
 };
 
+/// The server's print of a CHECK the model declares, where the differ asked
+/// for one. See `SnapshotTable::canonical_checks`.
+struct SnapshotCheckPrint {
+    /// The model's expression, as the model writes it.
+    std::string expression;
+
+    /// The rule as `SHOW CREATE TABLE` printed it. Empty where the server
+    /// could not be asked.
+    std::string printed;
+
+    /// Why the server could not be asked, in its own words -- a session that
+    /// may not make a temporary table, a read-only transaction (MySQL 1792), a
+    /// rule it refuses there. Empty where it printed the rule.
+    std::string unprinted{};
+};
+
 struct SnapshotTable {
     std::string                     name;
     std::vector<SnapshotColumn>     columns;
@@ -371,17 +386,18 @@ struct SnapshotTable {
     std::vector<SnapshotInboundKey> referenced_from{};
 
     /// MySQL family only: how the server prints a CHECK the model declares on
-    /// this table, by the expression as the model writes it, where the differ
-    /// had to ask. Filled by `ensure_schema()` and `verify_schema()`, never by
-    /// `read_schema()`, and only for a model CHECK under the name of a live one
-    /// whose expression reads as another rule here -- a spelling the
-    /// normaliser does not know the server's print of, such as MariaDB's
-    /// `LENGTH` printed `octet_length`. The server is asked by building the
-    /// rule on a temporary table and reading it back. The differ compares the
-    /// print rather than the model's text, so a rule spelled another way is
-    /// not taken for a redefined one. Empty, every CHECK is compared as the
-    /// model writes it.
-    std::vector<std::pair<std::string, std::string>> canonical_checks{};
+    /// this table, where the differ had to ask. Filled by `ensure_schema()` and
+    /// `verify_schema()`, never by `read_schema()`, and only for a model CHECK
+    /// under the name of a live one whose expression reads as another rule
+    /// here -- a spelling the normaliser does not know the server's print of,
+    /// such as MariaDB's `LENGTH` printed `octet_length`, or MySQL's `CAST`
+    /// printed with a character set. The server is asked by building the rule
+    /// on a temporary table and reading it back. The differ compares the print
+    /// rather than the model's text, so a rule spelled another way is not
+    /// taken for a redefined one. Where the server could not be asked, the
+    /// CHECK is compared as the model writes it, and what the differ proposes
+    /// for it says why. Empty, every CHECK is compared as the model writes it.
+    std::vector<SnapshotCheckPrint> canonical_checks{};
 
     [[nodiscard]] const SnapshotColumn*     find_column(std::string_view wanted) const;
     [[nodiscard]] const SnapshotIndex*      find_index(std::string_view wanted) const;

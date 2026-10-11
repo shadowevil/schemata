@@ -2046,22 +2046,23 @@ struct DesiredCheck {
                                                        bool                 session_escapes,
                                                        const SnapshotTable* actual = nullptr) {
     const bool escapes = model_escapes(dialect, session_escapes);
+    const bool mysql   = is_mysql_family(dialect);
     const auto desired = [&](std::string name, const std::string& expression,
                              std::string column) {
         std::string_view compared = expression;
         bool             read     = escapes;
         if (actual != nullptr) {
-            for (const auto& [model, printed] : actual->canonical_checks) {
-                if (model == expression) {
-                    compared = printed;
+            for (const auto& print : actual->canonical_checks) {
+                if (print.expression == expression && !print.printed.empty()) {
+                    compared = print.printed;
                     read     = check_escapes(dialect);
                     break;
                 }
             }
         }
         return DesiredCheck{std::move(name), expression,
-                            detail::normalise_check(compared, read), std::move(column),
-                            detail::check_terms(compared, read)};
+                            detail::normalise_check(compared, read, mysql), std::move(column),
+                            detail::check_terms(compared, read, mysql)};
     };
     std::vector<DesiredCheck> out;
     for (const auto& column : table.columns) {
@@ -2095,7 +2096,8 @@ struct DesiredCheck {
         if (std::find(dropping.begin(), dropping.end(), &check) != dropping.end()) {
             continue;
         }
-        for (auto& term : detail::check_terms(check.expression, check_escapes(dialect))) {
+        for (auto& term : detail::check_terms(check.expression, check_escapes(dialect),
+                                              is_mysql_family(dialect))) {
             out.insert(std::move(term));
         }
     }
@@ -2157,8 +2159,9 @@ struct DesiredCheck {
 [[nodiscard]] const DesiredCheck* redefined_by_model(
     const SnapshotCheck& live, const SnapshotTable& actual,
     const std::vector<DesiredCheck>& desired, const std::set<std::string>& declared,
-    bool escapes) {
-    const auto terms = detail::check_terms(live.expression, escapes);
+    Dialect dialect) {
+    const auto terms =
+        detail::check_terms(live.expression, check_escapes(dialect), is_mysql_family(dialect));
     const std::set<std::string> said(terms.begin(), terms.end());
     const auto says_else = [&](const DesiredCheck& check) -> const DesiredCheck* {
         const std::set<std::string> says(check.terms.begin(), check.terms.end());
@@ -2208,25 +2211,28 @@ struct DesiredCheck {
     std::vector<const SnapshotCheck*> out;
     const bool escapes  = check_escapes(dialect);
     const bool modelled = model_escapes(dialect, session_escapes);
+    const bool mysql    = is_mysql_family(dialect);
     const auto declared = declared_terms(wanted, dialect, session_escapes, &actual);
     const auto desired  = desired_checks(wanted, dialect, session_escapes, &actual);
     for (const auto& live : actual.checks) {
-        if (redefined_by_model(live, actual, desired, declared, escapes) != nullptr) {
+        if (redefined_by_model(live, actual, desired, declared, dialect) != nullptr) {
             out.push_back(&live);
             continue;
         }
-        const auto terms     = detail::check_terms(live.expression, escapes);
-        const auto live_rule = detail::normalise_check(live.expression, escapes);
+        const auto terms     = detail::check_terms(live.expression, escapes, mysql);
+        const auto live_rule = detail::normalise_check(live.expression, escapes, mysql);
         const bool retired =
             std::any_of(wanted.retired_checks.begin(), wanted.retired_checks.end(),
                         [&](const std::string& entry) {
                             if (!live.name.empty() && same_name(live.name, entry)) {
                                 return true;
                             }
-                            if (detail::normalise_check(entry, modelled) == live_rule) {
+                            if (detail::normalise_check(entry, modelled, mysql) ==
+                                live_rule) {
                                 return true;
                             }
-                            const auto entry_terms = detail::check_terms(entry, modelled);
+                            const auto entry_terms =
+                                detail::check_terms(entry, modelled, mysql);
                             return std::set<std::string>(entry_terms.begin(),
                                                          entry_terms.end()) ==
                                    std::set<std::string>(terms.begin(), terms.end());
@@ -2239,6 +2245,22 @@ struct DesiredCheck {
         }
     }
     return out;
+}
+
+/// What a CHECK the model redefines says where the server could not print the
+/// model's rule (`SnapshotCheckPrint::unprinted`): it was compared as the
+/// model writes it, and may be the live rule spelled another way -- drift
+/// that is not there, and a replacement on every run. Empty otherwise.
+[[nodiscard]] std::string unprinted_note(const SnapshotTable& actual, const DesiredCheck& by) {
+    for (const auto& print : actual.canonical_checks) {
+        if (print.expression == by.expression && !print.unprinted.empty()) {
+            return detail::format(
+                " -- the server could not print the model's rule ({}), so it is compared as "
+                "written",
+                print.unprinted);
+        }
+    }
+    return {};
 }
 
 /// Whether this run's work on the table's columns reaches a column
@@ -2363,20 +2385,22 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
         const SnapshotCheck* live;
         const DesiredCheck*  by;
         std::string          description;
+        std::string          note;
         bool                 done = false;
     };
     std::vector<InPlace> in_place;
     for (const SnapshotCheck* live : retired) {
         const DesiredCheck* by =
-            redefined_by_model(*live, actual, desired, declares, check_escapes(dialect));
+            redefined_by_model(*live, actual, desired, declares, dialect);
+        const auto note = by == nullptr ? std::string{} : unprinted_note(actual, *by);
         auto description =
             by == nullptr
                 ? detail::format("drop retired CHECK ({}) from '{}'", live->expression,
                                  wanted.name)
                 : detail::format(
-                      "drop CHECK {}({}) from '{}', which the model redefines",
+                      "drop CHECK {}({}) from '{}', which the model redefines{}",
                       live->name.empty() ? std::string{} : detail::format("'{}' ", live->name),
-                      live->expression, wanted.name);
+                      live->expression, wanted.name, note);
         if (rebuild != nullptr) {
             rebuild->push_back(RebuildReason{std::move(description), Severity::widening});
             continue;
@@ -2384,7 +2408,7 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
         if (by != nullptr &&
             !touches_columns(diff, wanted, actual, live->expression, check_escapes(dialect)) &&
             !touches_columns(diff, wanted, actual, by->expression, escapes)) {
-            in_place.push_back(InPlace{live, by, std::move(description)});
+            in_place.push_back(InPlace{live, by, std::move(description), note});
             continue;
         }
         drop(*live, std::move(description));
@@ -2552,8 +2576,8 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
                     : replace_check_sql(wanted.name, live.name, check.name, check.expression,
                                         dialect));
             description = detail::format(
-                "replace CHECK '{}' ({}) on '{}' with ({}){}", live.name, live.expression,
-                wanted.name, check.expression,
+                "replace CHECK '{}' ({}) on '{}' with ({}){}{}", live.name, live.expression,
+                wanted.name, check.expression, replacing->note,
                 std::string_view(description).substr(added.size()));
         }
         op.description = std::move(description);
@@ -5094,7 +5118,7 @@ std::vector<detail::CheckToPrint> detail::checks_to_print(const Model&          
         const auto declared = declared_terms(table, dialect, snapshot.backslash_escapes);
         for (const auto& check : live->checks) {
             const DesiredCheck* by =
-                redefined_by_model(check, *live, desired, declared, check_escapes(dialect));
+                redefined_by_model(check, *live, desired, declared, dialect);
             if (by == nullptr ||
                 std::any_of(out.begin(), out.end(), [&](const CheckToPrint& asked) {
                     return asked.table == &table && asked.expression == by->expression;

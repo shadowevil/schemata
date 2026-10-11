@@ -226,12 +226,17 @@ void settle_alignment(driver::Connection& c, const Alignment& wanted) {
 /// bare, without key, identity, default or CHECK of their own, each under the
 /// collation the live column has -- read back with `SHOW CREATE TABLE`, and
 /// the table dropped. A temporary table is the session's alone: no other
-/// session sees it, it commits nothing, it is not in the catalog, and a
-/// server read-only for everything else still makes one. Both servers keep a
-/// CHECK on one, under any name. Only a CHECK that reads as redefined pays
-/// for it, three statements each; one that reads as itself, the usual case,
-/// asks nothing. A rule the server refuses there, or a session that may not
-/// make a temporary table, leaves that CHECK compared as the model writes it.
+/// session sees it, it commits nothing, it is not in the catalog, and both
+/// servers keep a CHECK on one under any name. It leads with a key column of
+/// its own, which the rule cannot name, for MySQL's `sql_require_primary_key`
+/// (3750), and is InnoDB whatever `default_tmp_storage_engine` says: MEMORY
+/// takes no TEXT column (1163).
+///
+/// Only a CHECK that reads as redefined pays for it, four statements each, on
+/// every full diff. Where the server cannot be asked -- a session without
+/// CREATE TEMPORARY TABLES, a MySQL transaction started READ ONLY (1792), a
+/// rule the server refuses there -- the CHECK is compared as the model writes
+/// it, and the server's reason is kept for the differ to give.
 void print_checks(driver::Connection& connection, const Model& model,
                   SchemaSnapshot& snapshot) {
     const auto dialect = connection.dialect();
@@ -241,6 +246,7 @@ void print_checks(driver::Connection& connection, const Model& model,
     }
     const auto table = quote_identifier(
         detail::format("{}check_print", internal_table_prefix), dialect);
+    const auto key   = quote_identifier(detail::format("{}k", internal_table_prefix), dialect);
     const auto rule  = detail::format("{}rule", internal_table_prefix);
     const auto drop  = detail::format("DROP TEMPORARY TABLE IF EXISTS {}", table);
     for (const auto& ask : asks) {
@@ -250,7 +256,7 @@ void print_checks(driver::Connection& connection, const Model& model,
         if (live == snapshot.tables.end()) {
             continue;
         }
-        std::string columns;
+        std::string columns = detail::format("{} INT NOT NULL PRIMARY KEY", key);
         for (const auto& column : ask.table->columns) {
             Column bare        = column;
             bare.primary_key   = false;
@@ -262,27 +268,45 @@ void print_checks(driver::Connection& connection, const Model& model,
             bare.default_sql.reset();
             bare.collation.clear();
             const SnapshotColumn* now = live->find_column(column.name);
-            columns += columns.empty() ? "" : ", ";
+            columns += ", ";
             columns += column_definition_sql(bare, dialect, false,
                                              now != nullptr ? now->collation : std::string{});
         }
+        const auto create_sql = detail::format(
+            "CREATE TEMPORARY TABLE {} ({}, CONSTRAINT {} CHECK ({})) ENGINE=InnoDB", table,
+            columns, quote_identifier(rule, dialect), ask.expression);
+        const auto show_sql = detail::format("SHOW CREATE TABLE {}", table);
+
+        // The server's own words, without the statement the driver quotes.
+        std::string_view sent;
+        const auto       why = [&](const database_error& e) {
+            std::string said   = e.what();
+            const auto  prefix = detail::format("schemata: executing '{}': ", sent);
+            return said.starts_with(prefix) ? said.substr(prefix.size()) : said;
+        };
+        SnapshotCheckPrint print{ask.expression, {}, {}};
         try {
+            sent = drop;
             connection.execute(drop);
-            connection.execute(detail::format(
-                "CREATE TEMPORARY TABLE {} ({}, CONSTRAINT {} CHECK ({}))", table, columns,
-                quote_identifier(rule, dialect), ask.expression));
+            sent = create_sql;
+            connection.execute(create_sql);
+            sent = show_sql;
             std::string create;
             {
-                auto stmt = connection.prepare(detail::format("SHOW CREATE TABLE {}", table));
+                auto stmt = connection.prepare(show_sql);
                 create    = stmt->step() ? stmt->get_string(1) : std::string{};
             }
+            sent = drop;
             connection.execute(drop);
             if (auto printed = printed_check(create, rule)) {
-                live->canonical_checks.emplace_back(ask.expression, std::move(*printed));
+                print.printed = std::move(*printed);
+            } else {
+                print.unprinted = "SHOW CREATE TABLE did not show it";
             }
         } catch (const connection_error&) {
             throw;
-        } catch (const database_error&) {
+        } catch (const database_error& e) {
+            print.unprinted = why(e);
             try {
                 connection.execute(drop);
             } catch (const connection_error&) {
@@ -291,6 +315,7 @@ void print_checks(driver::Connection& connection, const Model& model,
                 // Nothing was made, or the session cannot drop it either.
             }
         }
+        live->canonical_checks.push_back(std::move(print));
     }
 }
 

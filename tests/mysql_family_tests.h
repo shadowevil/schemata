@@ -2740,6 +2740,77 @@ inline void a_check_the_server_prints_another_way_is_not_replaced(std::string_vi
     }
 }
 
+/// The server is asked how it prints a rule whatever the session's settings
+/// say about tables: the temporary table leads with a key of its own, for
+/// MySQL's `sql_require_primary_key` (3750), and is InnoDB, where a MEMORY
+/// `default_tmp_storage_engine` takes no TEXT column (1163). Where it cannot
+/// be asked at all -- a MySQL transaction started READ ONLY (1792) -- the rule
+/// is compared as the model writes it, and the report says so.
+inline void a_rule_is_printed_by_the_server_whatever_the_session_says(std::string_view p,
+                                                                      std::uint16_t    port,
+                                                                      const ConnectFn& c) {
+    auto       s     = scratch(p, port, c);
+    auto&      db    = s.db();
+    const bool mysql = db.dialect() == schemata::Dialect::mysql;
+
+    // A rule only the server knows the print of: MySQL prints a cast with its
+    // character set, MariaDB prints LENGTH as octet_length.
+    schemata::Column id;
+    id.name        = "id";
+    id.type        = schemata::ColumnType::int64;
+    id.primary_key = true;
+    schemata::Column a;
+    a.name = "a";
+    a.type = schemata::ColumnType::int32;
+    schemata::Column text;
+    text.name       = "s";
+    text.type       = schemata::ColumnType::text;
+    text.max_length = 20;
+    text.nullable   = true;
+    schemata::Column notes;
+    notes.name     = "notes";
+    notes.type     = schemata::ColumnType::text;
+    notes.nullable = true;
+    schemata::Table table;
+    table.name    = "ck_printed";
+    table.columns = {id, a, text, notes};
+    table.checks.push_back(schemata::TableCheck{
+        "CK_ck_printed_rule", mysql ? "CAST(a AS CHAR) <> 'x'" : "LENGTH(s) < 10"});
+    schemata::Model model;
+    model.add_table(std::move(table));
+    (void)schemata::ensure_schema(db, model);
+
+    const auto clean = [&](std::string_view what) {
+        const auto drift = schemata::verify_schema(db, model);
+        if (!drift.empty()) {
+            ::sch_test::fail(__FILE__, __LINE__, std::string(what) + ": " + drift.report());
+        }
+    };
+    clean("as it stands");
+
+    db.execute("SET SESSION default_tmp_storage_engine = MEMORY");
+    clean("default_tmp_storage_engine = MEMORY");
+    db.execute("SET SESSION default_tmp_storage_engine = InnoDB");
+
+    if (!mysql) {
+        return;
+    }
+    db.execute("SET SESSION sql_require_primary_key = 1");
+    clean("sql_require_primary_key = 1");
+    db.execute("SET SESSION sql_require_primary_key = 0");
+
+    db.execute("START TRANSACTION READ ONLY");
+    const auto unasked = schemata::verify_schema(db, model);
+    db.execute("ROLLBACK");
+    if (unasked.report().find("the server could not print the model's rule (") ==
+            std::string::npos ||
+        unasked.report().find("(mysql 1792)), so it is compared as written") ==
+            std::string::npos) {
+        ::sch_test::fail(__FILE__, __LINE__, "read only: " + unasked.report());
+    }
+    clean("after the read-only transaction");
+}
+
 /// A compound CHECK split in two under its name and a new one, and joined back:
 /// each is one replacement, once, and then nothing. Joined back, the second
 /// CHECK the model no longer declares is left where it is, as any CHECK the

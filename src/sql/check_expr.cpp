@@ -130,7 +130,8 @@ namespace {
 }
 
 /// One operator as the canonical form spells it, where the engines spell it
-/// two ways: MySQL's `&&` is AND, and MariaDB prints `%` as `MOD`.
+/// two ways: MySQL's `&&` is AND, and MariaDB prints `%` as `MOD` (which is
+/// only read as an operator on the MySQL family).
 [[nodiscard]] std::string_view canonical_operator(std::string_view op) noexcept {
     if (op == "&&") {
         return "AND";
@@ -141,9 +142,9 @@ namespace {
     return op;
 }
 
-/// A function as the canonical form names it, where an engine prints a
-/// synonym of the one written: MariaDB's `ucase` for `upper`, `lcase` for
-/// `lower`.
+/// A function as the canonical form names it, where MariaDB prints a synonym
+/// of the one written: `ucase` for `upper`, `lcase` for `lower`. MySQL family
+/// only, and only for a name a call follows: a column may be called `lcase`.
 [[nodiscard]] std::string canonical_function(std::string name) {
     if (name == "UCASE") {
         return "UPPER";
@@ -167,7 +168,8 @@ namespace {
 /// that writes `||` and means OR is not portable in the first place.
 class Parser {
 public:
-    explicit Parser(const std::vector<SqlToken>& tokens) noexcept : tokens_(tokens) {}
+    Parser(const std::vector<SqlToken>& tokens, bool mysql_family) noexcept
+        : tokens_(tokens), mysql_(mysql_family) {}
 
     /// The canonical form, or nothing when this is not an expression it knows.
     [[nodiscard]] std::optional<std::string> run() {
@@ -191,6 +193,10 @@ private:
     using Rule = std::optional<std::string> (Parser::*)();
 
     const std::vector<SqlToken>& tokens_;
+
+    /// Whether the functions and operators are the MySQL family's: there
+    /// `MOD(a, b)` is `a % b`, and on SQLite it is `fmod`, another function.
+    bool mysql_ = false;
     std::size_t                  at_ = 0;
     bool                         ok_ = true;
 
@@ -442,7 +448,10 @@ private:
     }
 
     std::optional<std::string> multiplicative() {
-        return binary(&Parser::unary, {"*", "/", "%", "MOD", "DIV"});
+        if (mysql_) {
+            return binary(&Parser::unary, {"*", "/", "%", "MOD", "DIV"});
+        }
+        return binary(&Parser::unary, {"*", "/", "%"});
     }
 
     std::optional<std::string> unary() {
@@ -575,16 +584,20 @@ private:
         }
 
         ++at_;
-        const std::string name = canonical_function(spell(token));
+        std::string name = spell(token);
 
         if (symbol("(")) {
+            if (mysql_) {
+                name = canonical_function(std::move(name));
+            }
             auto arguments = call_arguments();
             if (!arguments) {
                 return std::nullopt;
             }
-            // The two a server prints as an operator: MySQL's `MOD(a, 2)` is
-            // `a % 2`, and its `a REGEXP b` comes back `regexp_like(a, b)`.
-            if (arguments->size() == 2 && (name == "MOD" || name == "REGEXP_LIKE")) {
+            // The two MySQL prints as an operator: `MOD(a, 2)` is `a % 2`,
+            // and `a REGEXP b` comes back `regexp_like(a, b)`.
+            if (mysql_ && arguments->size() == 2 &&
+                (name == "MOD" || name == "REGEXP_LIKE")) {
                 return joined((*arguments)[0], name == "MOD" ? "%" : "REGEXP",
                               (*arguments)[1]);
             }
@@ -695,12 +708,13 @@ private:
 
 } // namespace
 
-std::string normalise_check(std::string_view expression, bool backslash_escapes) {
+std::string normalise_check(std::string_view expression, bool backslash_escapes,
+                            bool mysql_family) {
     const auto tokens = without_introducers(tokenize(expression, backslash_escapes));
     if (tokens.empty()) {
         return {};
     }
-    Parser     parser(tokens);
+    Parser     parser(tokens, mysql_family);
     const auto canonical = parser.run();
     return canonical ? *canonical : flat(tokens);
 }
@@ -727,12 +741,13 @@ std::string mysql_check_clause(std::string_view clause) {
     return out;
 }
 
-std::vector<std::string> check_terms(std::string_view expression, bool backslash_escapes) {
+std::vector<std::string> check_terms(std::string_view expression, bool backslash_escapes,
+                                     bool mysql_family) {
     const auto tokens = without_introducers(tokenize(expression, backslash_escapes));
     if (tokens.empty()) {
         return {};
     }
-    Parser     parser(tokens);
+    Parser     parser(tokens, mysql_family);
     const auto canonical = parser.run();
     if (!canonical) {
         return {flat(tokens)};

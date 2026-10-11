@@ -32,9 +32,12 @@ namespace schemata::detail {
 /// both shapes reach one form: `NOT` over a comparison is the inverse
 /// comparison (`NOT (a > 5)` is `a <= 5`) and over an IS the other IS;
 /// `a NOT LIKE b`, `NOT IN` and `NOT BETWEEN` are the NOT of the positive;
-/// `&&` is AND; `MOD(a, b)` and `a MOD b` are `a % b`; `regexp_like(a, b)`
-/// is `a REGEXP b`; `ucase`/`lcase` are `upper`/`lower`; TRUE and FALSE are
-/// 1 and 0, but after IS; `DATE'x'` is `DATE 'x'`; and CASE is parsed. What
+/// `&&` is AND; TRUE and FALSE are 1 and 0, but after IS; `DATE'x'` is
+/// `DATE 'x'`; and CASE is parsed. With `mysql_family`, and only there, where
+/// the functions are the MySQL family's: `MOD(a, b)` and `a MOD b` are
+/// `a % b` (on SQLite `mod()` is `fmod`, another function), `regexp_like(a,
+/// b)` is `a REGEXP b`, and the functions `ucase`/`lcase` are `upper`/`lower`
+/// -- a column of either name is itself. What
 /// the server alone knows -- MariaDB's `LENGTH` being `octet_length`, a cast
 /// printed with its character set -- the differ asks the server about. See
 /// `SnapshotTable::canonical_checks`.
@@ -52,7 +55,8 @@ namespace schemata::detail {
 /// given. Both sides of a comparison are read with the same setting, so a
 /// model's literal and the server's print of it arrive at one value.
 [[nodiscard]] std::string normalise_check(std::string_view expression,
-                                          bool             backslash_escapes = false);
+                                          bool             backslash_escapes = false,
+                                          bool             mysql_family      = false);
 
 /// A MySQL `CHECK_CLAUSE` as the server printed the expression.
 ///
@@ -80,8 +84,9 @@ namespace schemata::detail {
 /// Only AND. OR, XOR and NOT do not distribute that way, and are one term.
 /// An expression that does not parse is one term, in its fallback form.
 ///
-/// `backslash_escapes` as for `normalise_check`.
+/// `backslash_escapes` and `mysql_family` as for `normalise_check`.
 [[nodiscard]] std::vector<std::string> check_terms(std::string_view expression,
-                                                   bool             backslash_escapes = false);
+                                                   bool             backslash_escapes = false,
+                                                   bool             mysql_family      = false);
 
 } // namespace schemata::detail

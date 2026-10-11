@@ -53,8 +53,8 @@ void same_on_server(const char* file, int line, std::string_view model,
                     std::string_view catalog, bool mysql) {
     const auto clause = mysql ? schemata::detail::mysql_check_clause(catalog)
                               : std::string(catalog);
-    const auto left   = normalise_check(model, true);
-    const auto right  = normalise_check(clause, true);
+    const auto left   = normalise_check(model, true, true);
+    const auto right  = normalise_check(clause, true, true);
     if (left != right) {
         sch_test::fail(file, line,
                        std::string(model) + " -> " + left + ", but " + std::string(catalog) +
@@ -64,8 +64,8 @@ void same_on_server(const char* file, int line, std::string_view model,
 
 /// Two rules a server keeps apart, read as it reads them.
 void differ_on_servers(const char* file, int line, std::string_view a, std::string_view b) {
-    const auto left  = normalise_check(a, true);
-    const auto right = normalise_check(b, true);
+    const auto left  = normalise_check(a, true, true);
+    const auto right = normalise_check(b, true, true);
     if (left == right) {
         sch_test::fail(file, line,
                        std::string(a) + " and " + std::string(b) + " both -> " + left);
@@ -283,6 +283,23 @@ TEST(core, check_reads_the_servers_operator_spellings) {
     DIFFER("a DIV 2 = 1", "a / 2 = 1");
     DIFFER("MOD(a, 2) = 0", "MOD(a, 3) = 0");
     DIFFER("upper(s) <> 'Q'", "lower(s) <> 'Q'");
+}
+
+TEST(core, check_reads_a_synonym_only_as_a_function) {
+    // A column may be called `lcase`; only a call is the function.
+    DIFFER_ON_SERVERS("lcase > 0", "lower > 0");
+    DIFFER_ON_SERVERS("ucase <> 'Q'", "upper <> 'Q'");
+    SAME_ON_MARIADB("lcase(s) <> 'q'", "lcase(`s`) <> 'q'");
+}
+
+TEST(core, check_reads_mod_as_the_remainder_on_the_mysql_family_alone) {
+    // On SQLite `mod()` is `fmod`, which takes the remainder of reals too,
+    // and `MOD` is no operator.
+    DIFFER("MOD(a, 2) = 0", "a % 2 = 0");
+    DIFFER("regexp_like(s, 'x')", "s REGEXP 'x'");
+    DIFFER("lcase(s) <> 'q'", "lower(s) <> 'q'");
+    SAME_ON_MYSQL("MOD(a, 2) = 0", "((`a` % 2) = 0)");
+    SAME_ON_MARIADB("a % 2 = 0", "`a` MOD 2 = 0");
 }
 
 TEST(core, check_keeps_a_truth_value_after_is) {
