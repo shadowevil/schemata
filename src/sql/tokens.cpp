@@ -146,7 +146,7 @@ std::vector<SqlToken> tokenize(std::string_view sql, bool backslash_escapes) {
             token.text = std::string(1, c);
             ++i;
             static constexpr std::string_view pairs[] = {">=", "<=", "<>", "!=", "==",
-                                                         "||", "<<", ">>", "->"};
+                                                         "||", "&&", "<<", ">>", "->"};
             for (const auto pair : pairs) {
                 if (sql.substr(token.begin, 2) == pair) {
                     token.text = std::string(pair);

@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <schemata/core/types.h>
@@ -368,6 +369,19 @@ struct SnapshotTable {
     /// Last among the members, so an initialiser written before it existed
     /// still means what it meant.
     std::vector<SnapshotInboundKey> referenced_from{};
+
+    /// MySQL family only: how the server prints a CHECK the model declares on
+    /// this table, by the expression as the model writes it, where the differ
+    /// had to ask. Filled by `ensure_schema()` and `verify_schema()`, never by
+    /// `read_schema()`, and only for a model CHECK under the name of a live one
+    /// whose expression reads as another rule here -- a spelling the
+    /// normaliser does not know the server's print of, such as MariaDB's
+    /// `LENGTH` printed `octet_length`. The server is asked by building the
+    /// rule on a temporary table and reading it back. The differ compares the
+    /// print rather than the model's text, so a rule spelled another way is
+    /// not taken for a redefined one. Empty, every CHECK is compared as the
+    /// model writes it.
+    std::vector<std::pair<std::string, std::string>> canonical_checks{};
 
     [[nodiscard]] const SnapshotColumn*     find_column(std::string_view wanted) const;
     [[nodiscard]] const SnapshotIndex*      find_index(std::string_view wanted) const;

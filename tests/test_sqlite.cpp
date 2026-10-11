@@ -3753,6 +3753,38 @@ TEST(sqlite, a_check_changed_under_its_own_name_is_an_additive_rebuild) {
     }
 }
 
+TEST(sqlite, a_second_unnamed_check_beside_a_column_is_the_databases_own) {
+    // An unnamed CHECK beside a column is the model's column CHECK only where
+    // it is the one there. Beside another, it was taken for the model's rule
+    // redefined and the rebuild dropped it.
+    auto db = memory_db();
+    db->execute("CREATE TABLE ck_pair (id INTEGER PRIMARY KEY, tier INTEGER NOT NULL "
+                "CHECK (tier > 0) CHECK (tier < 100))");
+    db->execute("INSERT INTO ck_pair (id, tier) VALUES (1, 5)");
+
+    Column id;
+    id.name        = "id";
+    id.type        = ColumnType::int64;
+    id.primary_key = true;
+    Column tier;
+    tier.name  = "tier";
+    tier.type  = ColumnType::int32;
+    tier.check = "tier > 0";
+    Table table;
+    table.name    = "ck_pair";
+    table.columns = {id, tier};
+    Model model;
+    model.add_table(std::move(table));
+
+    const auto drift = schemata::verify_schema(*db, model);
+    if (!drift.empty()) {
+        sch_test::fail(__FILE__, __LINE__, drift.report());
+    }
+    CHECK_EQ(schemata::ensure_schema(*db, model).applied, std::size_t{0});
+    CHECK_THROWS_AS(db->execute("INSERT INTO ck_pair (id, tier) VALUES (2, 100)"),
+                    schemata::check_violation);
+}
+
 TEST(sqlite, a_new_foreign_key_every_row_meets_is_an_additive_rebuild) {
     // The pilot's R35 on SQLite. A new key means a rebuild, which copies every
     // row and then checks the keys; an orphan rolls it back. So the table is

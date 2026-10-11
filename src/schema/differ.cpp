@@ -2039,23 +2039,39 @@ struct DesiredCheck {
     return check_escapes(dialect) && session_escapes;
 }
 
+/// The model's CHECKs. Each is compared as the server printed it where the run
+/// asked the server (`SnapshotTable::canonical_checks`), and as the model
+/// writes it otherwise.
 [[nodiscard]] std::vector<DesiredCheck> desired_checks(const Table& table, Dialect dialect,
-                                                       bool session_escapes) {
+                                                       bool                 session_escapes,
+                                                       const SnapshotTable* actual = nullptr) {
     const bool escapes = model_escapes(dialect, session_escapes);
+    const auto desired = [&](std::string name, const std::string& expression,
+                             std::string column) {
+        std::string_view compared = expression;
+        bool             read     = escapes;
+        if (actual != nullptr) {
+            for (const auto& [model, printed] : actual->canonical_checks) {
+                if (model == expression) {
+                    compared = printed;
+                    read     = check_escapes(dialect);
+                    break;
+                }
+            }
+        }
+        return DesiredCheck{std::move(name), expression,
+                            detail::normalise_check(compared, read), std::move(column),
+                            detail::check_terms(compared, read)};
+    };
     std::vector<DesiredCheck> out;
     for (const auto& column : table.columns) {
         if (column.check) {
-            out.push_back(DesiredCheck{column_check_name(table.name, column.name),
-                                       *column.check,
-                                       detail::normalise_check(*column.check, escapes),
-                                       column.name,
-                                       detail::check_terms(*column.check, escapes)});
+            out.push_back(desired(column_check_name(table.name, column.name), *column.check,
+                                  column.name));
         }
     }
     for (const auto& check : table.checks) {
-        out.push_back(DesiredCheck{check.name, check.expression,
-                                   detail::normalise_check(check.expression, escapes), {},
-                                   detail::check_terms(check.expression, escapes)});
+        out.push_back(desired(check.name, check.expression, {}));
     }
     return out;
 }
@@ -2105,9 +2121,10 @@ struct DesiredCheck {
 /// and the `>= 0` an unsigned integer carries where the engine has no unsigned
 /// type. What a regenerated table would hold.
 [[nodiscard]] std::set<std::string> declared_terms(const Table& wanted, Dialect dialect,
-                                                   bool session_escapes) {
+                                                   bool                 session_escapes,
+                                                   const SnapshotTable* actual = nullptr) {
     std::set<std::string> declared;
-    for (auto& check : desired_checks(wanted, dialect, session_escapes)) {
+    for (auto& check : desired_checks(wanted, dialect, session_escapes, actual)) {
         declared.insert(check.terms.begin(), check.terms.end());
     }
     for (const auto& column : wanted.columns) {
@@ -2118,35 +2135,65 @@ struct DesiredCheck {
     return declared;
 }
 
-/// Whether the model redefines this live CHECK: declares one under its name
-/// that says something else, compared term by term. On SQLite, which keeps a
-/// column's CHECK unnamed beside the column, one on a column the model gives
-/// a CHECK of its own, where the model declares no longer every rule in it.
+/// The model's CHECK that redefines this live one, or nothing: one under its
+/// name that says something else, compared term by term.
+///
+/// Matched by name, without regard to ASCII case, as the servers match one.
+/// Two other places a CHECK of the model's own stands without its name:
+///
+///   - MariaDB, a CHECK written beside a column (`LEVEL = 'Column'`), which
+///     the server names after the column -- what Schemata wrote for a
+///     column's CHECK before rc.12. It is that column's CHECK.
+///   - SQLite, which keeps a column's CHECK unnamed beside the column. It is
+///     that column's CHECK only where it is the one unnamed CHECK there, and
+///     redefined only where the model no longer declares every rule in it: a
+///     second one beside it is the database's own, and stays.
 ///
 /// Helbreath's HB-0451. Such a CHECK was left where it was, as one the model
 /// does not declare, and the model's added beside it under the same name:
 /// the server refused the duplicate (MySQL 3822, MariaDB 1826), and a SQLite
 /// rebuild counted the old rule as a loss and was destructive for a CHECK
 /// only loosened. It goes as a retired one does, and the model's is added.
-[[nodiscard]] bool redefined_by_model(const SnapshotCheck&             live,
-                                      const std::vector<DesiredCheck>& desired,
-                                      const std::set<std::string>&     declared,
-                                      bool                             escapes) {
+[[nodiscard]] const DesiredCheck* redefined_by_model(
+    const SnapshotCheck& live, const SnapshotTable& actual,
+    const std::vector<DesiredCheck>& desired, const std::set<std::string>& declared,
+    bool escapes) {
     const auto terms = detail::check_terms(live.expression, escapes);
     const std::set<std::string> said(terms.begin(), terms.end());
-    for (const auto& check : desired) {
-        if (!live.name.empty()) {
-            if (same_name(check.name, live.name)) {
-                return std::set<std::string>(check.terms.begin(), check.terms.end()) != said;
+    const auto says_else = [&](const DesiredCheck& check) -> const DesiredCheck* {
+        const std::set<std::string> says(check.terms.begin(), check.terms.end());
+        return says != said ? &check : nullptr;
+    };
+    if (live.column_level) {
+        for (const auto& check : desired) {
+            if (!check.column.empty() && same_name(check.column, live.name)) {
+                return says_else(check);
             }
-        } else if (!live.column.empty() && !check.column.empty() &&
-                   same_name(check.column, live.column)) {
-            return !std::all_of(said.begin(), said.end(), [&](const std::string& t) {
-                return declared.contains(t);
-            });
         }
     }
-    return false;
+    if (!live.name.empty()) {
+        for (const auto& check : desired) {
+            if (same_name(check.name, live.name)) {
+                return says_else(check);
+            }
+        }
+        return nullptr;
+    }
+    if (live.column.empty() ||
+        std::count_if(actual.checks.begin(), actual.checks.end(), [&](const SnapshotCheck& c) {
+            return c.name.empty() && same_name(c.column, live.column);
+        }) != 1) {
+        return nullptr;
+    }
+    for (const auto& check : desired) {
+        if (!check.column.empty() && same_name(check.column, live.column)) {
+            const bool kept = std::all_of(said.begin(), said.end(), [&](const std::string& t) {
+                return declared.contains(t);
+            });
+            return kept ? nullptr : &check;
+        }
+    }
+    return nullptr;
 }
 
 /// The live CHECKs that go: those the model retired and does not still
@@ -2161,10 +2208,10 @@ struct DesiredCheck {
     std::vector<const SnapshotCheck*> out;
     const bool escapes  = check_escapes(dialect);
     const bool modelled = model_escapes(dialect, session_escapes);
-    const auto declared = declared_terms(wanted, dialect, session_escapes);
-    const auto desired  = desired_checks(wanted, dialect, session_escapes);
+    const auto declared = declared_terms(wanted, dialect, session_escapes, &actual);
+    const auto desired  = desired_checks(wanted, dialect, session_escapes, &actual);
     for (const auto& live : actual.checks) {
-        if (redefined_by_model(live, desired, declared, escapes)) {
+        if (redefined_by_model(live, actual, desired, declared, escapes) != nullptr) {
             out.push_back(&live);
             continue;
         }
@@ -2194,6 +2241,54 @@ struct DesiredCheck {
     return out;
 }
 
+/// Whether this run's work on the table's columns reaches a column
+/// `expression` names: one it adds, drops or changes -- a retype, a collation
+/// move -- in `diff`, or one joining or leaving the primary key. Read from the
+/// expression's tokens as `arriving_columns` reads them.
+[[nodiscard]] bool touches_columns(const SchemaDiff& diff, const Table& wanted,
+                                   const SnapshotTable& actual, std::string_view expression,
+                                   bool escapes) {
+    std::vector<std::string> wanted_key;
+    for (const Column* column : wanted.key_columns()) {
+        wanted_key.push_back(column->name);
+    }
+    std::vector<std::string> live_key;
+    for (const SnapshotColumn* column : actual.key_columns()) {
+        live_key.push_back(column->name);
+    }
+    const auto keyed = [](const std::vector<std::string>& key, std::string_view name) {
+        return std::any_of(key.begin(), key.end(),
+                           [&](const std::string& k) { return same_name(k, name); });
+    };
+
+    const auto tokens = detail::tokenize(expression, escapes);
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        const auto& token = tokens[i];
+        if ((token.kind != detail::SqlToken::Kind::word &&
+             token.kind != detail::SqlToken::Kind::identifier) ||
+            (token.kind == detail::SqlToken::Kind::word && i + 1 < tokens.size() &&
+             detail::is_symbol(tokens[i + 1], "("))) {
+            continue;
+        }
+        const std::string& name = token.text;
+        if (model_column(wanted, name) == nullptr && actual.find_column(name) == nullptr) {
+            continue;
+        }
+        if (keyed(wanted_key, name) != keyed(live_key, name)) {
+            return true;
+        }
+        for (const auto& op : diff.operations) {
+            const bool column_work = op.kind == OperationKind::add_column ||
+                                     op.kind == OperationKind::drop_column ||
+                                     op.kind == OperationKind::alter_column;
+            if (column_work && same_name(op.object, name)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /// The CHECKs the model declares and the table does not have.
 ///
 /// Only that direction, but for a CHECK the model retires or redefines under
@@ -2209,53 +2304,90 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
     // The two ways a live CHECK goes: retired by the model, or redefined by
     // it under the same name. Relaxing a rule keeps every row valid, so it is
     // widening; the model's rule in its place is added below, asked of the
-    // rows like any new one. The drop comes first, in its own phase: added
-    // beside the old one, it was refused as a duplicate name.
+    // rows like any new one.
+    //
+    // A redefined one is replaced in the statement that adds the model's:
+    // `DROP CHECK n, ADD CONSTRAINT n CHECK (...)`, which both servers make
+    // whole or not at all, so a row the new rule refuses leaves the old one
+    // standing. Added beside it, the model's was refused as a duplicate name
+    // (3822, 1826); dropped in a statement of its own, a failed ADD left the
+    // table with no CHECK. It goes in the teardown instead, ahead of the
+    // ADD, only where this run's column work reaches a column either rule
+    // names: a column it drops, which the old CHECK would hold up, a retype or
+    // a collation move the old CHECK would be held to.
     //
     // What goes no longer counts as enforced below, so a rule the model
     // declares that only the retired CHECK held -- one clause of a compound
     // one -- is added back.
     const bool escapes  = model_escapes(dialect, session_escapes);
     const auto retired  = retired_live_checks(wanted, actual, dialect, session_escapes);
-    const auto desired  = desired_checks(wanted, dialect, session_escapes);
-    const auto declares = declared_terms(wanted, dialect, session_escapes);
-    for (const SnapshotCheck* live : retired) {
-        auto description =
-            detail::format("drop retired CHECK ({}) from '{}'", live->expression, wanted.name);
-        if (redefined_by_model(*live, desired, declares, check_escapes(dialect))) {
-            description = detail::format(
-                "drop CHECK {}({}) from '{}', which the model redefines",
-                live->name.empty() ? std::string{} : detail::format("'{}' ", live->name),
-                live->expression, wanted.name);
+    const auto desired  = desired_checks(wanted, dialect, session_escapes, &actual);
+    const auto declares = declared_terms(wanted, dialect, session_escapes, &actual);
+
+    // The statement that takes `live` away: its DROP, or on MariaDB, for one
+    // written beside its column, the MODIFY that redefines the column without
+    // it. Empty where the column goes, and the CHECK with it.
+    const auto taking_away = [&](const SnapshotCheck& live) -> std::string {
+        if (dialect != Dialect::mariadb || !live.column_level) {
+            return drop_check_sql(wanted.name, live.name, dialect);
         }
-        if (rebuild != nullptr) {
-            rebuild->push_back(RebuildReason{std::move(description), Severity::widening});
-            continue;
+        // Named after its column, and only redefining the column drops it.
+        // The model's definition goes without any CHECK: the model's own rule
+        // for the column, if it has one, is added below as a constraint of its
+        // own, as it is beside a column CHECK kept.
+        const Column* column = model_column(wanted, live.name);
+        if (column == nullptr) {
+            return {};
+        }
+        return modify_column_sql(
+            wanted.name, as_redefined(*column, actual, dialect, retired, session_escapes),
+            dialect,
+            expected_collation(*column, actual.find_column(column->name), aliases, dialect));
+    };
+    const auto drop = [&](const SnapshotCheck& live, std::string description) {
+        auto statement = taking_away(live);
+        if (statement.empty()) {
+            return;
         }
         SchemaOperation op;
         op.kind     = OperationKind::drop_check;
         op.severity = Severity::widening;
         op.table    = wanted.name;
-        op.object   = live->name;
-        if (dialect == Dialect::mariadb && live->column_level) {
-            // Named after its column, and only redefining the column drops
-            // it. The model's definition goes without any CHECK: the model's
-            // own rule for the column, if it has one, is added below as a
-            // constraint of its own, as it is beside a column CHECK kept.
-            const Column* column = model_column(wanted, live->name);
-            if (column == nullptr) {
-                continue;  // the column goes, and the CHECK with it
-            }
-            op.statements.push_back(modify_column_sql(
-                wanted.name, as_redefined(*column, actual, dialect, retired, session_escapes),
-                dialect,
-                expected_collation(*column, actual.find_column(column->name), aliases,
-                                   dialect)));
-        } else {
-            op.statements.push_back(drop_check_sql(wanted.name, live->name, dialect));
-        }
+        op.object   = live.name;
+        op.statements.push_back(std::move(statement));
         op.description = std::move(description);
         diff.operations.push_back(std::move(op));
+    };
+
+    struct InPlace {
+        const SnapshotCheck* live;
+        const DesiredCheck*  by;
+        std::string          description;
+        bool                 done = false;
+    };
+    std::vector<InPlace> in_place;
+    for (const SnapshotCheck* live : retired) {
+        const DesiredCheck* by =
+            redefined_by_model(*live, actual, desired, declares, check_escapes(dialect));
+        auto description =
+            by == nullptr
+                ? detail::format("drop retired CHECK ({}) from '{}'", live->expression,
+                                 wanted.name)
+                : detail::format(
+                      "drop CHECK {}({}) from '{}', which the model redefines",
+                      live->name.empty() ? std::string{} : detail::format("'{}' ", live->name),
+                      live->expression, wanted.name);
+        if (rebuild != nullptr) {
+            rebuild->push_back(RebuildReason{std::move(description), Severity::widening});
+            continue;
+        }
+        if (by != nullptr &&
+            !touches_columns(diff, wanted, actual, live->expression, check_escapes(dialect)) &&
+            !touches_columns(diff, wanted, actual, by->expression, escapes)) {
+            in_place.push_back(InPlace{live, by, std::move(description)});
+            continue;
+        }
+        drop(*live, std::move(description));
     }
 
     const auto enforced = enforced_terms(actual, dialect, retired);
@@ -2272,8 +2404,9 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
         // with the table unchanged. So the table is asked: a rule no row
         // breaks costs nothing, and one some row breaks is a decision, not a
         // detail, and says how many.
-        auto description =
+        const auto added =
             detail::format("add CHECK ({}) to '{}'", check.expression, wanted.name);
+        auto description = added;
 
         // A column the same run adds is not there to be asked about, but
         // every row already there takes one value in it: NULL, or its
@@ -2401,10 +2534,38 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
         op.probes   = std::move(probes);
         op.table    = wanted.name;
         op.object   = check.name;
-        op.statements.push_back(
-            add_check_sql(wanted.name, check.name, check.expression, dialect));
+
+        const auto replacing =
+            std::find_if(in_place.begin(), in_place.end(),
+                         [&](const InPlace& r) { return !r.done && r.by == &check; });
+        if (replacing == in_place.end()) {
+            op.statements.push_back(
+                add_check_sql(wanted.name, check.name, check.expression, dialect));
+        } else {
+            // One statement: the DROP, or MariaDB's MODIFY, then the ADD.
+            replacing->done = true;
+            const auto& live = *replacing->live;
+            op.statements.push_back(
+                dialect == Dialect::mariadb && live.column_level
+                    ? detail::format("{}, ADD CONSTRAINT {} CHECK ({})", taking_away(live),
+                                     quote_identifier(check.name, dialect), check.expression)
+                    : replace_check_sql(wanted.name, live.name, check.name, check.expression,
+                                        dialect));
+            description = detail::format(
+                "replace CHECK '{}' ({}) on '{}' with ({}){}", live.name, live.expression,
+                wanted.name, check.expression,
+                std::string_view(description).substr(added.size()));
+        }
         op.description = std::move(description);
         diff.operations.push_back(std::move(op));
+    }
+
+    // Redefined, and the model's rule already enforced by another CHECK: the
+    // old one goes on its own.
+    for (auto& replaced : in_place) {
+        if (!replaced.done) {
+            drop(*replaced.live, std::move(replaced.description));
+        }
     }
 }
 
@@ -4915,6 +5076,35 @@ void lift_foreign_keys_around_retyped_columns(SchemaDiff& diff, std::vector<int>
 bool detail::retypes_column(const Column& wanted, const SnapshotColumn& live,
                             const Collations& aliases, Dialect dialect) {
     return schemata::retypes_column(wanted, live, aliases, dialect);
+}
+
+std::vector<detail::CheckToPrint> detail::checks_to_print(const Model&          model,
+                                                         const SchemaSnapshot& snapshot,
+                                                         Dialect               dialect) {
+    std::vector<CheckToPrint> out;
+    if (!is_mysql_family(dialect)) {
+        return out;
+    }
+    for (const auto& table : model.tables()) {
+        const SnapshotTable* live = snapshot.find(table.name);
+        if (live == nullptr || live->checks.empty()) {
+            continue;
+        }
+        const auto desired  = desired_checks(table, dialect, snapshot.backslash_escapes);
+        const auto declared = declared_terms(table, dialect, snapshot.backslash_escapes);
+        for (const auto& check : live->checks) {
+            const DesiredCheck* by =
+                redefined_by_model(check, *live, desired, declared, check_escapes(dialect));
+            if (by == nullptr ||
+                std::any_of(out.begin(), out.end(), [&](const CheckToPrint& asked) {
+                    return asked.table == &table && asked.expression == by->expression;
+                })) {
+                continue;
+            }
+            out.push_back(CheckToPrint{&table, live->name, by->expression});
+        }
+    }
+    return out;
 }
 
 namespace {

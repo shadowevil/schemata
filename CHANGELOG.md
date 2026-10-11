@@ -103,29 +103,69 @@ its name and took a new expression, `CK_appearance_colors_usage` going from
 `ADD CONSTRAINT`. MySQL refused the duplicate name (3822), MariaDB the same
 (1826), after the statements before it had committed.
 
-- **The live CHECK is dropped and the model's added in its place.** The
-  differ left a live CHECK the model does not declare where it was, as it
-  leaves one an adopted database has, and matched the model's by what it
-  says, never by its name; so the new rule was a CHECK to add, and the old
-  one under the same name was nobody's to drop. A live CHECK the model
-  declares under its name, saying something else term by term, now goes as a
-  retired one does: `ALTER TABLE t DROP CHECK name` on MySQL, `DROP
-  CONSTRAINT name` on MariaDB, with the teardown, then `ALTER TABLE t ADD
-  CONSTRAINT name CHECK (...)` with the buildup. A column's own CHECK is
-  matched under the name `CREATE TABLE` gives it (`CK_<table>_<column>`).
+- **The live CHECK is replaced in one statement.** The differ left a live
+  CHECK the model does not declare where it was, as it leaves one an adopted
+  database has, and matched the model's by what it says, never by its name;
+  so the new rule was a CHECK to add, and the old one under the same name was
+  nobody's to drop. A live CHECK the model declares under its name, without
+  regard to case, and that says something else term by term, is now replaced:
+  `ALTER TABLE t DROP CHECK name, ADD CONSTRAINT name CHECK (...)` on MySQL,
+  `DROP CONSTRAINT name, ADD ...` on MariaDB. Both servers make the statement
+  whole or not at all, so a row the new rule refuses fails it (3819, 4025)
+  with the old CHECK still in place. A column's own CHECK is matched under
+  the name `CREATE TABLE` gives it (`CK_<table>_<column>`).
+- **In two statements where the run changes a column either rule names** --
+  drops it, adds it, retypes it, moves its collation, or moves it into or
+  out of the primary key. The old CHECK goes in the teardown, ahead of the
+  column work it would hold up (both servers refuse to drop a column a CHECK
+  over two columns names, MySQL 3959, MariaDB 1054) or be held to, and the
+  model's is added after it.
+  A failed ADD then leaves the table without that CHECK until the run is
+  made again.
 - **Classed as before.** The drop is widening. The add is asked of the rows
   (R35): with none breaking the new rule it is additive, so a CHECK only
   loosened needs no `allow_destructive`; tightened past a row, it is refused
   before anything is sent, naming how many and the first.
+- **A rule the server prints in another shape is not a redefinition.** A
+  CHECK is compared as the server prints it, and the servers rewrite it:
+  MySQL prints `NOT (a > 5)` as `a <= 5`, `MOD(a, 2)` as `a % 2`, `&&` as
+  `and`, `s REGEXP 'x'` as `regexp_like(s, 'x')`, `s NOT LIKE 'x'` as
+  `not(s like 'x')`, `DATE '2020-01-01'` without the space; MariaDB prints
+  `upper` as `ucase`, `LENGTH` as `octet_length`, `%` as `MOD`, TRUE and
+  FALSE as 1 and 0. Before, a model spelling one of these and its print read
+  as two rules, which was reported as drift and refused as a duplicate name
+  on every run; with replacement it would have been a silent table copy on
+  every run instead. The normaliser now reads each of these shapes but
+  MariaDB's `LENGTH`, and CASE. Where a CHECK under a live one's name still
+  reads as another rule, the server is asked: the rule is built on a
+  temporary table and read back with `SHOW CREATE TABLE`, and that print is
+  compared. Only such a CHECK pays for it -- three statements, about a
+  millisecond on a local server -- and none in the steady state. A rule the
+  server will not build there, or a session that may not make a temporary
+  table, is compared as the model writes it.
 - **SQLite rebuilds the table, as for any CHECK change**, and no longer
   counts the old rule as something the rebuild loses: a loosened CHECK was
   destructive there. A column's CHECK, which SQLite keeps unnamed beside the
-  column, is matched by its column.
-- **Spelled another way, it is the same rule**, and nothing is sent; once
-  replaced, `verify_schema()` is empty and a second run sends nothing.
-- Pinned on MySQL, MariaDB and SQLite, for a table CHECK and a column's, by
-  `a_check_changed_under_its_own_name_is_replaced` and
-  `a_check_changed_under_its_own_name_is_an_additive_rebuild`.
+  column, is matched by its column where it is the only unnamed CHECK there.
+- **MariaDB: a column's CHECK written beside it**, which the server names
+  after the column -- how Schemata wrote one before rc.12 -- is the column's
+  CHECK. Where the model gives the column another rule it is replaced, the
+  MODIFY that alone drops it and the model's ADD in one statement, where it
+  was kept beside the model's and went on holding the rows to the old rule.
+- **Once replaced**, `verify_schema()` is empty and a second run sends
+  nothing.
+- Pinned on MySQL and MariaDB by
+  `a_check_changed_under_its_own_name_is_replaced` (the statement, the rows
+  kept, a tightened rule refused, and told to go ahead, refused by the server
+  with the old CHECK standing),
+  `a_check_the_server_prints_another_way_is_not_replaced` (thirteen
+  spellings), `a_check_split_or_joined_under_its_name_is_replaced_once`,
+  `a_check_redefined_under_its_name_in_another_case_is_replaced`,
+  `a_check_redefined_as_its_column_goes_is_dropped_first` and
+  `a_check_redefined_as_its_column_moves_is_dropped_first`; on MariaDB by
+  `a_column_level_check_from_before_rc12_is_replaced`; on SQLite by
+  `a_check_changed_under_its_own_name_is_an_additive_rebuild` and
+  `a_second_unnamed_check_beside_a_column_is_the_databases_own`.
 
 ### Upgrading from rc.16
 
@@ -152,6 +192,21 @@ its name and took a new expression, `CK_appearance_colors_usage` going from
   Where it says something else, the next run replaces it, though another
   CHECK on the table already enforced the model's rule and the run sent
   nothing before. A CHECK under any other name is left alone, as it was.
+  Splitting a compound CHECK in two, one keeping the name, or joining two
+  into the one under the name, is a replacement once; the CHECK the model
+  stops naming when two are joined stays, until it is retired.
+- **On MariaDB, a column's CHECK written beside it is the model's column
+  CHECK.** Where the model gives the column a rule of its own and it is
+  another, the next run replaces the live one, which was kept beside the
+  model's before. A column the model gives no CHECK keeps its live one.
+- **On SQLite, a column holding two unnamed CHECKs is left as it is.** Neither
+  is taken for the model's column CHECK redefined; where the model's rule is
+  another, it is added in the rebuild, which names the old ones it would lose
+  and is destructive.
+- **`verify_schema()` and `ensure_schema()` may make a temporary table** on
+  the MySQL family, `__schemata_check_print`, and drop it in the same call,
+  where a model CHECK under a live one's name reads as another rule. A
+  session that may not make one is not refused.
 - **Nothing to rebuild beyond the usual.** Nothing a consumer can see
   changes: the public symbols, the headers and the runtime library the
   archives ask for are as they were. `sch_core` defines one more internal

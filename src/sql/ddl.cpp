@@ -897,6 +897,14 @@ std::string drop_check_sql(std::string_view table, std::string_view name, Dialec
                           quote(name, dialect));
 }
 
+std::string replace_check_sql(std::string_view table, std::string_view from,
+                              std::string_view name, std::string_view expression,
+                              Dialect dialect) {
+    return detail::format("{}, ADD CONSTRAINT {} CHECK ({})",
+                          drop_check_sql(table, from, dialect), quote(name, dialect),
+                          expression);
+}
+
 std::string drop_foreign_key_sql(std::string_view table, std::string_view name,
                                  Dialect dialect) {
     if (!is_mysql_family(dialect)) {

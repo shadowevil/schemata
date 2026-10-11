@@ -227,14 +227,70 @@ TEST(core, check_reads_a_qualified_column) {
 }
 
 TEST(core, check_falls_back_rather_than_guessing) {
-    // CASE has a shape this parser does not know. The fallback is the flat
+    // A cast has a shape this parser does not know. The fallback is the flat
     // token stream, which still sees through quoting and spacing -- it just
     // cannot see through a redundant bracket. Two spellings that differ only
     // by one then look like drift, which costs a rebuild and says so; the
-    // alternative is a parser that half understands CASE and quietly gets it
-    // wrong, which costs a wrong answer from verify_schema.
-    SAME("CASE WHEN a THEN 1 ELSE 0 END = 1", "case when `a` then 1 else 0 end = 1");
-    DIFFER("CASE WHEN a THEN 1 ELSE 0 END = 1", "(CASE WHEN a THEN 1 ELSE 0 END = 1)");
+    // alternative is a parser that half understands a cast and quietly gets
+    // it wrong, which costs a wrong answer from verify_schema.
+    SAME("CAST(a AS CHAR) = '1'", "cast(`a` as char) = '1'");
+    DIFFER("CAST(a AS CHAR) = '1'", "(CAST(a AS CHAR) = '1')");
+}
+
+TEST(core, check_reads_case) {
+    SAME("CASE WHEN a > 1 THEN 1 ELSE 0 END = 1",
+         "((case when (`a` > 1) then 1 else 0 end) = 1)");
+    SAME("CASE a WHEN 1 THEN 'x' END = 'x'", "(case `a` when 1 then 'x' end) = 'x'");
+    DIFFER("CASE WHEN a > 1 THEN 1 ELSE 0 END = 1", "CASE WHEN a > 1 THEN 0 ELSE 1 END = 1");
+    DIFFER("CASE WHEN a THEN 1 END = 1", "CASE WHEN a THEN 1 ELSE 0 END = 1");
+}
+
+// The shapes the servers print a rule back in that mean exactly what the
+// model wrote (SCH-0033). Each was taken for a CHECK redefined under its name,
+// and replaced, a table copy, on every run.
+
+TEST(core, check_folds_not_into_a_comparison) {
+    SAME_ON_MYSQL("NOT (a > 5)", "(`a` <= 5)");
+    SAME_ON_MARIADB("NOT (a > 5)", "`a` <= 5");
+    SAME("NOT a = 5", "a <> 5");
+    SAME("NOT (a <> 5)", "a = 5");
+    SAME("NOT (a < 5)", "a >= 5");
+    SAME("NOT (a >= 5)", "a < 5");
+    SAME("NOT (a <= 5)", "a > 5");
+    SAME("NOT (s IS NULL)", "s IS NOT NULL");
+    SAME("NOT (s IS NOT NULL)", "s IS NULL");
+    DIFFER("NOT (a > 5)", "a < 5");
+    DIFFER("NOT (a AND b)", "NOT a AND NOT b");
+}
+
+TEST(core, check_reads_a_negated_operator_as_the_not_of_it) {
+    SAME_ON_MYSQL("s NOT LIKE 'x%'", R"((not((`s` like _utf8mb4'x%'))))");
+    SAME_ON_MARIADB("s NOT LIKE 'x%'", "`s`  not like 'x%'");
+    SAME("a NOT IN (1, 2)", "NOT (a IN (1, 2))");
+    SAME("a NOT BETWEEN 1 AND 5", "NOT (a BETWEEN 1 AND 5)");
+    DIFFER("a NOT IN (1, 2)", "a IN (1, 2)");
+}
+
+TEST(core, check_reads_the_servers_operator_spellings) {
+    SAME_ON_MYSQL("a > 0 && a < 100", "((`a` > 0) and (`a` < 100))");
+    SAME_ON_MYSQL("MOD(a, 2) = 0 OR a % 3 = 0", "(((`a` % 2) = 0) or ((`a` % 3) = 0))");
+    SAME_ON_MARIADB("MOD(a, 2) = 0 OR a % 3 = 0", "`a` MOD 2 = 0 or `a` MOD 3 = 0");
+    SAME_ON_MYSQL("s REGEXP '^[a-z]+$'", R"(regexp_like(`s`,_utf8mb4'^[a-z]+$'))");
+    SAME_ON_MARIADB("upper(s) <> 'Q'", "ucase(`s`) <> 'Q'");
+    SAME_ON_MARIADB("lower(s) <> 'q'", "lcase(`s`) <> 'q'");
+    SAME_ON_MARIADB("TRUE AND a <> FALSE", "1 and `a` <> 0");
+    SAME_ON_MYSQL("d >= DATE '2020-01-01'", R"((`d` >= DATE'2020-01-01'))");
+    DIFFER("a DIV 2 = 1", "a / 2 = 1");
+    DIFFER("MOD(a, 2) = 0", "MOD(a, 3) = 0");
+    DIFFER("upper(s) <> 'Q'", "lower(s) <> 'Q'");
+}
+
+TEST(core, check_keeps_a_truth_value_after_is) {
+    // On SQLite `2 IS TRUE` holds and `2 IS 1` does not.
+    DIFFER("x IS TRUE", "x IS 1");
+    DIFFER("x IS NOT FALSE", "x IS NOT 0");
+    SAME("x IS TRUE", "x is true");
+    SAME("x = TRUE", "x = 1");
 }
 
 TEST(core, check_normalises_nothing_out_of_nothing) {
@@ -285,6 +341,6 @@ TEST(core, check_terms_leave_everything_but_and_whole) {
 }
 
 TEST(core, check_terms_of_something_that_does_not_parse_are_the_whole_of_it) {
-    CHECK_EQ(check_terms("CASE WHEN a THEN 1 END = 1 AND b > 0").size(), std::size_t{1});
+    CHECK_EQ(check_terms("CAST(a AS CHAR) = '1' AND b > 0").size(), std::size_t{1});
     CHECK(check_terms("").empty());
 }

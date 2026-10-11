@@ -28,6 +28,17 @@ namespace schemata::detail {
 /// changes what the literal is, and every operator parenthesised whether it
 /// needed it or not -- and the two canonical forms are what get compared.
 ///
+/// Where a server prints a rule in another shape that means exactly the same,
+/// both shapes reach one form: `NOT` over a comparison is the inverse
+/// comparison (`NOT (a > 5)` is `a <= 5`) and over an IS the other IS;
+/// `a NOT LIKE b`, `NOT IN` and `NOT BETWEEN` are the NOT of the positive;
+/// `&&` is AND; `MOD(a, b)` and `a MOD b` are `a % b`; `regexp_like(a, b)`
+/// is `a REGEXP b`; `ucase`/`lcase` are `upper`/`lower`; TRUE and FALSE are
+/// 1 and 0, but after IS; `DATE'x'` is `DATE 'x'`; and CASE is parsed. What
+/// the server alone knows -- MariaDB's `LENGTH` being `octet_length`, a cast
+/// printed with its character set -- the differ asks the server about. See
+/// `SnapshotTable::canonical_checks`.
+///
 /// **What it does not do is understand SQL.** An expression it cannot parse
 /// falls back to the flat token stream, parentheses and all. That direction
 /// is the safe one: two spellings of the same thing may then look different,

@@ -257,6 +257,16 @@ private:
 [[nodiscard]] std::string drop_check_sql(std::string_view table, std::string_view name,
                                          Dialect dialect);
 
+/// Replace a CHECK in one statement, MySQL family only: `drop_check_sql()`'s
+/// DROP of `from` and `, ADD CONSTRAINT <name> CHECK (<expression>)`. Both
+/// servers apply the two together or not at all, so a row the new rule
+/// refuses fails the statement (MySQL 3819, MariaDB 4025) with the old CHECK
+/// still in place -- where a DROP and an ADD run apart leave the table with
+/// none. `name` may be `from`.
+[[nodiscard]] std::string replace_check_sql(std::string_view table, std::string_view from,
+                                            std::string_view name, std::string_view expression,
+                                            Dialect dialect);
+
 /// True when a single integer identity primary key must be declared inline.
 ///
 /// SQLite's `AUTOINCREMENT` is only legal on a column declared exactly

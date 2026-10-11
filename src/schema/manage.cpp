@@ -24,6 +24,7 @@
 #include <schemata/sql/ddl.h>
 
 #include "core/format.h"
+#include "sql/tokens.h"
 
 namespace schemata {
 
@@ -189,6 +190,108 @@ void settle_alignment(driver::Connection& c, const Alignment& wanted) {
     }
     out += value.size() > shown_bytes ? "'..." : "'";
     return out;
+}
+
+/// The clause of CHECK `name` in a `SHOW CREATE TABLE`, between the
+/// parentheses after its `CONSTRAINT <name> CHECK`, or nothing.
+[[nodiscard]] std::optional<std::string> printed_check(std::string_view create,
+                                                       std::string_view name) {
+    const auto tokens = detail::tokenize(create, true);
+    for (std::size_t i = 0; i + 3 < tokens.size(); ++i) {
+        if (!detail::is_keyword(tokens[i], "CONSTRAINT") ||
+            tokens[i + 1].kind != detail::SqlToken::Kind::identifier ||
+            tokens[i + 1].text != name || !detail::is_keyword(tokens[i + 2], "CHECK") ||
+            !detail::is_symbol(tokens[i + 3], "(")) {
+            continue;
+        }
+        int depth = 0;
+        for (std::size_t j = i + 3; j < tokens.size(); ++j) {
+            depth += detail::is_symbol(tokens[j], "(") ? 1 : 0;
+            depth -= detail::is_symbol(tokens[j], ")") ? 1 : 0;
+            if (depth == 0) {
+                const std::size_t from = tokens[i + 3].end;
+                return std::string(create.substr(from, tokens[j].begin - from));
+            }
+        }
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+/// Ask the server how it prints each model CHECK the differ would otherwise
+/// take for a redefinition (`detail::checks_to_print`), and keep the print in
+/// the snapshot (`SnapshotTable::canonical_checks`) for the differ to compare.
+///
+/// The rule is built on a temporary table holding the model's columns --
+/// bare, without key, identity, default or CHECK of their own, each under the
+/// collation the live column has -- read back with `SHOW CREATE TABLE`, and
+/// the table dropped. A temporary table is the session's alone: no other
+/// session sees it, it commits nothing, it is not in the catalog, and a
+/// server read-only for everything else still makes one. Both servers keep a
+/// CHECK on one, under any name. Only a CHECK that reads as redefined pays
+/// for it, three statements each; one that reads as itself, the usual case,
+/// asks nothing. A rule the server refuses there, or a session that may not
+/// make a temporary table, leaves that CHECK compared as the model writes it.
+void print_checks(driver::Connection& connection, const Model& model,
+                  SchemaSnapshot& snapshot) {
+    const auto dialect = connection.dialect();
+    const auto asks    = detail::checks_to_print(model, snapshot, dialect);
+    if (asks.empty()) {
+        return;
+    }
+    const auto table = quote_identifier(
+        detail::format("{}check_print", internal_table_prefix), dialect);
+    const auto rule  = detail::format("{}rule", internal_table_prefix);
+    const auto drop  = detail::format("DROP TEMPORARY TABLE IF EXISTS {}", table);
+    for (const auto& ask : asks) {
+        auto live = std::find_if(
+            snapshot.tables.begin(), snapshot.tables.end(),
+            [&](const SnapshotTable& t) { return t.name == ask.live_table; });
+        if (live == snapshot.tables.end()) {
+            continue;
+        }
+        std::string columns;
+        for (const auto& column : ask.table->columns) {
+            Column bare        = column;
+            bare.primary_key   = false;
+            bare.identity      = false;
+            bare.autoincrement = false;
+            bare.unique        = false;
+            bare.on_update_now = false;
+            bare.check.reset();
+            bare.default_sql.reset();
+            bare.collation.clear();
+            const SnapshotColumn* now = live->find_column(column.name);
+            columns += columns.empty() ? "" : ", ";
+            columns += column_definition_sql(bare, dialect, false,
+                                             now != nullptr ? now->collation : std::string{});
+        }
+        try {
+            connection.execute(drop);
+            connection.execute(detail::format(
+                "CREATE TEMPORARY TABLE {} ({}, CONSTRAINT {} CHECK ({}))", table, columns,
+                quote_identifier(rule, dialect), ask.expression));
+            std::string create;
+            {
+                auto stmt = connection.prepare(detail::format("SHOW CREATE TABLE {}", table));
+                create    = stmt->step() ? stmt->get_string(1) : std::string{};
+            }
+            connection.execute(drop);
+            if (auto printed = printed_check(create, rule)) {
+                live->canonical_checks.emplace_back(ask.expression, std::move(*printed));
+            }
+        } catch (const connection_error&) {
+            throw;
+        } catch (const database_error&) {
+            try {
+                connection.execute(drop);
+            } catch (const connection_error&) {
+                throw;
+            } catch (const database_error&) {
+                // Nothing was made, or the session cannot drop it either.
+            }
+        }
+    }
 }
 
 /// Put each operation's questions about its rows to the table: the empty
@@ -650,8 +753,10 @@ void guard_versioned_tables(const SchemaSnapshot& snapshot, const Model& model,
             case OperationKind::create_index:
                 return is_unique_index(op.table, op.object);
             case OperationKind::drop_check:
+            case OperationKind::add_check:
                 // A CHECK MariaDB holds as a column's goes by redefining the
-                // column, which is a column change like any other.
+                // column, which is a column change like any other -- on its
+                // own, or in the statement that adds the model's in its place.
                 return std::any_of(op.statements.begin(), op.statements.end(),
                                    [](const std::string& sql) {
                                        return sql.find(" MODIFY COLUMN ") != std::string::npos;
@@ -1871,9 +1976,10 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
     const detail::SchemaLock lock(connection, options.lock_timeout_seconds,
                                   "building the schema of");
 
-    const auto snapshot = read_schema(connection);
+    auto snapshot = read_schema(connection);
+    print_checks(connection, model, snapshot);
     guard_storage_engines(snapshot, model);
-    result.diff         = diff_schema(model, snapshot, connection.dialect(), options);
+    result.diff   = diff_schema(model, snapshot, connection.dialect(), options);
 
     // After the diff, so it judges what this run would actually change. An
     // old server is a reason to refuse the column it cannot store, not a
@@ -2077,7 +2183,8 @@ SchemaDiff verify_schema(driver::Connection& connection, const Model& model,
     guard_bindings(model, bindings, connection.dialect());
     guard_folded_table_names(connection, model);
 
-    const auto snapshot = read_schema(connection);
+    auto snapshot = read_schema(connection);
+    print_checks(connection, model, snapshot);
     guard_storage_engines(snapshot, model);
     guard_strict_tables(connection, snapshot, model);
 

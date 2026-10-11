@@ -2524,9 +2524,11 @@ inline void a_check_holding_a_string_literal_reads_back_as_itself(std::string_vi
 }
 
 /// `ck_tiers (id, tier INT NOT NULL)`, holding `rule` -- on the column when
-/// `on_column`, as `CK_ck_tiers_tier`, and over the row as `CK_ck_tiers_range`
-/// otherwise.
-inline schemata::Model tier_model(std::string_view rule, bool on_column) {
+/// `on_column`, as `CK_ck_tiers_tier`, and over the row as `name` otherwise --
+/// and each of `more` over the row, `{name, rule}`.
+inline schemata::Model tier_model(
+    std::string_view rule, bool on_column, std::string_view name = "CK_ck_tiers_range",
+    const std::vector<std::pair<std::string, std::string>>& more = {}) {
     schemata::Column id;
     id.name        = "id";
     id.type        = schemata::ColumnType::int64;
@@ -2541,37 +2543,58 @@ inline schemata::Model tier_model(std::string_view rule, bool on_column) {
     table.name    = "ck_tiers";
     table.columns = {id, tier};
     if (!on_column) {
-        table.checks.push_back(schemata::TableCheck{"CK_ck_tiers_range", std::string(rule)});
+        table.checks.push_back(schemata::TableCheck{std::string(name), std::string(rule)});
+    }
+    for (const auto& [also, says] : more) {
+        table.checks.push_back(schemata::TableCheck{also, says});
     }
     schemata::Model model;
     model.add_table(std::move(table));
     return model;
 }
 
-/// The CHECKs `ck_tiers` holds, `name: clause` a line, as the server prints them.
-inline std::string tier_checks(schemata::driver::Connection& db) {
+/// The CHECKs `table` holds, `name: clause` a line, as the server prints them.
+inline std::string tier_checks(schemata::driver::Connection& db,
+                               std::string_view              table = "ck_tiers") {
     std::string out;
     const auto  snapshot = schemata::read_schema(db);
-    for (const auto& check : snapshot.find("ck_tiers")->checks) {
+    for (const auto& check : snapshot.find(table)->checks) {
         out += std::format("{}: {}\n", check.name, check.expression);
     }
     return out;
 }
 
-/// How many rows `ck_tiers` holds.
-inline std::int64_t tier_rows(schemata::driver::Connection& db) {
-    auto stmt = db.prepare("SELECT COUNT(*) FROM ck_tiers");
+/// How many rows `table` holds.
+inline std::int64_t tier_rows(schemata::driver::Connection& db,
+                              std::string_view              table = "ck_tiers") {
+    auto stmt = db.prepare(std::format("SELECT COUNT(*) FROM {}", table));
     return stmt->step() ? stmt->get_int64(0) : -1;
+}
+
+/// Every statement a run sent, in order.
+inline std::vector<std::string> statements_of(const schemata::EnsureResult& result) {
+    std::vector<std::string> sent;
+    for (const auto& op : result.diff.operations) {
+        sent.insert(sent.end(), op.statements.begin(), op.statements.end());
+    }
+    return sent;
+}
+
+/// How a server spells dropping CHECK `name` from `table`.
+inline std::string check_dropped(schemata::driver::Connection& db, std::string_view table,
+                                 std::string_view name) {
+    const auto keyword = db.dialect() == schemata::Dialect::mysql ? "CHECK" : "CONSTRAINT";
+    return std::format("ALTER TABLE `{}` DROP {} `{}`", table, keyword, name);
 }
 
 /// Helbreath's HB-0451. A CHECK the model kept under its name and gave a new
 /// expression was added again under that name, and the server refused the
-/// duplicate (3822) with the run half made. The live one is dropped first and
-/// the new one added after, every row kept: loosened, it is made without
-/// being asked; tightened past a row, it is refused before anything is sent,
-/// naming the row; and once made, a second run sends nothing. Spelled another
-/// way, it is the same rule and nothing is done. On the column and over the
-/// row alike.
+/// duplicate (3822) with the run half made. It is replaced in one statement,
+/// every row kept: loosened, it is made without being asked; tightened past a
+/// row, it is refused before anything is sent, naming the row, and told to go
+/// ahead anyway the server refuses the whole statement and the old rule
+/// stands; once made, a second run sends nothing. Spelled another way, it is
+/// the same rule and nothing is done. On the column and over the row alike.
 inline void a_check_changed_under_its_own_name_is_replaced(std::string_view p,
                                                            std::uint16_t    port,
                                                            const ConnectFn& c) {
@@ -2600,19 +2623,11 @@ inline void a_check_changed_under_its_own_name_is_replaced(std::string_view p,
             ::sch_test::fail(__FILE__, __LINE__, what + " loosened: " + drift.report());
         }
         const auto made = schemata::ensure_schema(db, loose, again);
-        std::vector<std::string> sent;
-        for (const auto& op : made.diff.operations) {
-            sent.insert(sent.end(), op.statements.begin(), op.statements.end());
-        }
         const std::vector<std::string> expected{
-            std::format("ALTER TABLE `ck_tiers` DROP {} `{}`",
-                        db.dialect() == schemata::Dialect::mysql ? "CHECK" : "CONSTRAINT",
-                        name),
-            std::format("ALTER TABLE `ck_tiers` ADD CONSTRAINT `{}` CHECK (tier BETWEEN 1 "
-                        "AND 6)",
-                        name),
+            std::format("{}, ADD CONSTRAINT `{}` CHECK (tier BETWEEN 1 AND 6)",
+                        check_dropped(db, "ck_tiers", name), name),
         };
-        if (sent != expected) {
+        if (statements_of(made) != expected) {
             ::sch_test::fail(__FILE__, __LINE__, what + " sent: " + made.diff.report());
         }
         CHECK_NOTHROW(db.execute("INSERT INTO ck_tiers (id, tier) VALUES (2, 6)"));
@@ -2621,7 +2636,8 @@ inline void a_check_changed_under_its_own_name_is_replaced(std::string_view p,
         CHECK_EQ(tier_rows(db), std::int64_t{2});
         const auto loosened = tier_checks(db);
         if (loosened.find(name + ":") == std::string::npos ||
-            loosened.find('6') == std::string::npos || loosened.find('5') != std::string::npos) {
+            loosened.find('6') == std::string::npos ||
+            loosened.find('5') != std::string::npos) {
             ::sch_test::fail(__FILE__, __LINE__, what + " held: " + loosened);
         }
         const auto settled = schemata::verify_schema(db, loose);
@@ -2640,6 +2656,16 @@ inline void a_check_changed_under_its_own_name_is_replaced(std::string_view p,
         }
         CHECK_EQ(tier_checks(db), loosened);
 
+        // Told to go ahead, the server refuses the one statement (3819,
+        // 4025), and the rule the rows were held to is still there.
+        schemata::DiffOptions anyway = again;
+        anyway.allow_destructive     = true;
+        CHECK_THROWS_AS((void)schemata::ensure_schema(db, tight, anyway),
+                        schemata::database_error);
+        CHECK_EQ(tier_checks(db), loosened);
+        CHECK_THROWS_AS(db.execute("INSERT INTO ck_tiers (id, tier) VALUES (3, 7)"),
+                        schemata::check_violation);
+
         db.execute("UPDATE ck_tiers SET tier = 4");
         CHECK_NOTHROW(schemata::ensure_schema(db, tight, again));
         CHECK_THROWS_AS(db.execute("INSERT INTO ck_tiers (id, tier) VALUES (3, 5)"),
@@ -2647,6 +2673,178 @@ inline void a_check_changed_under_its_own_name_is_replaced(std::string_view p,
         CHECK(schemata::verify_schema(db, tight).empty());
         CHECK_EQ(tier_rows(db), std::int64_t{2});
     }
+}
+
+/// A rule the server prints in another shape than the model wrote it is the
+/// same rule: no drift, and a second run sends nothing. Each of these reads
+/// back otherwise -- `NOT (a > 5)` as `a <= 5`, `MOD` and MariaDB's `%` as
+/// each other, `regexp_like`, `ucase`, `octet_length`, `true` as `1` -- and
+/// each was taken for a CHECK redefined under its name and replaced on every
+/// run. The normaliser knows most of them; the server is asked about the rest
+/// (`LENGTH` on MariaDB, a cast printed with its character set).
+inline void a_check_the_server_prints_another_way_is_not_replaced(std::string_view p,
+                                                                  std::uint16_t    port,
+                                                                  const ConnectFn& c) {
+    const std::vector<std::string> rules{
+        "NOT (a > 5)",
+        "NOT (a = 5) AND NOT (s IS NULL)",
+        "MOD(a, 2) = 0 OR a % 3 = 0",
+        "a > 0 && a < 100",
+        "(CASE WHEN a > 1 THEN 1 ELSE 0 END) = 1",
+        "d IS NULL OR d >= DATE '2020-01-01'",
+        "s IS NULL OR s REGEXP '^[a-z]+$'",
+        "s NOT LIKE 'x%'",
+        "a NOT IN (7, 8) AND a NOT BETWEEN 50 AND 60",
+        "s IS NULL OR upper(s) <> 'Q'",
+        "LENGTH(s) < 10",
+        "TRUE AND a <> FALSE",
+        "CAST(a AS CHAR) <> 'x'",
+    };
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    for (const auto& rule : rules) {
+        schemata::Column id;
+        id.name        = "id";
+        id.type        = schemata::ColumnType::int64;
+        id.primary_key = true;
+        schemata::Column a;
+        a.name = "a";
+        a.type = schemata::ColumnType::int32;
+        schemata::Column text;
+        text.name       = "s";
+        text.type       = schemata::ColumnType::text;
+        text.max_length = 20;
+        text.nullable   = true;
+        schemata::Column day;
+        day.name     = "d";
+        day.type     = schemata::ColumnType::date;
+        day.nullable = true;
+        schemata::Table table;
+        table.name    = "ck_spelled";
+        table.columns = {id, a, text, day};
+        table.checks.push_back(schemata::TableCheck{"CK_ck_spelled_rule", rule});
+        schemata::Model model;
+        model.add_table(std::move(table));
+
+        (void)schemata::ensure_schema(db, model, again);
+        const auto drift = schemata::verify_schema(db, model);
+        if (!drift.empty()) {
+            ::sch_test::fail(__FILE__, __LINE__,
+                             rule + " (" + tier_checks(db, "ck_spelled") + "): " +
+                                 drift.report());
+        }
+        CHECK_EQ(schemata::ensure_schema(db, model, again).applied, std::size_t{0});
+        db.execute("DROP TABLE ck_spelled");
+    }
+}
+
+/// A compound CHECK split in two under its name and a new one, and joined back:
+/// each is one replacement, once, and then nothing. Joined back, the second
+/// CHECK the model no longer declares is left where it is, as any CHECK the
+/// model does not name is.
+inline void a_check_split_or_joined_under_its_name_is_replaced_once(std::string_view p,
+                                                                    std::uint16_t    port,
+                                                                    const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    const auto joined        = tier_model("tier > 0 AND tier < 10", false);
+    const auto split = tier_model("tier > 0", false, "CK_ck_tiers_range",
+                                  {{"CK_ck_tiers_upper", "tier < 10"}});
+    (void)schemata::ensure_schema(db, joined);
+    db.execute("INSERT INTO ck_tiers (id, tier) VALUES (1, 5)");
+
+    const auto apart = schemata::ensure_schema(db, split, again);
+    const std::vector<std::string> expected{
+        std::format("{}, ADD CONSTRAINT `CK_ck_tiers_range` CHECK (tier > 0)",
+                    check_dropped(db, "ck_tiers", "CK_ck_tiers_range")),
+        "ALTER TABLE `ck_tiers` ADD CONSTRAINT `CK_ck_tiers_upper` CHECK (tier < 10)",
+    };
+    if (statements_of(apart) != expected) {
+        ::sch_test::fail(__FILE__, __LINE__, "split: " + apart.diff.report());
+    }
+    CHECK(schemata::verify_schema(db, split).empty());
+    CHECK_EQ(schemata::ensure_schema(db, split, again).applied, std::size_t{0});
+
+    const auto together = schemata::ensure_schema(db, joined, again);
+    const std::vector<std::string> rejoined{
+        std::format("{}, ADD CONSTRAINT `CK_ck_tiers_range` CHECK (tier > 0 AND tier < 10)",
+                    check_dropped(db, "ck_tiers", "CK_ck_tiers_range")),
+    };
+    if (statements_of(together) != rejoined) {
+        ::sch_test::fail(__FILE__, __LINE__, "joined: " + together.diff.report());
+    }
+    CHECK(tier_checks(db).find("CK_ck_tiers_upper:") != std::string::npos);
+    CHECK(schemata::verify_schema(db, joined).empty());
+    CHECK_EQ(schemata::ensure_schema(db, joined, again).applied, std::size_t{0});
+    CHECK_EQ(tier_rows(db), std::int64_t{1});
+}
+
+/// The name is matched as the servers match it, without regard to case: the
+/// live CHECK is replaced under the model's spelling, and the next run is
+/// clean.
+inline void a_check_redefined_under_its_name_in_another_case_is_replaced(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    (void)schemata::ensure_schema(db, tier_model("tier BETWEEN 1 AND 5", false));
+    db.execute("INSERT INTO ck_tiers (id, tier) VALUES (1, 5)");
+
+    const auto lower = tier_model("tier BETWEEN 1 AND 6", false, "ck_ck_tiers_range");
+    const auto made  = schemata::ensure_schema(db, lower, again);
+    const std::vector<std::string> expected{
+        std::format("{}, ADD CONSTRAINT `ck_ck_tiers_range` CHECK (tier BETWEEN 1 AND 6)",
+                    check_dropped(db, "ck_tiers", "CK_ck_tiers_range")),
+    };
+    if (statements_of(made) != expected) {
+        ::sch_test::fail(__FILE__, __LINE__, made.diff.report());
+    }
+    CHECK_NOTHROW(db.execute("INSERT INTO ck_tiers (id, tier) VALUES (2, 6)"));
+    CHECK(schemata::verify_schema(db, lower).empty());
+    CHECK_EQ(schemata::ensure_schema(db, lower, again).applied, std::size_t{0});
+}
+
+/// A CHECK redefined in the run that drops a column the old rule names goes
+/// in the teardown, ahead of the column: replaced in one statement after the
+/// DROP COLUMN, the old rule held the column up (MySQL 3959, MariaDB 1054).
+inline void a_check_redefined_as_its_column_goes_is_dropped_first(std::string_view p,
+                                                                  std::uint16_t    port,
+                                                                  const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    auto before              = tier_model("tier > 0 AND old > 0", false).tables().front();
+    schemata::Column old;
+    old.name = "old";
+    old.type = schemata::ColumnType::int32;
+    before.columns.push_back(old);
+    schemata::Model with_old;
+    with_old.add_table(std::move(before));
+    (void)schemata::ensure_schema(db, with_old);
+    db.execute("INSERT INTO ck_tiers (id, tier, old) VALUES (1, 5, 1)");
+
+    const auto after = tier_model("tier > 0 AND tier < 10", false);
+    schemata::DiffOptions dropping = again;
+    dropping.allow_destructive     = true;
+    const auto made                = schemata::ensure_schema(db, after, dropping);
+    const std::vector<std::string> expected{
+        check_dropped(db, "ck_tiers", "CK_ck_tiers_range"),
+        "ALTER TABLE `ck_tiers` DROP COLUMN `old`",
+        "ALTER TABLE `ck_tiers` ADD CONSTRAINT `CK_ck_tiers_range` CHECK (tier > 0 AND tier "
+        "< 10)",
+    };
+    if (statements_of(made) != expected) {
+        ::sch_test::fail(__FILE__, __LINE__, made.diff.report());
+    }
+    CHECK_EQ(tier_rows(db), std::int64_t{1});
+    CHECK(schemata::verify_schema(db, after).empty());
+    CHECK_EQ(schemata::ensure_schema(db, after, again).applied, std::size_t{0});
 }
 
 /// A session under `NO_BACKSLASH_ESCAPES` reads the model's `'a\b'` as the
@@ -5527,9 +5725,10 @@ inline std::string column_check_levels(schemata::driver::Connection& db) {
 /// MariaDB only. A CHECK written beside a column belongs to the column there,
 /// and a MODIFY without it drops it. A MODIFY carried the model's CHECK for
 /// the column instead: with none, widening the column dropped the live rule;
-/// with another, it replaced it without a word. The live rule is kept as it
-/// is, and the model's, where it is another, is added beside it as a
-/// constraint of its own.
+/// with another, it replaced it without a word. Where the model holds the
+/// column to nothing, the live rule is kept as it is. Where it holds it to
+/// another rule, the live one is the column's CHECK redefined (SCH-0033): it
+/// is replaced in one statement, and the report says so.
 inline void a_columns_own_check_survives_its_column_being_redefined(std::string_view p,
                                                                    std::uint16_t    port,
                                                                    const ConnectFn& c) {
@@ -5567,23 +5766,32 @@ inline void a_columns_own_check_survives_its_column_being_redefined(std::string_
         db.execute("CREATE TABLE ck_items (id BIGINT PRIMARY KEY, qty INT CHECK (qty > 0))");
         db.execute("INSERT INTO ck_items (id, qty) VALUES (1, 5)");
 
-        // Another rule: the live one kept, the model's added as its own.
+        // Another rule for the column: its own CHECK is the one the model
+        // redefines (SCH-0033), and goes with the MODIFY that alone drops it,
+        // the model's added as a constraint of its own. The run widens the
+        // column too, so the two go apart, the MODIFY first.
         const auto model = column_check_model("qty < 100");
         const auto drift = schemata::verify_schema(db, model);
         CHECK(!drift.has_destructive());
-        CHECK(drift.report().find("add CHECK (qty < 100) to 'ck_items'") != std::string::npos);
+        CHECK(drift.report().find("drop CHECK 'qty' (") != std::string::npos);
+        CHECK(drift.report().find("which the model redefines") != std::string::npos);
         CHECK_NOTHROW(schemata::ensure_schema(db, model, again));
-        CHECK_EQ(column_check_levels(db), std::string("CK_ck_items_qty:Table,qty:Column"));
-        CHECK_THROWS_AS(db.execute("INSERT INTO ck_items (id, qty) VALUES (2, 0)"),
-                        schemata::check_violation);
+        CHECK_EQ(column_check_levels(db), std::string("CK_ck_items_qty:Table"));
+        CHECK_NOTHROW(db.execute("INSERT INTO ck_items (id, qty) VALUES (2, 0)"));
         CHECK_THROWS_AS(db.execute("INSERT INTO ck_items (id, qty) VALUES (3, 500)"),
                         schemata::check_violation);
         CHECK(schemata::verify_schema(db, model).empty());
         CHECK_EQ(schemata::ensure_schema(db, model, again).applied, std::size_t{0});
+    }
+    {
+        auto  s  = scratch(p, port, c);
+        auto& db = s.db();
+        db.execute("CREATE TABLE ck_items (id BIGINT PRIMARY KEY, qty INT CHECK (qty > 0))");
+        db.execute("INSERT INTO ck_items (id, qty) VALUES (1, 5)");
 
-        // Retired, the live one goes with the MODIFY that alone drops it, and
-        // the model's stays.
-        const auto base = column_check_model("qty < 100");
+        // Retired, the model holding the column to nothing, it goes with the
+        // MODIFY that alone drops it.
+        const auto base = column_check_model("");
         schemata::Model retiring;
         for (auto table : base.tables()) {
             table.retired_checks.push_back("qty > 0");
@@ -5591,7 +5799,7 @@ inline void a_columns_own_check_survives_its_column_being_redefined(std::string_
         }
         CHECK(!schemata::verify_schema(db, retiring).has_destructive());
         CHECK_NOTHROW(schemata::ensure_schema(db, retiring, again));
-        CHECK_EQ(column_check_levels(db), std::string("CK_ck_items_qty:Table"));
+        CHECK_EQ(column_check_levels(db), std::string());
         CHECK_NOTHROW(db.execute("INSERT INTO ck_items (id, qty) VALUES (4, 0)"));
         CHECK(schemata::verify_schema(db, retiring).empty());
         CHECK_EQ(schemata::ensure_schema(db, retiring, again).applied, std::size_t{0});
@@ -9933,6 +10141,81 @@ inline void a_rule_the_model_opts_into_is_applied_by_ensure_and_verify(std::stri
     CHECK(schemata::verify_schema(db, model).empty());
     CHECK_THROWS_AS((void)schemata::verify_schema(db, model, {}, {}, rule),
                     schemata::schema_error);
+}
+
+/// A CHECK redefined in the run that moves a column it names to another
+/// collation goes ahead of the MODIFY, and the model's is added after it,
+/// asked of the rows under the new collation: kept, the old rule was held to
+/// the column through the move.
+inline void a_check_redefined_as_its_column_moves_is_dropped_first(std::string_view p,
+                                                                   std::uint16_t    port,
+                                                                   const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    const auto coded         = [](std::string_view alias, std::string_view rule) {
+        auto model = code_model(alias);
+        auto table = model.tables().front();
+        table.checks.push_back(schemata::TableCheck{"CK_cm_codes_known", std::string(rule)});
+        schemata::Model out;
+        out.add_table(std::move(table));
+        for (const auto dialect : {schemata::Dialect::mysql, schemata::Dialect::mariadb}) {
+            out.collation("ci", dialect,
+                          dialect == schemata::Dialect::mysql ? "utf8mb4_0900_ai_ci"
+                                                              : "utf8mb4_general_ci")
+                .collation("bin", dialect, "utf8mb4_bin");
+        }
+        return out;
+    };
+    (void)schemata::ensure_schema(db, coded("ci", "code IN ('a', 'b')"));
+    db.execute("INSERT INTO cm_codes (id, code) VALUES (1, 'a')");
+
+    const auto moved = coded("bin", "code IN ('a', 'b', 'c')");
+    const auto made  = schemata::ensure_schema(db, moved, again);
+    const auto sent  = statements_of(made);
+    if (sent.size() != 3 || sent[0] != check_dropped(db, "cm_codes", "CK_cm_codes_known") ||
+        sent[1].find("MODIFY COLUMN `code`") == std::string::npos ||
+        sent[2] != "ALTER TABLE `cm_codes` ADD CONSTRAINT `CK_cm_codes_known` CHECK (code IN "
+                   "('a', 'b', 'c'))") {
+        ::sch_test::fail(__FILE__, __LINE__, made.diff.report());
+    }
+    CHECK_EQ(column_collation(db, "cm_codes", "code"), std::string("utf8mb4_bin"));
+    CHECK(schemata::verify_schema(db, moved).empty());
+    CHECK_EQ(schemata::ensure_schema(db, moved, again).applied, std::size_t{0});
+}
+
+/// MariaDB. A table built before rc.12 holds a column's CHECK written beside
+/// the column, which the server names after it and drops only by redefining
+/// the column. Redefined by the model, it is replaced in one statement -- the
+/// MODIFY that takes it off and the model's added as a constraint of its own
+/// -- where it was kept beside the model's, holding every row to the old rule.
+inline void a_column_level_check_from_before_rc12_is_replaced(std::string_view p,
+                                                              std::uint16_t    port,
+                                                              const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    db.execute("CREATE TABLE ck_tiers (id BIGINT NOT NULL PRIMARY KEY, tier INT NOT NULL "
+               "CHECK (tier BETWEEN 1 AND 5))");
+    db.execute("INSERT INTO ck_tiers (id, tier) VALUES (1, 5)");
+    CHECK(tier_checks(db).starts_with("tier: "));
+
+    const auto loose = tier_model("tier BETWEEN 1 AND 6", true);
+    const auto made  = schemata::ensure_schema(db, loose, again);
+    const auto sent  = statements_of(made);
+    if (sent.size() != 1 ||
+        !sent[0].starts_with("ALTER TABLE `ck_tiers` MODIFY COLUMN `tier` ") ||
+        !sent[0].ends_with(
+            ", ADD CONSTRAINT `CK_ck_tiers_tier` CHECK (tier BETWEEN 1 AND 6)")) {
+        ::sch_test::fail(__FILE__, __LINE__, made.diff.report());
+    }
+    CHECK_EQ(tier_checks(db), std::string("CK_ck_tiers_tier: `tier` between 1 and 6\n"));
+    CHECK_NOTHROW(db.execute("INSERT INTO ck_tiers (id, tier) VALUES (2, 6)"));
+    CHECK_EQ(tier_rows(db), std::int64_t{2});
+    CHECK(schemata::verify_schema(db, loose).empty());
+    CHECK_EQ(schemata::ensure_schema(db, loose, again).applied, std::size_t{0});
 }
 
 } // namespace sch_test::mysql_family

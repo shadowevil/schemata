@@ -108,6 +108,52 @@ namespace {
     return op == "=" || op == "<>" || op == "<" || op == "<=" || op == ">" || op == ">=";
 }
 
+/// The comparison that is true exactly where `op` is false, and NULL where it
+/// is NULL: what `NOT (a > 5)` is, and how MySQL prints it (`a <= 5`).
+[[nodiscard]] std::string_view inverse_comparison(std::string_view op) noexcept {
+    if (op == "=") {
+        return "<>";
+    }
+    if (op == "<>") {
+        return "=";
+    }
+    if (op == "<") {
+        return ">=";
+    }
+    if (op == ">=") {
+        return "<";
+    }
+    if (op == ">") {
+        return "<=";
+    }
+    return ">";  // "<="
+}
+
+/// One operator as the canonical form spells it, where the engines spell it
+/// two ways: MySQL's `&&` is AND, and MariaDB prints `%` as `MOD`.
+[[nodiscard]] std::string_view canonical_operator(std::string_view op) noexcept {
+    if (op == "&&") {
+        return "AND";
+    }
+    if (op == "MOD") {
+        return "%";
+    }
+    return op;
+}
+
+/// A function as the canonical form names it, where an engine prints a
+/// synonym of the one written: MariaDB's `ucase` for `upper`, `lcase` for
+/// `lower`.
+[[nodiscard]] std::string canonical_function(std::string name) {
+    if (name == "UCASE") {
+        return "UPPER";
+    }
+    if (name == "LCASE") {
+        return "LOWER";
+    }
+    return name;
+}
+
 /// Enough of SQL's expression grammar to re-parenthesise a CHECK.
 ///
 /// Precedence climbing, one function per level, lowest first. It parses to a
@@ -152,6 +198,16 @@ private:
     /// it joins -- flattened, so a chain of three is three terms.
     std::map<std::string, std::vector<std::string>> conjunctions_;
 
+    /// Every comparison and IS this parser built, by its canonical text: the
+    /// operands and the operator, so that a NOT over one can be folded into
+    /// it.
+    struct Compared {
+        std::string left;
+        std::string op;
+        std::string right;
+    };
+    std::map<std::string, Compared> compared_;
+
     [[nodiscard]] bool done() const noexcept { return at_ >= tokens_.size(); }
 
     [[nodiscard]] bool word(std::string_view keyword) const {
@@ -192,9 +248,34 @@ private:
         return out;
     }
 
-    /// One left-associative level: `next`, separated by any of `operators`.
-    std::optional<std::string> binary(Rule next, std::vector<std::string_view> operators,
-                                      bool keywords) {
+    /// A comparison or an IS, remembered so that `negated` can fold a NOT
+    /// over it.
+    std::string compare(const std::string& left, std::string_view op,
+                        const std::string& right) {
+        auto out       = joined(left, op, right);
+        compared_[out] = Compared{left, std::string(op), right};
+        return out;
+    }
+
+    /// `NOT operand`. Over a comparison it is the inverse comparison, and over
+    /// an IS the other IS: true, false and NULL exactly where the NOT is, and
+    /// the shape MySQL prints it in. Anything else keeps its NOT.
+    std::string negated(const std::string& operand) {
+        if (const auto found = compared_.find(operand); found != compared_.end()) {
+            const Compared parts = found->second;
+            if (is_comparison(parts.op)) {
+                return compare(parts.left, inverse_comparison(parts.op), parts.right);
+            }
+            if (parts.op == "IS" || parts.op == "IS NOT") {
+                return compare(parts.left, parts.op == "IS" ? "IS NOT" : "IS", parts.right);
+            }
+        }
+        return "(NOT " + operand + ")";
+    }
+
+    /// One left-associative level: `next`, separated by any of `operators`,
+    /// each a keyword or a symbol.
+    std::optional<std::string> binary(Rule next, std::vector<std::string_view> operators) {
         auto left = (this->*next)();
         if (!left) {
             return std::nullopt;
@@ -202,8 +283,8 @@ private:
         for (;;) {
             std::string_view found;
             for (const auto op : operators) {
-                if (keywords ? word(op) : symbol(op)) {
-                    found = op;
+                if (word(op) || symbol(op)) {
+                    found = canonical_operator(op);
                     break;
                 }
             }
@@ -228,13 +309,13 @@ private:
         }
     }
 
-    std::optional<std::string> expression() { return binary(&Parser::exclusive_or, {"OR"}, true); }
+    std::optional<std::string> expression() { return binary(&Parser::exclusive_or, {"OR"}); }
 
-    std::optional<std::string> exclusive_or() {
-        return binary(&Parser::conjunction, {"XOR"}, true);
+    std::optional<std::string> exclusive_or() { return binary(&Parser::conjunction, {"XOR"}); }
+
+    std::optional<std::string> conjunction() {
+        return binary(&Parser::negation, {"AND", "&&"});
     }
-
-    std::optional<std::string> conjunction() { return binary(&Parser::negation, {"AND"}, true); }
 
     std::optional<std::string> negation() {
         if (take_word("NOT")) {
@@ -242,7 +323,7 @@ private:
             if (!operand) {
                 return std::nullopt;
             }
-            return "(NOT " + *operand + ")";
+            return negated(*operand);
         }
         return comparison();
     }
@@ -263,17 +344,25 @@ private:
                 if (!right) {
                     return std::nullopt;
                 }
-                left = joined(*left, op, *right);
+                left = compare(*left, op, *right);
                 continue;
             }
 
             if (take_word("IS")) {
-                const bool negated = take_word("NOT");
-                auto       right   = bitwise_or();
+                const bool negative = take_word("NOT");
+                // `IS TRUE` is not `IS 1` -- on SQLite `2 IS TRUE` holds and
+                // `2 IS 1` does not -- so a truth value after IS keeps its
+                // name, where everywhere else it is the number it stands for.
+                std::optional<std::string> right;
+                if (word("TRUE") || word("FALSE") || word("UNKNOWN")) {
+                    right = spell(tokens_[at_++]);
+                } else {
+                    right = bitwise_or();
+                }
                 if (!right) {
                     return std::nullopt;
                 }
-                left = joined(*left, negated ? "IS NOT" : "IS", *right);
+                left = compare(*left, negative ? "IS NOT" : "IS", *right);
                 continue;
             }
 
@@ -286,7 +375,10 @@ private:
                 if (!list) {
                     return std::nullopt;
                 }
-                left = joined(*left, negated ? "NOT IN" : "IN", *list);
+                left = joined(*left, "IN", *list);
+                if (negated) {
+                    left = "(NOT " + *left + ")";
+                }
                 continue;
             }
 
@@ -304,12 +396,12 @@ private:
                 }
                 std::string out = "(";
                 out += *left;
-                out += negated ? " NOT BETWEEN " : " BETWEEN ";
+                out += " BETWEEN ";
                 out += *low;
                 out += " AND ";
                 out += *high;
                 out += ')';
-                left = out;
+                left = negated ? "(NOT " + out + ")" : out;
                 continue;
             }
 
@@ -327,9 +419,10 @@ private:
                 if (!right) {
                     return std::nullopt;
                 }
-                std::string op = negated ? "NOT " : "";
-                op += matcher;
-                left = joined(*left, op, *right);
+                left = joined(*left, matcher, *right);
+                if (negated) {
+                    left = "(NOT " + *left + ")";
+                }
                 continue;
             }
 
@@ -338,20 +431,18 @@ private:
         }
     }
 
-    std::optional<std::string> bitwise_or() { return binary(&Parser::bitwise_and, {"|"}, false); }
+    std::optional<std::string> bitwise_or() { return binary(&Parser::bitwise_and, {"|"}); }
 
-    std::optional<std::string> bitwise_and() { return binary(&Parser::shift, {"&"}, false); }
+    std::optional<std::string> bitwise_and() { return binary(&Parser::shift, {"&"}); }
 
-    std::optional<std::string> shift() {
-        return binary(&Parser::additive, {"<<", ">>"}, false);
-    }
+    std::optional<std::string> shift() { return binary(&Parser::additive, {"<<", ">>"}); }
 
     std::optional<std::string> additive() {
-        return binary(&Parser::multiplicative, {"+", "-", "||"}, false);
+        return binary(&Parser::multiplicative, {"+", "-", "||"});
     }
 
     std::optional<std::string> multiplicative() {
-        return binary(&Parser::unary, {"*", "/", "%"}, false);
+        return binary(&Parser::unary, {"*", "/", "%", "MOD", "DIV"});
     }
 
     std::optional<std::string> unary() {
@@ -459,23 +550,96 @@ private:
             break;
         }
 
-        // CASE, a subquery and a cast each have a shape of their own. Falling
-        // back on them is cheaper than being subtly wrong about them.
-        if (word("CASE") || word("SELECT") || word("EXISTS") || word("CAST")) {
+        if (word("CASE")) {
+            return case_expression();
+        }
+
+        // A subquery and a cast each have a shape of their own. Falling back
+        // on them is cheaper than being subtly wrong about them.
+        if (word("SELECT") || word("EXISTS") || word("CAST")) {
             return give_up();
         }
 
+        // The truth values are the numbers they stand for on every engine
+        // here, and MariaDB prints them so.
+        if (word("TRUE") || word("FALSE")) {
+            return std::string(is_keyword(tokens_[at_++], "TRUE") ? "1" : "0");
+        }
+
+        // A typed literal, `DATE '2020-01-01'`, which MySQL prints without the
+        // space.
+        if ((word("DATE") || word("TIME") || word("TIMESTAMP")) && at_ + 1 < tokens_.size() &&
+            tokens_[at_ + 1].kind == SqlToken::Kind::string) {
+            at_ += 2;
+            return spell(tokens_[at_ - 2]) + " " + spell(tokens_[at_ - 1]);
+        }
+
         ++at_;
-        const std::string name = spell(token);
+        const std::string name = canonical_function(spell(token));
 
         if (symbol("(")) {
             auto arguments = call_arguments();
             if (!arguments) {
                 return std::nullopt;
             }
-            return name + *arguments;
+            // The two a server prints as an operator: MySQL's `MOD(a, 2)` is
+            // `a % 2`, and its `a REGEXP b` comes back `regexp_like(a, b)`.
+            if (arguments->size() == 2 && (name == "MOD" || name == "REGEXP_LIKE")) {
+                return joined((*arguments)[0], name == "MOD" ? "%" : "REGEXP",
+                              (*arguments)[1]);
+            }
+            std::string out = name + "(";
+            for (std::size_t i = 0; i < arguments->size(); ++i) {
+                out += i == 0 ? "" : ", ";
+                out += (*arguments)[i];
+            }
+            return out + ')';
         }
         return qualified(name);
+    }
+
+    /// `CASE [operand] WHEN a THEN b ... [ELSE c] END`, every part an
+    /// expression.
+    std::optional<std::string> case_expression() {
+        take_word("CASE");
+        std::string out = "(CASE";
+        if (!word("WHEN")) {
+            auto operand = expression();
+            if (!operand) {
+                return std::nullopt;
+            }
+            out += " " + *operand;
+        }
+        bool any = false;
+        while (take_word("WHEN")) {
+            auto when = expression();
+            if (!when) {
+                return std::nullopt;
+            }
+            if (!take_word("THEN")) {
+                return give_up();
+            }
+            auto then = expression();
+            if (!then) {
+                return std::nullopt;
+            }
+            out += " WHEN " + *when + " THEN " + *then;
+            any = true;
+        }
+        if (!any) {
+            return give_up();
+        }
+        if (take_word("ELSE")) {
+            auto otherwise = expression();
+            if (!otherwise) {
+                return std::nullopt;
+            }
+            out += " ELSE " + *otherwise;
+        }
+        if (!take_word("END")) {
+            return give_up();
+        }
+        return out + " END)";
     }
 
     /// `schema.table.column`, which a CHECK may name even though nothing
@@ -492,21 +656,25 @@ private:
         return name;
     }
 
-    std::optional<std::string> call_arguments() {
+    /// A call's arguments, each in the canonical form.
+    std::optional<std::vector<std::string>> call_arguments() {
         if (!take_symbol("(")) {
-            return give_up();
+            (void)give_up();
+            return std::nullopt;
         }
+        std::vector<std::string> out;
         if (take_symbol(")")) {
-            return std::string("()");
+            return out;
         }
         // `count(*)` is the one argument that is not an expression.
         if (take_symbol("*")) {
             if (!take_symbol(")")) {
-                return give_up();
+                (void)give_up();
+                return std::nullopt;
             }
-            return std::string("(*)");
+            out.emplace_back("*");
+            return out;
         }
-        std::string out = "(";
         for (bool first = true;; first = false) {
             if (!first && !take_symbol(",")) {
                 break;
@@ -515,13 +683,13 @@ private:
             if (!item) {
                 return std::nullopt;
             }
-            out += first ? "" : ", ";
-            out += *item;
+            out.push_back(std::move(*item));
         }
         if (!take_symbol(")")) {
-            return give_up();
+            (void)give_up();
+            return std::nullopt;
         }
-        return out + ')';
+        return out;
     }
 };
 
