@@ -234,7 +234,10 @@ struct TableCheck {
     /// It takes no part in deciding whether a live constraint matches. That
     /// is done on the expression -- see `Column::check` -- because a name is
     /// exactly what a constraint an existing database already has will not
-    /// have in common with the model that adopts it.
+    /// have in common with the model that adopts it. It does decide what a
+    /// live constraint under the same name is: this one, and where it says
+    /// something else the model has redefined it, and the differ replaces
+    /// it.
     std::string name;
 
     /// The expression alone, without the keyword or its parentheses.

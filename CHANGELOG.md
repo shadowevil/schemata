@@ -95,6 +95,38 @@ debug record. The linker keeps one copy of each; an archive keeps all 29.
   when code in `src/` calls `std::format` rather than `detail::format`,
   naming the file and line; comments and string literals do not count.
 
+### A CHECK redefined under its own name is replaced (SCH-0033)
+
+What blocked the pilot's dev boot on rc.16 (its HB-0451): a model CHECK kept
+its name and took a new expression, `CK_appearance_colors_usage` going from
+`usage BETWEEN 1 AND 5` to `BETWEEN 1 AND 6`, and the upgrade sent only the
+`ADD CONSTRAINT`. MySQL refused the duplicate name (3822), MariaDB the same
+(1826), after the statements before it had committed.
+
+- **The live CHECK is dropped and the model's added in its place.** The
+  differ left a live CHECK the model does not declare where it was, as it
+  leaves one an adopted database has, and matched the model's by what it
+  says, never by its name; so the new rule was a CHECK to add, and the old
+  one under the same name was nobody's to drop. A live CHECK the model
+  declares under its name, saying something else term by term, now goes as a
+  retired one does: `ALTER TABLE t DROP CHECK name` on MySQL, `DROP
+  CONSTRAINT name` on MariaDB, with the teardown, then `ALTER TABLE t ADD
+  CONSTRAINT name CHECK (...)` with the buildup. A column's own CHECK is
+  matched under the name `CREATE TABLE` gives it (`CK_<table>_<column>`).
+- **Classed as before.** The drop is widening. The add is asked of the rows
+  (R35): with none breaking the new rule it is additive, so a CHECK only
+  loosened needs no `allow_destructive`; tightened past a row, it is refused
+  before anything is sent, naming how many and the first.
+- **SQLite rebuilds the table, as for any CHECK change**, and no longer
+  counts the old rule as something the rebuild loses: a loosened CHECK was
+  destructive there. A column's CHECK, which SQLite keeps unnamed beside the
+  column, is matched by its column.
+- **Spelled another way, it is the same rule**, and nothing is sent; once
+  replaced, `verify_schema()` is empty and a second run sends nothing.
+- Pinned on MySQL, MariaDB and SQLite, for a table CHECK and a column's, by
+  `a_check_changed_under_its_own_name_is_replaced` and
+  `a_check_changed_under_its_own_name_is_an_additive_rebuild`.
+
 ### Upgrading from rc.16
 
 - **If you copy the Debug archives somewhere -- vendor them into your tree --
@@ -116,6 +148,10 @@ debug record. The linker keeps one copy of each; an archive keeps all 29.
 - **An install holds the PDBs in `lib/`.** A script that lists what it takes
   from an install, or checks an install's contents, sees `.pdb` files it did
   not see before. A GCC or Clang build on Linux or macOS installs none.
+- **A live CHECK under the name of one the model declares is the model's.**
+  Where it says something else, the next run replaces it, though another
+  CHECK on the table already enforced the model's rule and the run sent
+  nothing before. A CHECK under any other name is left alone, as it was.
 - **Nothing to rebuild beyond the usual.** Nothing a consumer can see
   changes: the public symbols, the headers and the runtime library the
   archives ask for are as they were. `sch_core` defines one more internal

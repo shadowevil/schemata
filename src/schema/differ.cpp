@@ -2007,7 +2007,8 @@ struct DesiredCheck {
     /// the MySQL family too, so a table built in one run and one grown over
     /// several read back alike; a name somebody can read beats `t_chk_2`. A
     /// table already there under the server's names is matched all the same:
-    /// by what each CHECK says, never by its name.
+    /// by what each CHECK says, never by its name -- but one under this name
+    /// that says something else is this one redefined (`redefined_by_model`).
     std::string name;
 
     /// As the model wrote it, which is what gets emitted.
@@ -2117,22 +2118,56 @@ struct DesiredCheck {
     return declared;
 }
 
-/// The live CHECKs the model retired and does not still declare.
+/// Whether the model redefines this live CHECK: declares one under its name
+/// that says something else, compared term by term. On SQLite, which keeps a
+/// column's CHECK unnamed beside the column, one on a column the model gives
+/// a CHECK of its own, where the model declares no longer every rule in it.
 ///
-/// By name, as the server spells it, or by expression, compared as every
-/// CHECK here is: term by term, after the engine's rewriting is undone. A
-/// live CHECK every term of which the model still declares is not retired,
+/// Helbreath's HB-0451. Such a CHECK was left where it was, as one the model
+/// does not declare, and the model's added beside it under the same name:
+/// the server refused the duplicate (MySQL 3822, MariaDB 1826), and a SQLite
+/// rebuild counted the old rule as a loss and was destructive for a CHECK
+/// only loosened. It goes as a retired one does, and the model's is added.
+[[nodiscard]] bool redefined_by_model(const SnapshotCheck&             live,
+                                      const std::vector<DesiredCheck>& desired,
+                                      const std::set<std::string>&     declared,
+                                      bool                             escapes) {
+    const auto terms = detail::check_terms(live.expression, escapes);
+    const std::set<std::string> said(terms.begin(), terms.end());
+    for (const auto& check : desired) {
+        if (!live.name.empty()) {
+            if (same_name(check.name, live.name)) {
+                return std::set<std::string>(check.terms.begin(), check.terms.end()) != said;
+            }
+        } else if (!live.column.empty() && !check.column.empty() &&
+                   same_name(check.column, live.column)) {
+            return !std::all_of(said.begin(), said.end(), [&](const std::string& t) {
+                return declared.contains(t);
+            });
+        }
+    }
+    return false;
+}
+
+/// The live CHECKs that go: those the model retired and does not still
+/// declare, and those it redefines (`redefined_by_model`).
+///
+/// Retired by name, as the server spells it, or by expression, compared as
+/// every CHECK here is: term by term, after the engine's rewriting is undone.
+/// A live CHECK every term of which the model still declares is not retired,
 /// whatever the entry says -- the model's own rule wins.
 [[nodiscard]] std::vector<const SnapshotCheck*> retired_live_checks(
     const Table& wanted, const SnapshotTable& actual, Dialect dialect, bool session_escapes) {
     std::vector<const SnapshotCheck*> out;
-    if (wanted.retired_checks.empty()) {
-        return out;
-    }
     const bool escapes  = check_escapes(dialect);
     const bool modelled = model_escapes(dialect, session_escapes);
     const auto declared = declared_terms(wanted, dialect, session_escapes);
+    const auto desired  = desired_checks(wanted, dialect, session_escapes);
     for (const auto& live : actual.checks) {
+        if (redefined_by_model(live, desired, declared, escapes)) {
+            out.push_back(&live);
+            continue;
+        }
         const auto terms     = detail::check_terms(live.expression, escapes);
         const auto live_rule = detail::normalise_check(live.expression, escapes);
         const bool retired =
@@ -2161,8 +2196,9 @@ struct DesiredCheck {
 
 /// The CHECKs the model declares and the table does not have.
 ///
-/// Only that direction. A CHECK the database has and the model does not is
-/// left exactly where it is and never proposed for dropping -- the same
+/// Only that direction, but for a CHECK the model retires or redefines under
+/// its own name. Any other the database has and the model does not is left
+/// exactly where it is and never proposed for dropping -- the same
 /// stance the differ takes towards a trigger, a view or a table it did not
 /// write, and the reason a model may adopt a database that enforces more than
 /// it says. Where a rebuild would destroy one anyway, `rebuild_losses` names
@@ -2170,17 +2206,28 @@ struct DesiredCheck {
 void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
                  Dialect dialect, const Collations& aliases,
                  std::vector<RebuildReason>* rebuild, bool session_escapes) {
-    // The one way a live CHECK the model does not declare goes: retired by
-    // name. Relaxing a rule keeps every row valid, so it is widening.
+    // The two ways a live CHECK goes: retired by the model, or redefined by
+    // it under the same name. Relaxing a rule keeps every row valid, so it is
+    // widening; the model's rule in its place is added below, asked of the
+    // rows like any new one. The drop comes first, in its own phase: added
+    // beside the old one, it was refused as a duplicate name.
     //
     // What goes no longer counts as enforced below, so a rule the model
     // declares that only the retired CHECK held -- one clause of a compound
     // one -- is added back.
-    const bool escapes = model_escapes(dialect, session_escapes);
-    const auto retired = retired_live_checks(wanted, actual, dialect, session_escapes);
+    const bool escapes  = model_escapes(dialect, session_escapes);
+    const auto retired  = retired_live_checks(wanted, actual, dialect, session_escapes);
+    const auto desired  = desired_checks(wanted, dialect, session_escapes);
+    const auto declares = declared_terms(wanted, dialect, session_escapes);
     for (const SnapshotCheck* live : retired) {
         auto description =
             detail::format("drop retired CHECK ({}) from '{}'", live->expression, wanted.name);
+        if (redefined_by_model(*live, desired, declares, check_escapes(dialect))) {
+            description = detail::format(
+                "drop CHECK {}({}) from '{}', which the model redefines",
+                live->name.empty() ? std::string{} : detail::format("'{}' ", live->name),
+                live->expression, wanted.name);
+        }
         if (rebuild != nullptr) {
             rebuild->push_back(RebuildReason{std::move(description), Severity::widening});
             continue;
@@ -2217,7 +2264,7 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
     const auto held    = enforced_terms(actual, dialect);
     const auto moving  = moving_collations(wanted, actual, aliases, dialect);
     const auto settled = settled_collations(wanted, actual, aliases, dialect);
-    for (const auto& check : desired_checks(wanted, dialect, session_escapes)) {
+    for (const auto& check : desired) {
         if (already_checked(enforced, check)) {
             continue;
         }
@@ -3615,7 +3662,7 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
     // every rule in it, however the model groups them -- including the `>= 0`
     // the table will carry for an unsigned member.
     const auto declared = declared_terms(wanted, Dialect::sqlite, false);
-    // Nor is one the model retired: going is what was asked of it.
+    // Nor is one the model retired or redefines: going is what was asked of it.
     const auto retired = retired_live_checks(wanted, actual, Dialect::sqlite, false);
     for (const auto& check : actual.checks) {
         if (std::find(retired.begin(), retired.end(), &check) != retired.end()) {

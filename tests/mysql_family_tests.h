@@ -2523,6 +2523,132 @@ inline void a_check_holding_a_string_literal_reads_back_as_itself(std::string_vi
     CHECK_NOTHROW(db.execute(R"(INSERT INTO lit (id, x) VALUES (2, 'a\\\\b'))"));
 }
 
+/// `ck_tiers (id, tier INT NOT NULL)`, holding `rule` -- on the column when
+/// `on_column`, as `CK_ck_tiers_tier`, and over the row as `CK_ck_tiers_range`
+/// otherwise.
+inline schemata::Model tier_model(std::string_view rule, bool on_column) {
+    schemata::Column id;
+    id.name        = "id";
+    id.type        = schemata::ColumnType::int64;
+    id.primary_key = true;
+    schemata::Column tier;
+    tier.name = "tier";
+    tier.type = schemata::ColumnType::int32;
+    if (on_column) {
+        tier.check = std::string(rule);
+    }
+    schemata::Table table;
+    table.name    = "ck_tiers";
+    table.columns = {id, tier};
+    if (!on_column) {
+        table.checks.push_back(schemata::TableCheck{"CK_ck_tiers_range", std::string(rule)});
+    }
+    schemata::Model model;
+    model.add_table(std::move(table));
+    return model;
+}
+
+/// The CHECKs `ck_tiers` holds, `name: clause` a line, as the server prints them.
+inline std::string tier_checks(schemata::driver::Connection& db) {
+    std::string out;
+    const auto  snapshot = schemata::read_schema(db);
+    for (const auto& check : snapshot.find("ck_tiers")->checks) {
+        out += std::format("{}: {}\n", check.name, check.expression);
+    }
+    return out;
+}
+
+/// How many rows `ck_tiers` holds.
+inline std::int64_t tier_rows(schemata::driver::Connection& db) {
+    auto stmt = db.prepare("SELECT COUNT(*) FROM ck_tiers");
+    return stmt->step() ? stmt->get_int64(0) : -1;
+}
+
+/// Helbreath's HB-0451. A CHECK the model kept under its name and gave a new
+/// expression was added again under that name, and the server refused the
+/// duplicate (3822) with the run half made. The live one is dropped first and
+/// the new one added after, every row kept: loosened, it is made without
+/// being asked; tightened past a row, it is refused before anything is sent,
+/// naming the row; and once made, a second run sends nothing. Spelled another
+/// way, it is the same rule and nothing is done. On the column and over the
+/// row alike.
+inline void a_check_changed_under_its_own_name_is_replaced(std::string_view p,
+                                                           std::uint16_t    port,
+                                                           const ConnectFn& c) {
+    for (const bool on_column : {false, true}) {
+        auto              s    = scratch(p, port, c);
+        auto&             db   = s.db();
+        const std::string what = on_column ? "column" : "table";
+        const std::string name = on_column ? "CK_ck_tiers_tier" : "CK_ck_tiers_range";
+        schemata::DiffOptions again;
+        again.ignore_fingerprint = true;
+
+        (void)schemata::ensure_schema(db, tier_model("tier BETWEEN 1 AND 5", on_column));
+        db.execute("INSERT INTO ck_tiers (id, tier) VALUES (1, 5)");
+
+        const auto respelled =
+            schemata::verify_schema(db, tier_model("(`tier` between 1 and 5)", on_column));
+        if (!respelled.empty()) {
+            ::sch_test::fail(__FILE__, __LINE__, what + " respelled: " + respelled.report());
+        }
+
+        // Loosened.
+        const auto loose = tier_model("tier BETWEEN 1 AND 6", on_column);
+        const auto drift = schemata::verify_schema(db, loose);
+        CHECK(!drift.empty());
+        if (drift.has_destructive()) {
+            ::sch_test::fail(__FILE__, __LINE__, what + " loosened: " + drift.report());
+        }
+        const auto made = schemata::ensure_schema(db, loose, again);
+        std::vector<std::string> sent;
+        for (const auto& op : made.diff.operations) {
+            sent.insert(sent.end(), op.statements.begin(), op.statements.end());
+        }
+        const std::vector<std::string> expected{
+            std::format("ALTER TABLE `ck_tiers` DROP {} `{}`",
+                        db.dialect() == schemata::Dialect::mysql ? "CHECK" : "CONSTRAINT",
+                        name),
+            std::format("ALTER TABLE `ck_tiers` ADD CONSTRAINT `{}` CHECK (tier BETWEEN 1 "
+                        "AND 6)",
+                        name),
+        };
+        if (sent != expected) {
+            ::sch_test::fail(__FILE__, __LINE__, what + " sent: " + made.diff.report());
+        }
+        CHECK_NOTHROW(db.execute("INSERT INTO ck_tiers (id, tier) VALUES (2, 6)"));
+        CHECK_THROWS_AS(db.execute("INSERT INTO ck_tiers (id, tier) VALUES (3, 7)"),
+                        schemata::check_violation);
+        CHECK_EQ(tier_rows(db), std::int64_t{2});
+        const auto loosened = tier_checks(db);
+        if (loosened.find(name + ":") == std::string::npos ||
+            loosened.find('6') == std::string::npos || loosened.find('5') != std::string::npos) {
+            ::sch_test::fail(__FILE__, __LINE__, what + " held: " + loosened);
+        }
+        const auto settled = schemata::verify_schema(db, loose);
+        if (!settled.empty()) {
+            ::sch_test::fail(__FILE__, __LINE__, what + " after: " + settled.report());
+        }
+        CHECK_EQ(schemata::ensure_schema(db, loose, again).applied, std::size_t{0});
+
+        // Tightened past both rows.
+        const auto tight   = tier_model("tier BETWEEN 1 AND 4", on_column);
+        const auto refused = bulk_roundtrip::message_of<schemata::schema_error>(
+            [&] { (void)schemata::ensure_schema(db, tight, again); });
+        if (refused.find("2 row(s) break CHECK (tier BETWEEN 1 AND 4), the first keyed (id) "
+                         "= ('1')") == std::string::npos) {
+            ::sch_test::fail(__FILE__, __LINE__, what + " tightened: " + refused);
+        }
+        CHECK_EQ(tier_checks(db), loosened);
+
+        db.execute("UPDATE ck_tiers SET tier = 4");
+        CHECK_NOTHROW(schemata::ensure_schema(db, tight, again));
+        CHECK_THROWS_AS(db.execute("INSERT INTO ck_tiers (id, tier) VALUES (3, 5)"),
+                        schemata::check_violation);
+        CHECK(schemata::verify_schema(db, tight).empty());
+        CHECK_EQ(tier_rows(db), std::int64_t{2});
+    }
+}
+
 /// A session under `NO_BACKSLASH_ESCAPES` reads the model's `'a\b'` as the
 /// three characters it is written with, and the server stores that -- and
 /// prints it back escaped, `'a\\b'`, as it prints every literal. The model's

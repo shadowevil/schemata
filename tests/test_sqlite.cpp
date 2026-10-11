@@ -3686,6 +3686,73 @@ TEST(sqlite, a_check_the_table_does_not_have_is_drift_and_takes_a_rebuild) {
                     schemata::check_violation);
 }
 
+TEST(sqlite, a_check_changed_under_its_own_name_is_an_additive_rebuild) {
+    // Helbreath's HB-0451 on SQLite, where a changed CHECK takes a rebuild.
+    // The live rule is the one the model redefines, not one the rebuild would
+    // lose, so a loosened rule every row meets is made without being asked --
+    // over the row under its name, and on the column, where SQLite keeps it
+    // unnamed beside the column -- and a tightened one some row breaks is
+    // refused naming it.
+    const auto tiers = [](std::string_view rule, bool on_column) {
+        Column id;
+        id.name        = "id";
+        id.type        = ColumnType::int64;
+        id.primary_key = true;
+        Column tier;
+        tier.name = "tier";
+        tier.type = ColumnType::int32;
+        if (on_column) {
+            tier.check = std::string(rule);
+        }
+        Table table;
+        table.name    = "ck_tiers";
+        table.columns = {id, tier};
+        if (!on_column) {
+            table.checks.push_back(TableCheck{"CK_ck_tiers_range", std::string(rule)});
+        }
+        Model model;
+        model.add_table(std::move(table));
+        return model;
+    };
+    for (const bool on_column : {false, true}) {
+        const std::string what = on_column ? "column" : "table";
+        auto              db   = memory_db();
+        schemata::ensure_schema(*db, tiers("tier BETWEEN 1 AND 5", on_column));
+        db->execute("INSERT INTO ck_tiers (id, tier) VALUES (1, 5)");
+
+        const auto respelled =
+            schemata::verify_schema(*db, tiers("(\"tier\" between 1 and 5)", on_column));
+        if (!respelled.empty()) {
+            sch_test::fail(__FILE__, __LINE__, what + " respelled: " + respelled.report());
+        }
+
+        const auto loose = tiers("tier BETWEEN 1 AND 6", on_column);
+        const auto drift = schemata::verify_schema(*db, loose);
+        CHECK_EQ(drift.operations.size(), std::size_t{1});
+        if (drift.has_destructive()) {
+            sch_test::fail(__FILE__, __LINE__, what + " loosened: " + drift.report());
+        }
+        CHECK_NOTHROW(schemata::ensure_schema(*db, loose));
+        CHECK_NOTHROW(db->execute("INSERT INTO ck_tiers (id, tier) VALUES (2, 6)"));
+        CHECK_THROWS_AS(db->execute("INSERT INTO ck_tiers (id, tier) VALUES (3, 7)"),
+                        schemata::check_violation);
+        CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM ck_tiers"), std::int64_t{2});
+        const auto settled = schemata::verify_schema(*db, loose);
+        if (!settled.empty()) {
+            sch_test::fail(__FILE__, __LINE__, what + " after: " + settled.report());
+        }
+
+        const auto tight = tiers("tier BETWEEN 1 AND 4", on_column);
+        CHECK(schemata::verify_schema(*db, tight).has_destructive());
+        CHECK_THROWS_AS(schemata::ensure_schema(*db, tight), schemata::schema_error);
+        db->execute("UPDATE ck_tiers SET tier = 4");
+        CHECK_NOTHROW(schemata::ensure_schema(*db, tight));
+        CHECK_THROWS_AS(db->execute("INSERT INTO ck_tiers (id, tier) VALUES (3, 5)"),
+                        schemata::check_violation);
+        CHECK(schemata::verify_schema(*db, tight).empty());
+    }
+}
+
 TEST(sqlite, a_new_foreign_key_every_row_meets_is_an_additive_rebuild) {
     // The pilot's R35 on SQLite. A new key means a rebuild, which copies every
     // row and then checks the keys; an orphan rolls it back. So the table is
