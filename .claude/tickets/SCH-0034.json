@@ -1,0 +1,24 @@
+{
+  "id": "SCH-0034",
+  "summary": "Column order follows the model: add new columns in place (AFTER/FIRST), and optionally reorder existing ones without recreating the table",
+  "status": "open",
+  "severity": "medium",
+  "owner_area": "schema",
+  "target_patch": "0.1.0-rc.18",
+  "tags": [
+    "diff",
+    "mysql",
+    "mariadb",
+    "sqlite",
+    "requirement"
+  ],
+  "author": "user",
+  "created": "2026-10-11T11:37:16Z",
+  "updated": "2026-10-11T11:38:00Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": []
+  },
+  "body": "The user, 2026-10-11: \"when we add new columns we just append instead of being able to organize them the way we desire without recreating the entire table\". Start it after SCH-0033 and the rc.17 cut.\n\n**Today:** a column added to the model is created at the end of the live table, whatever its position in the model, so the live column order drifts from the declared order.\n\n**Direction (PM; the design is to be confirmed by the implementing agent's probes):**\n1. **New columns in place.** The model's declaration order is the wanted order. A new column is added at its model position. On MySQL and MariaDB that means `ADD COLUMN ... AFTER <previous column>` or `FIRST`. Expected cheap: MySQL 8.0.29+ supports ALGORITHM=INSTANT at any position, and MariaDB has instant add at any position since 10.4. Probe both live servers in scratch schemas and record the algorithm each one actually uses.\n2. **Reordering existing columns** (`MODIFY COLUMN ... AFTER x`): on MySQL this rebuilds the table (not instant); MariaDB 10.4+ may do it instantly. Make it an explicit, separately classed operation, reported by `verify_schema` as order drift, so a large table is never rebuilt by surprise. Whether it is on by default, opt-in, or allowed only when instant is decided from the probes.\n3. **SQLite** has no column positioning. A reorder there is the existing table-rebuild path, so it stays opt-in. A new column added mid-model on SQLite is appended unless a rebuild is allowed.\n4. **Keep behaviour stable for existing users:** the fingerprint/hash impact of order, the upgrade baselines, and no spurious drift for databases built by earlier releases, where columns added later sit at the end.\n\n**Done when:** a new column lands at its model position on MySQL and MariaDB with no table copy (shown by a test); order drift is reported, and fixed when the chosen policy allows it; SQLite behaviour is documented and tested; there is no spurious drift on existing schemas; docs and CHANGELOG are updated.\n\n**User direction, 2026-10-11:** \"What ever is most efficient and intuitive to use.\"\n\n**PM decision, from that:**\n- **The model's declaration order is the truth.** Users never write positions; declaring a column where they want it is the whole API.\n- **New columns always land at their model position** (`AFTER`/`FIRST`) on MySQL and MariaDB. This is the default, needs no flag, and must be instant (verified by probes). SQLite appends, because positioning there means a rebuild.\n- **Existing columns are reordered automatically only when the server can do it without copying the table.** Use `ALGORITHM=INSTANT`, and fall back to reporting if the server refuses.\n- **Reordering is opt-in when it needs a rebuild:** MySQL, SQLite, and anything not instant. It takes one explicit flag (e.g. a `DiffOptions` field such as `reorder_columns`) and stays classed apart from destructive changes.\n- **Order drift is informational:** it must not make `verify_schema` fail or count as destructive. Databases built by earlier releases, with later columns at the end, see a notice, not an error.\n- **Fingerprint:** include order only if needed for detection, and never force a full re-read on existing installs without a note in \"Upgrading\".\n"
+}
