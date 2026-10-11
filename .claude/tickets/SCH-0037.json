@@ -1,0 +1,23 @@
+{
+  "id": "SCH-0037",
+  "summary": "Cut v0.1.0-rc.17 (SCH-0032 Debug archive size, SCH-0033 changed CHECK replace)",
+  "status": "in_progress",
+  "severity": "high",
+  "owner_area": "release",
+  "target_patch": "0.1.0-rc.17",
+  "tags": [
+    "build"
+  ],
+  "author": "pm",
+  "created": "2026-10-11T20:22:46Z",
+  "updated": "2026-10-11T20:22:46Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "SCH-0032",
+      "SCH-0033"
+    ]
+  },
+  "body": "The user approved the cut on 2026-10-11, once SCH-0033 was reviewed. Its review 3 came back CLEAN.\n\nScope:\n- fold SCH-0033 review 3's four nits;\n- turn the CHANGELOG `## Unreleased` section into `## v0.1.0-rc.17 -- <date>`;\n- add rc.16 (eb0a1b8aa2f9495a093cf700823fdcd984c0279f) as an upgrade baseline;\n- full verification;\n- tag and push;\n- tell Helbreath (HB-0451, HB-0257) how to pick it up.\n\n**Done when:** the tag is pushed, verification is green, and Helbreath has been notified.\n"
+}
