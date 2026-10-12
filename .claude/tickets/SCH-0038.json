@@ -10,7 +10,7 @@
   ],
   "author": "pm",
   "created": "2026-10-12T13:18:34Z",
-  "updated": "2026-10-12T13:18:34Z",
+  "updated": "2026-10-12T13:38:40Z",
   "links": {
     "commits": [],
     "files": [],
@@ -18,5 +18,5 @@
       "SCH-0034"
     ]
   },
-  "body": "The user approved the cut on 2026-10-12, and Helbreath asked for it as well.\n\n**Scope:**\n- the CHANGELOG cut;\n- rc.17 (1fea276) added as an upgrade baseline;\n- full verification;\n- tag and push;\n- reply to Helbreath with the tag, the peeled SHA and the MySQL opt-in.\n"
+  "body": "The user approved the cut on 2026-10-12, and Helbreath asked for it as well.\n\n**Scope:**\n- the CHANGELOG cut;\n- rc.17 (1fea276) added as an upgrade baseline;\n- full verification;\n- tag and push;\n- reply to Helbreath with the tag, the peeled SHA and the MySQL opt-in.\n\nRelease commit 48f4e40c0e76356eb56372d0c51de25ecd721c22 (not pushed or tagged). CHANGELOG cut as rc.18 2026-10-12; Upgrading from rc.17 gained the sql_mode NO_BACKSLASH_ESCAPES bullet (rest of SCH-0034 already covered). rc.17 1fea276 added to upgrade.cmake; out/build/dual reconfigured with it.\nVerified: MSVC Debug/Release 0 warnings, 0 errors; ctest Debug 16/16, Release 14/14; GCC Debug 8/8, Release 8/8; SQLite 3.34.1/3.35.5/3.37.2 8/8 each. hbw_* counts match. hb_* on 3306: hb_gamedata 7, hb_player 8, hb_world 38 (expected 36): item_sets and item_set_definitions were created 2026-10-12 00:39-01:02 local, before this run, by another session; a foreign schema hb_world__pd_20261012t053938z (36 tables) also exists. Untouched. Dropped stale schemata_test_1791729792731077; no schemata schemas or users remain.\n"
 }
