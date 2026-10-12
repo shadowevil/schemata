@@ -5230,3 +5230,85 @@ TEST(sqlite, a_rule_the_model_opts_into_is_applied_by_ensure_and_verify) {
     Context ctx(*db, model);
     CHECK_THROWS_AS((void)ctx.verify_schema({}, {}, rule), schema_error);
 }
+
+// ---------------------------------------------------------------------------
+// Column order (SCH-0034)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// `co_t` with its columns in `order`: `id` its key, every other a nullable INT.
+Model ordered_table(std::initializer_list<std::string_view> order) {
+    Table table;
+    table.name = "co_t";
+    for (const auto name : order) {
+        Column column;
+        column.name     = std::string(name);
+        column.type     = ColumnType::int32;
+        column.nullable = true;
+        if (name == "id") {
+            column.type        = ColumnType::int64;
+            column.nullable    = false;
+            column.primary_key = true;
+        }
+        table.columns.push_back(column);
+    }
+    Model model;
+    model.add_table(std::move(table));
+    return model;
+}
+
+std::string sqlite_order(driver::Connection& db) {
+    auto        stmt = db.prepare("SELECT name FROM pragma_table_info('co_t') ORDER BY cid");
+    std::string out;
+    while (stmt->step()) {
+        out += (out.empty() ? "" : ",") + stmt->get_string(0);
+    }
+    return out;
+}
+
+} // namespace
+
+// SQLite cannot place a column: a new one goes in last, and its place is a
+// notice -- never drift -- until a run asks for the rebuild that moves it.
+TEST(sqlite, a_new_column_mid_model_goes_last_and_moves_on_request) {
+    auto db = memory_db();
+    (void)ensure_schema(*db, ordered_table({"id", "a", "b"}));
+    db->execute("INSERT INTO co_t (id, a, b) VALUES (1, 2, 3)");
+
+    const auto wanted = ordered_table({"id", "a", "n", "b"});
+    const auto added  = ensure_schema(*db, wanted);
+    CHECK_EQ(added.diff.operations.size(), std::size_t{1});
+    CHECK(added.diff.operations[0].kind == OperationKind::add_column);
+    CHECK_EQ(sqlite_order(*db), std::string("id,a,b,n"));
+
+    const auto drift = verify_schema(*db, wanted);
+    if (!drift.empty() || drift.notices.size() != 1 ||
+        drift.notices[0].find("'n'") == std::string::npos) {
+        ::sch_test::fail(__FILE__, __LINE__, drift.report());
+    }
+    DiffOptions again;
+    again.ignore_fingerprint = true;
+    const auto left = ensure_schema(*db, wanted, again);
+    CHECK_EQ(left.applied, std::size_t{0});
+    CHECK_EQ(left.diff.notices.size(), std::size_t{1});
+
+    DiffOptions reorder;
+    reorder.reorder_columns = true;
+    const auto moved = ensure_schema(*db, wanted, reorder);
+    if (moved.diff.operations.size() != 1 ||
+        moved.diff.operations[0].kind != OperationKind::rebuild_table ||
+        moved.diff.has_destructive()) {
+        ::sch_test::fail(__FILE__, __LINE__, moved.diff.report());
+    }
+    CHECK_EQ(sqlite_order(*db), std::string("id,a,n,b"));
+    auto stmt = db->prepare("SELECT a, b FROM co_t WHERE id = 1");
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->get_int64(0), std::int64_t{2});
+    CHECK_EQ(stmt->get_int64(1), std::int64_t{3});
+
+    CHECK_EQ(ensure_schema(*db, wanted, reorder).applied, std::size_t{0});
+    const auto clean = verify_schema(*db, wanted);
+    CHECK(clean.empty());
+    CHECK(clean.notices.empty());
+}

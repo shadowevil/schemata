@@ -12,7 +12,7 @@ window.SCHEMATA_DOCS.push({
   keywords: ['ensure_schema', 'verify_schema', 'EnsureResult', 'DiffOptions', 'fingerprint',
              'skipped_by_fingerprint', 'allow_destructive', 'drop_extra_tables', 'retire_table',
              'ignore_fingerprint', 'self-healing', 'drift', 'startup', 'meta_table',
-             'recorded_fingerprint', 'atomicity'],
+             'recorded_fingerprint', 'atomicity', 'reorder_columns', 'column order'],
   body: String.raw`
 <h2 id="two">Two functions, two jobs</h2>
 
@@ -114,6 +114,7 @@ rather than something to reason about disabling.</p>
     bool            allow_destructive    = false;
     bool            drop_extra_tables    = false;
     bool            ignore_fingerprint   = false;
+    bool            reorder_columns      = false;
     int             lock_timeout_seconds = 30;
     SchemaBindings  schema_bindings;
     std::string     schema;
@@ -139,6 +140,17 @@ rather than something to reason about disabling.</p>
           onto it; a key from a table the model does not declare refuses the run first.</li>
       <li><strong><code>ignore_fingerprint</code></strong> &mdash; read the live schema even
           when the recorded fingerprint matches.</li>
+      <li><strong><code>reorder_columns</code></strong> &mdash; move columns already in a
+          table into the order the model declares them, where that takes rebuilding the
+          table. A new column always goes in at its place in the model on MySQL and MariaDB
+          (<code>ADD COLUMN ... AFTER</code>, or <code>FIRST</code>), without copying the
+          table; SQLite adds it last. Columns already there in another order are a notice in
+          <code>SchemaDiff::notices</code>, never drift, so <code>verify_schema()</code> passes.
+          MariaDB moves them in place unasked (<code>ALGORITHM=INSTANT</code>) and leaves a
+          notice where it would have to copy the table. MySQL and SQLite rebuild the table to
+          move a column, so they do it only with this option set. A run with it set reads the
+          live schema even when the fingerprint matches. Set it for the run that should move
+          the columns, not for every start.</li>
       <li><strong><code>backup_schema</code></strong>, <strong><code>backup</code></strong>
           &mdash; copy the schema into a new one before a run whose diff destroys something:
           into the schema named, or with <code>backup</code> one named
@@ -271,7 +283,7 @@ window.SCHEMATA_DOCS.push({
   keywords: ['diff_schema', 'SchemaDiff', 'SchemaOperation', 'OperationKind', 'Severity',
              'additive', 'widening', 'destructive', 'report', 'statements', 'phantom drift',
              'creation_order', 'rebuild_table', 'comparable_type', 'comparable_action',
-             'defaults'],
+             'defaults', 'notices', 'reorder_columns', 'column order', 'AFTER', 'FIRST'],
   body: String.raw`
 <h2 id="failure-modes">Two ways a differ can fail you</h2>
 
@@ -337,6 +349,7 @@ window.SCHEMATA_DOCS.push({
 <tr><td><code>add_foreign_key</code></td><td>destructive &mdash; existing rows may violate it</td></tr>
 <tr><td><code>drop_foreign_key</code></td><td>destructive</td></tr>
 <tr><td><code>rebuild_table</code></td><td>by what the rebuild is for &mdash; SQLite's answer to <code>MODIFY COLUMN</code></td></tr>
+<tr><td><code>reorder_columns</code></td><td>widening &mdash; columns moved into the model's order, MySQL family only</td></tr>
 </tbody>
 </table>
 </div>
@@ -364,8 +377,9 @@ window.SCHEMATA_DOCS.push({
 <div class="api">
   <div class="api-sig">struct schemata::SchemaDiff {
     std::vector&lt;SchemaOperation&gt; operations;
+    std::vector&lt;std::string&gt;     notices;     <span class="tok-comment">// not drift: columns out of order</span>
 
-    bool empty() const noexcept;
+    bool empty() const noexcept;                 <span class="tok-comment">// no operation; notices do not count</span>
     bool has_destructive() const noexcept;
     std::vector&lt;const SchemaOperation*&gt; destructive() const;
     std::vector&lt;std::string&gt;            statements() const;   <span class="tok-comment">// in application order</span>
@@ -375,8 +389,27 @@ window.SCHEMATA_DOCS.push({
     <p><code>report()</code> gives a human-readable account of the drift, which is what you
     want out of <code>verify_schema()</code>. <code>statements()</code> gives the SQL, which
     is what you want when generating a migration.</p>
+    <p><code>notices</code> lists what differs and is not drift: a table whose columns are in
+    another order than the model declares them, which this run leaves as they are.
+    <code>report()</code> lists them after the operations.</p>
   </div>
 </div>
+
+<h3 id="column-order">Column order</h3>
+
+<p>The model's declaration order is the order wanted. On MySQL and MariaDB a new column is
+added at its place, <code>ADD COLUMN ... AFTER</code> the model column before it or
+<code>FIRST</code>, and both servers do that without copying the table. MariaDB is the
+exception on a table holding a generated column, where the column goes last. SQLite cannot
+place a column and adds it last.</p>
+
+<p>Columns already there in another order, such as one an earlier release added last, are a
+notice. MariaDB moves them unasked in one <code>MODIFY COLUMN ... AFTER</code> per table at
+<code>ALGORITHM=INSTANT</code>. Where it would have to copy the table it refuses, and
+<code>ensure_schema()</code> keeps the refusal as a notice and goes on. MySQL and SQLite
+rebuild the table to move a column, so they do it only under
+<code>DiffOptions::reorder_columns</code>. Only the columns that have to move are moved: the
+longest run of columns already in model order stays put.</p>
 
 <pre><code data-lang="cpp"><span class="tok-key">const</span> <span class="tok-key">auto</span> drift = schemata::verify_schema(*connection, model);
 

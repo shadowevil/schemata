@@ -499,6 +499,20 @@ indexes, CHECKs and rows, not the foreign keys, triggers or AUTO_INCREMENT
 counters. `copy_schema(db, from, to)` makes the same copy on its own. On
 SQLite, copy the file: the online backup API, or `VACUUM INTO`.
 
+A table's columns follow the order the model declares them in. On MySQL and
+MariaDB a new column is added at its place (`ADD COLUMN ... AFTER`, or
+`FIRST`) without copying the table; SQLite can only add one last. Columns
+already there in another order are a notice in `SchemaDiff::notices`, never
+drift. MariaDB moves them in place unasked, where it can do that without
+copying the table. MySQL and SQLite would rebuild the table to move them, so
+they do it only when a run asks:
+
+```cpp
+schemata::DiffOptions options;
+options.reorder_columns = true;  // reads the schema even when the fingerprint matches
+schemata::ensure_schema(*db, model, options);
+```
+
 What it does not promise: a table no transaction covers -- MyISAM, Aria,
 MEMORY, ARCHIVE -- has no snapshot, and is copied as it is when read. A row
 written after the snapshot and before the destructive statement is in neither

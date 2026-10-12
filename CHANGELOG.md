@@ -3,6 +3,73 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## Unreleased
+
+### Columns go where the model declares them (SCH-0034)
+
+The model's declaration order is now the order wanted for a table's columns.
+Until now a column added to a model was added at the end of the live table,
+wherever the model declared it, so the two orders drifted apart.
+
+- **A new column is added at its place in the model** on MySQL and MariaDB:
+  `ALTER TABLE t ADD COLUMN c ... AFTER <the model column before it>`, or
+  `FIRST`. No flag is needed. Both servers do this in place, without copying
+  the table (`ALGORITHM=INSTANT`, probed on MySQL 8.4 and MariaDB 12.3 on
+  tables with secondary indexes, foreign keys, CHECKs and generated columns).
+  The statement names no algorithm, so where the server cannot add a column
+  instantly -- the cases where adding one last could not either -- it does
+  what it did before. There is one exception: on MariaDB, a table holding a
+  generated column copies itself to take a column anywhere but last, so there
+  the column still goes last.
+- **SQLite cannot place a column.** A new column still goes last there.
+- **Columns already there in another order are a notice, never drift.** That
+  covers a column added last by an earlier release or by SQLite, and a column
+  moved in the model. `SchemaDiff::notices` lists each such table, with the
+  columns that would move. `verify_schema()` still passes, `empty()` and
+  `has_destructive()` ignore notices, and `report()` lists them after the
+  operations.
+- **MariaDB moves such columns in place, unasked.** It runs one `MODIFY COLUMN
+  ... AFTER` statement per table, at `ALGORITHM=INSTANT`, as the new operation
+  kind `reorder_columns` (widening). Where the server refuses that (1845,
+  1846) because it would have to copy the table, for example on an Aria or
+  MyISAM table, `ensure_schema()` leaves the columns where they are and moves
+  the operation into the result's notices with the server's reason. The run
+  does not fail. Two cases are left as notices without asking the server: a
+  table holding a generated column, where a move past a virtual column copies
+  the table, and a system-versioned table.
+- **MySQL rebuilds a table to move a column, and SQLite always does, so
+  neither moves one unless asked.** The new `DiffOptions::reorder_columns`
+  asks. On MySQL it emits the same `MODIFY ... AFTER` statement without an
+  algorithm. On SQLite it adds the move to a table rebuild. A SQLite table
+  rebuilt for another reason gets its columns in the model's order anyway. A
+  move is never destructive in itself: every row keeps every value. A run with
+  `reorder_columns` set reads the live schema even when the fingerprint
+  matches, because the columns were out of order under that fingerprint too.
+  So set the flag for the run that should move them, not for every start.
+- **`SchemaOperation::notice_if_refused`** marks an operation that a server's
+  refusal leaves undone instead of failing the run. Only the MariaDB move
+  above sets it.
+- The new `ddl.h` functions are `add_column_sql(..., after)` and
+  `reorder_columns_sql()`.
+
+### Upgrading from rc.17
+
+- **Nothing is re-read on upgrade.** The fingerprint already hashed the
+  columns in declaration order, so it is unchanged, and a database aligned by
+  rc.17 is still skipped by the fast path.
+- **A database rc.17 grew has later columns at the end.** `verify_schema()`
+  now reports these as notices and still passes. Handle a deploy gate that
+  prints `report()` when `!empty()` as before; to see the notices, read
+  `notices` as well.
+- **On MariaDB, the next run that reads the schema moves those columns in
+  place.** A run reads the schema when the model changes or when
+  `ignore_fingerprint` is set. The move is an instant metadata change; no
+  table is copied, and a table the server cannot change instantly is left as
+  a notice. On MySQL and SQLite nothing moves unless you set
+  `reorder_columns` for a run, which rebuilds each table that needs it.
+- **Statements that add a column now end in `AFTER <column>` or `FIRST` on the
+  MySQL family.** Update any test that compares that text exactly.
+
 ## v0.1.0-rc.17 -- 2026-10-11
 
 What the pilot reported on rc.16 (SCH-0032): the Debug `sch_cored.lib` it

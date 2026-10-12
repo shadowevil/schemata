@@ -1842,14 +1842,132 @@ void ask_about_collation_moves(SchemaDiff& diff, const std::vector<CollationMove
     return bare;
 }
 
+/// One column to move into the model's order: `AFTER` the model column before
+/// it, or `FIRST` where `after` is empty.
+struct OrderMove {
+    const Column* column = nullptr;
+    std::string   after;
+};
+
+/// The fewest columns to move to put `wanted`'s columns in the model's order,
+/// in the model's order, each to go after the one the model puts before it.
+///
+/// The order compared is the one the table will have once the run's own
+/// `ADD COLUMN`s are in: a column added in place sits after the model column
+/// before it, and one in `appended` -- added last -- at the end. Only the
+/// model's columns count; a live column the model has not got (a generated
+/// one, or one about to be dropped) is passed over, and stays where it is
+/// relative to the rest.
+///
+/// The columns already in order relative to each other are the longest run
+/// of them that the model and the table order alike, and stay put; each other
+/// column goes after its model predecessor, in model order, which by then is
+/// where the model has it. One `MODIFY ... AFTER` a column moved, and none at
+/// all where the order holds.
+[[nodiscard]] std::vector<OrderMove> order_moves(const Table&                      wanted,
+                                                 const SnapshotTable&              actual,
+                                                 const std::vector<const Column*>& appended) {
+    std::vector<const Column*> order;
+    for (const auto& live : actual.columns) {
+        if (const Column* column = model_column(wanted, live.name)) {
+            order.push_back(column);
+        }
+    }
+    for (std::size_t i = 0; i < wanted.columns.size(); ++i) {
+        const Column* column = &wanted.columns[i];
+        if (actual.find_column(column->name) != nullptr ||
+            std::find(appended.begin(), appended.end(), column) != appended.end()) {
+            continue;
+        }
+        const auto at = i == 0 ? order.begin()
+                               : std::next(std::find(order.begin(), order.end(),
+                                                     &wanted.columns[i - 1]));
+        order.insert(at, column);
+    }
+    order.insert(order.end(), appended.begin(), appended.end());
+
+    // Where each model column sits, in model order.
+    std::vector<std::size_t> place;
+    for (const auto& column : wanted.columns) {
+        const auto it = std::find(order.begin(), order.end(), &column);
+        if (it == order.end()) {
+            return {};  // not a column this run makes: nothing to order against
+        }
+        place.push_back(static_cast<std::size_t>(std::distance(order.begin(), it)));
+    }
+
+    // The longest strictly increasing run of places, by patience sorting:
+    // `tails[k]` is the model index ending the best run of length k + 1.
+    std::vector<std::size_t> tails;
+    std::vector<std::size_t> before(place.size(), place.size());
+    for (std::size_t i = 0; i < place.size(); ++i) {
+        const auto it = std::lower_bound(
+            tails.begin(), tails.end(), place[i],
+            [&](std::size_t tail, std::size_t value) { return place[tail] < value; });
+        if (it != tails.begin()) {
+            before[i] = *std::prev(it);
+        }
+        if (it == tails.end()) {
+            tails.push_back(i);
+        } else {
+            *it = i;
+        }
+    }
+    std::vector<bool> stays(place.size(), false);
+    for (std::size_t i = tails.empty() ? place.size() : tails.back(); i < place.size();
+         i     = before[i]) {
+        stays[i] = true;
+    }
+
+    std::vector<OrderMove> moves;
+    for (std::size_t i = 0; i < place.size(); ++i) {
+        if (!stays[i]) {
+            moves.push_back(OrderMove{&wanted.columns[i],
+                                      i == 0 ? std::string{} : wanted.columns[i - 1].name});
+        }
+    }
+    return moves;
+}
+
+/// `'email' after 'name', 'lead' first`.
+[[nodiscard]] std::string describe_moves(const std::vector<OrderMove>& moves) {
+    std::string out;
+    for (const auto& move : moves) {
+        out += out.empty() ? "" : ", ";
+        out += move.after.empty()
+                   ? detail::format("'{}' first", move.column->name)
+                   : detail::format("'{}' after '{}'", move.column->name, move.after);
+    }
+    return out;
+}
+
+/// Whether a column of this table is computed by the server.
+[[nodiscard]] bool holds_generated_column(const SnapshotTable& actual) {
+    return std::any_of(actual.columns.begin(), actual.columns.end(),
+                       [](const SnapshotColumn& column) { return column.generated; });
+}
+
 void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& actual,
                   Dialect dialect, const Collations& aliases,
                   std::vector<RebuildReason>* rebuild, bool drops_in_place,
-                  bool session_escapes) {
+                  bool session_escapes, bool reorder_columns) {
     const auto retired = retired_live_checks(wanted, actual, dialect, session_escapes);
     std::vector<CollationMove> moves;
-    for (const auto& column : wanted.columns) {
-        const SnapshotColumn* live = actual.find_column(column.name);
+
+    // A new column goes in at its place in the model, `AFTER` the model column
+    // before it or `FIRST`, which both servers do in place (ALGORITHM=INSTANT,
+    // probed on MySQL 8.4 and MariaDB 12.3) -- except MariaDB, on a table
+    // holding a generated column, where only a column added last is instant:
+    // placing one anywhere else, or moving one past a virtual column, copies
+    // the table. There it goes last, and its place is a notice. SQLite cannot
+    // place a column at all.
+    const bool copies_to_move = dialect == Dialect::mariadb && holds_generated_column(actual);
+    const bool place_new      = is_mysql_family(dialect) && !copies_to_move;
+    std::vector<const Column*> appended;
+
+    for (std::size_t at = 0; at < wanted.columns.size(); ++at) {
+        const Column&         column = wanted.columns[at];
+        const SnapshotColumn* live   = actual.find_column(column.name);
 
         if (live == nullptr) {
             // Added as it is spelled today: a column that names no collation
@@ -1904,10 +2022,22 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
             op.severity_when_empty = Severity::additive;
             // Spelled for the table as it is. A STRICT one refuses VARCHAR(n)
             // outright, whether or not the model knows the table is STRICT.
+            std::optional<std::string> after;
+            if (place_new) {
+                after = at == 0 ? std::string{} : wanted.columns[at - 1].name;
+            } else {
+                appended.push_back(&column);
+            }
             op.statements.push_back(add_column_sql(
                 wanted.name, as_redefined(column, actual, dialect, retired, session_escapes),
-                dialect, collation, actual.strict));
+                dialect, collation, actual.strict, after));
             op.description = detail::format("add column '{}.{}'", wanted.name, column.name);
+            if (!after && at + 1 < wanted.columns.size()) {
+                op.description += is_mysql_family(dialect)
+                                      ? " (last: MariaDB copies a table holding a "
+                                        "generated column to add one anywhere else)"
+                                      : " (last: SQLite cannot place a column)";
+            }
             diff.operations.push_back(std::move(op));
             continue;
         }
@@ -1998,6 +2128,62 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
         op.description = std::move(description);
         diff.operations.push_back(std::move(op));
     }
+
+    // The order of the columns the table keeps. SQLite's is decided with the
+    // rest of its rebuild, in `diff_schema`.
+    if (rebuild != nullptr || !is_mysql_family(dialect)) {
+        return;
+    }
+    const auto order = order_moves(wanted, actual, appended);
+    if (order.empty()) {
+        return;
+    }
+    const auto said = detail::format("columns of '{}' out of the model's order: {}",
+                                     wanted.name, describe_moves(order));
+    if (actual.system_versioned) {
+        diff.notices.push_back(detail::format(
+            "{} -- left as they are: MariaDB will not redefine a column of a "
+            "system-versioned table (4119)",
+            said));
+        return;
+    }
+    // MariaDB moves a column in place, but for past a generated column; MySQL
+    // rebuilds the table to (all probed). A move that is not instant is made
+    // only when asked.
+    const bool instant = !reorder_columns && dialect == Dialect::mariadb && !copies_to_move;
+    if (!reorder_columns && !instant) {
+        diff.notices.push_back(detail::format(
+            "{} -- left as they are: {} to move a column; set DiffOptions::reorder_columns "
+            "for the run that should",
+            said,
+            copies_to_move ? "MariaDB copies a table holding a generated column"
+                           : "MySQL rebuilds the table"));
+        return;
+    }
+
+    std::vector<ColumnMove> statement;
+    for (const auto& move : order) {
+        const SnapshotColumn* live = actual.find_column(move.column->name);
+        statement.push_back(ColumnMove{
+            as_redefined(*move.column, actual, dialect, retired, session_escapes),
+            live != nullptr ? expected_collation(*move.column, live, aliases, dialect)
+                            : collation_for(*move.column, nullptr, aliases, dialect),
+            move.after});
+    }
+    SchemaOperation op;
+    op.kind     = OperationKind::reorder_columns;
+    op.severity = Severity::widening;  // every row keeps every value
+    op.table    = wanted.name;
+    op.statements.push_back(reorder_columns_sql(wanted.name, statement, dialect, instant));
+    op.notice_if_refused = instant;
+    op.description =
+        instant ? detail::format("{} -- moved in place (ALGORITHM=INSTANT)", said)
+        : dialect == Dialect::mysql
+            ? detail::format("{} -- moved, which rebuilds the table", said)
+            : detail::format("{} -- moved, in place where MariaDB can and by copying the "
+                             "table where it cannot",
+                             said);
+    diff.operations.push_back(std::move(op));
 }
 
 /// One CHECK the model asks for, with everything needed to place it.
@@ -4185,6 +4371,7 @@ std::string_view to_string(OperationKind kind) noexcept {
         case OperationKind::alter_primary_key: return "alter_primary_key";
         case OperationKind::drop_check:       return "drop_check";
         case OperationKind::alter_table_collation: return "alter_table_collation";
+        case OperationKind::reorder_columns:  return "reorder_columns";
     }
     return "unknown";
 }
@@ -4223,8 +4410,13 @@ std::vector<std::string> SchemaDiff::statements() const {
 }
 
 std::string SchemaDiff::report() const {
+    std::string notes;
+    for (const auto& notice : notices) {
+        notes += detail::format("  [     notice] {}\n", notice);
+    }
     if (operations.empty()) {
-        return "schema matches the model\n";
+        return notes.empty() ? std::string("schema matches the model\n")
+                             : "schema matches the model, with notices:\n" + notes;
     }
 
     std::string out = detail::format("{} difference(s) between the model and the database:\n",
@@ -4239,6 +4431,9 @@ std::string SchemaDiff::report() const {
             "\n{} of these are destructive and will not be applied without an explicit "
             "opt-in.\n",
             risky.size());
+    }
+    if (!notes.empty()) {
+        out += "\nNotices, which are not drift:\n" + notes;
     }
     return out;
 }
@@ -4356,6 +4551,7 @@ std::vector<const Table*> creation_order(const Model&              model,
         case OperationKind::drop_table:
         case OperationKind::rebuild_table:
         case OperationKind::alter_primary_key:
+        case OperationKind::reorder_columns:  // after the table's adds and alters
             return 3;
 
         // Buildup, mirroring the teardown: a new index may well cover a
@@ -5405,7 +5601,8 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
         auto* rebuild = is_mysql_family(dialect) ? nullptr : &reasons;
 
         diff_columns(table_diff, table, *live, dialect, desired.collations(), rebuild,
-                     actual.drops_columns_in_place, actual.backslash_escapes);
+                     actual.drops_columns_in_place, actual.backslash_escapes,
+                     options.reorder_columns);
         diff_indexes(table_diff, table, *live, dialect);
         diff_checks(table_diff, table, *live, dialect, desired.collations(), rebuild,
                     actual.backslash_escapes);
@@ -5433,6 +5630,35 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
                 Severity::destructive});
         }
 
+        // SQLite adds every new column last, and moves one only by rebuilding
+        // the table: as part of a rebuild the table needs anyway, or one this
+        // run asked for. Otherwise the order is a notice.
+        if (rebuild != nullptr) {
+            std::vector<const Column*> appended;
+            for (const auto& column : table.columns) {
+                if (live->find_column(column.name) == nullptr) {
+                    appended.push_back(&column);
+                }
+            }
+            const auto order = order_moves(table, *live, appended);
+            if (!order.empty()) {
+                const auto said = describe_moves(order);
+                if (!reasons.empty() || options.reorder_columns) {
+                    reasons.push_back(RebuildReason{
+                        detail::format("move columns into the model's order: {}", said),
+                        Severity::widening});  // every row keeps every value
+                } else {
+                    table_diff.notices.push_back(detail::format(
+                        "columns of '{}' out of the model's order: {} -- left as they are: "
+                        "SQLite rebuilds the table to move a column; set "
+                        "DiffOptions::reorder_columns for the run that should",
+                        table.name, said));
+                }
+            }
+        }
+        diff.notices.insert(diff.notices.end(), table_diff.notices.begin(),
+                            table_diff.notices.end());
+
         // Stable, so operations within a phase keep the order they were
         // discovered in -- which is the model's own column order, and the
         // order a drift report reads best in. The final order is decided
@@ -5455,6 +5681,14 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
             }
             drop_covered_backing_indexes(table_diff, table, *live, actual, dialect);
             rest_foreign_keys_on_replacements(table_diff, table, *live, actual, dialect);
+
+            // A move redefines each column as the model has it, so it goes
+            // after the rest of the table's column work -- after a key moved
+            // to a column, say, which may give it AUTO_INCREMENT.
+            std::stable_partition(table_diff.operations.begin(), table_diff.operations.end(),
+                                  [](const SchemaOperation& op) {
+                                      return op.kind != OperationKind::reorder_columns;
+                                  });
             for (auto& op : table_diff.operations) {
                 ranks.push_back(diff_rank_for_existing(op.kind));
                 diff.operations.push_back(std::move(op));
@@ -5553,6 +5787,7 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
                      [&](std::size_t a, std::size_t b) { return ranks[a] < ranks[b]; });
 
     SchemaDiff sorted;
+    sorted.notices = std::move(diff.notices);
     sorted.operations.reserve(diff.operations.size());
     for (const std::size_t i : order) {
         sorted.operations.push_back(std::move(diff.operations[i]));

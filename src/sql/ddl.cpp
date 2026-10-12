@@ -791,11 +791,44 @@ std::vector<std::string> table_index_statements(const Table& table, Dialect dial
 // Columns
 // ---------------------------------------------------------------------------
 
+namespace {
+
+/// ` AFTER <column>`, or ` FIRST` for an empty name.
+[[nodiscard]] std::string place_sql(std::string_view after, Dialect dialect) {
+    return after.empty() ? std::string(" FIRST")
+                         : detail::format(" AFTER {}", quote(after, dialect));
+}
+
+} // namespace
+
 std::string add_column_sql(std::string_view table, const Column& column, Dialect dialect,
-                           std::string_view collation, bool strict) {
+                           std::string_view collation, bool strict,
+                           const std::optional<std::string>& after) {
     return detail::format(
-        "ALTER TABLE {} ADD COLUMN {}", quote(table, dialect),
-        column_definition_sql(column, dialect, false, collation, {}, strict));
+        "ALTER TABLE {} ADD COLUMN {}{}", quote(table, dialect),
+        column_definition_sql(column, dialect, false, collation, {}, strict),
+        after && is_mysql_family(dialect) ? place_sql(*after, dialect) : std::string{});
+}
+
+std::string reorder_columns_sql(std::string_view table, const std::vector<ColumnMove>& moves,
+                                Dialect dialect, bool instant) {
+    if (!is_mysql_family(dialect)) {
+        throw schema_error(detail::format(
+            "schemata: SQLite cannot move a column of '{}' in place; the table has to be "
+            "rebuilt",
+            table));
+    }
+    std::string sql = detail::format("ALTER TABLE {} ", quote(table, dialect));
+    for (std::size_t i = 0; i < moves.size(); ++i) {
+        sql += detail::format(
+            "{}MODIFY COLUMN {}{}", i == 0 ? "" : ", ",
+            column_definition_sql(moves[i].column, dialect, false, moves[i].collation),
+            place_sql(moves[i].after, dialect));
+    }
+    if (instant) {
+        sql += ", ALGORITHM=INSTANT";
+    }
+    return sql;
 }
 
 std::string drop_column_sql(std::string_view table, std::string_view column,

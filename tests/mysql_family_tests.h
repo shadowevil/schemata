@@ -10308,4 +10308,273 @@ inline void a_column_level_check_from_before_rc12_is_replaced(std::string_view p
     CHECK_EQ(schemata::ensure_schema(db, loose, again).applied, std::size_t{0});
 }
 
+// ---------------------------------------------------------------------------
+// Column order (SCH-0034): the model's declaration order is the order wanted.
+// ---------------------------------------------------------------------------
+
+/// `co_people` with its columns in `order`: `id` its key, `parent_id` a key
+/// into `co_parent`, `name` indexed, `rank` checked, and any other name a
+/// nullable INT. `co_parent` comes with it.
+inline schemata::Model ordered_people(const std::vector<std::string>& order) {
+    schemata::Table parent;
+    parent.name = "co_parent";
+    schemata::Column parent_id;
+    parent_id.name        = "id";
+    parent_id.type        = schemata::ColumnType::int64;
+    parent_id.primary_key = true;
+    parent.columns.push_back(parent_id);
+
+    schemata::Table people;
+    people.name = "co_people";
+    for (const auto& name : order) {
+        schemata::Column column;
+        column.name     = name;
+        column.type     = schemata::ColumnType::int32;
+        column.nullable = true;
+        if (name == "id") {
+            column.type        = schemata::ColumnType::int64;
+            column.nullable    = false;
+            column.primary_key = true;
+        } else if (name == "parent_id") {
+            column.type = schemata::ColumnType::int64;
+        } else if (name == "name") {
+            column.type       = schemata::ColumnType::text;
+            column.max_length = 40;
+        } else if (name == "rank") {
+            column.check = "`rank` >= 0";
+        }
+        people.columns.push_back(column);
+    }
+    people.indexes.push_back(schemata::Index{"ix_co_people_name", {"name"}, false});
+    schemata::ForeignKey fk;
+    fk.name               = "fk_co_people_parent";
+    fk.columns            = {"parent_id"};
+    fk.referenced_table   = "co_parent";
+    fk.referenced_columns = {"id"};
+    people.foreign_keys.push_back(fk);
+
+    schemata::Model model;
+    model.add_table(std::move(parent));
+    model.add_table(std::move(people));
+    return model;
+}
+
+/// `table`'s columns as the server orders them, comma-separated.
+inline std::string live_order(schemata::driver::Connection& db, std::string_view table) {
+    auto stmt = db.prepare(std::format(
+        "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
+        "AND TABLE_NAME = '{}' ORDER BY ORDINAL_POSITION",
+        table));
+    std::string out;
+    while (stmt->step()) {
+        out += (out.empty() ? "" : ",") + stmt->get_string(0);
+    }
+    return out;
+}
+
+/// Run each statement of `diff` at `ALGORITHM=INSTANT`, which the server
+/// refuses (1845, 1846) for anything it could only do by copying the table.
+inline void apply_instantly(schemata::driver::Connection& db,
+                            const schemata::SchemaDiff&   diff) {
+    for (const auto& statement : diff.statements()) {
+        db.execute(statement.find("ALGORITHM=") == std::string::npos
+                       ? statement + ", ALGORITHM=INSTANT"
+                       : statement);
+    }
+}
+
+/// A column the model adds between two others lands there -- `AFTER` the one
+/// before it, or `FIRST` -- and the server does it without copying the table,
+/// on a table with a secondary index, a foreign key and a CHECK.
+inline void a_new_column_is_added_at_its_model_place(std::string_view p, std::uint16_t port,
+                                                     const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    (void)schemata::ensure_schema(db, ordered_people({"id", "parent_id", "name", "rank"}));
+    db.execute("INSERT INTO co_parent (id) VALUES (1)");
+    db.execute("INSERT INTO co_people (id, parent_id, name, `rank`) VALUES (1, 1, 'a', 2)");
+
+    const auto wanted = ordered_people({"lead", "id", "parent_id", "name", "email", "rank"});
+    const auto diff   = schemata::diff_schema(wanted, schemata::read_schema(db), db.dialect());
+    const auto sent   = diff.statements();
+    if (sent.size() != 2 ||
+        !sent[0].starts_with("ALTER TABLE `co_people` ADD COLUMN `lead` ") ||
+        !sent[0].ends_with(" FIRST") ||
+        !sent[1].starts_with("ALTER TABLE `co_people` ADD COLUMN `email` ") ||
+        !sent[1].ends_with(" AFTER `name`") || !diff.notices.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__, diff.report());
+    }
+    apply_instantly(db, diff);
+    CHECK_EQ(live_order(db, "co_people"), std::string("lead,id,parent_id,name,email,rank"));
+    CHECK_EQ(tier_rows(db, "co_people"), std::int64_t{1});
+
+    const auto verified = schemata::verify_schema(db, wanted);
+    CHECK(verified.empty());
+    CHECK(verified.notices.empty());
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK_EQ(schemata::ensure_schema(db, wanted, again).applied, std::size_t{0});
+}
+
+/// A table holding a generated column. MySQL adds the new column in place.
+/// MariaDB would copy the table to put it anywhere but last, or to move it past
+/// the virtual column (1846), so there it goes last and its place is a notice.
+/// Either way the table is not copied.
+inline void a_new_column_beside_a_generated_one_lands_in_place(std::string_view p,
+                                                               std::uint16_t    port,
+                                                               const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE co_gen (id BIGINT NOT NULL PRIMARY KEY, a INT NULL, "
+               "g INT AS (a + 1) VIRTUAL, b INT NULL)");
+    db.execute("INSERT INTO co_gen (id, a, b) VALUES (1, 1, 2)");
+
+    schemata::Table table;
+    table.name = "co_gen";
+    for (const std::string_view name : {"id", "a", "n", "b"}) {
+        schemata::Column column;
+        column.name     = std::string(name);
+        column.type     = schemata::ColumnType::int32;
+        column.nullable = true;
+        if (name == "id") {
+            column.type        = schemata::ColumnType::int64;
+            column.nullable    = false;
+            column.primary_key = true;
+        }
+        table.columns.push_back(column);
+    }
+    schemata::Model model;
+    model.add_table(std::move(table));
+
+    const bool maria = db.dialect() == schemata::Dialect::mariadb;
+    const auto diff  = schemata::diff_schema(model, schemata::read_schema(db), db.dialect());
+    apply_instantly(db, diff);
+    const auto order = live_order(db, "co_gen");
+    if (order != (maria ? "id,a,g,b,n" : "id,a,n,g,b") ||
+        diff.notices.size() != (maria ? 1U : 0U)) {
+        ::sch_test::fail(__FILE__, __LINE__, order + "\n" + diff.report());
+    }
+    const auto verified = schemata::verify_schema(db, model);
+    CHECK(verified.empty());
+    CHECK_EQ(verified.notices.size(), maria ? std::size_t{1} : std::size_t{0});
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK_EQ(schemata::ensure_schema(db, model, again).applied, std::size_t{0});
+}
+
+/// A table whose columns sit in another order than the model's -- the order
+/// a release before rc.18 left behind, with a later column last. Never drift:
+/// `verify_schema()` passes with a notice, and nothing is destructive. MariaDB
+/// moves it in place unasked; MySQL, which would rebuild the table, only with
+/// `reorder_columns`. Either way the rows stay, and a rerun does nothing.
+inline void a_column_out_of_model_order_is_a_notice(std::string_view p, std::uint16_t port,
+                                                    const ConnectFn& c) {
+    auto       s      = scratch(p, port, c);
+    auto&      db     = s.db();
+    const bool maria  = db.dialect() == schemata::Dialect::mariadb;
+    const auto wanted = ordered_people({"id", "parent_id", "name", "email", "rank"});
+
+    // As rc.17 built it: the model's first columns, then `email` added last.
+    (void)schemata::ensure_schema(db, ordered_people({"id", "parent_id", "name", "rank"}));
+    db.execute("ALTER TABLE co_people ADD COLUMN email INT NULL");
+    db.execute("INSERT INTO co_parent (id) VALUES (1)");
+    db.execute("INSERT INTO co_people (id, parent_id, name, `rank`, email) "
+               "VALUES (1, 1, 'a', 2, 7)");
+
+    const auto drift = schemata::verify_schema(db, wanted);
+    if (!drift.empty() || drift.has_destructive() || drift.notices.size() != 1 ||
+        drift.notices[0].find("'email'") == std::string::npos) {
+        ::sch_test::fail(__FILE__, __LINE__, drift.report());
+    }
+
+    // Unasked: MariaDB moves it at ALGORITHM=INSTANT, MySQL leaves a notice.
+    const auto made = schemata::ensure_schema(db, wanted);
+    if (maria) {
+        const auto sent = statements_of(made);
+        if (sent.size() != 1 ||
+            !sent[0].starts_with("ALTER TABLE `co_people` MODIFY COLUMN `email` ") ||
+            !sent[0].ends_with(" AFTER `name`, ALGORITHM=INSTANT") ||
+            !made.diff.notices.empty()) {
+            ::sch_test::fail(__FILE__, __LINE__, made.diff.report());
+        }
+        CHECK_EQ(live_order(db, "co_people"), std::string("id,parent_id,name,email,rank"));
+    } else {
+        if (made.applied != 0 || made.diff.notices.size() != 1) {
+            ::sch_test::fail(__FILE__, __LINE__, made.diff.report());
+        }
+        CHECK_EQ(live_order(db, "co_people"), std::string("id,parent_id,name,rank,email"));
+        // The fingerprint is recorded: the next start reads nothing.
+        CHECK(schemata::ensure_schema(db, wanted).skipped_by_fingerprint);
+
+        // Asked: the table is rebuilt with the column in place, though the
+        // fingerprint matches.
+        schemata::DiffOptions reorder;
+        reorder.reorder_columns = true;
+        const auto moved = schemata::ensure_schema(db, wanted, reorder);
+        const auto sent  = statements_of(moved);
+        if (sent.size() != 1 ||
+            !sent[0].starts_with("ALTER TABLE `co_people` MODIFY COLUMN `email` INT") ||
+            !sent[0].ends_with(" AFTER `name`") ||
+            sent[0].find("ALGORITHM") != std::string::npos || moved.diff.has_destructive()) {
+            ::sch_test::fail(__FILE__, __LINE__, moved.diff.report());
+        }
+        CHECK_EQ(live_order(db, "co_people"), std::string("id,parent_id,name,email,rank"));
+        CHECK_EQ(schemata::ensure_schema(db, wanted, reorder).applied, std::size_t{0});
+    }
+
+    auto stmt = db.prepare("SELECT email FROM co_people WHERE id = 1");
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->get_int64(0), std::int64_t{7});
+    const auto clean = schemata::verify_schema(db, wanted);
+    CHECK(clean.empty());
+    CHECK(clean.notices.empty());
+    schemata::DiffOptions again;
+    again.ignore_fingerprint = true;
+    CHECK_EQ(schemata::ensure_schema(db, wanted, again).applied, std::size_t{0});
+}
+
+/// A move MariaDB will not make in place -- on an Aria table, which has no
+/// INSTANT at all (1845) -- leaves the columns where they are, says why in a
+/// notice, and fails nothing. MySQL never tries one unasked.
+inline void a_move_the_server_will_not_make_in_place_is_a_notice(std::string_view p,
+                                                                 std::uint16_t    port,
+                                                                 const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    if (db.dialect() == schemata::Dialect::mariadb) {
+        db.execute("CREATE TABLE co_aria (id BIGINT NOT NULL PRIMARY KEY, b INT NULL, "
+                   "a INT NULL) ENGINE=Aria");
+    } else {
+        db.execute("CREATE TABLE co_aria (id BIGINT NOT NULL PRIMARY KEY, b INT NULL, "
+                   "a INT NULL) ENGINE=MyISAM");
+    }
+    schemata::Table table;
+    table.name = "co_aria";
+    for (const std::string_view name : {"id", "a", "b"}) {
+        schemata::Column column;
+        column.name     = std::string(name);
+        column.type     = schemata::ColumnType::int32;
+        column.nullable = true;
+        if (name == "id") {
+            column.type        = schemata::ColumnType::int64;
+            column.nullable    = false;
+            column.primary_key = true;
+        }
+        table.columns.push_back(column);
+    }
+    schemata::Model model;
+    model.add_table(std::move(table));
+
+    const auto made = schemata::ensure_schema(db, model);
+    if (made.applied != 0 || !made.diff.empty() || made.diff.notices.size() != 1 ||
+        (db.dialect() == schemata::Dialect::mariadb &&
+         made.diff.notices[0].find("refused") == std::string::npos)) {
+        ::sch_test::fail(__FILE__, __LINE__, made.diff.report());
+    }
+    CHECK_EQ(live_order(db, "co_aria"), std::string("id,b,a"));
+    const auto verified = schemata::verify_schema(db, model);
+    CHECK(verified.empty());
+    CHECK_EQ(verified.notices.size(), std::size_t{1});
+}
+
 } // namespace sch_test::mysql_family

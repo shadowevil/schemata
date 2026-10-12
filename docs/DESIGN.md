@@ -1519,6 +1519,33 @@ Change a default with a migration, alongside the model: on the MySQL family
 statement that changes a default in place, so there the migration is a table
 rebuild of its own, or the new default is left to arrive with the next one.
 
+### A column's place: in place on the servers, last on SQLite
+
+The model's declaration order is the order wanted. A new column goes in at
+its place: `ADD COLUMN ... AFTER` the model column before it, or `FIRST`.
+Both servers do that without copying the table. MySQL 8.4 does it at
+`ALGORITHM=INSTANT` wherever it adds a column instantly at all. MariaDB 12.3
+does the same, except on a table holding a generated column, which it copies
+to take a column anywhere but last. There the column goes last. SQLite has no
+position at all, and a new column always goes last.
+
+Moving a column already there is different on each engine. MariaDB does it in
+place (`MODIFY COLUMN ... AFTER`, `ALGORITHM=INSTANT`), except past a virtual
+column. MySQL 8.4 rebuilds the table for any move (`INPLACE` at best), and
+SQLite rebuilds the table too. So the differ moves columns unasked only on
+MariaDB, and asks for `INSTANT`, so that the server refuses rather than copy.
+A refusal (1845, 1846) leaves the move as a notice and fails nothing. On MySQL
+and SQLite the move takes `DiffOptions::reorder_columns`.
+
+A column's place is never drift. It is reported in `SchemaDiff::notices`, and
+`verify_schema()` passes, because a database grown by an earlier release, with
+its later columns last, is not wrong, only differently ordered. The order to
+reach is computed from the table as it will be once the run's own columns are
+added. The longest run of columns already in model order stays put, and each
+other column goes after its model predecessor, in model order: the fewest
+moves, in one statement per table. A live column the model does not declare,
+such as a generated one, keeps its place relative to the rest.
+
 ### MySQL on Windows keeps a table name as a file name
 
 InnoDB stores a table in a file named after it, and writes a character

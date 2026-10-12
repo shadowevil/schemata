@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -210,9 +211,32 @@ private:
 ///
 /// `strict` says the live table is a SQLite `STRICT` one, which refuses a
 /// column declared any other way -- whatever the model says about it.
+///
+/// `after` places the column, on the MySQL family: `AFTER` the column it
+/// names, or `FIRST` where it names none (an empty string). Left out, the
+/// column goes last, which is all SQLite can do -- it is ignored there.
 [[nodiscard]] std::string add_column_sql(std::string_view table, const Column& column,
                                          Dialect dialect, std::string_view collation = {},
-                                         bool strict = false);
+                                         bool                              strict = false,
+                                         const std::optional<std::string>& after  = {});
+
+/// One column `reorder_columns_sql` moves: redefined as `column` with
+/// `collation`, `AFTER` the column `after` names, or `FIRST` where it is empty.
+struct ColumnMove {
+    Column      column;
+    std::string collation;
+    std::string after;
+};
+
+/// `ALTER TABLE ... MODIFY COLUMN ... AFTER ...`, one clause a column, for the
+/// MySQL family only; SQLite rebuilds the table instead.
+///
+/// The clauses run in order, each against the order the ones before it left.
+/// `instant` asks for `ALGORITHM=INSTANT`, which the server refuses (1845,
+/// 1846) rather than copy the table.
+[[nodiscard]] std::string reorder_columns_sql(std::string_view               table,
+                                              const std::vector<ColumnMove>& moves,
+                                              Dialect dialect, bool instant);
 
 [[nodiscard]] std::string drop_column_sql(std::string_view table, std::string_view column,
                                           Dialect dialect);

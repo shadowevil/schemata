@@ -820,6 +820,7 @@ void guard_versioned_tables(const SchemaSnapshot& snapshot, const Model& model,
             case OperationKind::alter_column:
             case OperationKind::drop_column:
             case OperationKind::alter_primary_key:
+            case OperationKind::reorder_columns:  // the differ proposes none there
                 return true;
             case OperationKind::create_index:
                 return is_unique_index(op.table, op.object);
@@ -1726,14 +1727,40 @@ void run_unchecked(driver::Connection& c, const std::vector<std::string>& statem
     restore();
 }
 
+/// Whether the server refused an `ALGORITHM=INSTANT` it could not honour
+/// (1845, 1846), rather than failing for any other reason.
+[[nodiscard]] bool refused_instantly(const database_error& e) noexcept {
+    return e.native_code() == 1845 || e.native_code() == 1846;
+}
+
 /// Apply every statement, reporting how many ran.
 ///
 /// An operation with nothing to run is treated as a defect rather than
 /// silently skipped: reporting success for work that did not happen is worse
 /// than failing.
-std::size_t apply(driver::Connection& c, const SchemaDiff& diff) {
+///
+/// One marked `notice_if_refused` that the server will not make in place is
+/// left undone: taken out of the diff and put in its notices, with the reason.
+std::size_t apply(driver::Connection& c, SchemaDiff& diff) {
     std::size_t applied = 0;
-    for (const auto& op : diff.operations) {
+    std::vector<std::size_t> refused;
+    for (std::size_t i = 0; i < diff.operations.size(); ++i) {
+        const auto& op = diff.operations[i];
+        if (op.notice_if_refused && op.statements.size() == 1) {
+            try {
+                c.execute(op.statements.front());
+                ++applied;
+            } catch (const database_error& e) {
+                if (!refused_instantly(e)) {
+                    throw;
+                }
+                diff.notices.push_back(detail::format(
+                    "{}, which the server refused, so they are left as they are: {}",
+                    op.description, e.what()));
+                refused.push_back(i);
+            }
+            continue;
+        }
         if (op.statements.empty()) {
             throw schema_error(detail::format(
                 "schemata: operation '{}' on '{}' carries no statements -- {}. "
@@ -1749,6 +1776,9 @@ std::size_t apply(driver::Connection& c, const SchemaDiff& diff) {
             c.execute(statement);
             ++applied;
         }
+    }
+    for (auto it = refused.rbegin(); it != refused.rend(); ++it) {
+        diff.operations.erase(diff.operations.begin() + static_cast<std::ptrdiff_t>(*it));
     }
     return applied;
 }
@@ -1941,7 +1971,9 @@ void guard_views(const SchemaSnapshot& snapshot, const Model& model, const Schem
 /// bound now.
 [[nodiscard]] bool fingerprint_matches(driver::Connection& c, const Alignment& wanted,
                                        const DiffOptions& options) {
-    if (options.ignore_fingerprint || wanted.fingerprint.empty() ||
+    // Columns out of order are not drift, and are not in the fingerprint's
+    // say: a run asked to move them reads the table to find them.
+    if (options.ignore_fingerprint || options.reorder_columns || wanted.fingerprint.empty() ||
         recorded_value(c, fingerprint_key) != wanted.fingerprint) {
         return false;
     }
@@ -2262,6 +2294,17 @@ SchemaDiff verify_schema(driver::Connection& connection, const Model& model,
     DiffOptions options;
     options.schema_bindings = bindings;
     auto       diff         = diff_schema(model, snapshot, connection.dialect(), options);
+
+    // Columns out of the model's order are never drift, even where
+    // ensure_schema() would move them unasked (MariaDB, in place): a notice.
+    for (auto it = diff.operations.begin(); it != diff.operations.end();) {
+        if (it->kind != OperationKind::reorder_columns) {
+            ++it;
+            continue;
+        }
+        diff.notices.push_back(it->description);
+        it = diff.operations.erase(it);
+    }
 
     // After the diff, because both refuse what a run would *do* rather than
     // what the database is: a system-versioned table nothing would touch, and a
