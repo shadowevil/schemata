@@ -3,7 +3,7 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## Unreleased
+## v0.1.0-rc.18 -- 2026-10-12
 
 ### Columns go where the model declares them (SCH-0034)
 
@@ -98,6 +98,12 @@ wherever the model declared it, so the two orders drifted apart.
   `SchemaOperation` and `SchemaDiff` have new members.** Source that calls
   these still compiles, but the ABI changed: rebuild everything that links
   Schemata.
+- **A session under `NO_BACKSLASH_ESCAPES` sees its `sql_mode` change for one
+  statement.** To read a live column's clause from `SHOW CREATE TABLE`,
+  `ensure_schema()` takes that mode out of the session, runs the one
+  statement, and puts the mode back, only when it has a column to move. Code
+  that watches `sql_mode` on the connection it hands Schemata should expect
+  the pair of `SET` statements.
 
 ## v0.1.0-rc.17 -- 2026-10-11
 

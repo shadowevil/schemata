@@ -35,6 +35,7 @@ find_package(Git REQUIRED)
 #   dd9de4c  v0.1.0-rc.14, the last before an index under a covered key's name was dropped
 #   c008a82  v0.1.0-rc.15, the last before a varying row count was sent as fixed sizes
 #   eb0a1b8  v0.1.0-rc.16, the last before a CHECK redefined under its name was replaced
+#   1fea276  v0.1.0-rc.17, the last before a column was added where the model declares it
 #
 # A cache variable, so a build directory configured before a baseline was
 # added keeps its old list until it is given the new one.
@@ -54,6 +55,7 @@ set(SCHEMATA_UPGRADE_BASELINES
     "dd9de4c6bc801808f7585995d52105dbafe29400"
     "c008a8269c18d43e28a5bd7225330fb0c6e20fb4"
     "eb0a1b8aa2f9495a093cf700823fdcd984c0279f"
+    "1fea276ddc271207f62256a06cbfb3c27772fe22"
     CACHE STRING "Commits whose databases this build must take over")
 
 set(_upgrade_root "${CMAKE_BINARY_DIR}/upgrade")
