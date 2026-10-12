@@ -1,7 +1,7 @@
 {
   "id": "SCH-0038",
   "summary": "Cut v0.1.0-rc.18 (SCH-0034 column order)",
-  "status": "in_progress",
+  "status": "done",
   "severity": "medium",
   "owner_area": "release",
   "target_patch": "0.1.0-rc.18",
@@ -10,9 +10,11 @@
   ],
   "author": "pm",
   "created": "2026-10-12T13:18:34Z",
-  "updated": "2026-10-12T13:38:40Z",
+  "updated": "2026-10-12T13:38:55Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "48f4e40"
+    ],
     "files": [],
     "tickets": [
       "SCH-0034"
