@@ -46,6 +46,19 @@ wherever the model declared it, so the two orders drifted apart.
   `reorder_columns` set reads the live schema even when the fingerprint
   matches, because the columns were out of order under that fingerprint too.
   So set the flag for the run that should move them, not for every start.
+- **A move changes a column's place and nothing else.** On the MySQL family,
+  `ensure_schema()` rewrites each moved column from the live table's own
+  clause in `SHOW CREATE TABLE` before it runs, asking only the tables that
+  have a move. The clause keeps everything the differ does not compare or the
+  model cannot say: a default, a COMMENT, INVISIBLE, ON UPDATE, a generated
+  expression, a MariaDB column-level CHECK. The exception is a column that the
+  same run also adds or redefines; it moves as that redefinition leaves it.
+  If a column's clause cannot be read, that column is left where it is, with
+  a notice. `SchemaOperation::column_moves` lists the moves, and
+  `diff_schema()` alone still writes them from the model. On SQLite, a rebuild
+  made only to move columns keeps each column's live default. Any other
+  rebuild writes the model's, as before. SQLite has no COMMENT or INVISIBLE to
+  lose.
 - **`SchemaOperation::notice_if_refused`** marks an operation that a server's
   refusal leaves undone instead of failing the run. Only the MariaDB move
   above sets it.
@@ -61,14 +74,27 @@ wherever the model declared it, so the two orders drifted apart.
   now reports these as notices and still passes. Handle a deploy gate that
   prints `report()` when `!empty()` as before; to see the notices, read
   `notices` as well.
-- **On MariaDB, the next run that reads the schema moves those columns in
-  place.** A run reads the schema when the model changes or when
-  `ignore_fingerprint` is set. The move is an instant metadata change; no
+- **On MariaDB, those columns are moved on the first run that reads the
+  schema, not at the next start.** A run reads the schema when the model
+  changes or when `ignore_fingerprint` is set. The move is an instant metadata change; no
   table is copied, and a table the server cannot change instantly is left as
   a notice. On MySQL and SQLite nothing moves unless you set
   `reorder_columns` for a run, which rebuilds each table that needs it.
 - **Statements that add a column now end in `AFTER <column>` or `FIRST` on the
   MySQL family.** Update any test that compares that text exactly.
+- **`OperationKind` has a new enumerator, `reorder_columns`.** A `switch` over
+  it without a `default` now warns, or fails under `-Werror` /
+  `/we4062`. Add the case.
+- **If you run `diff_schema().statements()` yourself on MariaDB, a move can be
+  refused with 1845 or 1846** where the server would have to copy the table.
+  `ensure_schema()` absorbs that through `notice_if_refused`; your own applier
+  has to do the same, or skip operations of that kind. Those statements also
+  write moved columns from the model, not from the live table: see
+  `SchemaOperation::column_moves`.
+- **`add_column_sql()` has a new trailing parameter, `after`, and
+  `SchemaOperation` and `SchemaDiff` have new members.** Source that calls
+  these still compiles, but the ABI changed: rebuild everything that links
+  Schemata.
 
 ## v0.1.0-rc.17 -- 2026-10-11
 

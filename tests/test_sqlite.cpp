@@ -5312,3 +5312,29 @@ TEST(sqlite, a_new_column_mid_model_goes_last_and_moves_on_request) {
     CHECK(clean.empty());
     CHECK(clean.notices.empty());
 }
+
+// A move on SQLite is a rebuild, which writes CREATE TABLE from the model. A
+// rebuild for the move alone keeps each column's live default, which the
+// differ does not compare: the move changes the column's place and nothing
+// else.
+TEST(sqlite, a_rebuild_for_a_move_alone_keeps_the_live_default) {
+    auto db = memory_db();
+    db->execute("CREATE TABLE co_t (b INT DEFAULT 9, id INTEGER NOT NULL PRIMARY KEY, a INT)");
+    db->execute("INSERT INTO co_t (id, b, a) VALUES (1, 4, 3)");
+
+    DiffOptions reorder;
+    reorder.reorder_columns = true;
+    const auto moved = ensure_schema(*db, ordered_table({"id", "a", "b"}), reorder);
+    if (moved.diff.operations.size() != 1 || moved.diff.has_destructive()) {
+        ::sch_test::fail(__FILE__, __LINE__, moved.diff.report());
+    }
+    CHECK_EQ(sqlite_order(*db), std::string("id,a,b"));
+    auto stmt =
+        db->prepare("SELECT dflt_value FROM pragma_table_info('co_t') WHERE name = 'b'");
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->get_string(0), std::string("9"));
+    db->execute("INSERT INTO co_t (id, a) VALUES (2, 1)");
+    auto row = db->prepare("SELECT b FROM co_t WHERE id = 2");
+    CHECK(row->step());
+    CHECK_EQ(row->get_int64(0), std::int64_t{9});
+}

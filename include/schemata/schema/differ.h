@@ -9,6 +9,7 @@
 
 #include <schemata/model/model.h>
 #include <schemata/schema/snapshot.h>
+#include <schemata/sql/ddl.h>
 
 namespace schemata {
 
@@ -187,6 +188,17 @@ struct SchemaOperation {
     /// operation into `SchemaDiff::notices`, with the server's reason, and
     /// goes on: the order of the columns is never worth a failed deploy.
     bool notice_if_refused = false;
+
+    /// What a `reorder_columns` operation moves, in order: each column and the
+    /// one it goes after. Empty for every other kind.
+    ///
+    /// `diff_schema()` writes each column's definition as the model has it.
+    /// `ensure_schema()` writes it again from the live table before it runs --
+    /// as `SHOW CREATE TABLE` prints the column, so a default, a COMMENT or
+    /// INVISIBLE the model does not say survives the move -- for every column
+    /// nothing else in the run redefines. A column whose live clause cannot be
+    /// read is left where it is, with a notice saying so.
+    std::vector<ColumnMove> column_moves{};
 };
 
 struct SchemaDiff {
@@ -296,10 +308,17 @@ struct DiffOptions {
     /// nothing counts as destructive. Where they are moved:
     ///
     ///   - MariaDB moves them in place (`ALGORITHM=INSTANT`) without being
-    ///     asked. Where it would have to copy the table it refuses, and the
-    ///     move stays a notice.
+    ///     asked, on the first run that reads the schema -- one whose model
+    ///     changed, or with `ignore_fingerprint` -- not at every start. Where
+    ///     it would have to copy the table it refuses, and the move stays a
+    ///     notice.
     ///   - MySQL rebuilds the table to move a column, and SQLite always does;
-    ///     both only with this set. The rebuild is never destructive for the
+    ///     both only with this set.
+    ///
+    /// A move changes the column's place and nothing else: on the MySQL family
+    /// the column is redefined from the live table's own clause, and a SQLite
+    /// rebuild made for the move alone keeps each column's live default. See
+    /// `SchemaOperation::column_moves`. The rebuild is never destructive for the
     ///     move itself -- the rows are copied whole -- though a SQLite rebuild
     ///     is for whatever else it would lose (see `diff_schema()`).
     ///

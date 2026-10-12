@@ -504,8 +504,12 @@ MariaDB a new column is added at its place (`ADD COLUMN ... AFTER`, or
 `FIRST`) without copying the table; SQLite can only add one last. Columns
 already there in another order are a notice in `SchemaDiff::notices`, never
 drift. MariaDB moves them in place unasked, where it can do that without
-copying the table. MySQL and SQLite would rebuild the table to move them, so
-they do it only when a run asks:
+copying the table. It does this on the first run that reads the schema (a model
+change, or `ignore_fingerprint`), not at every start. MySQL and SQLite would
+rebuild the table to move them, so they do it only when a run asks. A move
+changes the column's place and nothing else: the column is redefined from the
+live table's own definition, keeping a default, a COMMENT or INVISIBLE that
+the model does not say.
 
 ```cpp
 schemata::DiffOptions options;

@@ -222,10 +222,15 @@ private:
 
 /// One column `reorder_columns_sql` moves: redefined as `column` with
 /// `collation`, `AFTER` the column `after` names, or `FIRST` where it is empty.
+///
+/// `definition`, where it is not empty, is written in place of `column` and
+/// `collation`, verbatim: the live column's own clause, as `SHOW CREATE TABLE`
+/// prints it, so the move changes its place and nothing else.
 struct ColumnMove {
     Column      column;
     std::string collation;
     std::string after;
+    std::string definition{};
 };
 
 /// `ALTER TABLE ... MODIFY COLUMN ... AFTER ...`, one clause a column, for the

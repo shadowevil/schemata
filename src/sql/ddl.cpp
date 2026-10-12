@@ -822,7 +822,9 @@ std::string reorder_columns_sql(std::string_view table, const std::vector<Column
     for (std::size_t i = 0; i < moves.size(); ++i) {
         sql += detail::format(
             "{}MODIFY COLUMN {}{}", i == 0 ? "" : ", ",
-            column_definition_sql(moves[i].column, dialect, false, moves[i].collation),
+            moves[i].definition.empty()
+                ? column_definition_sql(moves[i].column, dialect, false, moves[i].collation)
+                : moves[i].definition,
             place_sql(moves[i].after, dialect));
     }
     if (instant) {

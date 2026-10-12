@@ -146,8 +146,10 @@ rather than something to reason about disabling.</p>
           (<code>ADD COLUMN ... AFTER</code>, or <code>FIRST</code>), without copying the
           table; SQLite adds it last. Columns already there in another order are a notice in
           <code>SchemaDiff::notices</code>, never drift, so <code>verify_schema()</code> passes.
-          MariaDB moves them in place unasked (<code>ALGORITHM=INSTANT</code>) and leaves a
-          notice where it would have to copy the table. MySQL and SQLite rebuild the table to
+          MariaDB moves them in place unasked (<code>ALGORITHM=INSTANT</code>) on the first run
+          that reads the schema, and leaves a notice where it would have to copy the table.
+          A move redefines the column from its live definition, so a default, a COMMENT or
+          INVISIBLE that the model does not say is kept. MySQL and SQLite rebuild the table to
           move a column, so they do it only with this option set. A run with it set reads the
           live schema even when the fingerprint matches. Set it for the run that should move
           the columns, not for every start.</li>

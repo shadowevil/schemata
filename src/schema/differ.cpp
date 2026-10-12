@@ -2175,6 +2175,7 @@ void diff_columns(SchemaDiff& diff, const Table& wanted, const SnapshotTable& ac
     op.severity = Severity::widening;  // every row keeps every value
     op.table    = wanted.name;
     op.statements.push_back(reorder_columns_sql(wanted.name, statement, dialect, instant));
+    op.column_moves      = std::move(statement);
     op.notice_if_refused = instant;
     op.description =
         instant ? detail::format("{} -- moved in place (ALGORITHM=INSTANT)", said)
@@ -4152,7 +4153,8 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
                                                 const Collations&                 aliases,
                                                 const std::vector<RebuildReason>& reasons,
                                                 const SchemaDiff&                 superseded,
-                                                const std::set<std::string>& reclaimed) {
+                                                const std::set<std::string>& reclaimed,
+                                                bool keep_live_defaults) {
     SchemaOperation op;
     op.kind     = OperationKind::rebuild_table;
     op.table    = wanted.name;
@@ -4235,6 +4237,12 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         const SnapshotColumn* live = actual.find_column(column.name);
         if (live != nullptr && live->autoincrement) {
             column.autoincrement = true;
+        }
+        // A rebuild made only to move columns changes their place and nothing
+        // else. Defaults are not compared, so the live one is kept as SQLite
+        // holds it, where any other rebuild writes the model's.
+        if (live != nullptr && keep_live_defaults) {
+            column.default_sql = live->default_sql;
         }
     }
 
@@ -5633,6 +5641,7 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
         // SQLite adds every new column last, and moves one only by rebuilding
         // the table: as part of a rebuild the table needs anyway, or one this
         // run asked for. Otherwise the order is a notice.
+        bool move_only = false;
         if (rebuild != nullptr) {
             std::vector<const Column*> appended;
             for (const auto& column : table.columns) {
@@ -5643,6 +5652,7 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
             const auto order = order_moves(table, *live, appended);
             if (!order.empty()) {
                 const auto said = describe_moves(order);
+                move_only       = reasons.empty() && options.reorder_columns;
                 if (!reasons.empty() || options.reorder_columns) {
                     reasons.push_back(RebuildReason{
                         detail::format("move columns into the model's order: {}", said),
@@ -5700,7 +5710,7 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
         // indexes included, so everything else proposed for it is redundant.
         diff.operations.push_back(
             rebuild_operation(table, *live, dialect, desired.collations(), reasons,
-                              table_diff, reclaimed));
+                              table_diff, reclaimed, move_only));
         ranks.push_back(diff_rank_for_existing(OperationKind::rebuild_table));
     }
 

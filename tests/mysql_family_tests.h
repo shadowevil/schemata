@@ -10513,7 +10513,7 @@ inline void a_column_out_of_model_order_is_a_notice(std::string_view p, std::uin
         const auto moved = schemata::ensure_schema(db, wanted, reorder);
         const auto sent  = statements_of(moved);
         if (sent.size() != 1 ||
-            !sent[0].starts_with("ALTER TABLE `co_people` MODIFY COLUMN `email` INT") ||
+            !sent[0].starts_with("ALTER TABLE `co_people` MODIFY COLUMN `email` int ") ||
             !sent[0].ends_with(" AFTER `name`") ||
             sent[0].find("ALGORITHM") != std::string::npos || moved.diff.has_destructive()) {
             ::sch_test::fail(__FILE__, __LINE__, moved.diff.report());
@@ -10575,6 +10575,55 @@ inline void a_move_the_server_will_not_make_in_place_is_a_notice(std::string_vie
     const auto verified = schemata::verify_schema(db, model);
     CHECK(verified.empty());
     CHECK_EQ(verified.notices.size(), std::size_t{1});
+}
+
+/// A move changes the column's place and nothing else: a default the model does
+/// not declare, a COMMENT and INVISIBLE -- none of which the differ compares --
+/// are kept, as the live table has them. MariaDB moves unasked; MySQL with
+/// `reorder_columns`.
+inline void a_moved_column_keeps_what_the_model_does_not_say(std::string_view p,
+                                                             std::uint16_t    port,
+                                                             const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute("CREATE TABLE co_kept (b INT NULL DEFAULT 9 COMMENT 'kept by the DBA' "
+               "INVISIBLE, id BIGINT NOT NULL PRIMARY KEY, a INT NULL)");
+    db.execute("INSERT INTO co_kept (id, b, a) VALUES (1, 4, 3)");
+
+    schemata::Table table;
+    table.name = "co_kept";
+    for (const std::string_view name : {"id", "a", "b"}) {
+        schemata::Column column;
+        column.name     = std::string(name);
+        column.type     = schemata::ColumnType::int32;
+        column.nullable = true;
+        if (name == "id") {
+            column.type        = schemata::ColumnType::int64;
+            column.nullable    = false;
+            column.primary_key = true;
+        }
+        table.columns.push_back(column);
+    }
+    schemata::Model model;
+    model.add_table(std::move(table));
+
+    schemata::DiffOptions options;
+    options.reorder_columns = db.dialect() == schemata::Dialect::mysql;
+    const auto made = schemata::ensure_schema(db, model, options);
+    if (made.applied != 1 || live_order(db, "co_kept") != "id,a,b") {
+        ::sch_test::fail(__FILE__, __LINE__, live_order(db, "co_kept") + "\n" +
+                                                 made.diff.report());
+    }
+    auto stmt = db.prepare(
+        "SELECT COLUMN_DEFAULT, COLUMN_COMMENT, EXTRA FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'co_kept' AND COLUMN_NAME = 'b'");
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->get_string(0), std::string("9"));
+    CHECK_EQ(stmt->get_string(1), std::string("kept by the DBA"));
+    CHECK(stmt->get_string(2).find("INVISIBLE") != std::string::npos);
+    auto row = db.prepare("SELECT b FROM co_kept WHERE id = 1");
+    CHECK(row->step());
+    CHECK_EQ(row->get_int64(0), std::int64_t{4});
 }
 
 } // namespace sch_test::mysql_family

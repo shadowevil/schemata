@@ -1727,6 +1727,139 @@ void run_unchecked(driver::Connection& c, const std::vector<std::string>& statem
     restore();
 }
 
+/// `text` with ASCII letters lowered, as the servers fold column names.
+[[nodiscard]] std::string ascii_lower(std::string_view text) {
+    std::string out(text);
+    for (char& ch : out) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    return out;
+}
+
+/// Each column clause of a `SHOW CREATE TABLE`, by the column's name: the line
+/// as the server prints it, without its indent or its trailing comma.
+///
+/// A column's clause is one line -- the server escapes a newline in a COMMENT
+/// or a default -- and the only lines that open with a quoted name. A line
+/// whose name does not close is skipped, and its column is then not found.
+[[nodiscard]] std::map<std::string, std::string> column_clauses(std::string_view create) {
+    std::map<std::string, std::string> out;
+    while (!create.empty()) {
+        const auto end  = create.find('\n');
+        auto       line = create.substr(0, end);
+        create          = end == std::string_view::npos ? std::string_view{}
+                                                        : create.substr(end + 1);
+        const auto start = line.find_first_not_of(' ');
+        if (start == std::string_view::npos || line[start] != '`') {
+            continue;
+        }
+        line = line.substr(start);
+        std::string name;
+        std::size_t i = 1;
+        bool        closed = false;
+        while (i < line.size()) {
+            if (line[i] == '`') {
+                if (i + 1 < line.size() && line[i + 1] == '`') {
+                    name += '`';
+                    i += 2;
+                    continue;
+                }
+                closed = true;
+                break;
+            }
+            name += line[i++];
+        }
+        if (!closed || i + 1 >= line.size() || line[i + 1] != ' ') {
+            continue;
+        }
+        if (line.ends_with(',')) {
+            line.remove_suffix(1);
+        }
+        out[ascii_lower(name)] = std::string(line);
+    }
+    return out;
+}
+
+/// Write each column a `reorder_columns` operation moves from the live table's
+/// own clause, so the move changes its place and nothing else: a default,
+/// a COMMENT, INVISIBLE, an ON UPDATE -- what the differ does not compare and
+/// the model may not say -- are kept as they are.
+///
+/// Not for a column something else in the run redefines -- added, altered, or
+/// redefined to take a CHECK off -- whose clause the table has not got yet:
+/// it is moved as that redefinition leaves it, the model's. A column whose
+/// clause cannot be read is left where it is, and a notice says so. Only the
+/// tables with a move are asked.
+void carry_live_definitions(driver::Connection& c, SchemaDiff& diff) {
+    for (auto it = diff.operations.begin(); it != diff.operations.end();) {
+        auto& op = *it;
+        if (op.kind != OperationKind::reorder_columns) {
+            ++it;
+            continue;
+        }
+        const auto redefined = [&](std::string_view column) {
+            const auto modify =
+                detail::format("MODIFY COLUMN {} ", quote_identifier(column, c.dialect()));
+            return std::any_of(
+                diff.operations.begin(), diff.operations.end(), [&](const SchemaOperation& o) {
+                    if (&o == &op || !same_ascii(o.table, op.table)) {
+                        return false;
+                    }
+                    if ((o.kind == OperationKind::add_column ||
+                         o.kind == OperationKind::alter_column) &&
+                        same_ascii(o.object, column)) {
+                        return true;
+                    }
+                    return std::any_of(o.statements.begin(), o.statements.end(),
+                                       [&](const std::string& sql) {
+                                           return sql.find(modify) != std::string::npos;
+                                       });
+                });
+        };
+
+        std::map<std::string, std::string> clauses;
+        std::string                        unread;
+        try {
+            auto stmt = c.prepare(detail::format("SHOW CREATE TABLE {}",
+                                                 quote_identifier(op.table, c.dialect())));
+            if (stmt->step()) {
+                clauses = column_clauses(stmt->get_string(1));
+            }
+        } catch (const database_error& e) {
+            unread = e.what();
+        }
+
+        std::vector<ColumnMove> kept;
+        for (auto& move : op.column_moves) {
+            if (redefined(move.column.name)) {
+                kept.push_back(std::move(move));
+                continue;
+            }
+            const auto found = clauses.find(ascii_lower(move.column.name));
+            if (found == clauses.end()) {
+                diff.notices.push_back(detail::format(
+                    "column '{}.{}' left where it is: its definition could not be read from "
+                    "SHOW CREATE TABLE{}, and a move must keep it as it is",
+                    op.table, move.column.name,
+                    unread.empty() ? std::string{} : detail::format(" ({})", unread)));
+                continue;
+            }
+            move.definition = found->second;
+            kept.push_back(std::move(move));
+        }
+        if (kept.empty()) {
+            it = diff.operations.erase(it);
+            continue;
+        }
+        op.statements   = {reorder_columns_sql(op.table, kept, c.dialect(),
+                                               op.notice_if_refused)};
+        op.column_moves = std::move(kept);
+        ++it;
+    }
+}
+
 /// Whether the server refused an `ALGORITHM=INSTANT` it could not honour
 /// (1845, 1846), rather than failing for any other reason.
 [[nodiscard]] bool refused_instantly(const database_error& e) noexcept {
@@ -2083,6 +2216,7 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
     print_checks(connection, model, snapshot);
     guard_storage_engines(snapshot, model);
     result.diff   = diff_schema(model, snapshot, connection.dialect(), options);
+    carry_live_definitions(connection, result.diff);
 
     // After the diff, so it judges what this run would actually change. An
     // old server is a reason to refuse the column it cannot store, not a
@@ -2302,7 +2436,14 @@ SchemaDiff verify_schema(driver::Connection& connection, const Model& model,
             ++it;
             continue;
         }
-        diff.notices.push_back(it->description);
+        auto said = it->description;
+        if (const auto at = said.find(" -- moved"); at != std::string::npos) {
+            said = said.substr(0, at) + (it->notice_if_refused
+                                             ? " -- would be moved in place by "
+                                               "ensure_schema() (ALGORITHM=INSTANT)"
+                                             : " -- would be moved by ensure_schema()");
+        }
+        diff.notices.push_back(std::move(said));
         it = diff.operations.erase(it);
     }
 
