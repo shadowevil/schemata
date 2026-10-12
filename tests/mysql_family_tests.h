@@ -10626,4 +10626,60 @@ inline void a_moved_column_keeps_what_the_model_does_not_say(std::string_view p,
     CHECK_EQ(row->get_int64(0), std::int64_t{4});
 }
 
+/// The column's default and COMMENT, as hex, so a byte that changed shows.
+inline std::string kept_bytes(schemata::driver::Connection& db) {
+    auto stmt = db.prepare(
+        "SELECT HEX(COLUMN_DEFAULT), HEX(COLUMN_COMMENT) FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'co_esc' AND COLUMN_NAME = 'b'");
+    return stmt->step() ? stmt->get_string(0) + "/" + stmt->get_string(1) : std::string{};
+}
+
+/// `SHOW CREATE TABLE` prints a newline, a quote and a backslash with backslash
+/// escapes whatever the session's `sql_mode`. A move carried from it under
+/// NO_BACKSLASH_ESCAPES is run with the escapes read, so the default and the
+/// COMMENT come through byte for byte.
+inline void a_moved_column_keeps_its_escapes_under_no_backslash_escapes(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    db.execute(R"(CREATE TABLE co_esc (b VARCHAR(40) NULL DEFAULT 'a\nb''c\\d' )"
+               R"(COMMENT 'x\ny''z\\w', id BIGINT NOT NULL PRIMARY KEY, a INT NULL))");
+    const auto before = kept_bytes(db);
+    CHECK(before.find("0A") != std::string::npos);
+    db.execute("SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), "
+               "'NO_BACKSLASH_ESCAPES')");
+
+    schemata::Table table;
+    table.name = "co_esc";
+    for (const std::string_view name : {"id", "a", "b"}) {
+        schemata::Column column;
+        column.name     = std::string(name);
+        column.type     = schemata::ColumnType::int32;
+        column.nullable = true;
+        if (name == "id") {
+            column.type        = schemata::ColumnType::int64;
+            column.nullable    = false;
+            column.primary_key = true;
+        } else if (name == "b") {
+            column.type       = schemata::ColumnType::text;
+            column.max_length = 40;
+        }
+        table.columns.push_back(column);
+    }
+    schemata::Model model;
+    model.add_table(std::move(table));
+
+    schemata::DiffOptions options;
+    options.reorder_columns = db.dialect() == schemata::Dialect::mysql;
+    const auto made = schemata::ensure_schema(db, model, options);
+    if (made.applied != 1 || live_order(db, "co_esc") != "id,a,b") {
+        ::sch_test::fail(__FILE__, __LINE__, live_order(db, "co_esc") + "\n" +
+                                                 made.diff.report());
+    }
+    CHECK_EQ(kept_bytes(db), before);
+    auto mode = db.prepare("SELECT @@SESSION.sql_mode");
+    CHECK(mode->step());
+    CHECK(mode->get_string(0).find("NO_BACKSLASH_ESCAPES") != std::string::npos);
+}
+
 } // namespace sch_test::mysql_family

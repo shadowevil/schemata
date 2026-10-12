@@ -1742,8 +1742,10 @@ void run_unchecked(driver::Connection& c, const std::vector<std::string>& statem
 /// as the server prints it, without its indent or its trailing comma.
 ///
 /// A column's clause is one line -- the server escapes a newline in a COMMENT
-/// or a default -- and the only lines that open with a quoted name. A line
-/// whose name does not close is skipped, and its column is then not found.
+/// or a default -- and the only lines that open with a quoted name: in
+/// backticks, or under ANSI_QUOTES in double quotes, the quote doubled inside
+/// the name either way. A line whose name does not close is skipped, and its
+/// column is then not found.
 [[nodiscard]] std::map<std::string, std::string> column_clauses(std::string_view create) {
     std::map<std::string, std::string> out;
     while (!create.empty()) {
@@ -1752,17 +1754,18 @@ void run_unchecked(driver::Connection& c, const std::vector<std::string>& statem
         create          = end == std::string_view::npos ? std::string_view{}
                                                         : create.substr(end + 1);
         const auto start = line.find_first_not_of(' ');
-        if (start == std::string_view::npos || line[start] != '`') {
+        if (start == std::string_view::npos || (line[start] != '`' && line[start] != '"')) {
             continue;
         }
-        line = line.substr(start);
+        line             = line.substr(start);
+        const char  mark = line.front();
         std::string name;
-        std::size_t i = 1;
+        std::size_t i      = 1;
         bool        closed = false;
         while (i < line.size()) {
-            if (line[i] == '`') {
-                if (i + 1 < line.size() && line[i + 1] == '`') {
-                    name += '`';
+            if (line[i] == mark) {
+                if (i + 1 < line.size() && line[i + 1] == mark) {
+                    name += mark;
                     i += 2;
                     continue;
                 }
@@ -1792,13 +1795,24 @@ void run_unchecked(driver::Connection& c, const std::vector<std::string>& statem
 /// it is moved as that redefinition leaves it, the model's. A column whose
 /// clause cannot be read is left where it is, and a notice says so. Only the
 /// tables with a move are asked.
-void carry_live_definitions(driver::Connection& c, SchemaDiff& diff) {
+///
+/// `SHOW CREATE TABLE` writes every string with backslash escapes, whatever
+/// the session's `sql_mode`, so `apply` runs a statement carrying one with
+/// them read (`run_reading_escapes`). Where the session reads none, a column
+/// moved from the model's definition beside them would be read under the
+/// other rule: one whose definition holds a backslash is left where it is,
+/// with a notice. `session_escapes` is `SchemaSnapshot::backslash_escapes`.
+void carry_live_definitions(driver::Connection& c, SchemaDiff& diff, bool session_escapes) {
     for (auto it = diff.operations.begin(); it != diff.operations.end();) {
         auto& op = *it;
         if (op.kind != OperationKind::reorder_columns) {
             ++it;
             continue;
         }
+        // Deliberately conservative: any other operation on the table that
+        // names the column, or holds `MODIFY COLUMN <it>` anywhere in its
+        // statements, counts as redefining it. A false match only means the
+        // column is moved from the model's definition, as before this read.
         const auto redefined = [&](std::string_view column) {
             const auto modify =
                 detail::format("MODIFY COLUMN {} ", quote_identifier(column, c.dialect()));
@@ -1819,6 +1833,11 @@ void carry_live_definitions(driver::Connection& c, SchemaDiff& diff) {
                 });
         };
 
+        std::vector<std::string> order;
+        for (const auto& move : op.column_moves) {
+            order.push_back(move.column.name);
+        }
+
         std::map<std::string, std::string> clauses;
         std::string                        unread;
         try {
@@ -1832,9 +1851,10 @@ void carry_live_definitions(driver::Connection& c, SchemaDiff& diff) {
         }
 
         std::vector<ColumnMove> kept;
+        std::vector<ColumnMove> modelled;
         for (auto& move : op.column_moves) {
             if (redefined(move.column.name)) {
-                kept.push_back(std::move(move));
+                modelled.push_back(std::move(move));
                 continue;
             }
             const auto found = clauses.find(ascii_lower(move.column.name));
@@ -1849,6 +1869,31 @@ void carry_live_definitions(driver::Connection& c, SchemaDiff& diff) {
             move.definition = found->second;
             kept.push_back(std::move(move));
         }
+        for (auto& move : modelled) {
+            const bool escaped =
+                column_definition_sql(move.column, c.dialect(), false, move.collation)
+                    .find('\\') != std::string::npos;
+            if (!session_escapes && !kept.empty() && escaped) {
+                diff.notices.push_back(detail::format(
+                    "column '{}.{}' left where it is: its definition holds a backslash, "
+                    "which this session reads literally and the live columns moved beside "
+                    "it are written to escape",
+                    op.table, move.column.name));
+                continue;
+            }
+            kept.push_back(std::move(move));
+        }
+        // Back in the model's order, which the AFTERs were planned in.
+        const auto at = [&](const ColumnMove& m) {
+            const auto named = [&](const std::string& n) {
+                return same_ascii(n, m.column.name);
+            };
+            return std::find_if(order.begin(), order.end(), named) - order.begin();
+        };
+        const auto earlier = [&](const ColumnMove& a, const ColumnMove& b) {
+            return at(a) < at(b);
+        };
+        std::stable_sort(kept.begin(), kept.end(), earlier);
         if (kept.empty()) {
             it = diff.operations.erase(it);
             continue;
@@ -1858,6 +1903,59 @@ void carry_live_definitions(driver::Connection& c, SchemaDiff& diff) {
         op.column_moves = std::move(kept);
         ++it;
     }
+}
+
+/// Run `sql` with backslash escapes read, whatever the session's `sql_mode`:
+/// where it holds NO_BACKSLASH_ESCAPES, that mode is taken out for the
+/// statement and the session's put back after it, whether it went through or
+/// not. Session-wide rather than MySQL's `SET_VAR` hint, which 8.4 accepts on
+/// an ALTER TABLE and ignores without a warning (probed); MariaDB's `SET
+/// STATEMENT` honours it, but one way serves both. The statement itself is
+/// unchanged, so its `ALGORITHM=INSTANT` still applies.
+void run_reading_escapes(driver::Connection& c, const std::string& sql) {
+    std::string was;
+    {
+        auto stmt = c.prepare("SELECT @@SESSION.sql_mode");
+        if (stmt->step() && !stmt->is_null(0)) {
+            was = stmt->get_string(0);
+        }
+    }
+    std::string without;
+    bool        found = false;
+    for (std::size_t from = 0; from <= was.size();) {
+        const auto end  = std::min(was.find(',', from), was.size());
+        const auto mode = std::string_view(was).substr(from, end - from);
+        if (same_ascii(mode, "NO_BACKSLASH_ESCAPES")) {
+            found = true;
+        } else if (!mode.empty()) {
+            without += without.empty() ? "" : ",";
+            without += mode;
+        }
+        from = end + 1;
+    }
+    if (!found) {
+        c.execute(sql);
+        return;
+    }
+    c.execute(detail::format("SET SESSION sql_mode = '{}'", without));
+    try {
+        c.execute(sql);
+    } catch (...) {
+        try {
+            c.execute(detail::format("SET SESSION sql_mode = '{}'", was));
+        } catch (...) {
+            // The statement's own failure is the one worth reporting.
+        }
+        throw;
+    }
+    c.execute(detail::format("SET SESSION sql_mode = '{}'", was));
+}
+
+/// Whether an operation carries a column clause as `SHOW CREATE TABLE` printed
+/// it, which is written with backslash escapes.
+[[nodiscard]] bool carries_live_clauses(const SchemaOperation& op) {
+    return std::any_of(op.column_moves.begin(), op.column_moves.end(),
+                       [](const ColumnMove& move) { return !move.definition.empty(); });
 }
 
 /// Whether the server refused an `ALGORITHM=INSTANT` it could not honour
@@ -1879,12 +1977,16 @@ std::size_t apply(driver::Connection& c, SchemaDiff& diff) {
     std::vector<std::size_t> refused;
     for (std::size_t i = 0; i < diff.operations.size(); ++i) {
         const auto& op = diff.operations[i];
-        if (op.notice_if_refused && op.statements.size() == 1) {
+        if ((carries_live_clauses(op) || op.notice_if_refused) && op.statements.size() == 1) {
             try {
-                c.execute(op.statements.front());
+                if (carries_live_clauses(op)) {
+                    run_reading_escapes(c, op.statements.front());
+                } else {
+                    c.execute(op.statements.front());
+                }
                 ++applied;
             } catch (const database_error& e) {
-                if (!refused_instantly(e)) {
+                if (!op.notice_if_refused || !refused_instantly(e)) {
                     throw;
                 }
                 diff.notices.push_back(detail::format(
@@ -2216,7 +2318,7 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
     print_checks(connection, model, snapshot);
     guard_storage_engines(snapshot, model);
     result.diff   = diff_schema(model, snapshot, connection.dialect(), options);
-    carry_live_definitions(connection, result.diff);
+    carry_live_definitions(connection, result.diff, snapshot.backslash_escapes);
 
     // After the diff, so it judges what this run would actually change. An
     // old server is a reason to refuse the column it cannot store, not a

@@ -54,7 +54,10 @@ wherever the model declared it, so the two orders drifted apart.
   expression, a MariaDB column-level CHECK. The exception is a column that the
   same run also adds or redefines; it moves as that redefinition leaves it.
   If a column's clause cannot be read, that column is left where it is, with
-  a notice. `SchemaOperation::column_moves` lists the moves, and
+  a notice. SHOW CREATE TABLE writes strings with backslash escapes in every
+  `sql_mode`, so a session under NO_BACKSLASH_ESCAPES runs that one statement
+  with the mode taken out and then put back. Names quoted under ANSI_QUOTES
+  are read too. `SchemaOperation::column_moves` lists the moves, and
   `diff_schema()` alone still writes them from the model. On SQLite, a rebuild
   made only to move columns keeps each column's live default. Any other
   rebuild writes the model's, as before. SQLite has no COMMENT or INVISIBLE to
