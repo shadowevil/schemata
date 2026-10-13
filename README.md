@@ -688,8 +688,8 @@ DELETE and the like), which runs there as one transaction with its record, so
 a seed that fails leaves nothing behind. Keep seeds in migrations of their own.
 
 Some steps have to run before the schema changes and some after. A migration
-says which with its `phase`, and the startup runs three passes over the same
-list:
+says which with its `phase`, and the startup is one call over the whole list,
+`migrate_and_ensure()` (`<schemata/schema/manage.h>`):
 
 ```cpp
 using schemata::MigrationPhase;
@@ -701,18 +701,28 @@ schemata::Migration reshape{"0004_spawn_map_id", "map_name -> map_id", {
 reshape.phase = MigrationPhase::before_schema;   // carries the rows across
 seed.phase    = MigrationPhase::after_schema;    // needs the model's tables
 
+schemata::migrate_and_ensure(*db, all, model);
+```
+
+It runs the `before_schema` pass, `ensure_schema()`, the `after_schema` pass
+and, only when needed, a post-seed `ensure_schema()`. A new foreign key into a
+table the same run creates cannot hold for rows already there until the seed
+has filled that table. So the first `ensure_schema()` applies everything else,
+defers the key (`EnsureResult::deferred_foreign_keys`) and clears the recorded
+fingerprint. The post-seed pass then adds the key, or refuses it, naming the
+rows, if any still reference nothing.
+
+The same startup by hand is four calls:
+
+```cpp
 schemata::migrate(*db, all, {.phase = MigrationPhase::before_schema});
 schemata::ensure_schema(*db, model);
 schemata::migrate(*db, all, {.phase = MigrationPhase::after_schema});
-schemata::ensure_schema(*db, model);  // the post-seed pass
+schemata::ensure_schema(*db, model);  // the post-seed pass; one query if nothing was deferred
 ```
 
-The second `ensure_schema()` is the post-seed pass. A new foreign key into a
-table the same run creates cannot hold for rows already there until the seed
-has filled that table, so the first run applies everything else, defers the
-key (`EnsureResult::deferred_foreign_keys`) and records no fingerprint. The
-second run adds the key, or refuses it, naming the rows, if any still
-reference nothing. When nothing was deferred it costs one query.
+A bare `ensure_schema()` that defers a key also says so on stderr, unless
+`DiffOptions::report_deferred_keys` is off.
 
 A seed too large to read on every start can be given as a hash and a loader
 instead of its statements: `m.content_hash = sha256_of(path)` and

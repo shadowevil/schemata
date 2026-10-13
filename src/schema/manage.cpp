@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -140,6 +141,19 @@ struct Alignment {
     std::string fingerprint;
     std::string bindings;  // empty for a model whose keys stay in this schema
 };
+
+/// Forget what the database was last aligned with, for a run that leaves it
+/// short of the model -- one that deferred a key (SCH-0039). Without this the
+/// fingerprint of the model before stayed recorded, and that model's binary,
+/// rolled back to, took the fast path over a database it no longer describes.
+/// Empty reads as nothing recorded, so no model's fingerprint matches it.
+void unsettle_alignment(driver::Connection& c) {
+    for (const auto key : {fingerprint_key, bindings_key}) {
+        if (!recorded_value(c, key).empty()) {
+            record_value(c, key, std::string{});
+        }
+    }
+}
 
 void settle_alignment(driver::Connection& c, const Alignment& wanted) {
     settle_value(c, fingerprint_key, wanted.fingerprint);
@@ -2382,12 +2396,8 @@ namespace {
             }
             // A new key only: a recreate gives up a live one, which no seed
             // makes any safer to give up.
-            const bool adds =
-                op.kind == OperationKind::add_foreign_key
-                    ? op.object == fk.name && op.description.starts_with("add foreign key")
-                    : op.description.find(detail::format("add foreign key '{}'", fk.name)) !=
-                          std::string::npos;
-            if (!adds || !rows_with_key(connection, fk, *live, wanted->name)) {
+            if (std::ranges::find(op.new_foreign_keys, fk.name) == op.new_foreign_keys.end() ||
+                !rows_with_key(connection, fk, *live, wanted->name)) {
                 continue;
             }
             keys.push_back(DeferredForeignKey{wanted->name, fk.name, fk.referenced_table});
@@ -2409,14 +2419,20 @@ namespace {
     return copy;
 }
 
-/// Say in the diff what was deferred, and why.
-void note_deferred(SchemaDiff& diff, const std::vector<DeferredForeignKey>& keys) {
+/// Say in the diff what was deferred, and why -- and on stderr, unless the
+/// caller runs the second pass itself.
+void note_deferred(SchemaDiff& diff, const std::vector<DeferredForeignKey>& keys,
+                   const DiffOptions& options) {
     for (const auto& key : keys) {
-        diff.notices.push_back(detail::format(
+        auto line = detail::format(
             "foreign key '{}' on '{}' deferred: '{}' is created by this run and has no rows "
             "yet. Seed it (an after_schema migration) and run ensure_schema() again, which "
             "adds the key, or refuses it if rows still reference nothing.",
-            key.name, key.table, key.referenced_table));
+            key.name, key.table, key.referenced_table);
+        if (options.report_deferred_keys) {
+            std::fprintf(stderr, "schemata: ensure_schema(): %s\n", line.c_str());
+        }
+        diff.notices.push_back(std::move(line));
     }
 }
 
@@ -2463,7 +2479,7 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
     result.deferred_foreign_keys = deferrable_keys(connection, model, snapshot, result.diff);
     if (!result.deferred_foreign_keys.empty()) {
         plan(without_keys(model, result.deferred_foreign_keys));
-        note_deferred(result.diff, result.deferred_foreign_keys);
+        note_deferred(result.diff, result.deferred_foreign_keys, options);
     }
     guard_destructive(result.diff, options);
 
@@ -2481,6 +2497,8 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
     // live schema and adds it.
     if (result.deferred_foreign_keys.empty()) {
         settle_alignment(connection, wanted);
+    } else {
+        unsettle_alignment(connection);
     }
     return result;
 }
@@ -2571,7 +2589,7 @@ EnsureResult ensure_sqlite(driver::Connection& connection, const Model& model,
                     deferrable_keys(connection, model, snapshot, result.diff);
                 if (!result.deferred_foreign_keys.empty()) {
                     plan(without_keys(model, result.deferred_foreign_keys));
-                    note_deferred(result.diff, result.deferred_foreign_keys);
+                    note_deferred(result.diff, result.deferred_foreign_keys, options);
                 }
                 guard_destructive(result.diff, options);
 
@@ -2599,6 +2617,8 @@ EnsureResult ensure_sqlite(driver::Connection& connection, const Model& model,
 
                 if (result.deferred_foreign_keys.empty()) {
                     settle_alignment(connection, wanted);
+                } else {
+                    unsettle_alignment(connection);
                 }
                 open = false;
                 connection.commit();
@@ -2754,6 +2774,31 @@ EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
         return ensure_mysql_family(connection, model, options, wanted, backup);
     }
     return ensure_sqlite(connection, model, options, wanted);
+}
+
+StartupResult migrate_and_ensure(driver::Connection&           connection,
+                                 const std::vector<Migration>& migrations, const Model& model,
+                                 const MigrateOptions& migrate_options,
+                                 const DiffOptions&    schema_options) {
+    if (migrate_options.dry_run) {
+        throw schema_error(
+            "schemata: migrate_and_ensure() runs the startup; it has no dry run. Ask "
+            "pending_migrations() and verify_schema() what a run would do.");
+    }
+    auto passes = migrate_options;
+    auto schema = schema_options;
+    schema.report_deferred_keys = false;
+
+    StartupResult result;
+    passes.phase  = MigrationPhase::before_schema;
+    result.before = migrate(connection, migrations, passes);
+    result.schema = ensure_schema(connection, model, schema);
+    passes.phase  = MigrationPhase::after_schema;
+    result.after  = migrate(connection, migrations, passes);
+    if (!result.schema.deferred_foreign_keys.empty()) {
+        result.post_seed = ensure_schema(connection, model, schema);
+    }
+    return result;
 }
 
 namespace {

@@ -755,3 +755,74 @@ inline void a_key_into_another_schema_is_renamed_in_place(std::string_view p,
 }
 
 } // namespace sch_test::cross_schema
+
+// SCH-0039: a key into another schema is never deferred, even where this run
+// creates a table of the same name here.
+namespace sch_test::cross_schema {
+
+struct XdHolderBase {
+    std::int64_t id{};
+    std::int64_t item_id{};
+};
+
+struct XdHolder {
+    std::int64_t id{};
+    std::int64_t item_id{};
+};
+
+struct XdLocalItem {
+    std::int64_t id{};
+};
+
+} // namespace sch_test::cross_schema
+
+template <>
+struct schemata::Entity<sch_test::cross_schema::XdHolderBase> {
+    static void describe(EntityBuilder<sch_test::cross_schema::XdHolderBase>& e) {
+        e.table("xd_holders");
+        SCH_KEY(e, id);
+        SCH_PROP(e, item_id);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::cross_schema::XdHolder> {
+    static void describe(EntityBuilder<sch_test::cross_schema::XdHolder>& e) {
+        e.table("xd_holders");
+        SCH_KEY(e, id);
+        SCH_PROP(e, item_id);
+        e.references({"item_id"}, "world", "items", {"id"});
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::cross_schema::XdLocalItem> {
+    static void describe(EntityBuilder<sch_test::cross_schema::XdLocalItem>& e) {
+        e.table("items");
+        SCH_KEY(e, id);
+    }
+};
+
+namespace sch_test::cross_schema {
+
+inline void a_key_into_another_schema_is_not_deferred(std::string_view p, std::uint16_t port,
+                                                      const ConnectFn& c) {
+    auto world  = scratch(p, port, c);
+    auto player = scratch(p, port, c);
+    schemata::ensure_schema(world.db(), world_model());  // world.items, empty
+
+    schemata::Model before;
+    before.add<XdHolderBase>();
+    schemata::ensure_schema(player.db(), before);
+    player.db().execute("INSERT INTO xd_holders (id, item_id) VALUES (1, 7)");
+
+    // This run creates a local `items`; the key is into world's.
+    schemata::Model model;
+    model.add<XdLocalItem>().add<XdHolder>();
+    const auto said = refusal(
+        [&] { return schemata::ensure_schema(player.db(), model, binding("world", world)); });
+    CHECK(said.find("reference no row") != std::string::npos);
+    CHECK(schemata::read_schema(player.db()).find("items") == nullptr);
+}
+
+} // namespace sch_test::cross_schema

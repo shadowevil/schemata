@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -9,6 +10,7 @@
 #include <schemata/driver/driver.h>
 #include <schemata/model/model.h>
 #include <schemata/schema/differ.h>
+#include <schemata/schema/migrate.h>
 
 namespace schemata {
 
@@ -87,6 +89,48 @@ struct EnsureResult {
 ///         destructive operations that were not opted into.
 EnsureResult ensure_schema(driver::Connection& connection, const Model& model,
                            const DiffOptions& options = {});
+
+/// What `migrate_and_ensure()` did, pass by pass.
+struct StartupResult {
+    /// The `before_schema` pass.
+    MigrateResult before;
+
+    /// The first `ensure_schema()`.
+    EnsureResult schema;
+
+    /// The `after_schema` pass.
+    MigrateResult after;
+
+    /// The post-seed `ensure_schema()`, run only when the first one deferred a
+    /// foreign key; it adds them. Unset when nothing was deferred.
+    std::optional<EnsureResult> post_seed{};
+};
+
+/// The phased startup in one call: `migrate()` the `before_schema` pass,
+/// `ensure_schema()`, `migrate()` the `after_schema` pass, and -- only when the
+/// first `ensure_schema()` deferred a foreign key into a table it created --
+/// `ensure_schema()` once more, which adds that key now the seed has filled
+/// the table, or refuses it, naming the rows, if any still reference nothing.
+/// Equivalent to the four calls by hand:
+///
+///     migrate(db, all, {.phase = MigrationPhase::before_schema});
+///     ensure_schema(db, model);
+///     migrate(db, all, {.phase = MigrationPhase::after_schema});
+///     ensure_schema(db, model);  // only needed when a key was deferred
+///
+/// `migrate_options` is used for both passes, its `phase` set for each and its
+/// `dry_run` refused: a dry run of a startup cannot know what the schema step
+/// would leave for the seed. `schema_options` is given to both
+/// `ensure_schema()` calls, with `DiffOptions::report_deferred_keys` off.
+/// Whatever a step throws leaves the call as thrown, with the steps before it
+/// done.
+///
+/// 	hrows schema_error for `migrate_options.dry_run`; otherwise whatever
+///         `migrate()` and `ensure_schema()` throw.
+StartupResult migrate_and_ensure(driver::Connection& connection,
+                                 const std::vector<Migration>& migrations, const Model& model,
+                                 const MigrateOptions& migrate_options = {},
+                                 const DiffOptions&    schema_options  = {});
 
 /// Attest only: report drift without changing anything.
 ///

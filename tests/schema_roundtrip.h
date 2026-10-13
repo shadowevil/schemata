@@ -2258,3 +2258,283 @@ inline void a_key_still_orphaned_after_the_seed_is_refused(const OpenFn& open) {
 }
 
 } // namespace sch_test::schema_roundtrip
+
+// SCH-0039 review: the edges.
+
+namespace sch_test::schema_roundtrip {
+
+struct Rank {
+    std::int32_t id = 0;
+    std::string  name;
+};
+
+/// Two new keys at once, into two tables the run creates.
+struct MasteryItemTwo {
+    std::int32_t id         = 0;
+    std::string  name;
+    std::int32_t mastery_id = 0;
+    std::int32_t rank_id    = 0;
+};
+
+/// The key column nullable, without and then with its key.
+struct NullableItemBase {
+    std::int32_t                id = 0;
+    std::string                 name;
+    std::optional<std::int32_t> mastery_id;
+};
+
+struct NullableItem {
+    std::int32_t                id = 0;
+    std::string                 name;
+    std::optional<std::int32_t> mastery_id;
+};
+
+/// A composite key: `slot_id` is already there, `slot_kind` arrives.
+struct Slot {
+    std::int32_t id   = 0;
+    std::int32_t kind = 0;
+};
+
+struct SlotItemBase {
+    std::int32_t                id = 0;
+    std::optional<std::int32_t> slot_id;
+};
+
+struct SlotItem {
+    std::int32_t                id = 0;
+    std::optional<std::int32_t> slot_id;
+    std::int32_t                slot_kind = 0;
+};
+
+} // namespace sch_test::schema_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::Rank> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::Rank>& e) {
+        e.table("ms_ranks");
+        SCH_KEY(e, id);
+        SCH_PROP(e, name).max_length(20);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::MasteryItemTwo> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::MasteryItemTwo>& e) {
+        using sch_test::schema_roundtrip::MasteryItemTwo;
+        e.table("ms_items");
+        SCH_KEY(e, id);
+        SCH_PROP(e, name).max_length(20);
+        SCH_PROP(e, mastery_id).default_sql("0");
+        SCH_PROP(e, rank_id).default_sql("0");
+        e.belongs_to<sch_test::schema_roundtrip::Mastery>(&MasteryItemTwo::mastery_id);
+        e.belongs_to<sch_test::schema_roundtrip::Rank>(&MasteryItemTwo::rank_id);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::NullableItemBase> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::NullableItemBase>& e) {
+        e.table("ms_items");
+        SCH_KEY(e, id);
+        SCH_PROP(e, name).max_length(20);
+        SCH_PROP(e, mastery_id);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::NullableItem> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::NullableItem>& e) {
+        using sch_test::schema_roundtrip::NullableItem;
+        e.table("ms_items");
+        SCH_KEY(e, id);
+        SCH_PROP(e, name).max_length(20);
+        SCH_PROP(e, mastery_id);
+        e.belongs_to<sch_test::schema_roundtrip::Mastery>(&NullableItem::mastery_id);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::Slot> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::Slot>& e) {
+        e.table("ms_slots");
+        SCH_KEY(e, id);
+        SCH_PROP(e, kind);
+        e.index({"id", "kind"}, true, "UX_ms_slots_id_kind");
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::SlotItemBase> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::SlotItemBase>& e) {
+        e.table("ms_slot_items");
+        SCH_KEY(e, id);
+        SCH_PROP(e, slot_id);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::SlotItem> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::SlotItem>& e) {
+        e.table("ms_slot_items");
+        SCH_KEY(e, id);
+        SCH_PROP(e, slot_id);
+        SCH_PROP(e, slot_kind).default_sql("0");
+        e.references({"slot_id", "slot_kind"}, "", "ms_slots", {"id", "kind"});
+    }
+};
+
+namespace sch_test::schema_roundtrip {
+
+[[nodiscard]] inline std::size_t keys_on(schemata::driver::Connection& db, std::string_view t) {
+    const auto  snapshot = schemata::read_schema(db);
+    const auto* table    = snapshot.find(t);
+    return table == nullptr ? std::size_t{99} : table->foreign_keys.size();
+}
+
+inline void a_deferring_run_forgets_the_fingerprint_it_had(const OpenFn& open) {
+    // The model before stayed recorded: its binary, rolled back to, took the
+    // fast path over a database that had moved on.
+    auto  db = open();
+    Model before;
+    before.add<MasteryItemBefore>();
+    schemata::ensure_schema(*db, before);
+    CHECK_EQ(schemata::recorded_fingerprint(*db), before.fingerprint(db->dialect()));
+    db->execute("INSERT INTO ms_items (id, name) VALUES (1, 'sword')");
+
+    defers_the_key(*db, mastery_model());
+    CHECK(schemata::recorded_fingerprint(*db).empty());
+
+    bool skipped = false;
+    try {
+        skipped = schemata::ensure_schema(*db, before).skipped_by_fingerprint;
+    } catch (const schemata::schema_error&) {
+        // Refusing what the newer run left is fine; skipping is not.
+    }
+    CHECK(!skipped);
+}
+
+inline void migrate_and_ensure_runs_the_post_seed_pass(const OpenFn& open) {
+    auto  db = open();
+    Model before;
+    before.add<MasteryItemBefore>();
+    schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO ms_items (id, name) VALUES (1, 'sword'), (2, 'shield')");
+
+    schemata::Migration seed;
+    seed.id    = "0002_seed_masteries";
+    seed.phase = schemata::MigrationPhase::after_schema;
+    seed.statements.push_back("INSERT INTO ms_masteries (id, name) VALUES (0, 'none')");
+    const std::vector<schemata::Migration> all{seed};
+
+    const auto model = mastery_model();
+    const auto first = schemata::migrate_and_ensure(*db, all, model);
+    CHECK_EQ(first.schema.deferred_foreign_keys.size(), std::size_t{1});
+    CHECK_EQ(first.after.applied.size(), std::size_t{1});
+    CHECK(first.post_seed.has_value());
+    if (first.post_seed) {
+        CHECK(first.post_seed->deferred_foreign_keys.empty());
+    }
+    CHECK_EQ(item_keys(*db), std::size_t{1});
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_EQ(schemata::recorded_fingerprint(*db), model.fingerprint(db->dialect()));
+
+    // The next start: nothing to defer, so no second pass.
+    const auto again = schemata::migrate_and_ensure(*db, all, model);
+    CHECK(again.schema.skipped_by_fingerprint);
+    CHECK(!again.post_seed.has_value());
+
+    schemata::MigrateOptions dry;
+    dry.dry_run = true;
+    CHECK_THROWS_AS(schemata::migrate_and_ensure(*db, all, model, dry), schemata::schema_error);
+}
+
+inline void a_key_into_a_table_already_there_is_not_deferred(const OpenFn& open) {
+    // Only a table this run creates waits for a seed. One already there, and
+    // empty, is the rows' problem, refused as ever.
+    auto  db = open();
+    Model before;
+    before.add<Mastery>().add<MasteryItemBefore>();
+    schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO ms_items (id, name) VALUES (1, 'sword')");
+
+    // Refused as before: the rows already there take the new column's 0.
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, mastery_model()), schemata::schema_error);
+    CHECK_EQ(item_keys(*db), std::size_t{0});
+}
+
+inline void a_key_on_an_empty_table_goes_in_on_the_first_run(const OpenFn& open) {
+    {
+        auto  db = open();
+        Model before;
+        before.add<MasteryItemBefore>();
+        schemata::ensure_schema(*db, before);
+        const auto model = mastery_model();
+        const auto run   = schemata::ensure_schema(*db, model);
+        CHECK(run.deferred_foreign_keys.empty());
+        CHECK_EQ(item_keys(*db), std::size_t{1});
+        CHECK_EQ(schemata::recorded_fingerprint(*db), model.fingerprint(db->dialect()));
+    }
+}
+
+inline void a_key_every_row_holds_null_in_goes_in_on_the_first_run(const OpenFn& open) {
+    {
+        auto  db = open();
+        Model before;
+        before.add<NullableItemBase>();
+        schemata::ensure_schema(*db, before);
+        db->execute("INSERT INTO ms_items (id, name) VALUES (1, 'sword'), (2, 'shield')");
+        Model model;
+        model.add<Mastery>().add<NullableItem>();
+        const auto run = schemata::ensure_schema(*db, model);
+        CHECK(run.deferred_foreign_keys.empty());
+        CHECK_EQ(item_keys(*db), std::size_t{1});
+        CHECK_EQ(schemata::recorded_fingerprint(*db), model.fingerprint(db->dialect()));
+    }
+}
+
+inline void two_keys_into_new_tables_wait_together(const OpenFn& open) {
+    // On SQLite both are reasons of one rebuild.
+    auto  db = open();
+    Model before;
+    before.add<MasteryItemBefore>();
+    schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO ms_items (id, name) VALUES (1, 'sword')");
+
+    Model model;
+    model.add<Mastery>().add<Rank>().add<MasteryItemTwo>();
+    const auto first = schemata::ensure_schema(*db, model);
+    CHECK_EQ(first.deferred_foreign_keys.size(), std::size_t{2});
+    CHECK_EQ(item_keys(*db), std::size_t{0});
+    CHECK(schemata::read_schema(*db).find("ms_ranks") != nullptr);
+    CHECK(schemata::recorded_fingerprint(*db).empty());
+
+    db->execute("INSERT INTO ms_masteries (id, name) VALUES (0, 'none')");
+    db->execute("INSERT INTO ms_ranks (id, name) VALUES (0, 'none')");
+    const auto second = schemata::ensure_schema(*db, model);
+    CHECK(second.deferred_foreign_keys.empty());
+    CHECK_EQ(item_keys(*db), std::size_t{2});
+    CHECK(schemata::verify_schema(*db, model).empty());
+}
+
+inline void a_composite_key_half_arriving_waits_for_the_seed(const OpenFn& open) {
+    // slot_id is there, slot_kind arrives at 0. A row NULL in slot_id breaks
+    // nothing; the row holding one does, until the seed.
+    auto  db = open();
+    Model before;
+    before.add<SlotItemBase>();
+    schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO ms_slot_items (id, slot_id) VALUES (1, 5), (2, NULL)");
+
+    Model model;
+    model.add<Slot>().add<SlotItem>();
+    const auto first = schemata::ensure_schema(*db, model);
+    CHECK_EQ(first.deferred_foreign_keys.size(), std::size_t{1});
+    CHECK_EQ(keys_on(*db, "ms_slot_items"), std::size_t{0});
+
+    db->execute("INSERT INTO ms_slots (id, kind) VALUES (5, 0)");
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model));
+    CHECK_EQ(keys_on(*db, "ms_slot_items"), std::size_t{1});
+    CHECK(schemata::verify_schema(*db, model).empty());
+}
+
+} // namespace sch_test::schema_roundtrip

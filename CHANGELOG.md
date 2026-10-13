@@ -23,25 +23,50 @@ point (Helbreath HB-0489).
   the key out. The deferred keys are listed in
   `EnsureResult::deferred_foreign_keys` (table, key, referenced table) and in
   `diff.notices`. A key that would go in at once still goes in at once.
-- **The fingerprint is not recorded while a key waits.** The database is not
-  yet in line with the model, so the next `ensure_schema()` reads the live
-  schema and adds the key. It puts the key to the rows then, like any new key:
+- **The fingerprint is cleared while a key waits.** The database is not yet in
+  line with the model, so the run records no fingerprint and clears the one
+  (and the schema bindings) recorded before. A binary rolled back to the
+  previous model therefore cannot take the fast path over a database that has
+  moved on. The next `ensure_schema()` reads the live schema and adds the
+  key. It puts the key to the rows then, like any new key:
   refused, naming the rows, if any still reference nothing, and refused by the
   engine with nothing changed under `allow_destructive`.
-- **The post-seed pass is a second `ensure_schema()` after the `after_schema`
-  migrations.** When nothing was deferred it costs the one fingerprint query.
+- **`migrate_and_ensure()` runs the whole phased startup in one call:** the
+  `before_schema` pass, `ensure_schema()`, the `after_schema` pass, and a
+  second `ensure_schema()` only when the first deferred a key. That last step
+  is the post-seed pass. It returns `StartupResult` (`before`, `schema`,
+  `after`, and `post_seed` when it ran). `migrate()` and `ensure_schema()` by
+  hand still work: the post-seed pass is then a second `ensure_schema()` after
+  the `after_schema` migrations.
+- **A deferral is loud.** Besides the result and `diff.notices`, a bare
+  `ensure_schema()` writes one line per deferred key to stderr. The new
+  `DiffOptions::report_deferred_keys` (on by default) turns that off, and
+  `migrate_and_ensure()` turns it off itself.
+- **The operation says which keys are new.** `SchemaOperation::new_foreign_keys`
+  names the keys an `add_foreign_key` or a `rebuild_table` adds that the live
+  table did not have, so a rename or a recreate is never taken for one.
 - **Every engine does the same.** On SQLite, where adding a key is a table
   rebuild, the first run rebuilds or alters without the key and the second run
   rebuilds with it. A key into another schema is never deferred.
 
 ### Upgrading
 
-- `EnsureResult` has a new member, `deferred_foreign_keys`, and there is a new
-  struct, `DeferredForeignKey`. It is the last member, so code that names
-  members, or initialises the earlier ones by position, is unaffected.
+- New: `migrate_and_ensure()` and `StartupResult` (in
+  `<schemata/schema/manage.h>`, which now includes `migrate.h`),
+  `EnsureResult::deferred_foreign_keys` with the struct `DeferredForeignKey`,
+  `DiffOptions::report_deferred_keys` and `SchemaOperation::new_foreign_keys`.
+  Each is added as the last member, so code that names members, or
+  initialises the earlier ones by position, is unaffected.
 - A model that adds a table and a key into it from a table with rows used to be
-  refused. Its first run now succeeds without the key. Add a second
-  `ensure_schema()` after the `after_schema` pass to the phased startup:
+  refused. Its first run now succeeds without the key. Replace the phased
+  startup with the one call:
+
+  ```cpp
+  schemata::migrate_and_ensure(*db, all, model);
+  ```
+
+  Or keep the calls by hand and add a second `ensure_schema()` after the
+  `after_schema` pass:
 
   ```cpp
   schemata::migrate(*db, all, {.phase = MigrationPhase::before_schema});
@@ -50,8 +75,9 @@ point (Helbreath HB-0489).
   schemata::ensure_schema(*db, model);  // adds a key the first run deferred
   ```
 
-  Without it, the key is added by the next start's first `ensure_schema()`,
-  or refused there if the seed did not cover the rows.
+  Without either, the key is added by the next start's first
+  `ensure_schema()`, or refused there if the seed did not cover the rows, and
+  the deferral is reported on stderr in the meantime.
 
 ## v0.1.0-rc.18 -- 2026-10-12
 

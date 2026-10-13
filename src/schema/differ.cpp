@@ -770,6 +770,10 @@ struct RebuildReason {
     /// rows already there might break the change: with no such row, it costs
     /// nothing. See `SchemaOperation::probes`.
     std::vector<RowProbe> probes{};
+
+    /// A foreign key the live table does not have, which this reason adds.
+    /// See `SchemaOperation::new_foreign_keys`.
+    std::string new_foreign_key{};
 };
 
 /// Whether SQLite would accept this default in an `ADD COLUMN`.
@@ -3868,7 +3872,7 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
             rebuild->push_back(RebuildReason{
                 detail::format("{} foreign key '{}'{}", live != nullptr ? "change" : "add",
                                fk.name, arriving_note),
-                severity, false, std::move(probes)});
+                severity, false, std::move(probes), live != nullptr ? std::string{} : fk.name});
             continue;
         }
 
@@ -3898,6 +3902,9 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         op.table    = wanted.name;
         op.object   = fk.name;
         op.statements.push_back(add_foreign_key_sql(wanted.name, fk, dialect));
+        if (live == nullptr) {
+            op.new_foreign_keys.push_back(fk.name);
+        }
         op.description =
             live != nullptr
                 ? detail::format("recreate foreign key '{}' on '{}': add the new definition",
@@ -4181,6 +4188,9 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
             when_clean = worst(when_clean, reason.severity);
         }
         op.probes.insert(op.probes.end(), reason.probes.begin(), reason.probes.end());
+        if (!reason.new_foreign_key.empty()) {
+            op.new_foreign_keys.push_back(reason.new_foreign_key);
+        }
         detail += detail.empty() ? "" : "; ";
         detail += reason.description;
     }
