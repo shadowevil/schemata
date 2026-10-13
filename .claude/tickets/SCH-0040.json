@@ -1,20 +1,22 @@
 {
   "id": "SCH-0040",
   "summary": "Cut v0.1.0-rc.19",
-  "status": "in_progress",
+  "status": "done",
   "severity": "medium",
   "owner_area": "release",
   "target_patch": "v0.1.0-rc.19",
   "tags": [],
   "author": "pm",
   "created": "2026-10-13T13:17:52Z",
-  "updated": "2026-10-13T13:17:52Z",
+  "updated": "2026-10-13T13:41:12Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "9abe426"
+    ],
     "files": [],
     "tickets": [
       "SCH-0039"
     ]
   },
-  "body": "Cut v0.1.0-rc.19 (SCH-0039), requested by Helbreath SDL3 (standing user pre-authorization).\n"
+  "body": "Cut v0.1.0-rc.19 (SCH-0039), requested by Helbreath SDL3 (standing user pre-authorization).\n\n2026-10-13 release commit 9abe4264d799dccd6cb5c3cd1ba338518bc01b7f (Cut v0.1.0-rc.19; not pushed, not tagged). CHANGELOG dated; \"Upgrading\" renamed \"Upgrading from rc.18\"; stale \"reported on stderr\" sentence replaced (library writes no log). rc.18 baseline 48f4e40 added to upgrade.cmake; out/build/dual reconfigured with it. differ.h double blank removed.\nVerification: MSVC Debug and Release 0 warnings; ctest Debug 16/16, Release 14/14. GCC (WSL) Debug 8/8, Release 8/8. sqlite_floor 8/8.\nLive (information_schema only): hbw_* on 3307 accounts 14, admin_dashboard 6, characters 14, commerce 4, logistics 25, q224_control 2, world 84 (all as expected). hb_* on 3306 hb_gamedata 7, hb_player 12 (was 8), hb_world 43 (was 38), Helbreath pilot growth. No schemata_test_* leftovers on either server; nothing dropped.\n\nTagged v0.1.0-rc.19 on 9abe426 (dual MSVC D16/R14, GCC 8/8 x2, SQLite floors 8/8).\n"
 }
