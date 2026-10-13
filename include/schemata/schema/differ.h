@@ -189,7 +189,6 @@ struct SchemaOperation {
     /// goes on: the order of the columns is never worth a failed deploy.
     bool notice_if_refused = false;
 
-
     /// What a `reorder_columns` operation moves, in order: each column and the
     /// one it goes after. Empty for every other kind.
     ///

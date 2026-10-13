@@ -3,7 +3,7 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## Unreleased
+## v0.1.0-rc.19 -- 2026-10-13
 
 ### A new key into a table the same run creates waits for its seed (SCH-0039)
 
@@ -50,7 +50,7 @@ point (Helbreath HB-0489).
   rebuild, the first run rebuilds or alters without the key and the second run
   rebuilds with it. A key into another schema is never deferred.
 
-### Upgrading
+### Upgrading from rc.18
 
 - New: `migrate_and_ensure()` and `StartupResult` (in
   `<schemata/schema/manage.h>`, which now includes `migrate.h`),
@@ -81,7 +81,8 @@ point (Helbreath HB-0489).
 
   Without either, the key is added by the next start's first
   `ensure_schema()`, or refused there if the seed did not cover the rows, and
-  the deferral is reported on stderr in the meantime.
+  the deferral is reported only in `EnsureResult::deferred_foreign_keys` and
+  `diff.notices` in the meantime.
 
 ## v0.1.0-rc.18 -- 2026-10-12
 
