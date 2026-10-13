@@ -1,0 +1,18 @@
+{
+  "id": "SCH-0039",
+  "summary": "Defer new FKs to a parent created this run until after after_schema seeding (HB-0489)",
+  "status": "in_progress",
+  "severity": "medium",
+  "owner_area": "schema",
+  "target_patch": "v0.1.0-rc.19",
+  "tags": [],
+  "author": "peer",
+  "created": "2026-10-13T04:22:18Z",
+  "updated": "2026-10-13T04:47:50Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": []
+  },
+  "body": "From Helbreath SDL3 (HB-0489), peer requirement.\n\nProblem: a new FK cannot be added on an existing table when the referenced table is created and seeded in the SAME ensure_schema run. Schema (new column + FK) is applied before after_schema data migrations, so:\n(a) existing DB: items.mastery_id DEFAULT 0 + FK -> masteries(id); masteries created empty this run; FK row probe finds every row orphaned -> refused as destructive; under --allow-destructive-schema MySQL fails 1452. before_schema migration cannot seed masteries (table not yet there).\n(b) fresh DB: a baseline inserting items before masteries is seeded fails the same way.\n\nRequirement: defer adding a new FK (and its row probe) until after the after_schema data migrations when the FK's referenced table was created in this run (more generally: a post-seed constraint pass for FKs whose probe fails only because the parent was just created).\n\nAcceptance: column + table + seed + FK land in one run/release with no destructive flag; probe still refuses if rows remain orphaned after seeding.\n\nImplemented in 1bbfd93. Design: after settle_rows, ensure_schema finds each new FK (add_foreign_key op, or SQLite rebuild reason \"add foreign key\") that is still destructive, references a table this run creates (same schema), and sits on a table with a row holding a value in every live key column. Those keys are stripped from a copy of the model (detail::ModelAccess friend), the diff is re-planned and applied without them, they are reported in EnsureResult::deferred_foreign_keys + diff.notices, and the fingerprint/bindings are NOT recorded. A second ensure_schema after the after_schema migrations adds them with the normal probe (refuses if still orphaned; allow_destructive -> engine refuses, nothing changed). Tests (schema_roundtrip.h, all three engines): a_new_key_into_a_table_this_run_creates_waits_for_the_seed, a_baseline_filled_before_the_new_table_waits_for_the_seed, a_key_still_orphaned_after_the_seed_is_refused. Verified: MSVC Debug 13/13 and Release 11/11 ctest with MySQL 3306 + MariaDB 3307 (new tests pass on sqlite/mysql/mariadb); WSL GCC Debug 8/8 and Release 8/8, 0 warnings; tools/sqlite_floor.sh 3.34.1/3.35.5/3.37.2 all 8/8. CHANGELOG Unreleased + Upgrading, README phased startup, migrate.h doc updated.\n"
+}
