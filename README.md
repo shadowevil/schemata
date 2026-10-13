@@ -704,7 +704,15 @@ seed.phase    = MigrationPhase::after_schema;    // needs the model's tables
 schemata::migrate(*db, all, {.phase = MigrationPhase::before_schema});
 schemata::ensure_schema(*db, model);
 schemata::migrate(*db, all, {.phase = MigrationPhase::after_schema});
+schemata::ensure_schema(*db, model);  // the post-seed pass
 ```
+
+The second `ensure_schema()` is the post-seed pass. A new foreign key into a
+table the same run creates cannot hold for rows already there until the seed
+has filled that table, so the first run applies everything else, defers the
+key (`EnsureResult::deferred_foreign_keys`) and records no fingerprint. The
+second run adds the key, or refuses it, naming the rows, if any still
+reference nothing. When nothing was deferred it costs one query.
 
 A seed too large to read on every start can be given as a hash and a loader
 instead of its statements: `m.content_hash = sha256_of(path)` and

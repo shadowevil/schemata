@@ -4,12 +4,26 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <schemata/driver/driver.h>
 #include <schemata/model/model.h>
 #include <schemata/schema/differ.h>
 
 namespace schemata {
+
+/// A foreign key `ensure_schema()` held back from a run, to be added by the
+/// next one. See `EnsureResult::deferred_foreign_keys`.
+struct DeferredForeignKey {
+    /// The table the key is declared on, which already had rows.
+    std::string table;
+
+    /// The key's name.
+    std::string name;
+
+    /// The table it references, which this run created.
+    std::string referenced_table;
+};
 
 /// What `ensure_schema()` did.
 struct EnsureResult {
@@ -27,6 +41,27 @@ struct EnsureResult {
     /// (`DiffOptions::backup_schema`, `DiffOptions::backup`), as the server
     /// has it; empty when it made no copy.
     std::string backup_schema{};
+
+    /// New foreign keys this run did not add, because the table each
+    /// references was created by this same run -- empty, so every row of a
+    /// table that already had rows with a value in the key referenced nothing
+    /// yet. Empty when nothing was deferred.
+    ///
+    /// The rest of the model is applied as usual, and the fingerprint is not
+    /// recorded: the database is not yet in line with the model. The keys are
+    /// added by the next `ensure_schema()`, which puts each to the rows then,
+    /// as any new key is put -- refused, naming the rows, if any still
+    /// reference nothing. So the phased startup that seeds the new table runs
+    /// `ensure_schema()` once more after the seed, which is the post-seed
+    /// constraint pass and costs one query when nothing was deferred:
+    ///
+    ///     migrate(db, all, {.phase = MigrationPhase::before_schema});
+    ///     ensure_schema(db, model);
+    ///     migrate(db, all, {.phase = MigrationPhase::after_schema});
+    ///     ensure_schema(db, model);  // adds what the first one deferred
+    ///
+    /// Each deferral is in `diff.notices` as well.
+    std::vector<DeferredForeignKey> deferred_foreign_keys{};
 };
 
 /// Build and heal: bring the database in line with the model.

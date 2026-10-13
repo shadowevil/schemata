@@ -211,6 +211,10 @@ struct MigrateOptions {
     ///     ensure_schema(db, model);
     ///     migrate(db, all, {.phase = MigrationPhase::after_schema});
     ///
+    /// followed by a second `ensure_schema()` where the model adds a foreign
+    /// key into a table the first one creates: that key waits for the seed
+    /// (`EnsureResult::deferred_foreign_keys`).
+    ///
     /// The order rule -- a new migration may not sort before one that has
     /// run -- holds within a phase, since that is the order a new database
     /// runs them in: every before_schema one, then the schema, then every

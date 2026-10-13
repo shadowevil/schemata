@@ -259,6 +259,10 @@ namespace detail {
 /// headers pulling in the driver and query headers.
 void materialise_row(const Table& table, const driver::Statement& row, void* entity);
 
+/// Internal: what `ensure_schema()` needs to hold a model back from one run --
+/// the foreign keys it defers. Defined where it is used.
+struct ModelAccess;
+
 } // namespace detail
 
 /// A related entity reachable from this one.
@@ -627,6 +631,8 @@ public:
                                                     const ValidateOptions& options) const;
 
 private:
+    friend struct detail::ModelAccess;
+
     /// Fill in any foreign key whose target entity is now registered.
     void resolve_references();
 

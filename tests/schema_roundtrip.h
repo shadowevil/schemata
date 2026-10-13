@@ -23,6 +23,7 @@
 #include <schemata/driver/driver.h>
 #include <schemata/model/entity.h>
 #include <schemata/schema/manage.h>
+#include <schemata/schema/migrate.h>
 #include <schemata/schema/snapshot.h>
 #include <schemata/scaffold/emit.h>
 #include <schemata/sql/ddl.h>
@@ -2063,6 +2064,197 @@ inline void a_retired_table_is_dropped_where_it_is_there(const OpenFn& open) {
     CHECK_EQ(alone.diff.operations.size(), std::size_t{1});
     CHECK(alone.diff.operations.front().kind == schemata::OperationKind::drop_table);
     CHECK(schemata::read_schema(*other).find("rt_labels") == nullptr);
+}
+
+} // namespace sch_test::schema_roundtrip
+
+// ---------------------------------------------------------------------------
+// SCH-0039: a new foreign key into a table the same run creates waits for the
+// seed. `ms_items` has rows; `ms_masteries` is new, and empty until an
+// after_schema migration fills it.
+
+namespace sch_test::schema_roundtrip {
+
+struct MasteryItemBefore {
+    std::int32_t id = 0;
+    std::string  name;
+};
+
+/// The same table with the key column, and no key: what a baseline built
+/// before the new table existed.
+struct MasteryItemColumnOnly {
+    std::int32_t id         = 0;
+    std::string  name;
+    std::int32_t mastery_id = 0;
+};
+
+struct Mastery {
+    std::int32_t id = 0;
+    std::string  name;
+};
+
+struct MasteryItem {
+    std::int32_t id         = 0;
+    std::string  name;
+    std::int32_t mastery_id = 0;
+};
+
+} // namespace sch_test::schema_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::MasteryItemBefore> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::MasteryItemBefore>& e) {
+        e.table("ms_items");
+        SCH_KEY(e, id);
+        SCH_PROP(e, name).max_length(20);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::MasteryItemColumnOnly> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::MasteryItemColumnOnly>& e) {
+        e.table("ms_items");
+        SCH_KEY(e, id);
+        SCH_PROP(e, name).max_length(20);
+        SCH_PROP(e, mastery_id).default_sql("0");
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::Mastery> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::Mastery>& e) {
+        e.table("ms_masteries");
+        SCH_KEY(e, id);
+        SCH_PROP(e, name).max_length(20);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::MasteryItem> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::MasteryItem>& e) {
+        using sch_test::schema_roundtrip::MasteryItem;
+        e.table("ms_items");
+        SCH_KEY(e, id);
+        SCH_PROP(e, name).max_length(20);
+        SCH_PROP(e, mastery_id).default_sql("0");
+        e.belongs_to<sch_test::schema_roundtrip::Mastery>(&MasteryItem::mastery_id);
+    }
+};
+
+namespace sch_test::schema_roundtrip {
+
+inline Model mastery_model() {
+    Model m;
+    m.add<Mastery>().add<MasteryItem>();
+    return m;
+}
+
+/// The seed, as the phased startup runs it: an after_schema migration.
+inline void seed_masteries(schemata::driver::Connection& db, std::string_view values) {
+    schemata::Migration seed;
+    seed.id    = "0002_seed_masteries";
+    seed.phase = schemata::MigrationPhase::after_schema;
+    seed.statements.push_back(
+        std::string("INSERT INTO ms_masteries (id, name) VALUES ") + std::string(values));
+    schemata::MigrateOptions options;
+    options.phase = schemata::MigrationPhase::after_schema;
+    schemata::migrate(db, {seed}, options);
+}
+
+[[nodiscard]] inline std::size_t item_keys(schemata::driver::Connection& db) {
+    const auto  snapshot = schemata::read_schema(db);
+    const auto* items    = snapshot.find("ms_items");
+    return items == nullptr ? std::size_t{99} : items->foreign_keys.size();
+}
+
+/// The first run: everything but the key, which it defers, and no fingerprint.
+inline void defers_the_key(schemata::driver::Connection& db, const Model& model) {
+    const auto first = schemata::ensure_schema(db, model);
+    CHECK_EQ(first.deferred_foreign_keys.size(), std::size_t{1});
+    if (!first.deferred_foreign_keys.empty()) {
+        CHECK_EQ(first.deferred_foreign_keys.front().table, std::string("ms_items"));
+        CHECK_EQ(first.deferred_foreign_keys.front().referenced_table,
+                 std::string("ms_masteries"));
+    }
+    CHECK(!first.diff.notices.empty());
+    CHECK(schemata::read_schema(db).find("ms_masteries") != nullptr);
+    CHECK_EQ(item_keys(db), std::size_t{0});
+    CHECK(schemata::recorded_fingerprint(db) != model.fingerprint(db.dialect()));
+    // Not in line yet, and saying so.
+    CHECK(!schemata::verify_schema(db, model).empty());
+}
+
+inline void a_new_key_into_a_table_this_run_creates_waits_for_the_seed(const OpenFn& open) {
+    // HB-0489, an existing database: items gains mastery_id DEFAULT 0 and a
+    // key into masteries, which the same run creates. Put to the rows at once
+    // every item was an orphan, and the run was refused.
+    auto db = open();
+    Model before;
+    before.add<MasteryItemBefore>();
+    schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO ms_items (id, name) VALUES (1, 'sword'), (2, 'shield')");
+
+    const auto model = mastery_model();
+    defers_the_key(*db, model);
+
+    seed_masteries(*db, "(0, 'none')");
+    const auto second = schemata::ensure_schema(*db, model);
+    CHECK(second.deferred_foreign_keys.empty());
+    CHECK_EQ(item_keys(*db), std::size_t{1});
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_EQ(schemata::recorded_fingerprint(*db), model.fingerprint(db->dialect()));
+    CHECK(schemata::ensure_schema(*db, model).skipped_by_fingerprint);
+    CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM ms_items"), std::int64_t{2});
+}
+
+inline void a_baseline_filled_before_the_new_table_waits_for_the_seed(const OpenFn& open) {
+    // HB-0489, a new database: a baseline builds and fills items, key column
+    // and all, before masteries exists.
+    auto  db = open();
+    Model baseline;
+    baseline.add<MasteryItemColumnOnly>();
+    schemata::ensure_schema(*db, baseline);
+    db->execute(
+        "INSERT INTO ms_items (id, name, mastery_id) VALUES (1, 'sword', 1), (2, 'shield', 2)");
+
+    const auto model = mastery_model();
+    defers_the_key(*db, model);
+
+    seed_masteries(*db, "(1, 'blade'), (2, 'guard')");
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model));
+    CHECK_EQ(item_keys(*db), std::size_t{1});
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_EQ(schemata::recorded_fingerprint(*db), model.fingerprint(db->dialect()));
+}
+
+inline void a_key_still_orphaned_after_the_seed_is_refused(const OpenFn& open) {
+    auto  db = open();
+    Model before;
+    before.add<MasteryItemBefore>();
+    schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO ms_items (id, name) VALUES (1, 'sword')");
+
+    const auto model = mastery_model();
+    defers_the_key(*db, model);
+
+    // A seed that leaves every item's 0 referencing nothing.
+    seed_masteries(*db, "(1, 'blade')");
+    try {
+        (void)schemata::ensure_schema(*db, model);
+        ::sch_test::fail(__FILE__, __LINE__, "expected the orphaned key to be refused");
+    } catch (const schemata::schema_error& e) {
+        CHECK(std::string(e.what()).find("reference no row of 'ms_masteries'") !=
+              std::string::npos);
+    }
+    CHECK_EQ(item_keys(*db), std::size_t{0});
+
+    // Told to go ahead anyway, the engine refuses the rows, and the key is
+    // still not there -- nothing is half done.
+    schemata::DiffOptions destructive;
+    destructive.allow_destructive = true;
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, model, destructive), std::exception);
+    CHECK_EQ(item_keys(*db), std::size_t{0});
+    CHECK(schemata::recorded_fingerprint(*db) != model.fingerprint(db->dialect()));
 }
 
 } // namespace sch_test::schema_roundtrip

@@ -2299,6 +2299,127 @@ void make_backup(driver::Connection& connection, const SchemaDiff& diff,
     result.backup_schema = backup;
 }
 
+} // namespace
+
+namespace detail {
+
+/// The one door into a model's tables from outside it: `ensure_schema()`
+/// holds a run's deferred foreign keys back from a copy of the model.
+struct ModelAccess {
+    [[nodiscard]] static std::vector<Table>& tables(Model& model) { return model.tables_; }
+};
+
+} // namespace detail
+
+namespace {
+
+/// Whether `table` has a row holding a value in every column of the key it
+/// already has -- one the key would find nothing for in a table created this
+/// run, which is empty. A column the run adds is left out: every row takes its
+/// default, and a key arriving NULL is never proposed as costing anything. A
+/// table that will not answer is taken to have one, and the key is deferred to
+/// the next run, which asks again and refuses as any run would.
+[[nodiscard]] bool rows_with_key(driver::Connection& connection, const ForeignKey& fk,
+                                 const SnapshotTable& live, std::string_view table) {
+    const auto  dialect = connection.dialect();
+    std::string where;
+    for (const auto& column : fk.columns) {
+        if (live.find_column(column) == nullptr) {
+            continue;
+        }
+        where += where.empty() ? " WHERE " : " AND ";
+        where += detail::format("{} IS NOT NULL", quote_identifier(column, dialect));
+    }
+    try {
+        auto stmt = connection.prepare(detail::format(
+            "SELECT 1 FROM {}{} LIMIT 1", quote_identifier(table, dialect), where));
+        return stmt->step();
+    } catch (const query_error&) {
+        return true;
+    }
+}
+
+/// The new foreign keys a run holds back (SCH-0039): each on a table that
+/// already has rows, referencing a table the same run creates -- which has no
+/// rows until a seed, an `after_schema` migration, runs after it. Put to the
+/// rows now, every such row is an orphan and the key is refused; added after
+/// the seed, it goes in. So it is left to the next `ensure_schema()`, and the
+/// fingerprint with it.
+///
+/// Only a key the settled diff still finds destructive, and only where the
+/// table has a row the empty table cannot satisfy: a key that would go in now
+/// goes in now. A key into another schema is never deferred -- this run
+/// creates nothing there.
+[[nodiscard]] std::vector<DeferredForeignKey> deferrable_keys(driver::Connection&   connection,
+                                                              const Model&          model,
+                                                              const SchemaSnapshot& snapshot,
+                                                              const SchemaDiff&     diff) {
+    std::set<std::string> created;
+    for (const auto& op : diff.operations) {
+        if (op.kind == OperationKind::create_table) {
+            created.insert(op.table);
+        }
+    }
+    std::vector<DeferredForeignKey> keys;
+    if (created.empty()) {
+        return keys;
+    }
+    for (const auto& op : diff.operations) {
+        if (op.severity != Severity::destructive ||
+            (op.kind != OperationKind::add_foreign_key &&
+             op.kind != OperationKind::rebuild_table) ||
+            created.contains(op.table)) {
+            continue;
+        }
+        const Table*         wanted = model.find_table(op.table);
+        const SnapshotTable* live   = snapshot.find(op.table);
+        if (wanted == nullptr || live == nullptr) {
+            continue;
+        }
+        for (const auto& fk : wanted->foreign_keys) {
+            if (!fk.referenced_schema.empty() || !created.contains(fk.referenced_table)) {
+                continue;
+            }
+            // A new key only: a recreate gives up a live one, which no seed
+            // makes any safer to give up.
+            const bool adds =
+                op.kind == OperationKind::add_foreign_key
+                    ? op.object == fk.name && op.description.starts_with("add foreign key")
+                    : op.description.find(detail::format("add foreign key '{}'", fk.name)) !=
+                          std::string::npos;
+            if (!adds || !rows_with_key(connection, fk, *live, wanted->name)) {
+                continue;
+            }
+            keys.push_back(DeferredForeignKey{wanted->name, fk.name, fk.referenced_table});
+        }
+    }
+    return keys;
+}
+
+/// `model` without the keys a run defers.
+[[nodiscard]] Model without_keys(const Model& model, const std::vector<DeferredForeignKey>& keys) {
+    Model copy = model;
+    for (auto& table : detail::ModelAccess::tables(copy)) {
+        std::erase_if(table.foreign_keys, [&](const ForeignKey& fk) {
+            return std::ranges::any_of(keys, [&](const DeferredForeignKey& key) {
+                return key.table == table.name && key.name == fk.name;
+            });
+        });
+    }
+    return copy;
+}
+
+/// Say in the diff what was deferred, and why.
+void note_deferred(SchemaDiff& diff, const std::vector<DeferredForeignKey>& keys) {
+    for (const auto& key : keys) {
+        diff.notices.push_back(detail::format(
+            "foreign key '{}' on '{}' deferred: '{}' is created by this run and has no rows "
+            "yet. Seed it (an after_schema migration) and run ensure_schema() again, which "
+            "adds the key, or refuses it if rows still reference nothing.",
+            key.name, key.table, key.referenced_table));
+    }
+}
+
 /// The MySQL family: under the advisory lock, one statement at a time.
 EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& model,
                                  const DiffOptions& options, const Alignment& wanted,
@@ -2317,22 +2438,33 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
     auto snapshot = read_schema(connection);
     print_checks(connection, model, snapshot);
     guard_storage_engines(snapshot, model);
-    result.diff   = diff_schema(model, snapshot, connection.dialect(), options);
-    carry_live_definitions(connection, result.diff, snapshot.backslash_escapes);
 
-    // After the diff, so it judges what this run would actually change. An
-    // old server is a reason to refuse the column it cannot store, not a
-    // reason to refuse every schema change anywhere in the model -- including
-    // the ones that emit nothing at all.
-    guard_server(connection, model, result.diff.operations);
-    guard_versioned_tables(snapshot, model, result.diff.operations);
+    const auto plan = [&](const Model& applied) {
+        result.diff = diff_schema(applied, snapshot, connection.dialect(), options);
+        carry_live_definitions(connection, result.diff, snapshot.backslash_escapes);
 
-    // Before the destructive guard, because neither is about losing rows here
-    // and no option lifts them.
-    guard_inbound_keys(connection, snapshot, model, options.schema_bindings, result.diff);
-    guard_referenced_tables(connection, snapshot, model, options.schema_bindings, result.diff);
+        // After the diff, so it judges what this run would actually change. An
+        // old server is a reason to refuse the column it cannot store, not a
+        // reason to refuse every schema change anywhere in the model -- including
+        // the ones that emit nothing at all.
+        guard_server(connection, applied, result.diff.operations);
+        guard_versioned_tables(snapshot, applied, result.diff.operations);
 
-    settle_rows(connection, result.diff, options, true);
+        // Before the destructive guard, because neither is about losing rows here
+        // and no option lifts them.
+        guard_inbound_keys(connection, snapshot, applied, options.schema_bindings, result.diff);
+        guard_referenced_tables(connection, snapshot, applied, options.schema_bindings,
+                                result.diff);
+
+        settle_rows(connection, result.diff, options, true);
+    };
+    plan(model);
+    // A key into a table this run creates waits for the next run (SCH-0039).
+    result.deferred_foreign_keys = deferrable_keys(connection, model, snapshot, result.diff);
+    if (!result.deferred_foreign_keys.empty()) {
+        plan(without_keys(model, result.deferred_foreign_keys));
+        note_deferred(result.diff, result.deferred_foreign_keys);
+    }
     guard_destructive(result.diff, options);
 
     // Last before the first statement, and still under the lock: the copy is
@@ -2345,7 +2477,11 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
     // all of them succeed, so a failure partway leaves the next run to
     // re-read the schema and finish.
     result.applied = apply(connection, result.diff);
-    settle_alignment(connection, wanted);
+    // Not in line with the model while a key waits: the next run reads the
+    // live schema and adds it.
+    if (result.deferred_foreign_keys.empty()) {
+        settle_alignment(connection, wanted);
+    }
     return result;
 }
 
@@ -2419,12 +2555,24 @@ EnsureResult ensure_sqlite(driver::Connection& connection, const Model& model,
 
                 const auto snapshot = read_schema(connection);
                 guard_strict_tables(connection, snapshot, model);
-                result.diff         = diff_schema(model, snapshot, Dialect::sqlite, options);
 
-                // Before the destructive guard, because this one is not about
-                // losing rows and no option lifts it.
-                guard_views(snapshot, model, result.diff);
-                settle_rows(connection, result.diff, options, true);
+                const auto plan = [&](const Model& applied) {
+                    result.diff = diff_schema(applied, snapshot, Dialect::sqlite, options);
+
+                    // Before the destructive guard, because this one is not
+                    // about losing rows and no option lifts it.
+                    guard_views(snapshot, applied, result.diff);
+                    settle_rows(connection, result.diff, options, true);
+                };
+                plan(model);
+                // As on the MySQL family: the key waits for the next run, whose
+                // rebuild adds it once the new table has rows (SCH-0039).
+                result.deferred_foreign_keys =
+                    deferrable_keys(connection, model, snapshot, result.diff);
+                if (!result.deferred_foreign_keys.empty()) {
+                    plan(without_keys(model, result.deferred_foreign_keys));
+                    note_deferred(result.diff, result.deferred_foreign_keys);
+                }
                 guard_destructive(result.diff, options);
 
                 if (!suspended && suspends_foreign_keys(result.diff)) {
@@ -2449,7 +2597,9 @@ EnsureResult ensure_sqlite(driver::Connection& connection, const Model& model,
                     check_foreign_keys(connection, rebuilt);
                 }
 
-                settle_alignment(connection, wanted);
+                if (result.deferred_foreign_keys.empty()) {
+                    settle_alignment(connection, wanted);
+                }
                 open = false;
                 connection.commit();
                 break;

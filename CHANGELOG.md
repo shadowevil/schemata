@@ -3,6 +3,56 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## Unreleased
+
+### A new key into a table the same run creates waits for its seed (SCH-0039)
+
+A model that adds a table and, in the same release, a foreign key into it from
+a table that already has rows could not be applied. `ensure_schema()` creates
+the new table empty, and the `after_schema` migration that seeds it runs only
+afterwards. The key's row probe therefore found every row with a value in the
+key an orphan, and the run was refused as destructive. Under
+`allow_destructive` the server refused it instead (MySQL 1452). A
+`before_schema` migration could not seed a table that did not exist yet.
+`items.mastery_id DEFAULT 0` with a key into a new `masteries` is the case in
+point (Helbreath HB-0489).
+
+- **Such a key is deferred.** When a new key references a table this run
+  creates, and the referencing table has a row the empty table cannot satisfy,
+  the run applies everything else (the new table, the new column) and leaves
+  the key out. The deferred keys are listed in
+  `EnsureResult::deferred_foreign_keys` (table, key, referenced table) and in
+  `diff.notices`. A key that would go in at once still goes in at once.
+- **The fingerprint is not recorded while a key waits.** The database is not
+  yet in line with the model, so the next `ensure_schema()` reads the live
+  schema and adds the key. It puts the key to the rows then, like any new key:
+  refused, naming the rows, if any still reference nothing, and refused by the
+  engine with nothing changed under `allow_destructive`.
+- **The post-seed pass is a second `ensure_schema()` after the `after_schema`
+  migrations.** When nothing was deferred it costs the one fingerprint query.
+- **Every engine does the same.** On SQLite, where adding a key is a table
+  rebuild, the first run rebuilds or alters without the key and the second run
+  rebuilds with it. A key into another schema is never deferred.
+
+### Upgrading
+
+- `EnsureResult` has a new member, `deferred_foreign_keys`, and there is a new
+  struct, `DeferredForeignKey`. It is the last member, so code that names
+  members, or initialises the earlier ones by position, is unaffected.
+- A model that adds a table and a key into it from a table with rows used to be
+  refused. Its first run now succeeds without the key. Add a second
+  `ensure_schema()` after the `after_schema` pass to the phased startup:
+
+  ```cpp
+  schemata::migrate(*db, all, {.phase = MigrationPhase::before_schema});
+  schemata::ensure_schema(*db, model);
+  schemata::migrate(*db, all, {.phase = MigrationPhase::after_schema});
+  schemata::ensure_schema(*db, model);  // adds a key the first run deferred
+  ```
+
+  Without it, the key is added by the next start's first `ensure_schema()`,
+  or refused there if the seed did not cover the rows.
+
 ## v0.1.0-rc.18 -- 2026-10-12
 
 ### Columns go where the model declares them (SCH-0034)
