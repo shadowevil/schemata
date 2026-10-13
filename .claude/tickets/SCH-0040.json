@@ -1,0 +1,20 @@
+{
+  "id": "SCH-0040",
+  "summary": "Cut v0.1.0-rc.19",
+  "status": "in_progress",
+  "severity": "medium",
+  "owner_area": "release",
+  "target_patch": "v0.1.0-rc.19",
+  "tags": [],
+  "author": "pm",
+  "created": "2026-10-13T13:17:52Z",
+  "updated": "2026-10-13T13:17:52Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "SCH-0039"
+    ]
+  },
+  "body": "Cut v0.1.0-rc.19 (SCH-0039), requested by Helbreath SDL3 (standing user pre-authorization).\n"
+}
