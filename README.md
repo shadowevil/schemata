@@ -721,8 +721,8 @@ schemata::migrate(*db, all, {.phase = MigrationPhase::after_schema});
 schemata::ensure_schema(*db, model);  // the post-seed pass; one query if nothing was deferred
 ```
 
-A bare `ensure_schema()` that defers a key also says so on stderr, unless
-`DiffOptions::report_deferred_keys` is off.
+A caller of a bare `ensure_schema()` must check `deferred_foreign_keys` and run
+the post-seed pass when it is not empty; the library logs nothing.
 
 A seed too large to read on every start can be given as a hash and a loader
 instead of its statements: `m.content_hash = sha256_of(path)` and

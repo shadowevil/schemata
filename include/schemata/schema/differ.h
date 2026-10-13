@@ -189,12 +189,6 @@ struct SchemaOperation {
     /// goes on: the order of the columns is never worth a failed deploy.
     bool notice_if_refused = false;
 
-    /// The foreign keys this operation adds that the live table did not have
-    /// under any name: an `add_foreign_key` that is neither a rename nor a
-    /// recreate, or a `rebuild_table` one of whose reasons is such a key.
-    /// Empty otherwise. `ensure_schema()` reads it to defer a key into a table
-    /// the same run creates (see `EnsureResult::deferred_foreign_keys`).
-    std::vector<std::string> new_foreign_keys{};
 
     /// What a `reorder_columns` operation moves, in order: each column and the
     /// one it goes after. Empty for every other kind.
@@ -206,6 +200,13 @@ struct SchemaOperation {
     /// nothing else in the run redefines. A column whose live clause cannot be
     /// read is left where it is, with a notice saying so.
     std::vector<ColumnMove> column_moves{};
+
+    /// The foreign keys this operation adds that the live table did not have
+    /// under any name: an `add_foreign_key` that is neither a rename nor a
+    /// recreate, or a `rebuild_table` one of whose reasons is such a key.
+    /// Empty otherwise. `ensure_schema()` reads it to defer a key into a table
+    /// the same run creates (see `EnsureResult::deferred_foreign_keys`).
+    std::vector<std::string> new_foreign_keys{};
 };
 
 struct SchemaDiff {
@@ -335,14 +336,6 @@ struct DiffOptions {
     /// does -- the columns were out of order under that fingerprint too -- so
     /// set it for the run that should move them, not for every start.
     bool reorder_columns = false;
-
-    /// Write a line to stderr for each foreign key `ensure_schema()` defers
-    /// (see `EnsureResult::deferred_foreign_keys`), saying that the database
-    /// is not yet in line with the model and that a second run adds the key.
-    /// On by default, so a startup that calls `ensure_schema()` once and never
-    /// reads the result still hears of it. `migrate_and_ensure()` turns it off:
-    /// it runs the second pass itself.
-    bool report_deferred_keys = true;
 
     /// How long to wait for another process that is already changing this
     /// schema, on the engines that have an advisory lock.

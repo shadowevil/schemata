@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -2419,19 +2418,15 @@ namespace {
     return copy;
 }
 
-/// Say in the diff what was deferred, and why -- and on stderr, unless the
-/// caller runs the second pass itself.
-void note_deferred(SchemaDiff& diff, const std::vector<DeferredForeignKey>& keys,
-                   const DiffOptions& options) {
+/// Say in the diff what was deferred, and why. The library writes nowhere
+/// else: the result is how a caller hears of it.
+void note_deferred(SchemaDiff& diff, const std::vector<DeferredForeignKey>& keys) {
     for (const auto& key : keys) {
         auto line = detail::format(
             "foreign key '{}' on '{}' deferred: '{}' is created by this run and has no rows "
             "yet. Seed it (an after_schema migration) and run ensure_schema() again, which "
             "adds the key, or refuses it if rows still reference nothing.",
             key.name, key.table, key.referenced_table);
-        if (options.report_deferred_keys) {
-            std::fprintf(stderr, "schemata: ensure_schema(): %s\n", line.c_str());
-        }
         diff.notices.push_back(std::move(line));
     }
 }
@@ -2479,7 +2474,7 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
     result.deferred_foreign_keys = deferrable_keys(connection, model, snapshot, result.diff);
     if (!result.deferred_foreign_keys.empty()) {
         plan(without_keys(model, result.deferred_foreign_keys));
-        note_deferred(result.diff, result.deferred_foreign_keys, options);
+        note_deferred(result.diff, result.deferred_foreign_keys);
     }
     guard_destructive(result.diff, options);
 
@@ -2589,7 +2584,7 @@ EnsureResult ensure_sqlite(driver::Connection& connection, const Model& model,
                     deferrable_keys(connection, model, snapshot, result.diff);
                 if (!result.deferred_foreign_keys.empty()) {
                     plan(without_keys(model, result.deferred_foreign_keys));
-                    note_deferred(result.diff, result.deferred_foreign_keys, options);
+                    note_deferred(result.diff, result.deferred_foreign_keys);
                 }
                 guard_destructive(result.diff, options);
 
@@ -2786,17 +2781,15 @@ StartupResult migrate_and_ensure(driver::Connection&           connection,
             "pending_migrations() and verify_schema() what a run would do.");
     }
     auto passes = migrate_options;
-    auto schema = schema_options;
-    schema.report_deferred_keys = false;
 
     StartupResult result;
     passes.phase  = MigrationPhase::before_schema;
     result.before = migrate(connection, migrations, passes);
-    result.schema = ensure_schema(connection, model, schema);
+    result.schema = ensure_schema(connection, model, schema_options);
     passes.phase  = MigrationPhase::after_schema;
     result.after  = migrate(connection, migrations, passes);
     if (!result.schema.deferred_foreign_keys.empty()) {
-        result.post_seed = ensure_schema(connection, model, schema);
+        result.post_seed = ensure_schema(connection, model, schema_options);
     }
     return result;
 }

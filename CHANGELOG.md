@@ -38,10 +38,11 @@ point (Helbreath HB-0489).
   `after`, and `post_seed` when it ran). `migrate()` and `ensure_schema()` by
   hand still work: the post-seed pass is then a second `ensure_schema()` after
   the `after_schema` migrations.
-- **A deferral is loud.** Besides the result and `diff.notices`, a bare
-  `ensure_schema()` writes one line per deferred key to stderr. The new
-  `DiffOptions::report_deferred_keys` (on by default) turns that off, and
-  `migrate_and_ensure()` turns it off itself.
+- **A deferral is reported in the result only.** The library writes no log:
+  each deferred key is in `EnsureResult::deferred_foreign_keys` and in
+  `diff.notices`. A caller of a bare `ensure_schema()` must check
+  `deferred_foreign_keys` and run the post-seed pass when it is not empty, or
+  use `migrate_and_ensure()`, which does.
 - **The operation says which keys are new.** `SchemaOperation::new_foreign_keys`
   names the keys an `add_foreign_key` or a `rebuild_table` adds that the live
   table did not have, so a rename or a recreate is never taken for one.
@@ -54,9 +55,12 @@ point (Helbreath HB-0489).
 - New: `migrate_and_ensure()` and `StartupResult` (in
   `<schemata/schema/manage.h>`, which now includes `migrate.h`),
   `EnsureResult::deferred_foreign_keys` with the struct `DeferredForeignKey`,
-  `DiffOptions::report_deferred_keys` and `SchemaOperation::new_foreign_keys`.
-  Each is added as the last member, so code that names members, or
-  initialises the earlier ones by position, is unaffected.
+  and `SchemaOperation::new_foreign_keys`. Each new member is the last of its
+  struct, so source that names members, or initialises the earlier ones by
+  position, compiles unchanged.
+- **ABI break.** `EnsureResult` and `SchemaOperation` change size and layout.
+  Rebuild everything that links Schemata; mixing objects built against rc.18
+  headers with this library is undefined behaviour.
 - A model that adds a table and a key into it from a table with rows used to be
   refused. Its first run now succeeds without the key. Replace the phased
   startup with the one call:
