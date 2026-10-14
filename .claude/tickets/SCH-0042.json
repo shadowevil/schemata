@@ -1,0 +1,22 @@
+{
+  "id": "SCH-0042",
+  "summary": "Document expand/contract for data-carrying drops across releases (HB-0522 Q2)",
+  "status": "done",
+  "severity": "low",
+  "owner_area": "docs",
+  "target_patch": "v0.1.0-rc.20",
+  "tags": [],
+  "author": "pm",
+  "created": "2026-10-14T00:30:52Z",
+  "updated": "2026-10-14T01:04:23Z",
+  "links": {
+    "commits": [
+      "da30fda"
+    ],
+    "files": [],
+    "tickets": [
+      "SCH-0041"
+    ]
+  },
+  "body": "From Helbreath SDL3 (HB-0522 second question). Moving data across a schema pass: items.buy_price and shop_items.gold_price into shop_item_costs rows (gold -> currency_item_id 1), drop the old columns, retire CHECK (currency_item_id <> 1). No single phase works today.\n\nDecision (PM): option (b), expand/contract over two releases. Release N: add the new table/columns and retire the CHECK (dropping a CHECK is non-destructive), keeping the old columns; after_schema backfills. Release N+1: drop the old columns. No mid-pass data hook (option a) for now: it would put data writes inside the DDL pass and its partial-failure states.\n\nWork: document the expand/contract pattern in migrate.h and the README, with this worked example.\n\nDocumented expand/contract in include/schemata/schema/migrate.h (Migration doc block) and README (Migrations, \"Moving data out of columns: expand, then contract\"): release N adds shop_item_costs, keeps items.buy_price and shop_items.gold_price, retires CHECK (currency_item_id <> 1), after_schema migration backfills with gold as currency_item_id 1; release N+1 drops the old columns. States why there is no mid-pass data hook (data writes inside the DDL pass; MySQL/MariaDB DDL auto-commits, so nothing rolls back a half-moved table). Also notes that column renames now go through renamed_from (SCH-0041) instead of a hand-written migration. CHANGELOG Unreleased entry added.\n"
+}

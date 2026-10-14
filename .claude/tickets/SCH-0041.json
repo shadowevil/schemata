@@ -1,0 +1,20 @@
+{
+  "id": "SCH-0041",
+  "summary": "Model-declared column rename: renamed_from() applied as RENAME COLUMN (HB-0522)",
+  "status": "done",
+  "severity": "medium",
+  "owner_area": "schema",
+  "target_patch": "v0.1.0-rc.20",
+  "tags": [],
+  "author": "peer",
+  "created": "2026-10-14T00:30:52Z",
+  "updated": "2026-10-14T01:04:23Z",
+  "links": {
+    "commits": [
+      "da30fda"
+    ],
+    "files": [],
+    "tickets": []
+  },
+  "body": "From Helbreath SDL3 (HB-0522, linked HB-0521), on rc.19. Peer requirement.\n\nGap: the model can declare a renamed key (model/model.h:183) but not a renamed column. migrate.h:17 leaves column rename to a hand-written before_schema ALTER, which Helbreath's rules forbid (data statements only in migrations). So items.sell_price -> items.value diffs as drop+add: refused as destructive, and data lost if allowed.\n\nRequested: t.integer(\"value\").renamed_from(\"sell_price\"), mirroring the key rename. ensure_schema applies it in place (ALTER TABLE ... RENAME COLUMN, no rebuild, data kept, NON-destructive). Idempotent: old column gone + new exists -> no-op. CHECKs and indexes follow the column.\n\nAcceptance: rename lands on SQLite/MySQL/MariaDB with data intact, no destructive flag, no rebuild; rerun is a no-op; CHECKs/indexes/FKs referencing the column still hold.\n\nImplemented: ColumnBuilder::renamed_from(old) / Column::renamed_from (last member), OperationKind::rename_column (last enumerator, additive), rename_column_sql() in ddl.h. Differ: with_renamed_columns() runs first in diff_schema, emits one rename_column op per column (rank 5, before every other op on existing tables) and hands the rest of the diff a snapshot as it will be after the rename (columns, index/FK columns, inbound/outbound referenced columns, CHECK text and names, SQLite triggers). MySQL family: CHECKs naming the column are dropped before RENAME COLUMN (MySQL 3959) and re-added with the rewritten expression (CK_<t>_<old> becomes CK_<t>_<new>); an index of the model's shape named after the old column is renamed in the same ALTER (RENAME INDEX). SQLite: RENAME COLUMN (3.25+, all floors) rewrites CHECKs/indexes/FKs/triggers; such an index is dropped and created under the model's name; the library's on_update_now trigger is dropped and re-made by the diff. FKs named after the column go through the existing rename-by-shape. Idempotent: old gone + new there is a no-op; neither: plain add; both: no rename, a notice, old column left as undeclared (its drop stays a destructive opt-in). MariaDB pre-rc.12 column-level CHECK on the old column: refused with a clear schema_error. validate() refuses a rename from a still-declared column and two renames from one name. Not hashed in the fingerprint (the name change is). Tests (schema_roundtrip.h, all three engines): a_renamed_column_keeps_its_rows (data kept, no rebuild/drop/add, additive, CHECK+table CHECK+index+FK follow, constraints still enforced, second verify empty with no notices, fingerprint skip, ignore_fingerprint rerun applies 0), a_rename_already_made_is_a_no_op, a_new_database_takes_a_renamed_column_as_declared, a_renamed_column_can_change_type_in_the_same_run (int32->int64 + case-insensitive old name), a_rename_onto_a_column_already_there_is_refused_with_a_notice, a_rename_from_a_declared_column_is_refused. Docs: migrate.h, README Migrations, CHANGELOG Unreleased with Upgrading notes. Verified: out/build/dual MSVC Debug ctest 16/16, Release 14/14, 0 build warnings; GCC Debug+Release and sqlite_floor via WSL (see commit).\n"
+}
