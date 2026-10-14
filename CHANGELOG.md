@@ -26,19 +26,35 @@ environment stamp, written through the model) had no place for that write in
   with no fingerprint recorded, the `after_schema` pass has not run, and the
   next call completes.
 - **A startup that stopped before its seed now resumes.** With an
-  `after_schema` migration pending, `migrate_and_ensure()` keeps waiting for
-  the seed a new key into a table that exists but has no rows yet, as on the
-  startup that created that table; before, the next call put the key to the
-  still-empty table and refused it. This covers a throwing hook and a failing
-  seed alike. A bare `ensure_schema()` is unchanged, and the post-seed pass
-  still refuses a key whose rows reference nothing after the seed. The
-  deferral notice now reads "has no rows yet (created by this run, or by one
-  whose seed has not run)".
+  `after_schema` migration pending, `migrate_and_ensure()` (both overloads)
+  keeps waiting for the seed a new key into a table that already exists whose
+  rows it orphans -- empty or partly written, say by a hook -- as on the
+  startup that created that table; before, the next call refused it. This
+  covers a throwing hook and a failing seed alike. A bare `ensure_schema()`
+  is unchanged, and the post-seed pass still refuses a key whose rows
+  reference nothing after the seed. The deferral notice now reads "is created
+  by this run, or a seed is still to run, and rows reference nothing in it
+  yet".
+- **`before_seed` must not leave a transaction open:** `migrate_and_ensure()`
+  throws `schema_error`, naming the hook, before the `after_schema` pass.
 
 #### Upgrading from rc.21
 
-Nothing changes for an existing caller. A startup that hand-runs the phases
-to make a write between the schema and the seed can become one call:
+The old five-argument `migrate_and_ensure()` keeps its signature and runs
+as `StartupOptions` with no hook, but differs from rc.21 in three ways:
+
+- A new key into an existing table whose rows it orphans, while any
+  `after_schema` migration is pending (even an unrelated one), is no longer
+  refused by the first `ensure_schema()`. It is deferred, and the post-seed
+  `ensure_schema()` refuses it after the seed has run.
+- So on that failing startup the `after_schema` migrations are applied and
+  recorded before the refusal. The next startup, with no seed pending,
+  refuses the key at the first `ensure_schema()`, as rc.21 did.
+- Each startup reads the migration ledger once more, to ask whether an
+  `after_schema` migration is pending (only when the list has one).
+
+A startup that hand-runs the phases to make a write between the schema and
+the seed can become one call:
 
 ```cpp
 schemata::StartupOptions startup;

@@ -2386,30 +2386,49 @@ namespace {
     return it == list.end() ? nullptr : &*it;
 }
 
+/// Whether a row of `table` holds a value in every column of `fk` that no
+/// row of the referenced table matches: the key would orphan it. A column
+/// the table does not have yet means no; a query that cannot be asked, yes.
+[[nodiscard]] bool orphans_rows(driver::Connection& connection, const ForeignKey& fk,
+                                const SnapshotTable& live, std::string_view table) {
+    if (fk.columns.empty() || fk.columns.size() != fk.referenced_columns.size()) {
+        return false;
+    }
+    const auto  dialect = connection.dialect();
+    std::string present;
+    std::string match;
+    for (std::size_t i = 0; i < fk.columns.size(); ++i) {
+        if (live.find_column(fk.columns[i]) == nullptr) {
+            return false;
+        }
+        const auto child  = quote_identifier(fk.columns[i], dialect);
+        const auto parent = quote_identifier(fk.referenced_columns[i], dialect);
+        present += detail::format("{}c.{} IS NOT NULL", present.empty() ? "" : " AND ", child);
+        match += detail::format("{}p.{} = c.{}", match.empty() ? "" : " AND ", parent, child);
+    }
+    try {
+        auto stmt = connection.prepare(detail::format(
+            "SELECT 1 FROM {} c WHERE {} AND NOT EXISTS (SELECT 1 FROM {} p WHERE {}) LIMIT 1",
+            quote_identifier(table, dialect), present,
+            quote_identifier(fk.referenced_table, dialect), match));
+        return stmt->step();
+    } catch (const query_error&) {
+        return true;
+    }
+}
+
 /// What a pass of `migrate_and_ensure()` keeps back beyond what a bare
 /// `ensure_schema()` would. `{}` for a bare call.
 struct Holding {
     /// Keys an earlier pass of the same startup deferred for the seed.
     std::vector<DeferredForeignKey> keys{};
 
-    /// An `after_schema` migration is pending: a key into a table that exists
-    /// but has no rows yet waits for the seed too, as on the startup that
-    /// created the table (SCH-0046: one that stopped before its seed ran, so
-    /// the next resumes it rather than refusing the key).
+    /// An `after_schema` migration is pending: a new key into a table that
+    /// exists, whose rows it orphans, waits for the seed too, as on the
+    /// startup that created the table (SCH-0046: one that stopped before its
+    /// seed ran resumes rather than refusing the key).
     bool seed_pending = false;
 };
-
-/// Whether a table has no rows. A table that cannot be asked counts as one
-/// with rows, so nothing is held back on its account.
-[[nodiscard]] bool table_is_empty(driver::Connection& connection, std::string_view table) {
-    try {
-        auto stmt = connection.prepare(detail::format(
-            "SELECT 1 FROM {} LIMIT 1", quote_identifier(table, connection.dialect())));
-        return !stmt->step();
-    } catch (const query_error&) {
-        return false;
-    }
-}
 
 /// The new foreign keys a run holds back. Each is new to a table that
 /// already has rows, and the settled diff still finds it destructive:
@@ -2427,8 +2446,8 @@ struct Holding {
 ///   deferred for the seed, which its pass after the backfill keeps waiting,
 ///   though the table it references is no longer new to that run.
 /// - Under `held.seed_pending`, it references a table in the same schema
-///   that exists but has no rows yet, as a startup that stopped before its
-///   seed left it, and the table has a row the empty table cannot satisfy.
+///   that exists, and rows already there reference nothing in it yet -- as a
+///   startup that stopped before its seed left it, empty or partly written.
 ///
 /// A key that would go in now goes in now, and a recreate is never held: it
 /// gives up a live key, which no seed or backfill makes safer to give up.
@@ -2474,10 +2493,14 @@ struct Holding {
                 std::ranges::any_of(held.keys, [&](const DeferredForeignKey& key) {
                     return key.waits_for_seed && key.table == wanted->name && key.name == fk.name;
                 });
+            // With a seed still to run, a key into a table already there
+            // whose rows it orphans waits for it too, empty table or not: the
+            // seed may yet supply the rows (SCH-0046). The post-seed pass puts
+            // it to the rows again and refuses it if they still break it.
             const bool unseeded =
                 created.contains(fk.referenced_table) ||
                 (held.seed_pending && snapshot.find(fk.referenced_table) != nullptr &&
-                 table_is_empty(connection, fk.referenced_table));
+                 orphans_rows(connection, fk, *live, wanted->name));
             const bool seed = waited || (fk.referenced_schema.empty() && unseeded &&
                                          rows_with_key(connection, fk, *live, wanted->name));
             if (!seed && arriving.empty()) {
@@ -2576,9 +2599,10 @@ void note_deferred(SchemaDiff& diff, const std::vector<DeferredForeignKey>& keys
                 : detail::format("'{}'.'{}'", key.referenced_schema, key.referenced_table);
         if (key.waits_for_seed && !key.new_columns.empty()) {
             diff.notices.push_back(detail::format(
-                "foreign key '{}' on '{}' deferred: {} has no rows yet (created by this run, "
-                "or by one whose seed has not run), and the key names {} this run adds, which the rows already there take "
-                "the default in. Backfill them (an after_columns migration), seed {} (an "
+                "foreign key '{}' on '{}' deferred: {} is created by this run, or a seed is "
+                "still to run, and rows reference nothing in it yet; the key names {} this "
+                "run adds, which the rows already there take the default in. Backfill them "
+                "(an after_columns migration), seed {} (an "
                 "after_schema migration) and run ensure_schema() again, which adds the key, or "
                 "refuses it if rows still reference nothing.",
                 key.name, key.table, referenced, quoted(key.new_columns), referenced));
@@ -2586,9 +2610,10 @@ void note_deferred(SchemaDiff& diff, const std::vector<DeferredForeignKey>& keys
         }
         if (key.waits_for_seed) {
             diff.notices.push_back(detail::format(
-                "foreign key '{}' on '{}' deferred: {} has no rows yet (created by this run, "
-                "or by one whose seed has not run). Seed it (an after_schema migration) and run ensure_schema() again, which "
-                "adds the key, or refuses it if rows still reference nothing.",
+                "foreign key '{}' on '{}' deferred: {} is created by this run, or a seed is "
+                "still to run, and rows reference nothing in it yet. Seed it (an after_schema "
+                "migration) and run ensure_schema() again, which adds the key, or refuses it "
+                "if rows still reference nothing.",
                 key.name, key.table, referenced));
             continue;
         }
@@ -3022,8 +3047,8 @@ StartupResult migrate_and_ensure(driver::Connection&           connection,
     if (!first.hold_back_for_backfill) {
         first.hold_back_for_backfill = is_pending(MigrationPhase::after_columns);
     }
-    // A seed still to run: a key into a table that exists but is still
-    // empty waits for it, as on the startup that created the table. That is
+    // A seed still to run: a new key into a table that exists, whose rows it
+    // orphans, waits for it, as on the startup that created the table. That is
     // how a startup that stopped before its seed (a throwing before_seed, a
     // failing seed) resumes rather than refusing the key (SCH-0046).
     Holding holding;
@@ -3057,6 +3082,12 @@ StartupResult migrate_and_ensure(driver::Connection&           connection,
     // goes here; a throw stops the startup with the seed not yet run.
     if (options.before_seed) {
         options.before_seed(connection, result.schema);
+        if (connection.in_transaction()) {
+            throw schema_error(
+                "schemata: migrate_and_ensure(): the before_seed hook returned with a "
+                "transaction open. Commit or roll back what it opened before it returns; "
+                "the after_schema pass does not run inside it.");
+        }
     }
 
     passes.phase = MigrationPhase::after_schema;

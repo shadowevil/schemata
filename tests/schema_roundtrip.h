@@ -3523,7 +3523,8 @@ inline void a_throwing_before_seed_stops_the_startup_and_the_next_completes(cons
     CHECK_THROWS_AS((void)schemata::migrate_and_ensure(*db, all, model, failing), stamp_failed);
     CHECK_EQ(calls, 1);
     // Earlier steps stay done; the seed has not run; the key still waits.
-    CHECK(schemata::pending_migrations(*db, all) == std::vector<std::string>{"0003_seed_from_stamp"});
+    CHECK(schemata::pending_migrations(*db, all) ==
+          std::vector<std::string>{"0003_seed_from_stamp"});
     CHECK_EQ(ac_checks(*db), std::size_t{1});
     CHECK_EQ(item_keys(*db), std::size_t{0});
     CHECK(schemata::recorded_fingerprint(*db) != model.fingerprint(db->dialect()));
@@ -3571,6 +3572,155 @@ inline void before_seed_on_a_fresh_database(const OpenFn& open) {
     CHECK(!run.post_seed.has_value());
     CHECK(schemata::verify_schema(*db, model).empty());
     CHECK_EQ(schemata::recorded_fingerprint(*db), model.fingerprint(db->dialect()));
+}
+
+/// The stamp, written once: a hook a resumed startup calls again.
+inline void write_stamp_once(schemata::driver::Connection& db) {
+    auto stmt = db.prepare("SELECT 1 FROM ms_masteries WHERE id = 7");
+    if (!stmt->step()) {
+        write_stamp(db);
+    }
+}
+
+/// The resumed startup: the working seed and hook, and everything in place.
+inline void before_seed_resumes(schemata::driver::Connection& db, const Model& model) {
+    int                      calls = 0;
+    schemata::StartupOptions working;
+    working.before_seed = [&](schemata::driver::Connection& conn, const schemata::EnsureResult&) {
+        ++calls;
+        write_stamp_once(conn);
+    };
+    const auto next = schemata::migrate_and_ensure(db, before_seed_migrations(), model, working);
+    CHECK_EQ(calls, 1);
+    CHECK_EQ(next.after.applied.size(), std::size_t{1});
+    CHECK(next.post_seed.has_value());
+    CHECK_EQ(item_keys(db), std::size_t{1});
+    CHECK(schemata::verify_schema(db, model).empty());
+    CHECK_EQ(schemata::recorded_fingerprint(db), model.fingerprint(db.dialect()));
+}
+
+inline void a_hook_that_writes_the_parent_then_a_failing_seed_resumes(const OpenFn& open) {
+    auto db = open();
+    before_seed_rows(*db);
+    const auto model = before_seed_model();
+    auto       all   = before_seed_migrations();
+    all.back().statements.push_back("INSERT INTO sch_no_such_table (id) VALUES (1)");
+
+    schemata::StartupOptions startup;
+    startup.before_seed = [](schemata::driver::Connection& conn, const schemata::EnsureResult&) {
+        write_stamp_once(conn);
+    };
+    CHECK_THROWS_AS((void)schemata::migrate_and_ensure(*db, all, model, startup),
+                    std::exception);
+    CHECK(schemata::pending_migrations(*db, all) ==
+          std::vector<std::string>{"0003_seed_from_stamp"});
+    CHECK_EQ(item_keys(*db), std::size_t{0});
+    // The parent now has a row (the stamp), and ms_items still references
+    // nothing in it: the next startup holds the key for the seed again.
+    before_seed_resumes(*db, model);
+}
+
+inline void a_hook_that_writes_the_parent_then_throws_resumes(const OpenFn& open) {
+    auto db = open();
+    before_seed_rows(*db);
+    const auto model = before_seed_model();
+
+    schemata::StartupOptions startup;
+    startup.before_seed = [](schemata::driver::Connection& conn, const schemata::EnsureResult&) {
+        write_stamp_once(conn);
+        throw std::runtime_error("after the stamp");
+    };
+    CHECK_THROWS_AS(
+        (void)schemata::migrate_and_ensure(*db, before_seed_migrations(), model, startup),
+        std::runtime_error);
+    CHECK_EQ(item_keys(*db), std::size_t{0});
+    before_seed_resumes(*db, model);
+}
+
+inline void a_hook_that_leaves_a_transaction_open_is_refused(const OpenFn& open) {
+    auto db = open();
+    before_seed_rows(*db);
+    const auto model = before_seed_model();
+    const auto all   = before_seed_migrations();
+
+    schemata::StartupOptions startup;
+    startup.before_seed = [](schemata::driver::Connection& conn, const schemata::EnsureResult&) {
+        conn.begin();
+        write_stamp(conn);
+    };
+    bool named = false;
+    try {
+        (void)schemata::migrate_and_ensure(*db, all, model, startup);
+    } catch (const schemata::schema_error& e) {
+        named = std::string_view(e.what()).find("before_seed") != std::string_view::npos;
+    }
+    CHECK(named);
+    if (db->in_transaction()) {
+        db->rollback();
+    }
+    CHECK(schemata::pending_migrations(*db, all) ==
+          std::vector<std::string>{"0003_seed_from_stamp"});
+    before_seed_resumes(*db, model);
+}
+
+/// SCH-0046 S2: an orphaning key into a table already there, with an
+/// after_schema migration pending that does not supply its rows. Deferred at
+/// step 2, refused after the seed (which is recorded); refused at step 2 on
+/// the next start. `run` is one overload or the other, which must agree.
+template <typename Run>
+void an_orphaned_parent_with_an_unrelated_seed(const OpenFn& open, const Run& run) {
+    auto  db = open();
+    Model baseline;
+    baseline.add<Mastery>().add<MasteryItemColumnOnly>();
+    schemata::ensure_schema(*db, baseline);
+    db->execute("INSERT INTO ms_items (id, name, mastery_id) VALUES (1, 'sword', 4)");
+
+    const auto          model = mastery_model();
+    schemata::Migration unrelated;
+    unrelated.id    = "0009_unrelated_seed";
+    unrelated.phase = schemata::MigrationPhase::after_schema;
+    unrelated.statements.push_back("INSERT INTO ms_masteries (id, name) VALUES (3, 'axe')");
+    const std::vector<schemata::Migration> all{unrelated};
+
+    int calls = 0;
+    CHECK_THROWS_AS((void)run(*db, all, model, calls), schemata::schema_error);
+    CHECK_EQ(calls, 1);  // step 2 deferred the key, so the seed ran
+    CHECK(schemata::pending_migrations(*db, all).empty());  // and is recorded
+    CHECK_EQ(item_keys(*db), std::size_t{0});
+
+    calls = 0;
+    CHECK_THROWS_AS((void)run(*db, all, model, calls), schemata::schema_error);
+    CHECK_EQ(calls, 0);  // refused at step 2 this time
+    CHECK_EQ(item_keys(*db), std::size_t{0});
+}
+
+inline void an_orphaned_parent_with_an_unrelated_seed_via_startup_options(const OpenFn& open) {
+    an_orphaned_parent_with_an_unrelated_seed(
+        open, [](schemata::driver::Connection& db, const std::vector<schemata::Migration>& all,
+                 const Model& model, int& calls) {
+            schemata::StartupOptions startup;
+            startup.before_seed = [&calls](schemata::driver::Connection&,
+                                           const schemata::EnsureResult&) { ++calls; };
+            return schemata::migrate_and_ensure(db, all, model, startup);
+        });
+}
+
+inline void an_orphaned_parent_with_an_unrelated_seed_via_the_old_overload(const OpenFn& open) {
+    // The five-argument overload has no hook; `calls` says, by the ledger,
+    // whether the after_schema pass was reached, as the hook does above.
+    an_orphaned_parent_with_an_unrelated_seed(
+        open, [](schemata::driver::Connection& db, const std::vector<schemata::Migration>& all,
+                 const Model& model, int& calls) {
+            const bool pending = !schemata::pending_migrations(db, all).empty();
+            try {
+                return schemata::migrate_and_ensure(db, all, model, schemata::MigrateOptions{},
+                                                    schemata::DiffOptions{});
+            } catch (...) {
+                const bool reached = pending && schemata::pending_migrations(db, all).empty();
+                calls += reached ? 1 : 0;
+                throw;
+            }
+        });
 }
 
 inline void a_check_on_a_column_already_there_is_not_deferred(const OpenFn& open) {

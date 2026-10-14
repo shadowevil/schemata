@@ -263,10 +263,18 @@ struct StartupOptions {
 ///     migrate_and_ensure(db, all, model, startup);
 ///
 /// With an `after_schema` migration pending, step 2 also keeps waiting for
-/// the seed a new key into a table that exists but has no rows yet, as on the
-/// startup that created it: a startup that stopped before its seed (a
-/// throwing hook, a failing seed) resumes on the next call rather than
-/// refusing the key.
+/// the seed a new key into a table that already exists whose rows it
+/// orphans -- the table empty or partly written -- as on the startup that
+/// created it: a startup that stopped before its seed (a throwing hook, a
+/// failing seed) resumes on the next call rather than refusing the key.
+/// This holds for both overloads. Against rc.21 it means:
+///
+/// - such a key is refused by the post-seed `ensure_schema()` (step 7),
+///   after the seed, rather than by step 2; the seed is recorded on that
+///   failing startup, and with no seed left pending the next startup refuses
+///   the key at step 2, as rc.21 did;
+/// - the startup reads the migration ledger once more, to ask whether an
+///   `after_schema` migration is pending.
 ///
 /// Where both are held back at once, only this call keeps step 2's
 /// waiting-for-the-seed keys back in step 4; a bare `ensure_schema()` there
@@ -287,6 +295,8 @@ struct StartupOptions {
 ///         `ensure_schema()` takes it up again.
 /// 	hrows whatever `StartupOptions::before_seed` throws, as is, with the
 ///         same guarantees: nothing of the `after_schema` pass has run.
+/// 	hrows schema_error when `StartupOptions::before_seed` returns with a
+///         transaction open, before the `after_schema` pass.
 StartupResult migrate_and_ensure(driver::Connection& connection,
                                  const std::vector<Migration>& migrations, const Model& model,
                                  const StartupOptions& options);

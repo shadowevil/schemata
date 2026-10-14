@@ -780,7 +780,11 @@ schemata::migrate_and_ensure(*db, all, model, startup);
 It runs on every startup, outside any transaction (it may open and commit its
 own). If it throws, the startup stops there as at a failing step: the steps
 before it stay done, nothing held back is lost, the seed has not run, and the
-next call completes, calling the hook again.
+next call completes, calling the hook again. While an `after_schema`
+migration is pending, `migrate_and_ensure()` keeps a new key into a table
+already there waiting for the seed when rows reference nothing in it yet,
+so a startup the hook or the seed stopped resumes; the post-seed pass still
+refuses the key if the seed did not supply the rows.
 
 A caller of a bare `ensure_schema()` must check `deferred_checks` and
 `deferred_foreign_keys` and run the pass after the backfill or the seed when
