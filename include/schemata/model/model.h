@@ -189,6 +189,12 @@ struct Column {
     /// guess -- and the diff carries a notice saying so; the old column is
     /// then one the model does not declare.
     ///
+    /// One step only. `validate()` refuses a column renamed from a name another
+    /// column of the table is itself renamed from or still declares (a chain:
+    /// a database on the oldest name could take either step first), and one
+    /// renamed from its own name in another case, which is no rename here.
+    /// Declare the last step, from the name the databases still have.
+    ///
     /// Not hashed into the fingerprint: the rename is the change of `name`,
     /// which is. Declared with `ColumnBuilder::renamed_from`. Last, and
     /// initialised, so an initialiser written before it existed still means

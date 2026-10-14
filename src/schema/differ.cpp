@@ -5464,6 +5464,7 @@ void rename_in(std::vector<std::string>& names, std::string_view from, std::stri
 
             // The CHECKs naming it.
             std::vector<std::pair<std::string, std::string>> checks_back;
+            std::vector<std::string>                         dropped_checks;
             for (auto& check : live.checks) {
                 if (!names_column(check.expression, from, escapes)) {
                     continue;
@@ -5483,7 +5484,7 @@ void rename_in(std::vector<std::string>& names, std::string_view from, std::stri
                     if (same_name(name, column_check_name(table.name, from))) {
                         name = column_check_name(table.name, to);
                     }
-                    op.statements.push_back(drop_check_sql(live.name, check.name, dialect));
+                    dropped_checks.push_back(check.name);
                     checks_back.emplace_back(name, expression);
                     check.name = name;
                 }
@@ -5563,10 +5564,31 @@ void rename_in(std::vector<std::string>& names, std::string_view from, std::stri
                     break;
                 }
             }
-            op.statements.push_back(std::move(alter));
-            op.statements.insert(op.statements.end(), after.begin(), after.end());
-            for (const auto& [name, expression] : checks_back) {
-                op.statements.push_back(add_check_sql(live.name, name, expression, dialect));
+            if (mysql) {
+                // One ALTER on the MySQL family: the CHECKs come off, the
+                // column and its indexes are renamed and the CHECKs go back in
+                // a single statement, which both servers apply whole or not at
+                // all. Apart, each would commit on its own, and a failure
+                // between them would leave the table without its CHECKs.
+                const auto clause = [&](const std::string& statement) {
+                    const auto head =
+                        detail::format("ALTER TABLE {} ", quote_identifier(live.name, dialect));
+                    return statement.starts_with(head) ? statement.substr(head.size())
+                                                       : statement;
+                };
+                std::string combined;
+                for (const auto& name : dropped_checks) {
+                    combined += clause(drop_check_sql(live.name, name, dialect)) + ", ";
+                }
+                combined += clause(alter);
+                for (const auto& [name, expression] : checks_back) {
+                    combined += ", " + clause(add_check_sql(live.name, name, expression, dialect));
+                }
+                op.statements.push_back(detail::format(
+                    "ALTER TABLE {} {}", quote_identifier(live.name, dialect), combined));
+            } else {
+                op.statements.push_back(std::move(alter));
+                op.statements.insert(op.statements.end(), after.begin(), after.end());
             }
 
             // The keys holding it, here and on every table referencing it.

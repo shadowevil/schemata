@@ -265,6 +265,10 @@ MYSQL_SCHEMA_TEST(a_new_database_takes_a_renamed_column_as_declared)
 MYSQL_SCHEMA_TEST(a_renamed_column_can_change_type_in_the_same_run)
 MYSQL_SCHEMA_TEST(a_rename_onto_a_column_already_there_is_refused_with_a_notice)
 MYSQL_SCHEMA_TEST(a_rename_from_a_declared_column_is_refused)
+MYSQL_SCHEMA_TEST(a_rename_is_one_statement_on_the_servers)
+MYSQL_SCHEMA_TEST(a_renamed_primary_key_keeps_the_keys_onto_it)
+MYSQL_SCHEMA_TEST(a_rename_on_a_mixed_case_table_does_not_churn_its_check)
+MYSQL_SCHEMA_TEST(a_rename_chain_or_case_only_rename_is_refused)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine

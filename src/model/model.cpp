@@ -919,11 +919,24 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                 problems.push_back(detail::format("{}.{}: renamed_from('{}'): {}", table.name,
                                                   c.name, c.renamed_from, *bad));
             }
-            const bool still_declared =
-                std::any_of(table.columns.begin(), table.columns.end(), [&](const Column& other) {
+            const auto holder =
+                std::find_if(table.columns.begin(), table.columns.end(), [&](const Column& other) {
                     return folded(other.name) == folded(c.renamed_from);
                 });
-            if (still_declared) {
+            if (folded(c.renamed_from) == folded(c.name)) {
+                problems.push_back(detail::format(
+                    "{}.{} is declared renamed from '{}', which differs from its name only in "
+                    "case: column names compare without regard to case on every engine here, "
+                    "so that is no rename -- drop renamed_from()",
+                    table.name, c.name, c.renamed_from));
+            } else if (holder != table.columns.end() && !holder->renamed_from.empty()) {
+                problems.push_back(detail::format(
+                    "{}.{} is declared renamed from '{}', which is itself declared renamed from "
+                    "'{}': a chain of renames is not supported, since a database on the oldest "
+                    "name could take either step first. Declare only the last step, from the "
+                    "name the databases still have",
+                    table.name, c.name, c.renamed_from, holder->renamed_from));
+            } else if (holder != table.columns.end()) {
                 problems.push_back(detail::format(
                     "{}.{} is declared renamed from '{}', which the table still declares as a "
                     "column (names compare without regard to case)",

@@ -2643,7 +2643,7 @@ struct schemata::Entity<sch_test::schema_roundtrip::RnBad> {
         e.table("rn_bad");
         SCH_KEY(e, id);
         SCH_PROP(e, value).renamed_from("label");
-        SCH_PROP(e, label).renamed_from("old_label");
+        SCH_PROP(e, label);
     }
 };
 
@@ -2847,6 +2847,247 @@ inline void a_rename_from_a_declared_column_is_refused(const OpenFn& open) {
                              std::string::npos;
     }
     CHECK(found);
+}
+
+
+struct RnPkParentBefore {
+    std::int32_t id = 0;
+    std::string  name;
+};
+struct RnPkParentAfter {
+    std::int32_t pid = 0;
+    std::string  name;
+};
+struct RnPkChild {
+    std::int32_t id        = 0;
+    std::int32_t parent_id = 0;
+};
+struct RnPkChildAfter {
+    std::int32_t id        = 0;
+    std::int32_t parent_id = 0;
+};
+struct RnCaseBefore {
+    std::int32_t id         = 0;
+    std::int32_t sell_price = 0;
+};
+struct RnCaseAfter {
+    std::int32_t id    = 0;
+    std::int32_t value = 0;
+};
+struct RnChain {
+    std::int32_t id    = 0;
+    std::int32_t a     = 0;
+    std::int32_t b     = 0;
+};
+struct RnCaseOnly {
+    std::int32_t id    = 0;
+    std::int32_t Value = 0;
+};
+
+} // namespace sch_test::schema_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnPkParentBefore> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnPkParentBefore>& e) {
+        e.table("rn_pk_parents");
+        SCH_KEY(e, id);
+        SCH_PROP(e, name).max_length(40);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnPkParentAfter> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnPkParentAfter>& e) {
+        e.table("rn_pk_parents");
+        SCH_KEY(e, pid).renamed_from("id");
+        SCH_PROP(e, name).max_length(40);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnPkChild> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnPkChild>& e) {
+        using T = sch_test::schema_roundtrip::RnPkChild;
+        e.table("rn_pk_children");
+        SCH_KEY(e, id);
+        SCH_PROP(e, parent_id);
+        e.belongs_to<sch_test::schema_roundtrip::RnPkParentBefore>(&T::parent_id);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnPkChildAfter> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnPkChildAfter>& e) {
+        using T = sch_test::schema_roundtrip::RnPkChildAfter;
+        e.table("rn_pk_children");
+        SCH_KEY(e, id);
+        SCH_PROP(e, parent_id);
+        e.belongs_to<sch_test::schema_roundtrip::RnPkParentAfter>(&T::parent_id);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnCaseBefore> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnCaseBefore>& e) {
+        e.table("Rn_Case");
+        SCH_KEY(e, id);
+        SCH_PROP(e, sell_price).check("sell_price >= 0");
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnCaseAfter> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnCaseAfter>& e) {
+        e.table("Rn_Case");
+        SCH_KEY(e, id);
+        SCH_PROP(e, value).renamed_from("sell_price").check("value >= 0");
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnChain> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnChain>& e) {
+        e.table("rn_chain");
+        SCH_KEY(e, id);
+        SCH_PROP(e, a).renamed_from("b");
+        SCH_PROP(e, b).renamed_from("c");
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnCaseOnly> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnCaseOnly>& e) {
+        e.table("rn_case_only");
+        SCH_KEY(e, id);
+        SCH_PROP(e, Value).renamed_from("value");
+    }
+};
+
+namespace sch_test::schema_roundtrip {
+
+/// On the MySQL family the CHECKs, the column and its index move in one ALTER,
+/// so no auto-commit leaves the table between them.
+inline void a_rename_is_one_statement_on_the_servers(const OpenFn& open) {
+    auto  db = open();
+    Model before;
+    before.add<RnParent>().add<RnBefore>();
+    (void)schemata::ensure_schema(*db, before);
+    Model after;
+    after.add<RnParent>().add<RnAfter>();
+    const auto drift = schemata::verify_schema(*db, after);
+    bool       seen  = false;
+    for (const auto& op : drift.operations) {
+        if (op.kind != schemata::OperationKind::rename_column || op.object != "value") {
+            continue;
+        }
+        seen = true;
+        if (db->dialect() == schemata::Dialect::sqlite) {
+            continue;
+        }
+        CHECK_EQ(op.statements.size(), std::size_t{1});
+        const auto& sql = op.statements.front();
+        CHECK(sql.find("RENAME COLUMN") != std::string::npos);
+        CHECK(sql.find("RENAME INDEX") != std::string::npos);
+        CHECK(sql.find("ADD CONSTRAINT") != std::string::npos);
+        CHECK(sql.find("DROP ") != std::string::npos);
+    }
+    CHECK(seen);
+}
+
+/// A primary key column renamed, with a key from another table onto it.
+inline void a_renamed_primary_key_keeps_the_keys_onto_it(const OpenFn& open) {
+    auto  db = open();
+    Model before;
+    before.add<RnPkParentBefore>().add<RnPkChild>();
+    (void)schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO rn_pk_parents (id, name) VALUES (1, 'one')");
+    db->execute("INSERT INTO rn_pk_children (id, parent_id) VALUES (10, 1)");
+
+    Model after;
+    after.add<RnPkParentAfter>().add<RnPkChildAfter>();
+    const auto drift = schemata::verify_schema(*db, after);
+    CHECK(!drift.has_destructive());
+    (void)schemata::ensure_schema(*db, after);
+
+    auto stmt = db->prepare("SELECT pid FROM rn_pk_parents");
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->get_int64(0), std::int64_t{1});
+    stmt.reset();
+    CHECK_THROWS_AS(
+        db->execute("INSERT INTO rn_pk_children (id, parent_id) VALUES (11, 99)"),
+        schemata::constraint_violation);
+    db->execute("INSERT INTO rn_pk_children (id, parent_id) VALUES (11, 1)");
+    const auto snapshot = schemata::read_schema(*db);
+    const auto* children = snapshot.find("rn_pk_children");
+    CHECK_EQ(children->foreign_keys.size(), std::size_t{1});
+    CHECK(rn_lower(children->foreign_keys[0].referenced_columns.at(0)) == "pid");
+    const auto again = schemata::verify_schema(*db, after);
+    if (!again.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__, again.report());
+    }
+}
+
+/// A table whose name the model spells in mixed case: the CHECK renamed with
+/// the column is not proposed again.
+inline void a_rename_on_a_mixed_case_table_does_not_churn_its_check(const OpenFn& open) {
+    auto  db = open();
+    Model before;
+    before.add<RnCaseBefore>();
+    (void)schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO Rn_Case (id, sell_price) VALUES (1, 3)");
+    Model after;
+    after.add<RnCaseAfter>();
+    (void)schemata::ensure_schema(*db, after);
+    CHECK_THROWS_AS(db->execute("INSERT INTO Rn_Case (id, value) VALUES (2, -1)"),
+                    schemata::constraint_violation);
+    const auto again = schemata::verify_schema(*db, after);
+    if (!again.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__, again.report());
+    }
+}
+
+/// A chain of renames and a rename by case alone are refused, each saying so.
+inline void a_rename_chain_or_case_only_rename_is_refused(const OpenFn& open) {
+    auto       db = open();
+    const auto has = [](const std::vector<std::string>& problems, std::string_view text) {
+        for (const auto& p : problems) {
+            if (p.find(text) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    };
+    Model chain;
+    chain.add<RnChain>();
+    CHECK(has(chain.validate(db->dialect()), "a chain of renames is not supported"));
+    Model case_only;
+    case_only.add<RnCaseOnly>();
+    CHECK(has(case_only.validate(db->dialect()), "differs from its name only in case"));
+}
+
+/// SQLite: a view and a trigger of the user's over the renamed column are
+/// rewritten by the engine, and go on working under the new name.
+inline void a_view_and_a_trigger_follow_a_renamed_column(const OpenFn& open) {
+    auto  db = open();
+    Model before;
+    before.add<RnParent>().add<RnBefore>();
+    (void)schemata::ensure_schema(*db, before);
+    rn_seed(*db);
+    db->execute("CREATE VIEW rn_prices AS SELECT id, sell_price FROM rn_items");
+    db->execute(
+        "CREATE TRIGGER rn_priced AFTER UPDATE OF sell_price ON rn_items "
+        "BEGIN UPDATE rn_items SET label = 'repriced' WHERE id = NEW.id; END");
+
+    Model after;
+    after.add<RnParent>().add<RnAfter>();
+    (void)schemata::ensure_schema(*db, after);
+
+    auto view = db->prepare("SELECT value FROM rn_prices WHERE id = 1");
+    CHECK(view->step());
+    CHECK_EQ(view->get_int64(0), std::int64_t{7});
+    view.reset();
+    db->execute("UPDATE rn_items SET value = 8 WHERE id = 1");
+    auto label = db->prepare("SELECT label FROM rn_items WHERE id = 1");
+    CHECK(label->step());
+    CHECK(label->get_string(0) == "repriced");
+    label.reset();
+    const auto again = schemata::verify_schema(*db, after);
+    if (!again.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__, again.report());
+    }
 }
 
 

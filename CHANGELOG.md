@@ -20,9 +20,10 @@ a hand-written `before_schema` ALTER (Helbreath HB-0522).
   new operation kind, `OperationKind::rename_column`, is additive.
 - **What names the column follows it.** On MySQL and MariaDB the CHECKs naming
   it are dropped before the rename (MySQL refuses it otherwise, 3959) and
-  added back naming the new column. A column's CHECK named after the old
-  column takes the model's name for the new one. An index of the model's shape
-  named after the old column is renamed in the same ALTER. On SQLite the
+  added back naming the new column, all in one ALTER with the rename and any
+  index rename, so no auto-commit separates them. A column's CHECK named after
+  the old column takes the model's name for the new one. An index of the
+  model's shape named after the old column is renamed with it. On SQLite the
   engine rewrites CHECKs, indexes, keys and triggers itself; such an index is
   dropped and created under the new name, and the library's `on_update_now`
   trigger is made again. A foreign key named after the column is renamed in
@@ -36,8 +37,12 @@ a hand-written `before_schema` ALTER (Helbreath HB-0522).
   notice, and the old column is one the model does not declare, so dropping it
   stays a destructive opt-in. A MariaDB CHECK held as the old column's own
   (written before rc.12) is refused with a message saying how to clear it.
-- **`validate()` refuses a rename from a name the table still declares**, and
+- **`validate()` refuses a rename from a name the table still declares**, a
+  chain of renames (declare only the last step), a rename by case alone, and
   two columns renamed from one name.
+- A renamed primary key keeps the keys other tables hold onto it. On SQLite a
+  view or a trigger of the user's over the column is rewritten by the engine
+  and goes on working.
 - `rename_column_sql()` in `<schemata/sql/ddl.h>`.
 - The fingerprint does not hash `renamed_from`; the rename changes the
   column's name, which it does hash.

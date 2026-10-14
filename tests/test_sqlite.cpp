@@ -543,6 +543,11 @@ SQLITE_SCHEMA_TEST(a_new_database_takes_a_renamed_column_as_declared)
 SQLITE_SCHEMA_TEST(a_renamed_column_can_change_type_in_the_same_run)
 SQLITE_SCHEMA_TEST(a_rename_onto_a_column_already_there_is_refused_with_a_notice)
 SQLITE_SCHEMA_TEST(a_rename_from_a_declared_column_is_refused)
+SQLITE_SCHEMA_TEST(a_rename_is_one_statement_on_the_servers)
+SQLITE_SCHEMA_TEST(a_renamed_primary_key_keeps_the_keys_onto_it)
+SQLITE_SCHEMA_TEST(a_rename_on_a_mixed_case_table_does_not_churn_its_check)
+SQLITE_SCHEMA_TEST(a_rename_chain_or_case_only_rename_is_refused)
+SQLITE_SCHEMA_TEST(a_view_and_a_trigger_follow_a_renamed_column)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine
