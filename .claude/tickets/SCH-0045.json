@@ -1,20 +1,22 @@
 {
   "id": "SCH-0045",
   "summary": "Cut v0.1.0-rc.21",
-  "status": "in_progress",
+  "status": "done",
   "severity": "medium",
   "owner_area": "release",
   "target_patch": "v0.1.0-rc.21",
   "tags": [],
   "author": "pm",
   "created": "2026-10-14T21:18:20Z",
-  "updated": "2026-10-14T21:18:20Z",
+  "updated": "2026-10-14T21:44:12Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "e2f8e9c"
+    ],
     "files": [],
     "tickets": [
       "SCH-0044"
     ]
   },
-  "body": "Cut v0.1.0-rc.21 (SCH-0044) for Helbreath R45; user authorized cutting once tests pass and Helbreath is ready.\n"
+  "body": "Cut v0.1.0-rc.21 (SCH-0044) for Helbreath R45; user authorized cutting once tests pass and Helbreath is ready.\n\nrc.21 cut commit e2f8e9cf718f2fa503f4404d51eb16b5a15341de (not pushed, not tagged). CHANGELOG: Unreleased -> v0.1.0-rc.21 -- 2026-10-14; Upgrading from rc.20 checked for SCH-0044 coverage and given a Recovery limit bullet; the over-long lines rewrapped; \"as every deferral before this release was\". Upgrade baseline a57b643 (rc.20) added to tests/upgrade/upgrade.cmake; out/build/dual reconfigured with it. Verification on e2f8e9c: MSVC Debug and Release 0 warnings; ctest Debug 16/16, Release 14/14; GCC Debug 8/8 and Release 8/8, 0 warnings; sqlite_floor 8/8. Live counts (information_schema only): hbw_* on 3307 accounts 14, admin_dashboard 6, characters 14, commerce 4, logistics 25, q224_control 2, world 84 (all as expected); hb_* on 3306 hb_gamedata 9, hb_player 12, hb_world 44. No leftover schemata_test_* on either server, so nothing was dropped.\n\nTagged v0.1.0-rc.21 on e2f8e9c (dual MSVC D16/R14, GCC 8/8 x2, SQLite floors 8/8).\n"
 }
