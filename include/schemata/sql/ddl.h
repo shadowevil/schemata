@@ -203,6 +203,12 @@ private:
 [[nodiscard]] std::string rename_table_sql(std::string_view from, std::string_view to,
                                            Dialect dialect);
 
+/// `ALTER TABLE <table> RENAME COLUMN <from> TO <to>`: SQLite 3.25+, MySQL 8.0,
+/// MariaDB 10.5.2+. In place on all three, every row keeping its value. See
+/// `Column::renamed_from`.
+[[nodiscard]] std::string rename_column_sql(std::string_view table, std::string_view from,
+                                            std::string_view to, Dialect dialect);
+
 /// `ALTER TABLE ... ADD COLUMN`.
 ///
 /// SQLite restricts this more than MySQL does: the column cannot be a

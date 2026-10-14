@@ -215,6 +215,21 @@ public:
         return *this;
     }
 
+    /// Rename this column from `old_name` in place, keeping its rows.
+    ///
+    /// `SCH_PROP(e, value).renamed_from("sell_price")`: where the live table
+    /// still has `sell_price` and no `value`, the next `ensure_schema()` runs
+    /// `ALTER TABLE ... RENAME COLUMN`, with no rebuild and no data lost, and
+    /// classifies it additive. Anything else about the column the model
+    /// changes in the same release -- its type, its CHECK -- is diffed against
+    /// the renamed column and applied after the rename as it would be on any
+    /// other. Safe to leave in the model: once the rename has run it is a
+    /// no-op. See `Column::renamed_from`.
+    ColumnBuilder& renamed_from(std::string old_name) {
+        col().renamed_from = std::move(old_name);
+        return *this;
+    }
+
     ColumnBuilder& unique() {
         col().unique = true;
         return *this;

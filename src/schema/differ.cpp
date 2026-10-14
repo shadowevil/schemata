@@ -4390,6 +4390,7 @@ std::string_view to_string(OperationKind kind) noexcept {
         case OperationKind::drop_check:       return "drop_check";
         case OperationKind::alter_table_collation: return "alter_table_collation";
         case OperationKind::reorder_columns:  return "reorder_columns";
+        case OperationKind::rename_column:    return "rename_column";
     }
     return "unknown";
 }
@@ -4570,6 +4571,7 @@ std::vector<const Table*> creation_order(const Model&              model,
         case OperationKind::rebuild_table:
         case OperationKind::alter_primary_key:
         case OperationKind::reorder_columns:  // after the table's adds and alters
+        case OperationKind::rename_column:    // placed by its own rank: see diff_schema
             return 3;
 
         // Buildup, mirroring the teardown: a new index may well cover a
@@ -4616,6 +4618,7 @@ std::vector<const Table*> creation_order(const Model&              model,
 }
 
 inline constexpr int reclaim_rank         = 0;
+inline constexpr int rename_column_rank   = 5;
 inline constexpr int extra_key_rank       = 20;
 inline constexpr int extra_table_rank     = 21;
 inline constexpr int create_table_rank    = 40;
@@ -5347,6 +5350,247 @@ std::vector<detail::CheckToPrint> detail::checks_to_print(const Model&          
 
 namespace {
 
+/// Whether token `i` is a column reference: a bare or quoted identifier that
+/// is not a function being called.
+[[nodiscard]] bool column_token(const std::vector<detail::SqlToken>& tokens, std::size_t i) {
+    const auto& token = tokens[i];
+    if (token.kind == detail::SqlToken::Kind::identifier) {
+        return true;
+    }
+    return token.kind == detail::SqlToken::Kind::word &&
+           !(i + 1 < tokens.size() && detail::is_symbol(tokens[i + 1], "("));
+}
+
+/// `expression` with every reference to the column `from` made one to `to`,
+/// compared as the engines compare column names. Read on tokens, so a string
+/// literal holding the name is left as it is.
+[[nodiscard]] std::string renamed_in(std::string_view expression, std::string_view from,
+                                     std::string_view to, Dialect dialect, bool escapes) {
+    const auto  tokens = detail::tokenize(expression, escapes);
+    std::string out;
+    std::size_t at = 0;
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        if (!column_token(tokens, i) || !same_name(tokens[i].text, from)) {
+            continue;
+        }
+        out.append(expression.substr(at, tokens[i].begin - at));
+        out += quote_identifier(to, dialect);
+        at = tokens[i].end;
+    }
+    out.append(expression.substr(at));
+    return out;
+}
+
+/// Whether `expression` names the column `name`, as `renamed_in` reads it.
+[[nodiscard]] bool names_column(std::string_view expression, std::string_view name,
+                                bool escapes) {
+    const auto tokens = detail::tokenize(expression, escapes);
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        if (column_token(tokens, i) && same_name(tokens[i].text, name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void rename_in(std::vector<std::string>& names, std::string_view from, std::string_view to) {
+    for (auto& name : names) {
+        if (same_name(name, from)) {
+            name = std::string(to);
+        }
+    }
+}
+
+/// The column renames the model declares (`Column::renamed_from`) that the
+/// live tables still need, as operations, and the snapshot as it will be once
+/// they have run -- which is what the rest of the diff is made against, so a
+/// renamed column is compared with its model column like any other, and the
+/// CHECKs, indexes and keys naming it are found under the new name. Nothing
+/// later proposes them again, and a type change or a new CHECK on the column
+/// is diffed and applied after the rename as it would be on any other.
+///
+/// Each operation renames one column. On the MySQL family the CHECKs naming
+/// it are dropped first -- MySQL refuses to rename a column a CHECK uses
+/// (3959) -- and put back after it naming the new one, under the model's name
+/// for a column's CHECK where they had the old column's; and an index of the
+/// column's shape the model names otherwise is renamed in the same ALTER.
+/// SQLite's RENAME COLUMN rewrites its CHECKs, indexes, keys, triggers and
+/// views itself; there such an index is dropped and created again, and the
+/// library's own `on_update_now` trigger naming the column, which the reader
+/// recognises by its text, is dropped beforehand and made again by the diff.
+[[nodiscard]] SchemaSnapshot with_renamed_columns(const Model&                  desired,
+                                                  const SchemaSnapshot&         actual,
+                                                  Dialect                       dialect,
+                                                  std::vector<SchemaOperation>& operations,
+                                                  std::vector<std::string>&     notices) {
+    SchemaSnapshot renamed = actual;
+    const bool     mysql   = is_mysql_family(dialect);
+    const bool     escapes = check_escapes(dialect);
+    for (const auto& table : desired.tables()) {
+        for (const auto& column : table.columns) {
+            if (column.renamed_from.empty() || same_name(column.renamed_from, column.name)) {
+                continue;
+            }
+            const auto live_it = std::find_if(
+                renamed.tables.begin(), renamed.tables.end(),
+                [&](const SnapshotTable& t) { return actual.same_table_name(t.name, table.name); });
+            if (live_it == renamed.tables.end()) {
+                continue;  // created by this run, under the new name
+            }
+            SnapshotTable&        live = *live_it;
+            const SnapshotColumn* old  = live.find_column(column.renamed_from);
+            if (old == nullptr) {
+                continue;  // renamed already, or never there: diffed as any column is
+            }
+            if (live.find_column(column.name) != nullptr) {
+                notices.push_back(detail::format(
+                    "'{}.{}' is declared renamed from '{}', but the table has both columns: "
+                    "nothing is renamed, since which one's rows to keep is not the differ's "
+                    "to guess, and '{}' is a column the model does not declare. Move what it "
+                    "holds and drop it, or drop '{}' and let the rename run",
+                    live.name, column.name, column.renamed_from, old->name, column.name));
+                continue;
+            }
+            const std::string from = old->name;
+            const std::string to   = column.name;
+
+            SchemaOperation op;
+            op.kind        = OperationKind::rename_column;
+            op.severity    = Severity::additive;
+            op.table       = live.name;
+            op.object      = to;
+            op.description = detail::format(
+                "rename column '{}' on '{}' to '{}', keeping its rows", from, live.name, to);
+
+            // The CHECKs naming it.
+            std::vector<std::pair<std::string, std::string>> checks_back;
+            for (auto& check : live.checks) {
+                if (!names_column(check.expression, from, escapes)) {
+                    continue;
+                }
+                const auto expression = renamed_in(check.expression, from, to, dialect, escapes);
+                if (mysql) {
+                    if (check.column_level) {
+                        throw schema_error(detail::format(
+                            "schemata: '{}.{}' is declared renamed from '{}', which carries a "
+                            "CHECK MariaDB holds as the column's own ('{}', as releases before "
+                            "v0.1.0-rc.12 wrote one) and drops only by redefining the column. "
+                            "Drop that CHECK, or let a run without the rename replace it, "
+                            "before renaming the column",
+                            live.name, to, from, check.name));
+                    }
+                    std::string name = check.name;
+                    if (same_name(name, column_check_name(table.name, from))) {
+                        name = column_check_name(table.name, to);
+                    }
+                    op.statements.push_back(drop_check_sql(live.name, check.name, dialect));
+                    checks_back.emplace_back(name, expression);
+                    check.name = name;
+                }
+                if (same_name(check.column, from)) {
+                    check.column = to;
+                }
+                check.expression = expression;
+            }
+
+            // The library's on_update_now triggers naming it: dropped, and left
+            // for the diff to make again under the new names.
+            if (!mysql) {
+                for (auto& stamped : live.columns) {
+                    if (!stamped.on_update_now) {
+                        continue;
+                    }
+                    const auto trigger_name = on_update_trigger_name(live.name, stamped.name);
+                    const auto trigger      = std::find_if(
+                        live.triggers.begin(), live.triggers.end(),
+                        [&](const SnapshotTrigger& t) { return same_name(t.name, trigger_name); });
+                    if (trigger == live.triggers.end() ||
+                        !names_column(trigger->sql, from, false)) {
+                        continue;
+                    }
+                    op.statements.push_back(drop_trigger_sql(trigger->name, dialect));
+                    live.triggers.erase(trigger);
+                    stamped.on_update_now = false;
+                }
+                // Anyone else's SQLite rewrites itself.
+                for (auto& trigger : live.triggers) {
+                    trigger.sql = renamed_in(trigger.sql, from, to, dialect, false);
+                }
+            }
+
+            for (auto& c : live.columns) {
+                if (same_name(c.name, from)) {
+                    c.name = to;
+                }
+            }
+            rename_in(live.generated_columns, from, to);
+
+            // The indexes naming it, renamed where the model has one of the
+            // same shape under another name and nothing holds that name.
+            std::string              alter = rename_column_sql(live.name, from, to, dialect);
+            std::vector<std::string> after;
+            const auto               wanted_indexes = desired_indexes(table);
+            for (auto& index : live.indexes) {
+                const bool touched =
+                    std::any_of(index.columns.begin(), index.columns.end(),
+                                [&](const std::string& c) { return same_name(c, from); });
+                if (!touched) {
+                    continue;
+                }
+                rename_in(index.columns, from, to);
+                if (index.primary || index.constraint_backed) {
+                    continue;
+                }
+                const bool declared =
+                    std::any_of(wanted_indexes.begin(), wanted_indexes.end(),
+                                [&](const Index& i) { return same_name(i.name, index.name); });
+                if (declared) {
+                    continue;
+                }
+                for (const auto& wanted : wanted_indexes) {
+                    if (!index_matches(wanted, index) || live.find_index(wanted.name) != nullptr) {
+                        continue;
+                    }
+                    if (mysql) {
+                        alter += detail::format(", RENAME INDEX {} TO {}",
+                                                quote_identifier(index.name, dialect),
+                                                quote_identifier(wanted.name, dialect));
+                    } else {
+                        op.statements.push_back(drop_index_sql(live.name, index.name, dialect));
+                        after.push_back(create_index_sql(live.name, wanted, dialect));
+                    }
+                    index.name = wanted.name;
+                    break;
+                }
+            }
+            op.statements.push_back(std::move(alter));
+            op.statements.insert(op.statements.end(), after.begin(), after.end());
+            for (const auto& [name, expression] : checks_back) {
+                op.statements.push_back(add_check_sql(live.name, name, expression, dialect));
+            }
+
+            // The keys holding it, here and on every table referencing it.
+            for (auto& fk : live.foreign_keys) {
+                rename_in(fk.columns, from, to);
+            }
+            for (auto& inbound : live.referenced_from) {
+                rename_in(inbound.referenced_columns, from, to);
+            }
+            const std::string holder = live.name;
+            for (auto& other : renamed.tables) {
+                for (auto& fk : other.foreign_keys) {
+                    if (fk.referenced_schema.empty() &&
+                        actual.same_table_name(fk.referenced_table, holder)) {
+                        rename_in(fk.referenced_columns, from, to);
+                    }
+                }
+            }
+            operations.push_back(std::move(op));
+        }
+    }
+    return renamed;
+}
+
 /// The SQLite snapshot, with each integer column's signedness read the way
 /// the model means it.
 ///
@@ -5514,16 +5758,24 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
     const auto   bound   = bind_schemas(declared, snapshot, options.schema_bindings);
     const Model& desired = bound ? *bound : declared;
 
+    // The columns the model renamed, renamed first: everything below is
+    // compared against the tables as they will be once they are.
+    std::vector<SchemaOperation> renames;
+    std::vector<std::string>     rename_notices;
+    const SchemaSnapshot         after_renames =
+        with_renamed_columns(desired, snapshot, dialect, renames, rename_notices);
+
     // A copy, and on SQLite only: the servers have a real UNSIGNED and DECIMAL,
     // and read them.
     const SchemaSnapshot  adjusted = is_mysql_family(dialect)
                                          ? SchemaSnapshot{}
                                          : with_strict_decimals(
-                                               with_model_signedness(snapshot, desired),
+                                               with_model_signedness(after_renames, desired),
                                                desired);
-    const SchemaSnapshot& actual   = is_mysql_family(dialect) ? snapshot : adjusted;
+    const SchemaSnapshot& actual   = is_mysql_family(dialect) ? after_renames : adjusted;
 
     SchemaDiff diff;
+    diff.notices = std::move(rename_notices);
 
     // Each operation's place in the final order, parallel to diff.operations.
     // Operations are gathered in discovery order and ranked as they arrive;
@@ -5552,6 +5804,11 @@ SchemaDiff diff_schema(const Model& declared, const SchemaSnapshot& snapshot, Di
         diff.operations.push_back(std::move(op));
     }
     rank_new(reclaim_rank);
+
+    for (auto& op : renames) {
+        diff.operations.push_back(std::move(op));
+    }
+    rank_new(rename_column_rank);
 
     std::vector<std::string> cyclic;
     const auto               ordered = creation_order(desired, &cyclic);

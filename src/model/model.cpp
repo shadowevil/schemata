@@ -907,6 +907,38 @@ std::vector<std::string> Model::validate(Dialect                dialect,
             problems.push_back(detail::format("table '{}' has no columns", table.name));
         }
 
+        // A rename names a column the table no longer declares, and only one
+        // column may claim it: two renamed from one name, or one renamed from
+        // a name another still has, would each take the other's rows.
+        std::map<std::string, std::string> renamed_froms;
+        for (const auto& c : table.columns) {
+            if (c.renamed_from.empty()) {
+                continue;
+            }
+            if (const auto bad = identifier_problem(c.renamed_from, dialect)) {
+                problems.push_back(detail::format("{}.{}: renamed_from('{}'): {}", table.name,
+                                                  c.name, c.renamed_from, *bad));
+            }
+            const bool still_declared =
+                std::any_of(table.columns.begin(), table.columns.end(), [&](const Column& other) {
+                    return folded(other.name) == folded(c.renamed_from);
+                });
+            if (still_declared) {
+                problems.push_back(detail::format(
+                    "{}.{} is declared renamed from '{}', which the table still declares as a "
+                    "column (names compare without regard to case)",
+                    table.name, c.name, c.renamed_from));
+            }
+            if (const auto [claimed, fresh] =
+                    renamed_froms.emplace(folded(c.renamed_from), c.name);
+                !fresh) {
+                problems.push_back(detail::format(
+                    "{}.{} and {}.{} are both declared renamed from '{}'; only one column "
+                    "can take its rows",
+                    table.name, claimed->second, table.name, c.name, c.renamed_from));
+            }
+        }
+
         std::set<std::string> seen_columns;
         int                   identity_count = 0;
 

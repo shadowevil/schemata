@@ -15,8 +15,41 @@ namespace schemata {
 ///
 /// Migrations exist for what a differ can never work out on its own. A differ
 /// sees two schemas and no history, so a rename is indistinguishable from a
-/// drop plus an add, and a backfill is invisible to it entirely. Those are
+/// drop plus an add, and a backfill is invisible to it entirely. A column
+/// rename the model can say itself: `ColumnBuilder::renamed_from` has
+/// `ensure_schema()` rename the column in place, rows kept, with no migration
+/// at all. A backfill, and any move of data between columns or tables, is
 /// written by hand, run once, in a fixed order, and recorded.
+///
+/// **Moving data out of columns the model drops: expand, then contract.**
+/// No single pass can both move the rows and drop the columns they come from,
+/// since a `before_schema` migration runs before the new shape exists and an
+/// `after_schema` one after the old columns are gone. So the move takes two
+/// releases:
+///
+///   - Release N, *expand*: the model adds the new table or columns and keeps
+///     the old ones. A CHECK the new rows would break is retired in the same
+///     release (`EntityBuilder::retire_check`; dropping a CHECK is never
+///     destructive). An `after_schema` migration backfills the new shape from
+///     the old columns, which are still there to read.
+///   - Release N+1, *contract*: the model drops the old columns. That is a
+///     destructive change, opted into for that run once the backfill has run
+///     everywhere.
+///
+/// Helbreath's shop prices, for example: `items.buy_price` and
+/// `shop_items.gold_price` become rows of a new `shop_item_costs` table, gold
+/// as `currency_item_id` 1. Release N declares `shop_item_costs`, keeps both
+/// price columns and retires the CHECK `currency_item_id <> 1`; its
+/// `after_schema` migration copies the prices across with `INSERT INTO
+/// shop_item_costs (...) SELECT ..., 1, gold_price FROM shop_items`, and the
+/// same from `items.buy_price`. Release N+1 removes `buy_price` and
+/// `gold_price` from the model.
+///
+/// There is no hook for data writes in the middle of the schema pass, between
+/// the add and the drop. It would put data writes inside the DDL pass, where a
+/// failure leaves states no release describes, and on MySQL and MariaDB every
+/// DDL statement commits on its own, so nothing could roll a half-moved table
+/// back.
 ///
 /// Everything a differ *can* work out stays with `ensure_schema()`, which is
 /// why a migration here is plain SQL rather than a second schema definition.

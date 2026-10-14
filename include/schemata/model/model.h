@@ -168,6 +168,32 @@ struct Column {
     /// Type-erased access to the field this column maps.
     std::function<Value(const void*)>        get;
     std::function<void(void*, const Value&)> set;
+
+    /// The name this column had before the model renamed it, or empty.
+    ///
+    /// A differ sees two schemas and no history, so on its own it reads a
+    /// rename as one column dropped and another added -- destructive, and the
+    /// rows' values lost if it were let through. This says what happened.
+    /// Where the live table has a column under this name and none under
+    /// `name`, `ensure_schema()` renames it in place (`ALTER TABLE ... RENAME
+    /// COLUMN`, on SQLite 3.25+, MySQL 8.0 and MariaDB 10.5.2+), keeping every
+    /// row's value, and the operation is additive. The CHECKs, indexes and
+    /// foreign keys that name the column follow it, renamed where the model
+    /// names them after the column, so the run after it proposes nothing.
+    ///
+    /// Idempotent: once the old column is gone and the new one is there, it
+    /// says nothing, and may stay in the model for as long as some database
+    /// may still be on the old name. Where the table has neither, the column
+    /// is added as any new one is. Where it has both, nothing is renamed -- the
+    /// rows in both are somebody's and which to keep is not the differ's to
+    /// guess -- and the diff carries a notice saying so; the old column is
+    /// then one the model does not declare.
+    ///
+    /// Not hashed into the fingerprint: the rename is the change of `name`,
+    /// which is. Declared with `ColumnBuilder::renamed_from`. Last, and
+    /// initialised, so an initialiser written before it existed still means
+    /// what it meant.
+    std::string renamed_from{};
 };
 
 /// A foreign key declared on the dependent entity.

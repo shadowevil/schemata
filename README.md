@@ -668,6 +668,21 @@ Migrations are for what it cannot: a differ sees no history, so a rename is
 indistinguishable from a drop plus an add, and a backfill is invisible to it
 entirely.
 
+A column rename needs no migration, because the model can say it:
+
+```cpp
+SCH_PROP(e, value).renamed_from("sell_price");
+```
+
+`ensure_schema` then runs `ALTER TABLE ... RENAME COLUMN` (SQLite 3.25+, MySQL
+8.0, MariaDB 10.5.2+). There is no rebuild, every row keeps its value, and the
+operation is additive. The CHECKs, indexes and foreign keys naming the column
+follow it, so the next run proposes nothing. Once the column is renamed the
+declaration is a no-op, so it can stay in the model. A type change or a new
+CHECK on the same column in the same release is applied after the rename. A
+table that has both columns is left alone, with a notice: which column's rows
+to keep is not the differ's to guess.
+
 ```cpp
 const std::vector<schemata::Migration> migrations{
     {"0001_full_name", "widen the name column",
@@ -816,6 +831,45 @@ check a directory is append-only, a baseline included. A list built in code
 passes the ids it squashed as `known_ids` itself. `missing_migrations(*db,
 listing.migrations, listing.superseded)` is the same test as a read, returning
 the history rows nothing names, for a start-up that would rather warn.
+
+#### Moving data out of columns: expand, then contract
+
+Moving rows from columns the model drops into a new shape cannot happen in one
+release. A `before_schema` migration runs before the new table exists, and an
+`after_schema` one runs after the old columns are gone. So it takes two:
+
+1. **Release N, expand.** The model adds the new table or columns and keeps the
+   old ones. A CHECK the new rows would break is retired in the same release
+   (`e.retire_check(...)`); dropping a CHECK is never destructive. An
+   `after_schema` migration backfills the new shape from the old columns.
+2. **Release N+1, contract.** The model drops the old columns. That is
+   destructive, and is opted into for that run once the backfill has run
+   everywhere.
+
+Helbreath's shop prices are an example. `items.buy_price` and
+`shop_items.gold_price` become rows of `shop_item_costs`, with gold as
+`currency_item_id` 1:
+
+```cpp
+// Release N: shop_item_costs is in the model, buy_price and gold_price stay,
+// and the rule that kept gold out of the table goes.
+e.retire_check("currency_item_id <> 1");
+
+schemata::Migration costs{"0012_shop_item_costs", "prices into shop_item_costs", {
+    "INSERT INTO shop_item_costs (shop_item_id, currency_item_id, amount) "
+    "SELECT id, 1, gold_price FROM shop_items WHERE gold_price IS NOT NULL",
+    "INSERT INTO shop_item_costs (shop_item_id, currency_item_id, amount) "
+    "SELECT s.id, 1, i.buy_price FROM shop_items s JOIN items i ON i.id = s.item_id "
+    "WHERE s.gold_price IS NULL"}};
+costs.phase = schemata::MigrationPhase::after_schema;
+
+// Release N+1: buy_price and gold_price leave the model.
+```
+
+There is no hook for data writes in the middle of the schema pass, between the
+add and the drop. It would put data writes inside the DDL pass, where a failure
+leaves states no release describes. On MySQL and MariaDB every DDL statement
+also commits on its own, so nothing could roll a half-moved table back.
 
 ### Schemata's own tables
 

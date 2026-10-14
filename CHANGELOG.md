@@ -3,6 +3,65 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## Unreleased
+
+### A column rename the model declares (SCH-0041)
+
+A model could declare a renamed foreign key but not a renamed column. A
+rename read as one column dropped and another added, which was refused as
+destructive and would have lost the rows if allowed. The only way through was
+a hand-written `before_schema` ALTER (Helbreath HB-0522).
+
+- **`ColumnBuilder::renamed_from(old)`**, stored in `Column::renamed_from`.
+  Where the live table has the old column and not the new one,
+  `ensure_schema()` renames it in place with `ALTER TABLE ... RENAME COLUMN`
+  on SQLite (3.25+, so every supported floor), MySQL 8.0 and MariaDB 10.5.2+
+  (the floor is 10.6). There is no rebuild, every row keeps its value, and the
+  new operation kind, `OperationKind::rename_column`, is additive.
+- **What names the column follows it.** On MySQL and MariaDB the CHECKs naming
+  it are dropped before the rename (MySQL refuses it otherwise, 3959) and
+  added back naming the new column. A column's CHECK named after the old
+  column takes the model's name for the new one. An index of the model's shape
+  named after the old column is renamed in the same ALTER. On SQLite the
+  engine rewrites CHECKs, indexes, keys and triggers itself; such an index is
+  dropped and created under the new name, and the library's `on_update_now`
+  trigger is made again. A foreign key named after the column is renamed in
+  place, as before. The next diff proposes nothing.
+- **The rest of the diff is made against the renamed table.** A type change or
+  a new CHECK on the same column in the same release is applied after the
+  rename.
+- **Idempotent.** Once the old column is gone and the new one is there, the
+  declaration does nothing. A new database creates the column under its new
+  name. Where the table has both columns nothing is renamed: the diff carries a
+  notice, and the old column is one the model does not declare, so dropping it
+  stays a destructive opt-in. A MariaDB CHECK held as the old column's own
+  (written before rc.12) is refused with a message saying how to clear it.
+- **`validate()` refuses a rename from a name the table still declares**, and
+  two columns renamed from one name.
+- `rename_column_sql()` in `<schemata/sql/ddl.h>`.
+- The fingerprint does not hash `renamed_from`; the rename changes the
+  column's name, which it does hash.
+
+### Expand and contract, documented (SCH-0042)
+
+`migrate.h` and the README now describe moving data out of columns the model
+drops over two releases. Release N adds the new shape, keeps the old columns
+and retires any CHECK in the way, and an `after_schema` migration backfills.
+Release N+1 drops the old columns. The worked example is Helbreath's
+`shop_item_costs`. The docs also say why there is no data hook in the middle
+of the schema pass.
+
+### Upgrading from rc.19
+
+- New: `ColumnBuilder::renamed_from()`, `Column::renamed_from` (the last
+  member of `Column`, so initialisers that name or position the earlier ones
+  compile unchanged), `OperationKind::rename_column` (the last enumerator, so
+  every other keeps its value), and `rename_column_sql()`. A `switch` over
+  `OperationKind` that lists every kind without a `default` now warns about
+  the new one.
+- ABI: `Column` grew a member. Rebuild everything that includes the model
+  headers.
+
 ## v0.1.0-rc.19 -- 2026-10-13
 
 ### A new key into a table the same run creates waits for its seed (SCH-0039)

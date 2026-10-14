@@ -443,6 +443,12 @@ MARIADB_SCHEMA_TEST(a_not_null_column_is_refused_on_a_table_with_rows)
 MARIADB_SCHEMA_TEST(a_retired_check_is_dropped_and_the_rows_kept)
 MARIADB_SCHEMA_TEST(a_retired_compound_check_keeps_the_declared_rule)
 MARIADB_SCHEMA_TEST(a_retired_table_is_dropped_where_it_is_there)
+MARIADB_SCHEMA_TEST(a_renamed_column_keeps_its_rows)
+MARIADB_SCHEMA_TEST(a_rename_already_made_is_a_no_op)
+MARIADB_SCHEMA_TEST(a_new_database_takes_a_renamed_column_as_declared)
+MARIADB_SCHEMA_TEST(a_renamed_column_can_change_type_in_the_same_run)
+MARIADB_SCHEMA_TEST(a_rename_onto_a_column_already_there_is_refused_with_a_notice)
+MARIADB_SCHEMA_TEST(a_rename_from_a_declared_column_is_refused)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine

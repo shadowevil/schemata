@@ -745,6 +745,12 @@ std::string rename_table_sql(std::string_view from, std::string_view to, Dialect
                           quote(to, dialect));
 }
 
+std::string rename_column_sql(std::string_view table, std::string_view from,
+                              std::string_view to, Dialect dialect) {
+    return detail::format("ALTER TABLE {} RENAME COLUMN {} TO {}", quote(table, dialect),
+                          quote(from, dialect), quote(to, dialect));
+}
+
 // ---------------------------------------------------------------------------
 // Indexes
 // ---------------------------------------------------------------------------

@@ -2537,4 +2537,317 @@ inline void a_composite_key_half_arriving_waits_for_the_seed(const OpenFn& open)
     CHECK(schemata::verify_schema(*db, model).empty());
 }
 
+// ---------------------------------------------------------------------------
+// Column renames the model declares (SCH-0041)
+
+struct RnParent {
+    std::int32_t id = 0;
+    std::string  name;
+};
+struct RnBefore {
+    std::int32_t id         = 0;
+    std::int32_t parent_id  = 0;
+    std::int32_t sell_price = 0;
+    std::string  label;
+};
+struct RnAfter {
+    std::int32_t id       = 0;
+    std::int32_t owner_id = 0;
+    std::int32_t value    = 0;
+    std::string  label;
+};
+struct RnWide {
+    std::int32_t id       = 0;
+    std::int32_t owner_id = 0;
+    std::int64_t value    = 0;
+    std::string  label;
+};
+struct RnBoth {
+    std::int32_t id         = 0;
+    std::int32_t parent_id  = 0;
+    std::int32_t sell_price = 0;
+    std::int32_t value      = 0;
+    std::string  label;
+};
+struct RnBad {
+    std::int32_t id    = 0;
+    std::int32_t value = 0;
+    std::int32_t label = 0;
+};
+
+} // namespace sch_test::schema_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnParent> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnParent>& e) {
+        e.table("rn_parents");
+        SCH_KEY(e, id);
+        SCH_PROP(e, name).max_length(40);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnBefore> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnBefore>& e) {
+        using T = sch_test::schema_roundtrip::RnBefore;
+        e.table("rn_items");
+        SCH_KEY(e, id);
+        SCH_PROP(e, parent_id);
+        SCH_PROP(e, sell_price).check("sell_price >= 0").indexed();
+        SCH_PROP(e, label).max_length(40);
+        e.check("ck_rn_items_cap", "sell_price <= 1000");
+        e.belongs_to<sch_test::schema_roundtrip::RnParent>(&T::parent_id);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnAfter> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnAfter>& e) {
+        using T = sch_test::schema_roundtrip::RnAfter;
+        e.table("rn_items");
+        SCH_KEY(e, id);
+        SCH_PROP(e, owner_id).renamed_from("parent_id");
+        SCH_PROP(e, value).renamed_from("sell_price").check("value >= 0").indexed();
+        SCH_PROP(e, label).max_length(40);
+        e.check("ck_rn_items_cap", "value <= 1000");
+        e.belongs_to<sch_test::schema_roundtrip::RnParent>(&T::owner_id);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnWide> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnWide>& e) {
+        using T = sch_test::schema_roundtrip::RnWide;
+        e.table("rn_items");
+        SCH_KEY(e, id);
+        SCH_PROP(e, owner_id).renamed_from("parent_id");
+        SCH_PROP(e, value).renamed_from("SELL_PRICE").check("value >= 0").indexed();
+        SCH_PROP(e, label).max_length(40);
+        e.check("ck_rn_items_cap", "value <= 1000");
+        e.belongs_to<sch_test::schema_roundtrip::RnParent>(&T::owner_id);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnBoth> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnBoth>& e) {
+        using T = sch_test::schema_roundtrip::RnBoth;
+        e.table("rn_items");
+        SCH_KEY(e, id);
+        SCH_PROP(e, parent_id);
+        SCH_PROP(e, sell_price);
+        SCH_PROP(e, value);
+        SCH_PROP(e, label).max_length(40);
+        e.belongs_to<sch_test::schema_roundtrip::RnParent>(&T::parent_id);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnBad> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnBad>& e) {
+        e.table("rn_bad");
+        SCH_KEY(e, id);
+        SCH_PROP(e, value).renamed_from("label");
+        SCH_PROP(e, label).renamed_from("old_label");
+    }
+};
+
+namespace sch_test::schema_roundtrip {
+
+inline std::string rn_lower(std::string text) {
+    for (auto& c : text) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return text;
+}
+
+inline std::int64_t rn_value_of(schemata::driver::Connection& db, std::string_view column,
+                                int id) {
+    auto stmt = db.prepare(std::string("SELECT ") + std::string(column) +
+                           " FROM rn_items WHERE id = " + std::to_string(id));
+    CHECK(stmt->step());
+    return stmt->get_int64(0);
+}
+
+inline void rn_seed(schemata::driver::Connection& db) {
+    db.execute("INSERT INTO rn_parents (id, name) VALUES (1, 'one'), (2, 'two')");
+    db.execute(
+        "INSERT INTO rn_items (id, parent_id, sell_price, label) VALUES (1, 1, 7, 'a'), "
+        "(2, 2, 900, 'b')");
+}
+
+/// A column the model renamed is renamed in place: the rows keep their values,
+/// nothing is destructive or rebuilt, and the CHECKs, the index and the
+/// foreign key naming it follow it, so the next diff proposes nothing.
+inline void a_renamed_column_keeps_its_rows(const OpenFn& open) {
+    auto  db = open();
+    Model before;
+    before.add<RnParent>().add<RnBefore>();
+    (void)schemata::ensure_schema(*db, before);
+    rn_seed(*db);
+
+    Model after;
+    after.add<RnParent>().add<RnAfter>();
+    const auto drift = schemata::verify_schema(*db, after);
+    CHECK(!drift.has_destructive());
+    std::size_t renames = 0;
+    for (const auto& op : drift.operations) {
+        CHECK(op.kind != schemata::OperationKind::rebuild_table);
+        CHECK(op.kind != schemata::OperationKind::drop_column);
+        CHECK(op.kind != schemata::OperationKind::add_column);
+        if (op.kind == schemata::OperationKind::rename_column) {
+            ++renames;
+            CHECK(op.severity == schemata::Severity::additive);
+        }
+    }
+    CHECK_EQ(renames, std::size_t{2});
+    CHECK(drift.report().find("rename column 'sell_price' on 'rn_items' to 'value'") !=
+          std::string::npos);
+
+    const auto result = schemata::ensure_schema(*db, after);
+    CHECK(result.applied > 0);
+    CHECK_EQ(rn_value_of(*db, "value", 1), std::int64_t{7});
+    CHECK_EQ(rn_value_of(*db, "value", 2), std::int64_t{900});
+    CHECK_EQ(rn_value_of(*db, "owner_id", 2), std::int64_t{2});
+
+    const auto snapshot = schemata::read_schema(*db);
+    const auto* items   = snapshot.find("rn_items");
+    CHECK(items != nullptr);
+    CHECK(items->find_column("sell_price") == nullptr);
+    CHECK(items->find_column("parent_id") == nullptr);
+    CHECK(items->find_index("IX_rn_items_value") != nullptr);
+    CHECK(items->find_index("IX_rn_items_sell_price") == nullptr);
+    CHECK_EQ(items->foreign_keys.size(), std::size_t{1});
+    CHECK_EQ(items->foreign_keys[0].columns.size(), std::size_t{1});
+    CHECK(rn_lower(items->foreign_keys[0].columns[0]) == "owner_id");
+    if (db->dialect() != schemata::Dialect::sqlite) {
+        bool named = false;
+        for (const auto& check : items->checks) {
+            named = named || rn_lower(check.name) == rn_lower(schemata::column_check_name("rn_items", "value"));
+        }
+        CHECK(named);
+    }
+
+    // The rules still hold, under the new name.
+    CHECK_THROWS_AS(db->execute("INSERT INTO rn_items (id, owner_id, value, label) VALUES "
+                                "(3, 1, -1, 'c')"),
+                    schemata::constraint_violation);
+    CHECK_THROWS_AS(db->execute("INSERT INTO rn_items (id, owner_id, value, label) VALUES "
+                                "(3, 1, 5000, 'c')"),
+                    schemata::constraint_violation);
+    CHECK_THROWS_AS(db->execute("INSERT INTO rn_items (id, owner_id, value, label) VALUES "
+                                "(3, 99, 5, 'c')"),
+                    schemata::constraint_violation);
+    db->execute("INSERT INTO rn_items (id, owner_id, value, label) VALUES (3, 1, 5, 'c')");
+
+    // No churn: no CHECK re-created, no index rebuilt, nothing at all.
+    const auto again = schemata::verify_schema(*db, after);
+    if (!again.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__, again.report());
+    }
+    CHECK(again.notices.empty());
+    CHECK(schemata::ensure_schema(*db, after).skipped_by_fingerprint);
+    schemata::DiffOptions full;
+    full.ignore_fingerprint = true;
+    CHECK_EQ(schemata::ensure_schema(*db, after, full).applied, std::size_t{0});
+}
+
+/// On a new database the column is simply created under its new name.
+inline void a_new_database_takes_a_renamed_column_as_declared(const OpenFn& open) {
+    auto  db = open();
+    Model after;
+    after.add<RnParent>().add<RnAfter>();
+    (void)schemata::ensure_schema(*db, after);
+    const auto snapshot = schemata::read_schema(*db);
+    CHECK(snapshot.find("rn_items")->find_column("value") != nullptr);
+    CHECK(snapshot.find("rn_items")->find_column("sell_price") == nullptr);
+    CHECK(schemata::verify_schema(*db, after).empty());
+}
+
+/// Once renamed, the rename says nothing: run again with the fingerprint
+/// ignored, there is nothing to do.
+inline void a_rename_already_made_is_a_no_op(const OpenFn& open) {
+    auto  db = open();
+    Model before;
+    before.add<RnParent>().add<RnBefore>();
+    (void)schemata::ensure_schema(*db, before);
+    rn_seed(*db);
+    Model after;
+    after.add<RnParent>().add<RnAfter>();
+    (void)schemata::ensure_schema(*db, after);
+    schemata::DiffOptions full;
+    full.ignore_fingerprint = true;
+    const auto rerun = schemata::ensure_schema(*db, after, full);
+    CHECK_EQ(rerun.applied, std::size_t{0});
+    CHECK(rerun.diff.empty());
+    CHECK_EQ(rn_value_of(*db, "value", 1), std::int64_t{7});
+}
+
+/// A rename and a type change on the same column, in one run: renamed first,
+/// then widened, the rows kept. And the old name matched without regard to
+/// case.
+inline void a_renamed_column_can_change_type_in_the_same_run(const OpenFn& open) {
+    auto  db = open();
+    Model before;
+    before.add<RnParent>().add<RnBefore>();
+    (void)schemata::ensure_schema(*db, before);
+    rn_seed(*db);
+
+    Model wide;
+    wide.add<RnParent>().add<RnWide>();
+    const auto drift = schemata::verify_schema(*db, wide);
+    CHECK(!drift.has_destructive());
+    CHECK(!drift.empty());
+    CHECK(drift.operations.front().kind == schemata::OperationKind::rename_column);
+    (void)schemata::ensure_schema(*db, wide);
+    CHECK_EQ(rn_value_of(*db, "value", 2), std::int64_t{900});
+    db->execute("INSERT INTO rn_items (id, owner_id, value, label) VALUES "
+                "(3, 1, 1000, 'c')");
+    const auto again = schemata::verify_schema(*db, wide);
+    if (!again.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__, again.report());
+    }
+}
+
+/// Both columns there: nothing is renamed, the diff says why, and the old
+/// column is one the model does not declare -- its drop refused as ever.
+inline void a_rename_onto_a_column_already_there_is_refused_with_a_notice(const OpenFn& open) {
+    auto  db = open();
+    Model both;
+    both.add<RnParent>().add<RnBoth>();
+    (void)schemata::ensure_schema(*db, both);
+    db->execute("INSERT INTO rn_parents (id, name) VALUES (1, 'one')");
+    db->execute("INSERT INTO rn_items (id, parent_id, sell_price, value, label) VALUES "
+                "(1, 1, 7, 8, 'a')");
+
+    Model after;
+    after.add<RnParent>().add<RnAfter>();
+    const auto drift = schemata::verify_schema(*db, after);
+    bool noticed = false;
+    for (const auto& notice : drift.notices) {
+        noticed = noticed || notice.find("has both columns") != std::string::npos;
+    }
+    CHECK(noticed);
+    for (const auto& op : drift.operations) {
+        CHECK(!(op.kind == schemata::OperationKind::rename_column && op.object == "value"));
+    }
+    CHECK(drift.has_destructive());  // dropping sell_price
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, after), schemata::schema_error);
+    CHECK_EQ(rn_value_of(*db, "sell_price", 1), std::int64_t{7});
+    CHECK_EQ(rn_value_of(*db, "value", 1), std::int64_t{8});
+}
+
+/// A rename from a name the table still declares, or two from one name, is
+/// refused before anything runs.
+inline void a_rename_from_a_declared_column_is_refused(const OpenFn& open) {
+    auto  db = open();
+    Model bad;
+    bad.add<RnBad>();
+    const auto problems = bad.validate(db->dialect());
+    bool       found    = false;
+    for (const auto& p : problems) {
+        found = found || p.find("renamed from 'label', which the table still declares") !=
+                             std::string::npos;
+    }
+    CHECK(found);
+}
+
+
 } // namespace sch_test::schema_roundtrip

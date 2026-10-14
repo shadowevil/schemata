@@ -50,6 +50,14 @@ enum class OperationKind {
     /// `SchemaOperation::notice_if_refused`), and otherwise only when
     /// `DiffOptions::reorder_columns` asks for it. See that option.
     reorder_columns,
+
+    /// Rename a column in place, as the model declares it was
+    /// (`Column::renamed_from`): `ALTER TABLE ... RENAME COLUMN` on every
+    /// engine, with whatever CHECK, index or trigger has to follow it. Never
+    /// destructive: every row keeps its value. Runs before anything else on
+    /// an existing table, so the rest of the diff is made against the new
+    /// name. Last, so every other kind keeps its value.
+    rename_column,
 };
 
 [[nodiscard]] std::string_view to_string(OperationKind kind) noexcept;
