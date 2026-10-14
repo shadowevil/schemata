@@ -713,31 +713,51 @@ schemata::Migration reshape{"0004_spawn_map_id", "map_name -> map_id", {
     "UPDATE spawns s JOIN maps m ON m.name = s.map_name SET s.map_id = m.id",
     "ALTER TABLE spawns MODIFY map_id INT NOT NULL",
     "ALTER TABLE spawns DROP COLUMN map_name"}};
-reshape.phase = MigrationPhase::before_schema;   // carries the rows across
-seed.phase    = MigrationPhase::after_schema;    // needs the model's tables
+reshape.phase  = MigrationPhase::before_schema;  // carries the rows across
+backfill.phase = MigrationPhase::after_columns;  // sets new columns before their CHECKs
+seed.phase     = MigrationPhase::after_schema;   // needs the model's tables
 
 schemata::migrate_and_ensure(*db, all, model);
 ```
 
-It runs the `before_schema` pass, `ensure_schema()`, the `after_schema` pass
-and, only when needed, a post-seed `ensure_schema()`. A new foreign key into a
+It runs the `before_schema` pass, `ensure_schema()`, the `after_columns` pass,
+an `ensure_schema()` only when something waits for that backfill, the
+`after_schema` pass and, only when needed, a post-seed `ensure_schema()`.
+
+A new column whose default is not what the rows already there should hold,
+under a new CHECK they would break at that default, needs its rows set between
+the column and the CHECK: `blend_mode DEFAULT 0` with `CHECK (usage NOT IN
+(1,2,3) OR blend_mode = 1)`. So `ensure_schema()` adds the column and holds
+the CHECK back (`EnsureResult::deferred_checks`), an `after_columns` migration
+runs the `UPDATE`, and the next `ensure_schema()` adds the CHECK, refusing it,
+naming the rows, if any still break it. A new foreign key on such a column
+waits the same way. Only a constraint the rows would break at the default is
+held back; one on a column already there never is.
+
+A new foreign key into a
 table the same run creates cannot hold for rows already there until the seed
 has filled that table. So the first `ensure_schema()` applies everything else,
 defers the key (`EnsureResult::deferred_foreign_keys`) and clears the recorded
 fingerprint. The post-seed pass then adds the key, or refuses it, naming the
 rows, if any still reference nothing.
 
-The same startup by hand is four calls:
+The same startup by hand:
 
 ```cpp
 schemata::migrate(*db, all, {.phase = MigrationPhase::before_schema});
 schemata::ensure_schema(*db, model);
+schemata::migrate(*db, all, {.phase = MigrationPhase::after_columns});
+schemata::ensure_schema(*db, model);  // when a CHECK or key waited for the backfill
 schemata::migrate(*db, all, {.phase = MigrationPhase::after_schema});
 schemata::ensure_schema(*db, model);  // the post-seed pass; one query if nothing was deferred
 ```
 
-A caller of a bare `ensure_schema()` must check `deferred_foreign_keys` and run
-the post-seed pass when it is not empty; the library logs nothing.
+A caller of a bare `ensure_schema()` must check `deferred_checks` and
+`deferred_foreign_keys` and run the pass after the backfill or the seed when
+they are not empty; the library logs nothing. Where one run holds back both a
+CHECK for the backfill and a key for the seed, use `migrate_and_ensure()`: its
+pass after the backfill keeps the key waiting for the seed, where a bare
+`ensure_schema()` would put it to the still-empty table and refuse it.
 
 A seed too large to read on every start can be given as a hash and a loader
 instead of its statements: `m.content_hash = sha256_of(path)` and
@@ -778,6 +798,9 @@ the directory was listed:
 -- phase: after_schema
 INSERT INTO items (id, name) VALUES (1, 'Dagger');
 ```
+
+The phases a file can name are `any`, `before_schema`, `after_columns` and
+`after_schema`.
 
 ```cpp
 schemata::DirectoryOptions options;
@@ -869,7 +892,10 @@ costs.phase = schemata::MigrationPhase::after_schema;
 There is no hook for data writes in the middle of the schema pass, between the
 add and the drop. It would put data writes inside the DDL pass, where a failure
 leaves states no release describes. On MySQL and MariaDB every DDL statement
-also commits on its own, so nothing could roll a half-moved table back.
+also commits on its own, so nothing could roll a half-moved table back. The
+`after_columns` phase is not such a hook: it runs between two whole
+`ensure_schema()` passes, the first of which holds back the constraints the
+backfill is for.
 
 ### Schemata's own tables
 

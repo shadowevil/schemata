@@ -214,6 +214,23 @@ struct SchemaOperation {
     /// Empty otherwise. `ensure_schema()` reads it to defer a key into a table
     /// the same run creates (see `EnsureResult::deferred_foreign_keys`).
     std::vector<std::string> new_foreign_keys{};
+
+    /// The CHECKs this operation adds that name a column the same run adds,
+    /// and that are destructive as the diff stands: an `add_check`, or a
+    /// `rebuild_table` one of whose reasons is such a CHECK. Each by its name
+    /// -- a column's own CHECK by `column_check_name()`. Never one that takes
+    /// the place of a live CHECK under its name. Empty otherwise.
+    /// `ensure_schema()` reads it to hold back a CHECK the rows would break
+    /// at the new column's default until an `after_columns` migration has
+    /// backfilled them (see `EnsureResult::deferred_checks`).
+    std::vector<std::string> arriving_checks{};
+
+    /// The same for foreign keys: the new keys this operation adds on a
+    /// column the same run adds, which every row already there would hold the
+    /// column's default in, not NULL -- an `add_foreign_key`, or a
+    /// `rebuild_table` one of whose reasons is such a key. Empty otherwise.
+    /// See `DeferredForeignKey::new_columns`.
+    std::vector<std::string> arriving_foreign_keys{};
 };
 
 struct SchemaDiff {

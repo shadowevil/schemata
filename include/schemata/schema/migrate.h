@@ -49,7 +49,9 @@ namespace schemata {
 /// the add and the drop. It would put data writes inside the DDL pass, where a
 /// failure leaves states no release describes, and on MySQL and MariaDB every
 /// DDL statement commits on its own, so nothing could roll a half-moved table
-/// back.
+/// back. The `after_columns` phase is not such a hook: it runs between two
+/// whole `ensure_schema()` passes, the first of which holds back the CHECKs
+/// and keys the backfill is for (see `MigrationPhase::after_columns`).
 ///
 /// Everything a differ *can* work out stays with `ensure_schema()`, which is
 /// why a migration here is plain SQL rather than a second schema definition.
@@ -78,6 +80,24 @@ enum class MigrationPhase {
     /// After `ensure_schema()`: seeds and backfills that need the model's
     /// tables and columns to exist.
     after_schema,
+
+    /// Between the two: after `ensure_schema()` has added the model's new
+    /// columns, and before the CHECKs and foreign keys on those columns that
+    /// the rows already there would break at the column's default. A backfill
+    /// sets those rows first: a column added `DEFAULT 0` that existing rows
+    /// must hold 1 in, under a new `CHECK (usage NOT IN (1,2,3) OR
+    /// blend_mode = 1)`. `ensure_schema()` holds such a constraint back
+    /// (`EnsureResult::deferred_checks`, `EnsureResult::deferred_foreign_keys`)
+    /// and the next `ensure_schema()`, after this pass, adds it -- put to the
+    /// rows then as any new constraint is, and refused if a row still breaks
+    /// it. `migrate_and_ensure()` runs the passes in order: before_schema,
+    /// the schema, after_columns, the schema again when something was held
+    /// back, after_schema. On a new database it runs like any other, against
+    /// tables that have no rows yet.
+    ///
+    /// Declared last so the values of the three before it stay what they
+    /// were; the order of the passes is not the order of the values.
+    after_columns,
 };
 
 struct Migration {
@@ -246,15 +266,33 @@ struct MigrateOptions {
     ///
     /// followed by a second `ensure_schema()` where the model adds a foreign
     /// key into a table the first one creates: that key waits for the seed
-    /// (`EnsureResult::deferred_foreign_keys`). `migrate_and_ensure()`, in
-    /// `<schemata/schema/manage.h>`, is all four in one call, the last only
-    /// when something was deferred.
+    /// (`EnsureResult::deferred_foreign_keys`).
+    ///
+    /// Where the model adds a column together with a CHECK or a foreign key
+    /// on it that the rows already there would break at the column's
+    /// default, an `after_columns` pass backfills the rows in between, and a
+    /// second `ensure_schema()` adds what the first held back
+    /// (`EnsureResult::deferred_checks`):
+    ///
+    ///     migrate(db, all, {.phase = MigrationPhase::before_schema});
+    ///     ensure_schema(db, model);
+    ///     migrate(db, all, {.phase = MigrationPhase::after_columns});
+    ///     ensure_schema(db, model);  // adds what the first one held back
+    ///     migrate(db, all, {.phase = MigrationPhase::after_schema});
+    ///     ensure_schema(db, model);  // adds a key waiting for the seed
+    ///
+    /// `migrate_and_ensure()`, in `<schemata/schema/manage.h>`, is all of it
+    /// in one call, each extra `ensure_schema()` only when something was held
+    /// back -- and it is the way to run a model that holds back both kinds at
+    /// once: its middle pass keeps waiting for the seed a key the first one
+    /// deferred for it, which a bare `ensure_schema()` would put to the empty
+    /// table and refuse.
     ///
     /// The order rule -- a new migration may not sort before one that has
     /// run -- holds within a phase, since that is the order a new database
     /// runs them in: every before_schema one, then the schema, then every
-    /// after_schema one. A recorded migration the list does not include
-    /// counts for both.
+    /// after_columns one, then every after_schema one. A recorded migration
+    /// the list does not include counts for all of them.
     std::optional<MigrationPhase> phase{};
 
     /// Who or what is running this: a deploy id, a host, a user. Recorded

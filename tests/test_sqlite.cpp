@@ -521,7 +521,15 @@ SQLITE_SCHEMA_TEST(a_baseline_filled_before_the_new_table_waits_for_the_seed)
 SQLITE_SCHEMA_TEST(a_key_still_orphaned_after_the_seed_is_refused)
 SQLITE_SCHEMA_TEST(a_deferring_run_forgets_the_fingerprint_it_had)
 SQLITE_SCHEMA_TEST(migrate_and_ensure_runs_the_post_seed_pass)
-SQLITE_SCHEMA_TEST(a_key_into_a_table_already_there_is_not_deferred)
+SQLITE_SCHEMA_TEST(a_key_into_a_table_already_there_waits_for_the_backfill)
+SQLITE_SCHEMA_TEST(a_check_on_a_new_column_waits_for_the_after_columns_backfill)
+SQLITE_SCHEMA_TEST(migrate_and_ensure_runs_the_after_columns_pass)
+SQLITE_SCHEMA_TEST(after_columns_migrations_run_once)
+SQLITE_SCHEMA_TEST(a_check_on_a_new_column_without_a_backfill_is_refused)
+SQLITE_SCHEMA_TEST(after_columns_on_a_new_database_holds_nothing_back)
+SQLITE_SCHEMA_TEST(after_columns_and_the_seed_wait_in_one_run)
+SQLITE_SCHEMA_TEST(a_check_on_a_column_already_there_is_not_deferred)
+SQLITE_SCHEMA_TEST(a_new_columns_own_check_waits_for_the_backfill)
 SQLITE_SCHEMA_TEST(a_key_on_an_empty_table_goes_in_on_the_first_run)
 SQLITE_SCHEMA_TEST(a_key_every_row_holds_null_in_goes_in_on_the_first_run)
 SQLITE_SCHEMA_TEST(two_keys_into_new_tables_wait_together)
@@ -3898,6 +3906,9 @@ TEST(sqlite, a_check_naming_a_column_the_run_adds_is_asked_with_the_value_the_ro
     CHECK(drift.report().find("on column 'extra' this run adds") != std::string::npos);
     CHECK(drift.report().find("1 row(s) break CHECK (\"extra\" < 3) with 'extra' = 5, the "
                               "first keyed (id) = ('1')") != std::string::npos);
+    // The column goes in and the CHECK waits for a backfill (SCH-0044); with
+    // none, the next run puts it to the rows and refuses it.
+    CHECK_EQ(schemata::ensure_schema(*db, model).deferred_checks.size(), std::size_t{1});
     CHECK_THROWS_AS(schemata::ensure_schema(*db, model), schemata::schema_error);
     CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM ck_items"), std::int64_t{1});
 
@@ -3970,9 +3981,16 @@ TEST(sqlite, the_value_an_added_column_gives_is_read_as_the_column_holds_it) {
         CHECK(drift.report().find(std::format("2 row(s) break CHECK ({}) with 'lvl' = 0, the "
                                               "first keyed (id) = ('1')",
                                               rule)) != std::string::npos);
+        // Held back for a backfill (SCH-0044), then refused without one.
+        CHECK_EQ(schemata::ensure_schema(*db, grown(ColumnType::int64, false, "0", rule))
+                     .deferred_checks.size(),
+                 std::size_t{1});
         CHECK_THROWS_AS(
             schemata::ensure_schema(*db, grown(ColumnType::int64, false, "0", rule)),
             schemata::schema_error);
+        db->execute("DROP TABLE ck_levels");
+        db->execute("CREATE TABLE ck_levels (id INTEGER PRIMARY KEY)");
+        db->execute("INSERT INTO ck_levels (id) VALUES (1), (2)");
     }
 
     // TRUE, FALSE and a negative number are read the same way, and so is an

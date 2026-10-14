@@ -2448,18 +2448,41 @@ inline void migrate_and_ensure_runs_the_post_seed_pass(const OpenFn& open) {
     CHECK_THROWS_AS(schemata::migrate_and_ensure(*db, all, model, dry), schemata::schema_error);
 }
 
-inline void a_key_into_a_table_already_there_is_not_deferred(const OpenFn& open) {
-    // Only a table this run creates waits for a seed. One already there, and
-    // empty, is the rows' problem, refused as ever.
+inline void a_key_into_a_table_already_there_waits_for_the_backfill(const OpenFn& open) {
+    // Only a table this run creates waits for a seed. A key into one already
+    // there, on a column this run adds, waits instead for an after_columns
+    // backfill (SCH-0044) -- and without one is refused as ever.
     auto  db = open();
     Model before;
     before.add<Mastery>().add<MasteryItemBefore>();
     schemata::ensure_schema(*db, before);
     db->execute("INSERT INTO ms_items (id, name) VALUES (1, 'sword')");
 
-    // Refused as before: the rows already there take the new column's 0.
-    CHECK_THROWS_AS(schemata::ensure_schema(*db, mastery_model()), schemata::schema_error);
+    const auto model = mastery_model();
+    const auto first = schemata::ensure_schema(*db, model);
+    CHECK_EQ(first.deferred_foreign_keys.size(), std::size_t{1});
+    if (!first.deferred_foreign_keys.empty()) {
+        const auto& key = first.deferred_foreign_keys.front();
+        CHECK(!key.waits_for_seed);
+        CHECK(key.new_columns == std::vector<std::string>{"mastery_id"});
+        CHECK_EQ(key.referenced_table, std::string("ms_masteries"));
+    }
+    CHECK(first.deferred_checks.empty());
+    CHECK(!first.diff.notices.empty());
     CHECK_EQ(item_keys(*db), std::size_t{0});
+    CHECK(schemata::recorded_fingerprint(*db) != model.fingerprint(db->dialect()));
+
+    // No backfill: the rows' 0 still references nothing, and is refused.
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, model), schemata::schema_error);
+    CHECK_EQ(item_keys(*db), std::size_t{0});
+
+    // The backfill an after_columns migration would run, then the key.
+    db->execute("INSERT INTO ms_masteries (id, name) VALUES (3, 'blade')");
+    db->execute("UPDATE ms_items SET mastery_id = 3");
+    const auto second = schemata::ensure_schema(*db, model);
+    CHECK(second.deferred_foreign_keys.empty());
+    CHECK_EQ(item_keys(*db), std::size_t{1});
+    CHECK_EQ(schemata::recorded_fingerprint(*db), model.fingerprint(db->dialect()));
 }
 
 inline void a_key_on_an_empty_table_goes_in_on_the_first_run(const OpenFn& open) {
@@ -3090,5 +3113,334 @@ inline void a_view_and_a_trigger_follow_a_renamed_column(const OpenFn& open) {
     }
 }
 
+
+// --- SCH-0044: the after_columns phase ---------------------------------------
+
+struct AcBefore {
+    std::int32_t id   = 0;
+    std::int32_t kind = 0;
+};
+
+/// `blend_mode` arrives DEFAULT 0 under a CHECK the rows of kinds 1-3 break
+/// at 0 (HB-0569's appearance_colors).
+struct AcAfter {
+    std::int32_t id         = 0;
+    std::int32_t kind       = 0;
+    std::int32_t blend_mode = 0;
+};
+
+/// A CHECK on a column already there.
+struct AcKindChecked {
+    std::int32_t id   = 0;
+    std::int32_t kind = 0;
+};
+
+/// A column's own CHECK on a column this run adds.
+struct AcOwnCheck {
+    std::int32_t id         = 0;
+    std::int32_t kind       = 0;
+    std::int32_t blend_mode = 0;
+};
+
+} // namespace sch_test::schema_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::AcBefore> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::AcBefore>& e) {
+        e.table("ac_colors");
+        SCH_KEY(e, id);
+        SCH_PROP(e, kind);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::AcAfter> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::AcAfter>& e) {
+        e.table("ac_colors");
+        SCH_KEY(e, id);
+        SCH_PROP(e, kind);
+        SCH_PROP(e, blend_mode).default_sql("0");
+        e.check("ck_ac_colors_mode", "kind NOT IN (1, 2, 3) OR blend_mode = 1");
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::AcKindChecked> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::AcKindChecked>& e) {
+        e.table("ac_colors");
+        SCH_KEY(e, id);
+        SCH_PROP(e, kind);
+        e.check("ck_ac_colors_kind", "kind <= 5");
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::AcOwnCheck> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::AcOwnCheck>& e) {
+        e.table("ac_colors");
+        SCH_KEY(e, id);
+        SCH_PROP(e, kind);
+        SCH_PROP(e, blend_mode).default_sql("0").check("blend_mode = 1");
+    }
+};
+
+namespace sch_test::schema_roundtrip {
+
+/// The old table with rows of kinds 1-3, which must hold blend_mode 1, and
+/// one of kind 7, which may hold 0.
+inline void ac_rows(schemata::driver::Connection& db) {
+    Model before;
+    before.add<AcBefore>();
+    schemata::ensure_schema(db, before);
+    db.execute("INSERT INTO ac_colors (id, kind) VALUES (1, 1), (2, 2), (3, 7)");
+}
+
+[[nodiscard]] inline Model ac_model() {
+    Model m;
+    m.add<AcAfter>();
+    return m;
+}
+
+/// The backfill, as an after_columns migration.
+[[nodiscard]] inline schemata::Migration ac_backfill() {
+    schemata::Migration backfill;
+    backfill.id    = "0002_backfill_blend_mode";
+    backfill.phase = schemata::MigrationPhase::after_columns;
+    backfill.statements.push_back("UPDATE ac_colors SET blend_mode = 1 WHERE kind IN (1, 2, 3)");
+    return backfill;
+}
+
+[[nodiscard]] inline std::size_t ac_checks(schemata::driver::Connection& db) {
+    const auto  snapshot = schemata::read_schema(db);
+    const auto* colors   = snapshot.find("ac_colors");
+    return colors == nullptr ? std::size_t{99} : colors->checks.size();
+}
+
+[[nodiscard]] inline bool ac_has_blend_mode(schemata::driver::Connection& db) {
+    const auto  snapshot = schemata::read_schema(db);
+    const auto* colors   = snapshot.find("ac_colors");
+    return colors != nullptr && colors->find_column("blend_mode") != nullptr;
+}
+
+/// Whether the table refuses a row of kind 1 at blend_mode 0 -- the CHECK, in
+/// force.
+[[nodiscard]] inline bool ac_refuses_a_bad_row(schemata::driver::Connection& db) {
+    try {
+        db.execute("INSERT INTO ac_colors (id, kind, blend_mode) VALUES (90, 1, 0)");
+    } catch (const std::exception&) {
+        return true;
+    }
+    db.execute("DELETE FROM ac_colors WHERE id = 90");
+    return false;
+}
+
+inline void a_check_on_a_new_column_waits_for_the_after_columns_backfill(const OpenFn& open) {
+    // R45 (HB-0569), by hand: the first run adds the column and holds the
+    // CHECK back; the after_columns pass backfills; the next run adds it.
+    auto db = open();
+    ac_rows(*db);
+    const auto model = ac_model();
+
+    const auto first = schemata::ensure_schema(*db, model);
+    CHECK_EQ(first.deferred_checks.size(), std::size_t{1});
+    if (!first.deferred_checks.empty()) {
+        CHECK_EQ(first.deferred_checks.front().table, std::string("ac_colors"));
+        CHECK_EQ(first.deferred_checks.front().name, std::string("ck_ac_colors_mode"));
+    }
+    CHECK(first.deferred_foreign_keys.empty());
+    CHECK(!first.diff.notices.empty());
+    CHECK(ac_has_blend_mode(*db));
+    CHECK_EQ(ac_checks(*db), std::size_t{0});
+    CHECK(schemata::recorded_fingerprint(*db).empty());
+    CHECK(!schemata::verify_schema(*db, model).empty());
+
+    schemata::MigrateOptions columns;
+    columns.phase = schemata::MigrationPhase::after_columns;
+    CHECK_EQ(schemata::migrate(*db, {ac_backfill()}, columns).applied.size(), std::size_t{1});
+
+    const auto second = schemata::ensure_schema(*db, model);
+    CHECK(second.deferred_checks.empty());
+    CHECK_EQ(ac_checks(*db), std::size_t{1});
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_EQ(schemata::recorded_fingerprint(*db), model.fingerprint(db->dialect()));
+    CHECK(ac_refuses_a_bad_row(*db));
+    CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM ac_colors WHERE blend_mode = 1"),
+             std::int64_t{2});
+}
+
+inline void migrate_and_ensure_runs_the_after_columns_pass(const OpenFn& open) {
+    // R45's acceptance, in one call; and the next start runs nothing again.
+    auto db = open();
+    ac_rows(*db);
+    const auto                             model = ac_model();
+    const std::vector<schemata::Migration> all{ac_backfill()};
+
+    const auto first = schemata::migrate_and_ensure(*db, all, model);
+    CHECK_EQ(first.schema.deferred_checks.size(), std::size_t{1});
+    CHECK(first.columns.applied == std::vector<std::string>{"0002_backfill_blend_mode"});
+    CHECK(first.post_columns.has_value());
+    if (first.post_columns) {
+        CHECK(first.post_columns->deferred_checks.empty());
+        CHECK(first.post_columns->deferred_foreign_keys.empty());
+    }
+    CHECK(!first.post_seed.has_value());
+    CHECK_EQ(ac_checks(*db), std::size_t{1});
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_EQ(schemata::recorded_fingerprint(*db), model.fingerprint(db->dialect()));
+    CHECK(ac_refuses_a_bad_row(*db));
+}
+
+inline void after_columns_migrations_run_once(const OpenFn& open) {
+    auto db = open();
+    ac_rows(*db);
+    const auto model = ac_model();
+
+    // A second statement that fails if run twice: the key is taken.
+    auto backfill = ac_backfill();
+    backfill.statements.push_back("INSERT INTO ac_colors (id, kind, blend_mode) VALUES (4, 9, 0)");
+    const std::vector<schemata::Migration> all{backfill};
+
+    const auto first = schemata::migrate_and_ensure(*db, all, model);
+    CHECK_EQ(first.columns.applied.size(), std::size_t{1});
+
+    const auto again = schemata::migrate_and_ensure(*db, all, model);
+    CHECK(again.before.applied.empty());
+    CHECK(again.columns.applied.empty());
+    CHECK(again.after.applied.empty());
+    CHECK(again.schema.skipped_by_fingerprint);
+    CHECK(!again.post_columns.has_value());
+    CHECK(!again.post_seed.has_value());
+    CHECK(schemata::pending_migrations(*db, all).empty());
+    CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM ac_colors"), std::int64_t{4});
+
+    // Nor does a pass of another phase pick it up.
+    schemata::MigrateOptions after;
+    after.phase = schemata::MigrationPhase::after_schema;
+    CHECK(schemata::migrate(*db, all, after).applied.empty());
+}
+
+inline void a_check_on_a_new_column_without_a_backfill_is_refused(const OpenFn& open) {
+    auto db = open();
+    ac_rows(*db);
+    const auto model = ac_model();
+
+    try {
+        (void)schemata::migrate_and_ensure(*db, {}, model);
+        ::sch_test::fail(__FILE__, __LINE__, "expected the CHECK to be refused");
+    } catch (const schemata::schema_error& e) {
+        CHECK(std::string(e.what()).find("break CHECK") != std::string::npos);
+    }
+    // The column is in; the CHECK is not, and nothing says it is.
+    CHECK(ac_has_blend_mode(*db));
+    CHECK_EQ(ac_checks(*db), std::size_t{0});
+    CHECK(schemata::recorded_fingerprint(*db) != model.fingerprint(db->dialect()));
+    CHECK(!schemata::verify_schema(*db, model).empty());
+
+    // Told to go ahead anyway, the engine refuses the rows: nothing weakened.
+    schemata::DiffOptions destructive;
+    destructive.allow_destructive = true;
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, model, destructive), std::exception);
+    CHECK_EQ(ac_checks(*db), std::size_t{0});
+    CHECK(schemata::recorded_fingerprint(*db) != model.fingerprint(db->dialect()));
+}
+
+inline void after_columns_on_a_new_database_holds_nothing_back(const OpenFn& open) {
+    auto                                   db    = open();
+    const auto                             model = ac_model();
+    const std::vector<schemata::Migration> all{ac_backfill()};
+
+    const auto first = schemata::migrate_and_ensure(*db, all, model);
+    CHECK(first.schema.deferred_checks.empty());
+    CHECK(first.schema.deferred_foreign_keys.empty());
+    CHECK_EQ(first.columns.applied.size(), std::size_t{1});  // against no rows
+    CHECK(!first.post_columns.has_value());
+    CHECK(!first.post_seed.has_value());
+    CHECK_EQ(ac_checks(*db), std::size_t{1});
+    CHECK_EQ(schemata::recorded_fingerprint(*db), model.fingerprint(db->dialect()));
+}
+
+inline void after_columns_and_the_seed_wait_in_one_run(const OpenFn& open) {
+    // A CHECK on a new column and a key into a new table, in one startup:
+    // the key keeps waiting for the seed through the pass after the backfill.
+    auto  db = open();
+    Model before;
+    before.add<MasteryItemBefore>().add<AcBefore>();
+    schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO ms_items (id, name) VALUES (1, 'sword')");
+    db->execute("INSERT INTO ac_colors (id, kind) VALUES (1, 1), (2, 7)");
+
+    Model model;
+    model.add<Mastery>().add<MasteryItem>().add<AcAfter>();
+    schemata::Migration seed;
+    seed.id    = "0003_seed_masteries";
+    seed.phase = schemata::MigrationPhase::after_schema;
+    seed.statements.push_back("INSERT INTO ms_masteries (id, name) VALUES (0, 'none')");
+    const std::vector<schemata::Migration> all{ac_backfill(), seed};
+
+    const auto run = schemata::migrate_and_ensure(*db, all, model);
+    CHECK_EQ(run.schema.deferred_checks.size(), std::size_t{1});
+    CHECK_EQ(run.schema.deferred_foreign_keys.size(), std::size_t{1});
+    if (!run.schema.deferred_foreign_keys.empty()) {
+        CHECK(run.schema.deferred_foreign_keys.front().waits_for_seed);
+    }
+    CHECK(run.post_columns.has_value());
+    if (run.post_columns) {
+        CHECK(run.post_columns->deferred_checks.empty());
+        CHECK_EQ(run.post_columns->deferred_foreign_keys.size(), std::size_t{1});
+    }
+    CHECK_EQ(run.after.applied.size(), std::size_t{1});
+    CHECK(run.post_seed.has_value());
+    if (run.post_seed) {
+        CHECK(run.post_seed->deferred_foreign_keys.empty());
+        CHECK(run.post_seed->deferred_checks.empty());
+    }
+    CHECK_EQ(item_keys(*db), std::size_t{1});
+    CHECK_EQ(ac_checks(*db), std::size_t{1});
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_EQ(schemata::recorded_fingerprint(*db), model.fingerprint(db->dialect()));
+}
+
+inline void a_check_on_a_column_already_there_is_not_deferred(const OpenFn& open) {
+    auto  db = open();
+    Model before;
+    before.add<AcBefore>();
+    schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO ac_colors (id, kind) VALUES (1, 9)");
+
+    Model model;
+    model.add<AcKindChecked>();
+    try {
+        (void)schemata::ensure_schema(*db, model);
+        ::sch_test::fail(__FILE__, __LINE__, "expected the CHECK to be refused");
+    } catch (const schemata::schema_error& e) {
+        CHECK(std::string(e.what()).find("break CHECK") != std::string::npos);
+    }
+    CHECK_EQ(ac_checks(*db), std::size_t{0});
+
+    // A row it keeps: added on the first run, nothing held back.
+    db->execute("UPDATE ac_colors SET kind = 4");
+    const auto run = schemata::ensure_schema(*db, model);
+    CHECK(run.deferred_checks.empty());
+    CHECK_EQ(ac_checks(*db), std::size_t{1});
+}
+
+inline void a_new_columns_own_check_waits_for_the_backfill(const OpenFn& open) {
+    auto db = open();
+    ac_rows(*db);
+    Model model;
+    model.add<AcOwnCheck>();
+
+    schemata::Migration backfill;
+    backfill.id    = "0002_backfill_blend_mode";
+    backfill.phase = schemata::MigrationPhase::after_columns;
+    backfill.statements.push_back("UPDATE ac_colors SET blend_mode = 1");
+
+    const auto run = schemata::migrate_and_ensure(*db, {backfill}, model);
+    CHECK_EQ(run.schema.deferred_checks.size(), std::size_t{1});
+    CHECK(run.post_columns.has_value());
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_EQ(schemata::recorded_fingerprint(*db), model.fingerprint(db->dialect()));
+    CHECK(ac_refuses_a_bad_row(*db));
+}
 
 } // namespace sch_test::schema_roundtrip

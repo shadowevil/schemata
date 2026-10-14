@@ -3,6 +3,83 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## Unreleased
+
+### An after_columns migration phase (SCH-0044)
+
+A new column whose default is not what the rows already there should hold
+could not be introduced under a new CHECK those rows break at the default.
+`ensure_schema()` added the column, its default and the CHECK in one pass;
+a `before_schema` migration could not see the column, and an `after_schema`
+one ran after the CHECK was refused (Helbreath R45, HB-0569:
+`appearance_colors.blend_mode DEFAULT 0` under
+`CHECK (usage NOT IN (1,2,3) OR blend_mode = 1)`).
+
+- **`MigrationPhase::after_columns`**, and `-- phase: after_columns` in a
+  migration file. It runs after `ensure_schema()` has added the model's new
+  columns and before the CHECKs and keys on them it held back.
+- **`ensure_schema()` holds back a new CHECK, or a new foreign key, on a column
+  the same run adds** to a table with rows, where the settled diff finds the
+  rows would break it at the column's default (or cannot be asked). The column
+  goes in, the constraint waits, and it is reported in the new
+  `EnsureResult::deferred_checks` (struct `DeferredCheck`) or in
+  `deferred_foreign_keys` with `DeferredForeignKey::new_columns`, and in
+  `diff.notices`. As with SCH-0039 the fingerprint is not recorded and the
+  library writes no log. The next `ensure_schema()` adds the constraint, put
+  to the rows as any new one: refused, naming the rows, if any still break it.
+  Nothing is weakened: without a backfill the CHECK is refused as before, one
+  run later, and under `allow_destructive` the engine refuses it.
+- **Never held back:** a CHECK on a column already there, one that replaces a
+  live CHECK under its name, one the rows keep at the default (a nullable
+  column arriving NULL, a default that satisfies it), a recreated key, and
+  anything on a table this run creates. On SQLite, where the CHECK or key
+  comes with a table rebuild, it waits while that rebuild is destructive, and
+  the rebuild after the backfill adds it. The MySQL family adds the column by
+  `ALTER` and the constraint by its own `ALTER` in the later run.
+- **`migrate_and_ensure()` runs the new pass:** before_schema, `ensure_schema()`,
+  after_columns, `ensure_schema()` only when something waited for the backfill,
+  after_schema, and the post-seed `ensure_schema()` only when a key waits for a
+  seed. A key the first pass deferred for a seed keeps waiting through the pass
+  after the backfill. `StartupResult::columns` and
+  `StartupResult::post_columns` report the new steps. With nothing held back a
+  startup costs what it did plus one `migrate()` pass.
+
+### Upgrading from rc.20
+
+- New: `MigrationPhase::after_columns` (declared last, so the earlier values
+  keep theirs), `DeferredCheck`, `EnsureResult::deferred_checks`,
+  `DeferredForeignKey::new_columns` and `DeferredForeignKey::waits_for_seed`
+  (true by default, as every rc.19 deferral was),
+  `SchemaOperation::arriving_checks`, `SchemaOperation::arriving_foreign_keys`,
+  `StartupResult::columns` and `StartupResult::post_columns`. Each new member is
+  the last of its struct, so source that names members, or initialises the
+  earlier ones by position, compiles unchanged.
+- **ABI break.** `EnsureResult`, `DeferredForeignKey`, `SchemaOperation` and
+  `StartupResult` change size and layout. Rebuild everything that links
+  Schemata; mixing objects built against rc.20 headers with this library is
+  undefined behaviour.
+- **Behaviour change.** A model that adds a column with a default plus a CHECK,
+  or a key, the rows break at that default used to be refused on the first
+  `ensure_schema()` with nothing applied. That run now adds the column and
+  holds the constraint back, and the refusal, if no backfill sets the rows,
+  comes from the next `ensure_schema()`. A caller of a bare `ensure_schema()`
+  must check `deferred_checks` as it checks `deferred_foreign_keys`, or call
+  `migrate_and_ensure()`. A switch on `MigrationPhase` without a default gains
+  a case.
+- To backfill, add the `UPDATE` as an `after_columns` migration (or file with
+  `-- phase: after_columns`) and start with `migrate_and_ensure()`, or by hand:
+
+  ```cpp
+  schemata::migrate(*db, all, {.phase = MigrationPhase::before_schema});
+  schemata::ensure_schema(*db, model);
+  schemata::migrate(*db, all, {.phase = MigrationPhase::after_columns});
+  schemata::ensure_schema(*db, model);  // adds what waited for the backfill
+  schemata::migrate(*db, all, {.phase = MigrationPhase::after_schema});
+  schemata::ensure_schema(*db, model);  // adds a key that waited for the seed
+  ```
+
+  A run that holds back both kinds at once needs `migrate_and_ensure()`.
+
 ## v0.1.0-rc.20 -- 2026-10-13
 
 ### A column rename the model declares (SCH-0041)

@@ -147,7 +147,10 @@ model makes -- and some have to happen before it: a column replaced by one
 computed from a join has to be carried while the old column still exists,
 and the differ would only drop it. So a migration has a phase. The startup is
 `migrate()` for `before_schema`, `ensure_schema()`, `migrate()` for
-`after_schema`, each given the whole list, and a migration of phase `any` --
+`after_columns` -- a backfill of the columns the schema pass just added, before
+the CHECKs and keys on them that it held back, which a second
+`ensure_schema()` then adds -- and `migrate()` for `after_schema`, each given
+the whole list, and a migration of phase `any` --
 every migration written before phases, and the default -- runs in whichever
 pass comes first. A `before_schema` migration exists to carry an old shape's
 rows into the new one, and a database with no tables has neither, so there it

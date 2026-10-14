@@ -774,6 +774,13 @@ struct RebuildReason {
     /// A foreign key the live table does not have, which this reason adds.
     /// See `SchemaOperation::new_foreign_keys`.
     std::string new_foreign_key{};
+
+    /// A CHECK this reason adds that names a column the same run adds.
+    /// See `SchemaOperation::arriving_checks`.
+    std::string arriving_check{};
+
+    /// Likewise a foreign key. See `SchemaOperation::arriving_foreign_keys`.
+    std::string arriving_foreign_key{};
 };
 
 /// Whether SQLite would accept this default in an `ADD COLUMN`.
@@ -2605,6 +2612,16 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
         drop(*live, std::move(description));
     }
 
+    // A model CHECK that takes the place of a live one under its name. Never
+    // held back from a run (`SchemaOperation::arriving_checks`): the live one
+    // would go without it.
+    std::set<const DesiredCheck*> redefining;
+    for (const SnapshotCheck* live : retired) {
+        if (const DesiredCheck* by = redefined_by_model(*live, actual, desired, declares, dialect)) {
+            redefining.insert(by);
+        }
+    }
+
     const auto enforced = enforced_terms(actual, dialect, retired);
     // What the table enforces now, retired CHECKs included: a rule it already
     // holds every row to cannot fail on one, however it is re-added.
@@ -2734,12 +2751,21 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
             }
         }
 
+        // A new rule on a column this run adds, which the rows may yet be
+        // made to keep: `ensure_schema()` may hold it back for an
+        // after_columns migration to backfill first (SCH-0044).
+        const bool arrives =
+            severity == Severity::destructive && !arriving.empty() && !redefining.contains(&check);
+
         if (rebuild != nullptr) {
             // SQLite has no ALTER for a constraint: the table is built again
             // with the CHECK in its CREATE TABLE -- which copies every row
             // into it, and fails on the first that breaks it.
-            rebuild->push_back(
-                RebuildReason{std::move(description), severity, false, std::move(probes)});
+            RebuildReason reason{std::move(description), severity, false, std::move(probes)};
+            if (arrives) {
+                reason.arriving_check = check.name;
+            }
+            rebuild->push_back(std::move(reason));
             continue;
         }
 
@@ -2756,6 +2782,9 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
         if (replacing == in_place.end()) {
             op.statements.push_back(
                 add_check_sql(wanted.name, check.name, check.expression, dialect));
+            if (arrives) {
+                op.arriving_checks.push_back(check.name);
+            }
         } else {
             // One statement: the DROP, or MariaDB's MODIFY, then the ADD.
             replacing->done = true;
@@ -3845,6 +3874,10 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         std::vector<RowProbe> probes;
         Severity              severity = Severity::destructive;
         std::string           arriving_note;
+        // A new key on a column this run adds, which every row would break at
+        // the default: `ensure_schema()` may hold it back for an after_columns
+        // backfill (SCH-0044).
+        bool arrives = false;
         if (live == nullptr) {
             std::vector<std::string> arriving;
             for (const auto& column : fk.columns) {
@@ -3857,6 +3890,7 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
             } else if (!arriving.empty()) {
                 arriving_note = arriving_words(arriving);
                 probes.push_back(rows_probe(wanted, dialect));
+                arrives = true;
             } else {
                 const bool referenced_exists = !fk.referenced_schema.empty() ||
                                                snapshot.find(fk.referenced_table) != nullptr;
@@ -3869,10 +3903,14 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
 
         if (rebuild != nullptr) {
             // SQLite cannot add or drop a constraint on an existing table.
-            rebuild->push_back(RebuildReason{
+            RebuildReason reason{
                 detail::format("{} foreign key '{}'{}", live != nullptr ? "change" : "add",
                                fk.name, arriving_note),
-                severity, false, std::move(probes), live != nullptr ? std::string{} : fk.name});
+                severity, false, std::move(probes), live != nullptr ? std::string{} : fk.name};
+            if (arrives) {
+                reason.arriving_foreign_key = fk.name;
+            }
+            rebuild->push_back(std::move(reason));
             continue;
         }
 
@@ -3904,6 +3942,9 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         op.statements.push_back(add_foreign_key_sql(wanted.name, fk, dialect));
         if (live == nullptr) {
             op.new_foreign_keys.push_back(fk.name);
+        }
+        if (arrives) {
+            op.arriving_foreign_keys.push_back(fk.name);
         }
         op.description =
             live != nullptr
@@ -4190,6 +4231,12 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         op.probes.insert(op.probes.end(), reason.probes.begin(), reason.probes.end());
         if (!reason.new_foreign_key.empty()) {
             op.new_foreign_keys.push_back(reason.new_foreign_key);
+        }
+        if (!reason.arriving_check.empty()) {
+            op.arriving_checks.push_back(reason.arriving_check);
+        }
+        if (!reason.arriving_foreign_key.empty()) {
+            op.arriving_foreign_keys.push_back(reason.arriving_foreign_key);
         }
         detail += detail.empty() ? "" : "; ";
         detail += reason.description;

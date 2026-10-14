@@ -721,7 +721,7 @@ struct schemata::DirectoryOptions {
     <code>.sql</code> file named otherwise, two files of one number, and numbers that order the
     files otherwise than their ids sort as text are refused, naming the files.</p>
     <p>A leading block of <code>--</code> lines is the header: <code>-- phase: any |
-    before_schema | after_schema</code>, <code>-- baseline</code>, and the note directive the
+    before_schema | after_columns | after_schema</code>, <code>-- baseline</code>, and the note directive the
     options name. Other lines are comments. Each <code>--</code> is followed by a space: MySQL
     and MariaDB do not read <code>--phase</code> as a comment, and such a line in a file from
     the newest baseline onward is refused, naming the file &mdash; on SQLite only a line

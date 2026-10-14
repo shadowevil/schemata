@@ -5588,6 +5588,12 @@ inline void a_rule_on_a_column_the_run_adds_is_asked_with_the_value_the_rows_tak
                                     "keyed (id) = ('1')");
     CHECK(level.has_destructive());
     CHECK(level.report().find(named) != std::string::npos);
+    // The run adds the column and holds the CHECK back for a backfill
+    // (SCH-0044); with none, the next run puts it to the rows, which now hold
+    // the 0, and refuses it, altering nothing.
+    const auto held = schemata::ensure_schema(db, grown(false, true, false), again);
+    CHECK_EQ(held.deferred_checks.size(), std::size_t{1});
+    CHECK(!has_constraint(db, "CK_pc_child_lvl"));
     const auto  altered = session_status(db, "Com_alter_table");
     std::string said;
     try {
@@ -5595,9 +5601,10 @@ inline void a_rule_on_a_column_the_run_adds_is_asked_with_the_value_the_rows_tak
     } catch (const schemata::schema_error& e) {
         said = e.what();
     }
-    CHECK(said.find(named) != std::string::npos);
+    CHECK(said.find("2 row(s) break CHECK (lvl > 0)") != std::string::npos);
     CHECK_EQ(session_status(db, "Com_alter_table"), altered);
     CHECK(!has_constraint(db, "CK_pc_child_lvl"));
+    db.execute("ALTER TABLE pc_child DROP COLUMN lvl");
 
     const auto keyed = schemata::verify_schema(db, grown(false, false, true));
     CHECK(keyed.has_destructive());
@@ -5727,6 +5734,11 @@ inline void a_rule_on_an_added_column_is_asked_whatever_its_default(std::string_
     const auto        drift = schemata::verify_schema(db, model);
     CHECK(drift.has_destructive());
     CHECK(drift.report().find(named) != std::string::npos);
+    // Held back for a backfill (SCH-0044), then refused while the row still
+    // breaks it, altering nothing.
+    const auto held = schemata::ensure_schema(db, model, again);
+    CHECK_EQ(held.deferred_checks.size(), std::size_t{1});
+    CHECK(!codes_constraint(db, "CK_cm_codes_mixed"));
     const auto altered = session_status(db, "Com_alter_table");
     CHECK_THROWS_AS((void)schemata::ensure_schema(db, model, again), schemata::schema_error);
     CHECK_EQ(session_status(db, "Com_alter_table"), altered);

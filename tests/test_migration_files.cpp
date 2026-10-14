@@ -327,13 +327,22 @@ TEST(core, a_directory_refuses_what_it_cannot_read_as_migrations) {
         dir.remove(name);
     }
 
-    // An unknown phase, naming the three; a directive twice; a baseline given
+    // An unknown phase, naming the four; a directive twice; a baseline given
     // a value.
     dir.write("0002_b.sql", "-- phase: before\nSELECT 1;\n");
     const auto phase = refused<migration_history_error>(
         [&] { (void)migrations_from_directory(dir.path(), Dialect::sqlite); });
     CHECK(phase.find("0002_b.sql") != std::string::npos);
-    CHECK(phase.find("any, before_schema and after_schema") != std::string::npos);
+    CHECK(phase.find("any, before_schema, after_columns and after_schema") !=
+          std::string::npos);
+    // The after_columns pass (SCH-0044), ignoring case like the others.
+    dir.write("0002_b.sql", "-- phase: After_Columns\nSELECT 1;\n");
+    {
+        const auto listed = migrations_from_directory(dir.path(), Dialect::sqlite);
+        const auto found  = std::find_if(listed.begin(), listed.end(),
+                                         [](const auto& m) { return m.id == "0002_b"; });
+        CHECK(found != listed.end() && found->phase == MigrationPhase::after_columns);
+    }
     dir.write("0002_b.sql", "-- phase: any\n-- PHASE: any\nSELECT 1;\n");
     CHECK(refused<migration_history_error>([&] {
               (void)migrations_from_directory(dir.path(), Dialect::sqlite);

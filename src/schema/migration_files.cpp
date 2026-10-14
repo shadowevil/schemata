@@ -235,11 +235,13 @@ void read_header(MigrationFile& file, std::string_view note_key, Dialect dialect
                 file.phase = MigrationPhase::before_schema;
             } else if (phase == "after_schema") {
                 file.phase = MigrationPhase::after_schema;
+            } else if (phase == "after_columns") {
+                file.phase = MigrationPhase::after_columns;
             } else {
                 throw refusal(
                     detail::format(
                         "migration file {} declares '-- phase: {}', and a phase is one "
-                        "of any, before_schema and after_schema.",
+                        "of any, before_schema, after_columns and after_schema.",
                         shown(file.path), value),
                     MigrationRefusal::malformed, file.id);
             }
