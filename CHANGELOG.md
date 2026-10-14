@@ -3,7 +3,7 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## Unreleased
+## v0.1.0-rc.21 -- 2026-10-14
 
 ### An after_columns migration phase (SCH-0044)
 
@@ -42,38 +42,40 @@ one ran after the CHECK was refused (Helbreath R45, HB-0569:
   anything on a table this run creates. On SQLite, where the CHECK or key
   comes with a table rebuild, its own probe decides: a rebuild destructive for
   another reason (a dropped column under `allow_destructive`) does not hold
-  back a CHECK the rows keep. The rebuild after the backfill adds what waited. The MySQL family adds the column by
-  `ALTER` and the constraint by its own `ALTER` in the later run.
+  back a CHECK the rows keep. The rebuild after the backfill adds what waited.
+  The MySQL family adds the column by `ALTER` and the constraint by its own
+  `ALTER` in the later run.
 - **`migrate_and_ensure()` runs the new pass:** before_schema, `ensure_schema()`
   (with `hold_back_for_backfill` on only when an after_columns migration is
-  pending in the ledger), after_columns, `ensure_schema()` only when something waited for the backfill,
-  after_schema, and the post-seed `ensure_schema()` only when a key waits for a
-  seed. A key the first pass deferred for a seed keeps waiting through the pass
-  after the backfill; one that waits for both says so in its notice, which
-  names the referenced schema where it is another
+  pending in the ledger), after_columns, `ensure_schema()` only when something
+  waited for the backfill, after_schema, and the post-seed `ensure_schema()`
+  only when a key waits for a seed. A key the first pass deferred for a seed
+  keeps waiting through the pass after the backfill; one that waits for both
+  says so in its notice, which names the referenced schema where it is another
   (`DeferredForeignKey::referenced_schema`). If the pass after the backfill
   refuses a constraint, the column stays and the after_columns migration is
   recorded; fix the rows with a `before_schema` migration in the next release,
-  since the column is no longer new and nothing is held back for it. `StartupResult::columns` and
-  `StartupResult::post_columns` report the new steps. With nothing held back a
-  startup costs what it did plus one `migrate()` pass.
+  since the column is no longer new and nothing is held back for it.
+  `StartupResult::columns` and `StartupResult::post_columns` report the new
+  steps. With nothing held back a startup costs what it did plus one `migrate()`
+  pass.
 
 ### Upgrading from rc.20
 
 - New: `MigrationPhase::after_columns` (declared last, so the earlier values
   keep theirs), `DiffOptions::hold_back_for_backfill`, `DeferredCheck`,
   `EnsureResult::deferred_checks`, `DeferredForeignKey::new_columns`,
-  `DeferredForeignKey::waits_for_seed` (true by default, as every rc.19
-  deferral was) and `DeferredForeignKey::referenced_schema`,
+  `DeferredForeignKey::waits_for_seed` (true by default, as every deferral
+  before this release was) and `DeferredForeignKey::referenced_schema`,
   `ArrivingConstraint`, `SchemaOperation::arriving_checks`,
   `SchemaOperation::arriving_foreign_keys`,
   `StartupResult::columns` and `StartupResult::post_columns`. Each new member is
   the last of its struct, so source that names members, or initialises the
   earlier ones by position, compiles unchanged.
 - **ABI break.** `DiffOptions`, `EnsureResult`, `DeferredForeignKey`,
-  `SchemaOperation` and `StartupResult` change size and layout. Rebuild everything that links
-  Schemata; mixing objects built against rc.20 headers with this library is
-  undefined behaviour.
+  `SchemaOperation` and `StartupResult` change size and layout. Rebuild
+  everything that links Schemata; mixing objects built against rc.20 headers
+  with this library is undefined behaviour.
 - **No behaviour change by default.** A bare `ensure_schema()`, and
   `migrate_and_ensure()` with no after_columns migration pending, refuse a CHECK
   or key the rows break at a new column's default on the first run, as in
@@ -97,6 +99,10 @@ one ran after the CHECK was refused (Helbreath R45, HB-0569:
   ```
 
   A run that holds back both kinds at once needs `migrate_and_ensure()`.
+- **Recovery limit.** If the pass after the backfill still refuses a
+  constraint, the column stays and the after_columns migration is recorded as
+  applied. Fix the remaining rows with a `before_schema` migration in the next
+  release; the column is no longer new, so nothing is held back for it.
 
 ## v0.1.0-rc.20 -- 2026-10-13
 

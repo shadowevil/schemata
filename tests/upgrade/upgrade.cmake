@@ -38,6 +38,7 @@ find_package(Git REQUIRED)
 #   1fea276  v0.1.0-rc.17, the last before a column was added where the model declares it
 #   48f4e40  v0.1.0-rc.18, the last before a new key into a table the run creates waited for its seed
 #   9abe426  v0.1.0-rc.19, the last before a model could declare a column rename
+#   a57b643  v0.1.0-rc.20, the last before a migration could run after new columns
 #
 # A cache variable, so a build directory configured before a baseline was
 # added keeps its old list until it is given the new one.
@@ -60,6 +61,7 @@ set(SCHEMATA_UPGRADE_BASELINES
     "1fea276ddc271207f62256a06cbfb3c27772fe22"
     "48f4e40c0e76356eb56372d0c51de25ecd721c22"
     "9abe4264d799dccd6cb5c3cd1ba338518bc01b7f"
+    "a57b643036eec0c8f96a808ea7306977cf9ff7b4"
     CACHE STRING "Commits whose databases this build must take over")
 
 set(_upgrade_root "${CMAKE_BINARY_DIR}/upgrade")
