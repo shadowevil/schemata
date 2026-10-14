@@ -3,7 +3,7 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## Unreleased
+## v0.1.0-rc.20 -- 2026-10-13
 
 ### A column rename the model declares (SCH-0041)
 
@@ -64,8 +64,20 @@ of the schema pass.
   every other keeps its value), and `rename_column_sql()`. A `switch` over
   `OperationKind` that lists every kind without a `default` now warns about
   the new one.
-- ABI: `Column` grew a member. Rebuild everything that includes the model
-  headers.
+- **ABI break.** `Column` grew a member and changes size and layout. Rebuild
+  everything that links Schemata; mixing objects built against rc.19 headers
+  with this library is undefined behaviour.
+- `rename_column_sql()` is in `<schemata/sql/ddl.h>`.
+- Behaviour: on MySQL and MariaDB a declared rename runs as a single
+  `ALTER TABLE`, carrying the CHECK drop and re-add and any index rename with
+  it. Nothing changes for a model that declares no rename.
+- `validate()` now refuses a chain of renames (declare only the last step) and
+  a rename that differs from the column's name only in case (drop
+  `renamed_from()`), as well as a rename from a name the table still declares
+  and two columns renamed from one name.
+- Moving data out of columns the model drops is documented as expand and
+  contract over two releases (SCH-0042): see `migrate.h` and the README. No
+  API change.
 
 ## v0.1.0-rc.19 -- 2026-10-13
 

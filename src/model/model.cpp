@@ -923,6 +923,7 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                 std::find_if(table.columns.begin(), table.columns.end(), [&](const Column& other) {
                     return folded(other.name) == folded(c.renamed_from);
                 });
+            // The case-only check must run before the "still declared" check.
             if (folded(c.renamed_from) == folded(c.name)) {
                 problems.push_back(detail::format(
                     "{}.{} is declared renamed from '{}', which differs from its name only in "
