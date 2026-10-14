@@ -3,7 +3,7 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## Unreleased
+## v0.1.0-rc.22 -- 2026-10-14
 
 ### A before_seed hook in migrate_and_ensure() (SCH-0046)
 
