@@ -1,0 +1,23 @@
+{
+  "id": "SCH-0046",
+  "summary": "migrate_and_ensure before_seed hook between the schema pass and after_schema",
+  "status": "done",
+  "severity": "medium",
+  "owner_area": "schema",
+  "target_patch": "v0.1.0-rc.22",
+  "tags": [],
+  "author": "peer",
+  "created": "2026-10-14T21:57:48Z",
+  "updated": "2026-10-14T23:51:14Z",
+  "links": {
+    "commits": [
+      "27087ab",
+      "1f64ba3"
+    ],
+    "files": [],
+    "tickets": [
+      "SCH-0044"
+    ]
+  },
+  "body": "From Helbreath SDL3 (follow-up to rc.21 / SCH-0044). Peer requirement.\n\nGap: Helbreath's startup must write one row (the environment stamp, database_environment id/channel/created_at, through the model-attached view) after the schema pass and before the after_schema seed; every later write is gated on it. migrate_and_ensure() has no caller step there, so Helbreath hand-mirrors the phased order and refuses `-- phase: after_columns`.\n\nRequested: a caller hook in migrate_and_ensure, e.g. before_seed : std::function<void(driver::Connection&, const EnsureResult&)>.\n- Called once per startup, after every model table exists (after the first ensure, after_columns and its ensure), before any after_schema migration.\n- An exception from it stops startup like a failing step: earlier steps stay done and nothing held back is lost.\n- It receives the first EnsureResult (fresh build vs heal, notices).\nAlternative accepted: a resumable stepwise startup object with Schemata owning the deferral bookkeeping.\n\nAcceptance: a startup with a CHECK held for backfill plus a seed-waiting key, with a before_seed hook that writes a row the after_schema seed depends on, completes in one migrate_and_ensure call; a throwing hook stops it and the next startup completes.\n\nPM decision: the hook (simplest). Add it via an options struct so the existing signature stays.\n\nImplemented in 27087ab: StartupOptions{migrate,schema,before_seed} + migrate_and_ensure overload (old signature forwards). Hook runs every call when set, after first ensure / after_columns / post_columns, before after_schema; gets result.schema; runs outside any transaction. Throw propagates as is.\nFinding fixed in the same change: a startup that stopped before its seed could not resume (next ensure refused the key into the now-existing empty table). migrate_and_ensure now passes Holding{keys, seed_pending}; with an after_schema migration pending, a new key into an existing empty table waits for the seed. Bare ensure_schema unchanged. Deferral notice text adjusted.\nTests (sqlite/mysql/mariadb): before_seed_writes_what_the_seed_needs_in_one_call, a_throwing_before_seed_stops_the_startup_and_the_next_completes, before_seed_on_a_fresh_database.\nVerified: MSVC Debug+Release 0 warnings; ctest Debug 16/16, Release 14/14; GCC Debug+Release 8/8; sqlite_floor 8/8.\n\nReview round 1 fixes in 1f64ba3 (on top of 27087ab):\nS1 a new key into an existing table whose rows it orphans (orphans_rows: NOT EXISTS probe) is deferred while an after_schema migration is pending; post-seed still refuses. S2 CHANGELOG/manage.h list the old overload's differences (refusal after the seed, seed recorded on that failing start, one more ledger read). N1 \\throws fixed; N2 schema_error naming before_seed when the hook returns inside a transaction; N4 wrapped; N5 unrelated-seed test run through both overloads.\nNew tests (sqlite/mysql/mariadb): a_hook_that_writes_the_parent_then_a_failing_seed_resumes, a_hook_that_writes_the_parent_then_throws_resumes, a_hook_that_leaves_a_transaction_open_is_refused, an_orphaned_parent_with_an_unrelated_seed_via_startup_options / _via_the_old_overload.\nVerified: MSVC Debug+Release 0 warnings; ctest Debug 16/16, Release 14/14; GCC Debug+Release 8/8; sqlite_floor 8/8. A later rewrap of two string literals was rebuilt with 0 warnings and the sqlite suite re-passed.\n\nReview round 2 CLEAN (1f64ba3). dual MSVC D16/R14, GCC 8/8 x2 after formatting edits. Nits left: cross-schema orphans_rows wasted query; new-column key not seed-held (rc.21 parity).\n"
+}

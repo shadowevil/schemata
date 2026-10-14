@@ -1,0 +1,20 @@
+{
+  "id": "SCH-0047",
+  "summary": "Cut v0.1.0-rc.22",
+  "status": "in_progress",
+  "severity": "medium",
+  "owner_area": "release",
+  "target_patch": "v0.1.0-rc.22",
+  "tags": [],
+  "author": "pm",
+  "created": "2026-10-14T23:51:14Z",
+  "updated": "2026-10-14T23:51:14Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "SCH-0046"
+    ]
+  },
+  "body": "Cut v0.1.0-rc.22 (SCH-0046) for Helbreath; user authorized cutting once tests pass and Helbreath is ready.\n"
+}
