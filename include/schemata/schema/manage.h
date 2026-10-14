@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -181,6 +182,42 @@ struct StartupResult {
     std::optional<EnsureResult> post_columns{};
 };
 
+/// The caller hook `migrate_and_ensure()` runs between the schema pass and the
+/// seed (SCH-0046). See `StartupOptions::before_seed`.
+using BeforeSeedHook = std::function<void(driver::Connection&, const EnsureResult&)>;
+
+/// What `migrate_and_ensure()` is given beyond the migrations and the model.
+struct StartupOptions {
+    /// Used for every pass, its `phase` set for each and its `dry_run`
+    /// refused.
+    MigrateOptions migrate{};
+
+    /// Given to every `ensure_schema()` call.
+    DiffOptions schema{};
+
+    /// Called once per `migrate_and_ensure()` call, whenever it is set --
+    /// fresh build, heal or nothing to do alike -- after every model table
+    /// exists: after the first `ensure_schema()`, the `after_columns` pass and
+    /// the `ensure_schema()` that follows it, and before the first
+    /// `after_schema` migration. It is given the connection and the first
+    /// `ensure_schema()`'s result (`StartupResult::schema`: what was created,
+    /// what was healed, the notices).
+    ///
+    /// The place for a write the seed depends on that SQL migrations cannot
+    /// make -- an environment stamp through the model, say -- instead of
+    /// running the phases by hand around it.
+    ///
+    /// It runs outside any transaction, as the passes leave the connection.
+    /// It may open and commit its own; it must not leave one open.
+    ///
+    /// An exception from it stops the startup as a failing step does and
+    /// propagates as is: the steps before it stay done, a key still waiting
+    /// for the seed stays deferred with no fingerprint recorded, and nothing
+    /// of the `after_schema` pass has run, so the next call takes it all up
+    /// again and calls the hook again.
+    BeforeSeedHook before_seed{};
+};
+
 /// The phased startup in one call:
 ///
 /// 1. `migrate()` the `before_schema` pass;
@@ -194,13 +231,14 @@ struct StartupResult {
 ///    rows, if any still break it. A key step 2 deferred into a table it
 ///    created keeps waiting here for the seed, though that table is no
 ///    longer new;
-/// 5. `migrate()` the `after_schema` pass;
-/// 6. only when the last `ensure_schema()` deferred a foreign key into a table
+/// 5. `StartupOptions::before_seed`, when set;
+/// 6. `migrate()` the `after_schema` pass;
+/// 7. only when the last `ensure_schema()` deferred a foreign key into a table
 ///    step 2 created, `ensure_schema()` once more, which adds that key now the
 ///    seed has filled the table, or refuses it, naming the rows, if any still
 ///    reference nothing.
 ///
-/// Steps 4 and 6 are skipped when nothing was held back, so a startup with
+/// Steps 4 and 7 are skipped when nothing was held back, so a startup with
 /// nothing to wait for costs the three passes and one `ensure_schema()`.
 /// For a model that holds back only one kind, the same as by hand:
 ///
@@ -214,6 +252,21 @@ struct StartupResult {
 ///     ensure_schema(db, model);  // only when a CHECK was held back
 ///     migrate(db, all, {.phase = MigrationPhase::after_schema});
 ///     ensure_schema(db, model);  // only when a key was deferred
+///
+/// A write the seed depends on goes in the hook rather than in a hand-run
+/// sequence around the phases:
+///
+///     StartupOptions startup;
+///     startup.before_seed = [](driver::Connection& db, const EnsureResult& first) {
+///         write_environment_stamp(db, first);  // the seed reads it
+///     };
+///     migrate_and_ensure(db, all, model, startup);
+///
+/// With an `after_schema` migration pending, step 2 also keeps waiting for
+/// the seed a new key into a table that exists but has no rows yet, as on the
+/// startup that created it: a startup that stopped before its seed (a
+/// throwing hook, a failing seed) resumes on the next call rather than
+/// refusing the key.
 ///
 /// Where both are held back at once, only this call keeps step 2's
 /// waiting-for-the-seed keys back in step 4; a bare `ensure_schema()` there
@@ -232,6 +285,14 @@ struct StartupResult {
 ///         recorded, their schema applied. A held-back constraint stays held
 ///         back, with no fingerprint recorded, so the next call or
 ///         `ensure_schema()` takes it up again.
+/// 	hrows whatever `StartupOptions::before_seed` throws, as is, with the
+///         same guarantees: nothing of the `after_schema` pass has run.
+StartupResult migrate_and_ensure(driver::Connection& connection,
+                                 const std::vector<Migration>& migrations, const Model& model,
+                                 const StartupOptions& options);
+
+/// The same, with no `before_seed` hook: `migrate_options` and
+/// `schema_options` as `StartupOptions::migrate` and `StartupOptions::schema`.
 StartupResult migrate_and_ensure(driver::Connection& connection,
                                  const std::vector<Migration>& migrations, const Model& model,
                                  const MigrateOptions& migrate_options = {},

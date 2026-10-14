@@ -3,6 +3,57 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## Unreleased
+
+### A before_seed hook in migrate_and_ensure() (SCH-0046)
+
+A startup whose seed depends on a row the program writes itself (Helbreath's
+environment stamp, written through the model) had no place for that write in
+`migrate_and_ensure()`, and had to run the phases by hand around it.
+
+- **`StartupOptions`** (in `<schemata/schema/manage.h>`): `migrate`,
+  `schema` and `before_seed`, and a `migrate_and_ensure()` overload taking it.
+  The existing signature is unchanged and forwards to it.
+- **`StartupOptions::before_seed`**, a
+  `std::function<void(driver::Connection&, const EnsureResult&)>`, runs once
+  per call whenever set: after every model table exists (the first
+  `ensure_schema()`, the `after_columns` pass and the `ensure_schema()` after
+  it) and before the first `after_schema` migration. It is given the first
+  `EnsureResult` (fresh build or heal, notices, what was held back). It runs
+  outside any transaction.
+- An exception from it propagates as is and stops the startup like a failing
+  step: earlier steps stay done, a key waiting for the seed stays deferred
+  with no fingerprint recorded, the `after_schema` pass has not run, and the
+  next call completes.
+- **A startup that stopped before its seed now resumes.** With an
+  `after_schema` migration pending, `migrate_and_ensure()` keeps waiting for
+  the seed a new key into a table that exists but has no rows yet, as on the
+  startup that created that table; before, the next call put the key to the
+  still-empty table and refused it. This covers a throwing hook and a failing
+  seed alike. A bare `ensure_schema()` is unchanged, and the post-seed pass
+  still refuses a key whose rows reference nothing after the seed. The
+  deferral notice now reads "has no rows yet (created by this run, or by one
+  whose seed has not run)".
+
+#### Upgrading from rc.21
+
+Nothing changes for an existing caller. A startup that hand-runs the phases
+to make a write between the schema and the seed can become one call:
+
+```cpp
+schemata::StartupOptions startup;
+startup.migrate     = migrate_options;   // as passed before
+startup.schema      = schema_options;
+startup.before_seed = [](schemata::driver::Connection& db,
+                         const schemata::EnsureResult& first) {
+    write_environment_stamp(db, first);
+};
+schemata::migrate_and_ensure(*db, all, model, startup);
+```
+
+That also lets such a startup use `-- phase: after_columns` together with a
+key waiting for the seed, which only `migrate_and_ensure()` runs correctly.
+
 ## v0.1.0-rc.21 -- 2026-10-14
 
 ### An after_columns migration phase (SCH-0044)

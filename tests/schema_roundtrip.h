@@ -16,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -3419,6 +3420,155 @@ inline void after_columns_and_the_seed_wait_in_one_run(const OpenFn& open) {
     }
     CHECK_EQ(item_keys(*db), std::size_t{1});
     CHECK_EQ(ac_checks(*db), std::size_t{1});
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_EQ(schemata::recorded_fingerprint(*db), model.fingerprint(db->dialect()));
+}
+
+/// SCH-0046: the before_seed hook. A database with rows that the startup
+/// holds a CHECK back on for the backfill and a key into a new table back on
+/// for the seed; the seed copies a row only the hook writes.
+inline void before_seed_rows(schemata::driver::Connection& db) {
+    Model before;
+    before.add<MasteryItemBefore>().add<AcBefore>();
+    schemata::ensure_schema(db, before);
+    db.execute("INSERT INTO ms_items (id, name) VALUES (1, 'sword')");
+    db.execute("INSERT INTO ac_colors (id, kind) VALUES (1, 1), (2, 7)");
+}
+
+[[nodiscard]] inline Model before_seed_model() {
+    Model model;
+    model.add<Mastery>().add<MasteryItem>().add<AcAfter>();
+    return model;
+}
+
+/// The seed reads the row the hook writes; without it the key stays orphaned.
+[[nodiscard]] inline std::vector<schemata::Migration> before_seed_migrations() {
+    schemata::Migration seed;
+    seed.id    = "0003_seed_from_stamp";
+    seed.phase = schemata::MigrationPhase::after_schema;
+    seed.statements.push_back(
+        "INSERT INTO ms_masteries (id, name) SELECT 0, name FROM ms_masteries WHERE id = 7");
+    return {ac_backfill(), seed};
+}
+
+inline void write_stamp(schemata::driver::Connection& db) {
+    db.execute("INSERT INTO ms_masteries (id, name) VALUES (7, 'stamp')");
+}
+
+inline void before_seed_writes_what_the_seed_needs_in_one_call(const OpenFn& open) {
+    auto db = open();
+    before_seed_rows(*db);
+    const auto model = before_seed_model();
+    const auto all   = before_seed_migrations();
+
+    int                    calls        = 0;
+    std::size_t            seen_checks  = 99;
+    std::size_t            seen_keys    = 99;
+    std::size_t            seen_applied = 0;
+    std::size_t            live_checks  = 99;
+    std::vector<std::string> pending_then;
+    schemata::StartupOptions startup;
+    startup.before_seed = [&](schemata::driver::Connection& conn,
+                              const schemata::EnsureResult& first) {
+        ++calls;
+        seen_checks  = first.deferred_checks.size();
+        seen_keys    = first.deferred_foreign_keys.size();
+        seen_applied = first.applied;
+        live_checks  = ac_checks(conn);  // the post_columns pass already ran
+        pending_then = schemata::pending_migrations(conn, all);
+        write_stamp(conn);
+    };
+    const auto run = schemata::migrate_and_ensure(*db, all, model, startup);
+    CHECK_EQ(calls, 1);
+    CHECK_EQ(seen_checks, run.schema.deferred_checks.size());
+    CHECK_EQ(seen_checks, std::size_t{1});
+    CHECK_EQ(seen_keys, std::size_t{1});
+    CHECK_EQ(seen_applied, run.schema.applied);
+    CHECK_EQ(live_checks, std::size_t{1});
+    CHECK(pending_then == std::vector<std::string>{"0003_seed_from_stamp"});
+    CHECK(run.post_columns.has_value());
+    CHECK_EQ(run.after.applied.size(), std::size_t{1});
+    CHECK(run.post_seed.has_value());
+    CHECK_EQ(item_keys(*db), std::size_t{1});
+    CHECK_EQ(ac_checks(*db), std::size_t{1});
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_EQ(schemata::recorded_fingerprint(*db), model.fingerprint(db->dialect()));
+
+    // The next startup has nothing to do and still calls the hook, once.
+    calls               = 0;
+    startup.before_seed = [&](schemata::driver::Connection&, const schemata::EnsureResult& first) {
+        ++calls;
+        CHECK(first.skipped_by_fingerprint);
+    };
+    const auto again = schemata::migrate_and_ensure(*db, all, model, startup);
+    CHECK_EQ(calls, 1);
+    CHECK(again.after.applied.empty());
+}
+
+inline void a_throwing_before_seed_stops_the_startup_and_the_next_completes(const OpenFn& open) {
+    auto db = open();
+    before_seed_rows(*db);
+    const auto model = before_seed_model();
+    const auto all   = before_seed_migrations();
+
+    struct stamp_failed : std::runtime_error {
+        using std::runtime_error::runtime_error;
+    };
+    int                      calls = 0;
+    schemata::StartupOptions failing;
+    failing.before_seed = [&](schemata::driver::Connection&, const schemata::EnsureResult&) {
+        ++calls;
+        throw stamp_failed("no stamp");
+    };
+    CHECK_THROWS_AS((void)schemata::migrate_and_ensure(*db, all, model, failing), stamp_failed);
+    CHECK_EQ(calls, 1);
+    // Earlier steps stay done; the seed has not run; the key still waits.
+    CHECK(schemata::pending_migrations(*db, all) == std::vector<std::string>{"0003_seed_from_stamp"});
+    CHECK_EQ(ac_checks(*db), std::size_t{1});
+    CHECK_EQ(item_keys(*db), std::size_t{0});
+    CHECK(schemata::recorded_fingerprint(*db) != model.fingerprint(db->dialect()));
+
+    calls = 0;
+    schemata::StartupOptions working;
+    working.before_seed = [&](schemata::driver::Connection& conn, const schemata::EnsureResult&) {
+        ++calls;
+        write_stamp(conn);
+    };
+    const auto next = schemata::migrate_and_ensure(*db, all, model, working);
+    CHECK_EQ(calls, 1);
+    CHECK_EQ(next.after.applied.size(), std::size_t{1});
+    CHECK(next.post_seed.has_value());
+    CHECK_EQ(item_keys(*db), std::size_t{1});
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_EQ(schemata::recorded_fingerprint(*db), model.fingerprint(db->dialect()));
+}
+
+inline void before_seed_on_a_fresh_database(const OpenFn& open) {
+    auto       db    = open();
+    const auto model = before_seed_model();
+    const auto all   = before_seed_migrations();
+
+    int                      calls = 0;
+    bool                     built = false;
+    std::size_t              tables_then = 0;
+    schemata::StartupOptions startup;
+    startup.before_seed = [&](schemata::driver::Connection& conn,
+                              const schemata::EnsureResult& first) {
+        ++calls;
+        built = !first.diff.empty() && first.applied > 0 && !first.skipped_by_fingerprint;
+        const auto snapshot = schemata::read_schema(conn);
+        tables_then = static_cast<std::size_t>(snapshot.find("ms_masteries") != nullptr) +
+                      static_cast<std::size_t>(snapshot.find("ms_items") != nullptr) +
+                      static_cast<std::size_t>(snapshot.find("ac_colors") != nullptr);
+        write_stamp(conn);
+    };
+    const auto run = schemata::migrate_and_ensure(*db, all, model, startup);
+    CHECK_EQ(calls, 1);
+    CHECK(built);
+    CHECK_EQ(tables_then, std::size_t{3});
+    CHECK(run.schema.deferred_foreign_keys.empty());
+    CHECK_EQ(run.after.applied.size(), std::size_t{1});
+    CHECK(!run.post_seed.has_value());
     CHECK(schemata::verify_schema(*db, model).empty());
     CHECK_EQ(schemata::recorded_fingerprint(*db), model.fingerprint(db->dialect()));
 }

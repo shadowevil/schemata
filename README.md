@@ -760,6 +760,28 @@ schemata::migrate(*db, all, {.phase = MigrationPhase::after_schema});
 schemata::ensure_schema(*db, model);  // the post-seed pass; one query if nothing was deferred
 ```
 
+A write the seed depends on that is not a migration -- a row the program
+writes through the model, say an environment stamp every later write is gated
+on -- goes in the `before_seed` hook rather than in the sequence above by hand.
+It runs once per call, after every model table exists (the first
+`ensure_schema()`, the `after_columns` pass and the `ensure_schema()` after it)
+and before the first `after_schema` migration, and is given the first
+`EnsureResult`:
+
+```cpp
+schemata::StartupOptions startup;          // .migrate and .schema as before
+startup.before_seed = [](schemata::driver::Connection& db,
+                         const schemata::EnsureResult& first) {
+    write_environment_stamp(db, first);    // the seed reads it
+};
+schemata::migrate_and_ensure(*db, all, model, startup);
+```
+
+It runs on every startup, outside any transaction (it may open and commit its
+own). If it throws, the startup stops there as at a failing step: the steps
+before it stay done, nothing held back is lost, the seed has not run, and the
+next call completes, calling the hook again.
+
 A caller of a bare `ensure_schema()` must check `deferred_checks` and
 `deferred_foreign_keys` and run the pass after the backfill or the seed when
 they are not empty; the library logs nothing. Where one run holds back both a

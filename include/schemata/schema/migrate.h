@@ -95,7 +95,8 @@ enum class MigrationPhase {
     /// rows then as any new constraint is, and refused if a row still breaks
     /// it. `migrate_and_ensure()` runs the passes in order: before_schema,
     /// the schema, after_columns, the schema again when something was held
-    /// back, after_schema. On a new database it runs like any other, against
+    /// back, the caller's `StartupOptions::before_seed` hook when set,
+    /// after_schema. On a new database it runs like any other, against
     /// tables that have no rows yet.
     ///
     /// Declared last so the values of the three before it stay what they
@@ -292,7 +293,9 @@ struct MigrateOptions {
     /// back -- and it is the way to run a model that holds back both kinds at
     /// once: its middle pass keeps waiting for the seed a key the first one
     /// deferred for it, which a bare `ensure_schema()` would put to the empty
-    /// table and refuse.
+    /// table and refuse. A write the seed depends on that is not a migration
+    /// goes in its `StartupOptions::before_seed` hook, not between hand-run
+    /// phases.
     ///
     /// The order rule -- a new migration may not sort before one that has
     /// run -- holds within a phase, since that is the order a new database

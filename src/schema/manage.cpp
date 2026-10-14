@@ -2386,6 +2386,31 @@ namespace {
     return it == list.end() ? nullptr : &*it;
 }
 
+/// What a pass of `migrate_and_ensure()` keeps back beyond what a bare
+/// `ensure_schema()` would. `{}` for a bare call.
+struct Holding {
+    /// Keys an earlier pass of the same startup deferred for the seed.
+    std::vector<DeferredForeignKey> keys{};
+
+    /// An `after_schema` migration is pending: a key into a table that exists
+    /// but has no rows yet waits for the seed too, as on the startup that
+    /// created the table (SCH-0046: one that stopped before its seed ran, so
+    /// the next resumes it rather than refusing the key).
+    bool seed_pending = false;
+};
+
+/// Whether a table has no rows. A table that cannot be asked counts as one
+/// with rows, so nothing is held back on its account.
+[[nodiscard]] bool table_is_empty(driver::Connection& connection, std::string_view table) {
+    try {
+        auto stmt = connection.prepare(detail::format(
+            "SELECT 1 FROM {} LIMIT 1", quote_identifier(table, connection.dialect())));
+        return !stmt->step();
+    } catch (const query_error&) {
+        return false;
+    }
+}
+
 /// The new foreign keys a run holds back. Each is new to a table that
 /// already has rows, and the settled diff still finds it destructive:
 ///
@@ -2398,15 +2423,18 @@ namespace {
 ///   column the same run adds (SCH-0044), whose default the rows would
 ///   reference nothing with. An `after_columns` migration backfills the
 ///   rows, and the next run adds it.
-/// - It is in `held`: the key the first pass of `migrate_and_ensure()`
+/// - It is in `held.keys`: the key the first pass of `migrate_and_ensure()`
 ///   deferred for the seed, which its pass after the backfill keeps waiting,
 ///   though the table it references is no longer new to that run.
+/// - Under `held.seed_pending`, it references a table in the same schema
+///   that exists but has no rows yet, as a startup that stopped before its
+///   seed left it, and the table has a row the empty table cannot satisfy.
 ///
 /// A key that would go in now goes in now, and a recreate is never held: it
 /// gives up a live key, which no seed or backfill makes safer to give up.
 [[nodiscard]] std::vector<DeferredForeignKey> deferrable_keys(
     driver::Connection& connection, const Model& model, const SchemaSnapshot& snapshot,
-    const SchemaDiff& diff, const std::vector<DeferredForeignKey>& held, bool backfill) {
+    const SchemaDiff& diff, const Holding& held, bool backfill) {
     std::set<std::string> created;
     for (const auto& op : diff.operations) {
         if (op.kind == OperationKind::create_table) {
@@ -2442,11 +2470,15 @@ namespace {
                     }
                 }
             }
-            const bool waited = std::ranges::any_of(held, [&](const DeferredForeignKey& key) {
-                return key.waits_for_seed && key.table == wanted->name && key.name == fk.name;
-            });
-            const bool seed = waited || (fk.referenced_schema.empty() &&
-                                         created.contains(fk.referenced_table) &&
+            const bool waited =
+                std::ranges::any_of(held.keys, [&](const DeferredForeignKey& key) {
+                    return key.waits_for_seed && key.table == wanted->name && key.name == fk.name;
+                });
+            const bool unseeded =
+                created.contains(fk.referenced_table) ||
+                (held.seed_pending && snapshot.find(fk.referenced_table) != nullptr &&
+                 table_is_empty(connection, fk.referenced_table));
+            const bool seed = waited || (fk.referenced_schema.empty() && unseeded &&
                                          rows_with_key(connection, fk, *live, wanted->name));
             if (!seed && arriving.empty()) {
                 continue;
@@ -2544,8 +2576,8 @@ void note_deferred(SchemaDiff& diff, const std::vector<DeferredForeignKey>& keys
                 : detail::format("'{}'.'{}'", key.referenced_schema, key.referenced_table);
         if (key.waits_for_seed && !key.new_columns.empty()) {
             diff.notices.push_back(detail::format(
-                "foreign key '{}' on '{}' deferred: {} is created by this run and has no rows "
-                "yet, and the key names {} this run adds, which the rows already there take "
+                "foreign key '{}' on '{}' deferred: {} has no rows yet (created by this run, "
+                "or by one whose seed has not run), and the key names {} this run adds, which the rows already there take "
                 "the default in. Backfill them (an after_columns migration), seed {} (an "
                 "after_schema migration) and run ensure_schema() again, which adds the key, or "
                 "refuses it if rows still reference nothing.",
@@ -2554,8 +2586,8 @@ void note_deferred(SchemaDiff& diff, const std::vector<DeferredForeignKey>& keys
         }
         if (key.waits_for_seed) {
             diff.notices.push_back(detail::format(
-                "foreign key '{}' on '{}' deferred: {} is created by this run and has no rows "
-                "yet. Seed it (an after_schema migration) and run ensure_schema() again, which "
+                "foreign key '{}' on '{}' deferred: {} has no rows yet (created by this run, "
+                "or by one whose seed has not run). Seed it (an after_schema migration) and run ensure_schema() again, which "
                 "adds the key, or refuses it if rows still reference nothing.",
                 key.name, key.table, referenced));
             continue;
@@ -2581,7 +2613,7 @@ void note_deferred(SchemaDiff& diff, const std::vector<DeferredForeignKey>& keys
 /// it. `plan` sets `result.diff` from the model it is given.
 template <typename Plan>
 void plan_holding_back(driver::Connection& connection, const Model& model,
-                       const SchemaSnapshot& snapshot, const std::vector<DeferredForeignKey>& held,
+                       const SchemaSnapshot& snapshot, const Holding& held,
                        const DiffOptions& options, EnsureResult& result, const Plan& plan) {
     plan(model);
     const bool backfill = options.hold_back_for_backfill;
@@ -2605,7 +2637,7 @@ void plan_holding_back(driver::Connection& connection, const Model& model,
 EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& model,
                                  const DiffOptions& options, const Alignment& wanted,
                                  const std::string&                     backup,
-                                 const std::vector<DeferredForeignKey>& held) {
+                                 const Holding&                         held) {
     EnsureResult result;
 
     // Held for the read and everything that follows from it. Without it two
@@ -2698,7 +2730,7 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
 /// rename in a rebuild has to be a rename and nothing else.
 EnsureResult ensure_sqlite(driver::Connection& connection, const Model& model,
                            const DiffOptions& options, const Alignment& wanted,
-                           const std::vector<DeferredForeignKey>& held) {
+                           const Holding&                         held) {
     EnsureResult result;
 
     bool suspended  = false;
@@ -2901,7 +2933,7 @@ namespace {
 /// startup deferred for the seed -- waiting where they still would not go in.
 EnsureResult ensure_holding(driver::Connection& connection, const Model& model,
                             const DiffOptions&                     options,
-                            const std::vector<DeferredForeignKey>& held) {
+                            const Holding&                         held) {
     refuse_inside_a_transaction(connection, "ensure_schema()");
 
     // Before anything is read, and for the whole call: the lock, the
@@ -2951,6 +2983,17 @@ StartupResult migrate_and_ensure(driver::Connection&           connection,
                                  const std::vector<Migration>& migrations, const Model& model,
                                  const MigrateOptions& migrate_options,
                                  const DiffOptions&    schema_options) {
+    StartupOptions options;
+    options.migrate = migrate_options;
+    options.schema  = schema_options;
+    return migrate_and_ensure(connection, migrations, model, options);
+}
+
+StartupResult migrate_and_ensure(driver::Connection&           connection,
+                                 const std::vector<Migration>& migrations, const Model& model,
+                                 const StartupOptions&         options) {
+    const auto& migrate_options = options.migrate;
+    const auto& schema_options  = options.schema;
     if (migrate_options.dry_run) {
         throw schema_error(
             "schemata: migrate_and_ensure() runs the startup; it has no dry run. Ask "
@@ -2965,18 +3008,27 @@ StartupResult migrate_and_ensure(driver::Connection&           connection,
     // The first pass holds back for a backfill only when there is one to
     // run: an after_columns migration the ledger has not recorded. Otherwise
     // it refuses such a constraint at once, as a bare ensure_schema() does.
-    auto first = schema_options;
-    if (!first.hold_back_for_backfill &&
-        std::ranges::any_of(migrations, [](const Migration& m) {
-            return m.phase == MigrationPhase::after_columns;
-        })) {
+    auto       first      = schema_options;
+    const auto is_pending = [&](MigrationPhase phase) {
+        if (std::ranges::none_of(migrations,
+                                 [&](const Migration& m) { return m.phase == phase; })) {
+            return false;
+        }
         const auto pending = pending_migrations(connection, migrations, migrate_options.schema);
-        first.hold_back_for_backfill = std::ranges::any_of(migrations, [&](const Migration& m) {
-            return m.phase == MigrationPhase::after_columns &&
-                   std::ranges::find(pending, m.id) != pending.end();
+        return std::ranges::any_of(migrations, [&](const Migration& m) {
+            return m.phase == phase && std::ranges::find(pending, m.id) != pending.end();
         });
+    };
+    if (!first.hold_back_for_backfill) {
+        first.hold_back_for_backfill = is_pending(MigrationPhase::after_columns);
     }
-    result.schema  = ensure_schema(connection, model, first);
+    // A seed still to run: a key into a table that exists but is still
+    // empty waits for it, as on the startup that created the table. That is
+    // how a startup that stopped before its seed (a throwing before_seed, a
+    // failing seed) resumes rather than refusing the key (SCH-0046).
+    Holding holding;
+    holding.seed_pending = is_pending(MigrationPhase::after_schema);
+    result.schema        = ensure_holding(connection, model, first, holding);
     passes.phase   = MigrationPhase::after_columns;
     result.columns = migrate(connection, migrations, passes);
 
@@ -2990,14 +3042,21 @@ StartupResult migrate_and_ensure(driver::Connection&           connection,
             return !key.new_columns.empty();
         });
     if (backfilled) {
-        std::vector<DeferredForeignKey> seeded;
+        Holding seeded;
+        seeded.seed_pending = holding.seed_pending;
         for (const auto& key : result.schema.deferred_foreign_keys) {
             if (key.waits_for_seed) {
-                seeded.push_back(key);
+                seeded.keys.push_back(key);
             }
         }
         result.post_columns = ensure_holding(connection, model, schema_options, seeded);
         last                = &*result.post_columns;
+    }
+
+    // Every model table exists now. The caller's write the seed depends on
+    // goes here; a throw stops the startup with the seed not yet run.
+    if (options.before_seed) {
+        options.before_seed(connection, result.schema);
     }
 
     passes.phase = MigrationPhase::after_schema;
