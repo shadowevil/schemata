@@ -1,21 +1,23 @@
 {
   "id": "SCH-0043",
   "summary": "Cut v0.1.0-rc.20",
-  "status": "in_progress",
+  "status": "done",
   "severity": "medium",
   "owner_area": "release",
   "target_patch": "v0.1.0-rc.20",
   "tags": [],
   "author": "pm",
   "created": "2026-10-14T01:49:09Z",
-  "updated": "2026-10-14T01:49:09Z",
+  "updated": "2026-10-14T02:04:56Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "a57b643"
+    ],
     "files": [],
     "tickets": [
       "SCH-0041",
       "SCH-0042"
     ]
   },
-  "body": "Cut v0.1.0-rc.20 (SCH-0041, SCH-0042), requested by Helbreath SDL3; user pre-authorized.\n"
+  "body": "Cut v0.1.0-rc.20 (SCH-0041, SCH-0042), requested by Helbreath SDL3; user pre-authorized.\n\nrc.20 release commit a57b643036eec0c8f96a808ea7306977cf9ff7b4 (not pushed, not tagged). CHANGELOG heading v0.1.0-rc.20 -- 2026-10-13; Upgrading from rc.19 now covers ABI break, rename_column_sql location, single ALTER on MySQL/MariaDB, chain/case-only refusals, SCH-0042 docs. rc.19 baseline 9abe426 added to upgrade.cmake; out/build/dual reconfigured (18 baselines). Verified: MSVC Debug/Release 0 warnings; ctest Debug 16/16, Release 14/14 (MySQL 3306 + MariaDB 3307); GCC Debug 8/8, Release 8/8; sqlite_floor 8/8. Live (information_schema): hbw_* 14/6/14/4/25/2/84 as expected; hb_gamedata 9, hb_player 12, hb_world 44; no schemata_test_* leftovers.\n\nTagged v0.1.0-rc.20 on a57b643 (dual MSVC D16/R14, GCC 8/8 x2, SQLite floors 8/8).\n"
 }
