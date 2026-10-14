@@ -86,9 +86,12 @@ enum class MigrationPhase {
     /// the rows already there would break at the column's default. A backfill
     /// sets those rows first: a column added `DEFAULT 0` that existing rows
     /// must hold 1 in, under a new `CHECK (usage NOT IN (1,2,3) OR
-    /// blend_mode = 1)`. `ensure_schema()` holds such a constraint back
+    /// blend_mode = 1)`. Under `DiffOptions::hold_back_for_backfill`, which
+    /// `migrate_and_ensure()` sets when a migration of this phase is pending,
+    /// `ensure_schema()` holds such a constraint back
     /// (`EnsureResult::deferred_checks`, `EnsureResult::deferred_foreign_keys`)
-    /// and the next `ensure_schema()`, after this pass, adds it -- put to the
+    /// rather than refusing it, and the next `ensure_schema()`, after this
+    /// pass, adds it -- put to the
     /// rows then as any new constraint is, and refused if a row still breaks
     /// it. `migrate_and_ensure()` runs the passes in order: before_schema,
     /// the schema, after_columns, the schema again when something was held
@@ -272,11 +275,14 @@ struct MigrateOptions {
     /// on it that the rows already there would break at the column's
     /// default, an `after_columns` pass backfills the rows in between, and a
     /// second `ensure_schema()` adds what the first held back
-    /// (`EnsureResult::deferred_checks`):
+    /// (`EnsureResult::deferred_checks`). The first must be asked to hold back
+    /// (`DiffOptions::hold_back_for_backfill`); without it, it refuses:
     ///
     ///     migrate(db, all, {.phase = MigrationPhase::before_schema});
-    ///     ensure_schema(db, model);
+    ///     ensure_schema(db, model, hold);  // hold.hold_back_for_backfill = true
     ///     migrate(db, all, {.phase = MigrationPhase::after_columns});
+    ///     // WARNING: refuses a key the first run deferred for the seed;
+    ///     // migrate_and_ensure() keeps it waiting.
     ///     ensure_schema(db, model);  // adds what the first one held back
     ///     migrate(db, all, {.phase = MigrationPhase::after_schema});
     ///     ensure_schema(db, model);  // adds a key waiting for the seed

@@ -5588,12 +5588,6 @@ inline void a_rule_on_a_column_the_run_adds_is_asked_with_the_value_the_rows_tak
                                     "keyed (id) = ('1')");
     CHECK(level.has_destructive());
     CHECK(level.report().find(named) != std::string::npos);
-    // The run adds the column and holds the CHECK back for a backfill
-    // (SCH-0044); with none, the next run puts it to the rows, which now hold
-    // the 0, and refuses it, altering nothing.
-    const auto held = schemata::ensure_schema(db, grown(false, true, false), again);
-    CHECK_EQ(held.deferred_checks.size(), std::size_t{1});
-    CHECK(!has_constraint(db, "CK_pc_child_lvl"));
     const auto  altered = session_status(db, "Com_alter_table");
     std::string said;
     try {
@@ -5601,10 +5595,9 @@ inline void a_rule_on_a_column_the_run_adds_is_asked_with_the_value_the_rows_tak
     } catch (const schemata::schema_error& e) {
         said = e.what();
     }
-    CHECK(said.find("2 row(s) break CHECK (lvl > 0)") != std::string::npos);
+    CHECK(said.find(named) != std::string::npos);
     CHECK_EQ(session_status(db, "Com_alter_table"), altered);
     CHECK(!has_constraint(db, "CK_pc_child_lvl"));
-    db.execute("ALTER TABLE pc_child DROP COLUMN lvl");
 
     const auto keyed = schemata::verify_schema(db, grown(false, false, true));
     CHECK(keyed.has_destructive());
@@ -5624,6 +5617,53 @@ inline void a_rule_on_a_column_the_run_adds_is_asked_with_the_value_the_rows_tak
     CHECK(has_constraint(db, "CK_pc_child_lvl"));
     CHECK(has_constraint(db, "FK_pc_child_owner"));
     CHECK(schemata::verify_schema(db, grown(true, true, true)).empty());
+}
+
+/// SCH-0044: a rule the rows break at an added column's default, held back
+/// under `DiffOptions::hold_back_for_backfill` rather than refused. The
+/// column is added; the CHECK waits; without a backfill the next run refuses
+/// it, altering nothing; after one it goes in.
+inline void a_rule_on_an_added_column_waits_for_a_backfill_on_opt_in(std::string_view p,
+                                                                     std::uint16_t    port,
+                                                                     const ConnectFn& c) {
+    const auto      base = rule_model(true);
+    schemata::Model model;
+    for (auto table : base.tables()) {
+        if (table.name == "pc_child") {
+            schemata::Column column;
+            column.name        = "lvl";
+            column.type        = schemata::ColumnType::int64;
+            column.default_sql = "0";
+            column.check       = "lvl > 0";
+            table.columns.push_back(column);
+        }
+        model.add_table(std::move(table));
+    }
+    auto  s  = scratch(p, port, c);
+    auto& db = s.db();
+    (void)schemata::ensure_schema(db, rule_model(true));
+    db.execute("INSERT INTO pc_parent (id) VALUES (1)");
+    db.execute("INSERT INTO pc_child (id, parent_id, level) VALUES (1, 1, 5), (2, 1, 7)");
+
+    // Off, as ever: refused, nothing altered.
+    auto altered = session_status(db, "Com_alter_table");
+    CHECK_THROWS_AS((void)schemata::ensure_schema(db, model), schemata::schema_error);
+    CHECK_EQ(session_status(db, "Com_alter_table"), altered);
+
+    schemata::DiffOptions hold;
+    hold.hold_back_for_backfill = true;
+    const auto held = schemata::ensure_schema(db, model, hold);
+    CHECK_EQ(held.deferred_checks.size(), std::size_t{1});
+    CHECK(!has_constraint(db, "CK_pc_child_lvl"));
+
+    altered = session_status(db, "Com_alter_table");
+    CHECK_THROWS_AS((void)schemata::ensure_schema(db, model, hold), schemata::schema_error);
+    CHECK_EQ(session_status(db, "Com_alter_table"), altered);
+
+    db.execute("UPDATE pc_child SET lvl = 1");
+    CHECK_NOTHROW(schemata::ensure_schema(db, model, hold));
+    CHECK(has_constraint(db, "CK_pc_child_lvl"));
+    CHECK(schemata::verify_schema(db, model).empty());
 }
 
 /// The value an added column gives the rows is read whatever form its default
@@ -5734,11 +5774,6 @@ inline void a_rule_on_an_added_column_is_asked_whatever_its_default(std::string_
     const auto        drift = schemata::verify_schema(db, model);
     CHECK(drift.has_destructive());
     CHECK(drift.report().find(named) != std::string::npos);
-    // Held back for a backfill (SCH-0044), then refused while the row still
-    // breaks it, altering nothing.
-    const auto held = schemata::ensure_schema(db, model, again);
-    CHECK_EQ(held.deferred_checks.size(), std::size_t{1});
-    CHECK(!codes_constraint(db, "CK_cm_codes_mixed"));
     const auto altered = session_status(db, "Com_alter_table");
     CHECK_THROWS_AS((void)schemata::ensure_schema(db, model, again), schemata::schema_error);
     CHECK_EQ(session_status(db, "Com_alter_table"), altered);

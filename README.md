@@ -727,12 +727,16 @@ an `ensure_schema()` only when something waits for that backfill, the
 A new column whose default is not what the rows already there should hold,
 under a new CHECK they would break at that default, needs its rows set between
 the column and the CHECK: `blend_mode DEFAULT 0` with `CHECK (usage NOT IN
-(1,2,3) OR blend_mode = 1)`. So `ensure_schema()` adds the column and holds
-the CHECK back (`EnsureResult::deferred_checks`), an `after_columns` migration
-runs the `UPDATE`, and the next `ensure_schema()` adds the CHECK, refusing it,
-naming the rows, if any still break it. A new foreign key on such a column
-waits the same way. Only a constraint the rows would break at the default is
-held back; one on a column already there never is.
+(1,2,3) OR blend_mode = 1)`. When an `after_columns` migration is pending,
+`migrate_and_ensure()` has its first `ensure_schema()` add the column and hold
+the CHECK back (`DiffOptions::hold_back_for_backfill`,
+`EnsureResult::deferred_checks`), the migration runs the `UPDATE`, and the
+next `ensure_schema()` adds the CHECK, refusing it, naming the rows, if any
+still break it. A new foreign key on such a column waits the same way. Only a
+constraint the rows would break at the default is held back; one on a column
+already there never is. With no such migration pending, and in a bare
+`ensure_schema()` that does not set the option, the CHECK is refused on the
+first run with nothing applied, as before.
 
 A new foreign key into a
 table the same run creates cannot hold for rows already there until the seed
@@ -744,9 +748,13 @@ rows, if any still reference nothing.
 The same startup by hand:
 
 ```cpp
+schemata::DiffOptions hold;
+hold.hold_back_for_backfill = true;   // only with an after_columns backfill to run
 schemata::migrate(*db, all, {.phase = MigrationPhase::before_schema});
-schemata::ensure_schema(*db, model);
+schemata::ensure_schema(*db, model, hold);
 schemata::migrate(*db, all, {.phase = MigrationPhase::after_columns});
+// WARNING: refuses a key the first call deferred for the seed -- if both kinds
+// wait in one run, use migrate_and_ensure() instead.
 schemata::ensure_schema(*db, model);  // when a CHECK or key waited for the backfill
 schemata::migrate(*db, all, {.phase = MigrationPhase::after_schema});
 schemata::ensure_schema(*db, model);  // the post-seed pass; one query if nothing was deferred

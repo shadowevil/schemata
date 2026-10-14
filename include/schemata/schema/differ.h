@@ -100,6 +100,18 @@ struct RowProbe {
     std::string example_is;
 };
 
+/// A new CHECK or foreign key that names a column the same run adds, which
+/// the rows already there would break at that column's default. See
+/// `SchemaOperation::arriving_checks`.
+struct ArrivingConstraint {
+    /// The constraint's name -- a column's own CHECK by `column_check_name()`.
+    std::string name;
+
+    /// What to ask the table about this constraint alone: a subset of the
+    /// operation's `probes`. Empty where it cannot be asked beforehand.
+    std::vector<RowProbe> probes{};
+};
+
 struct SchemaOperation {
     OperationKind kind     = OperationKind::create_table;
     Severity      severity = Severity::additive;
@@ -217,20 +229,21 @@ struct SchemaOperation {
 
     /// The CHECKs this operation adds that name a column the same run adds,
     /// and that are destructive as the diff stands: an `add_check`, or a
-    /// `rebuild_table` one of whose reasons is such a CHECK. Each by its name
-    /// -- a column's own CHECK by `column_check_name()`. Never one that takes
-    /// the place of a live CHECK under its name. Empty otherwise.
-    /// `ensure_schema()` reads it to hold back a CHECK the rows would break
-    /// at the new column's default until an `after_columns` migration has
-    /// backfilled them (see `EnsureResult::deferred_checks`).
-    std::vector<std::string> arriving_checks{};
+    /// `rebuild_table` one of whose reasons is such a CHECK -- each with the
+    /// probes of its own reason, so a rebuild destructive for some other
+    /// reason does not make it look so. Never one that takes the place of a
+    /// live CHECK under its name. Empty otherwise. `ensure_schema()` reads it,
+    /// under `DiffOptions::hold_back_for_backfill`, to hold back a CHECK the
+    /// rows would break at the new column's default until an `after_columns`
+    /// migration has backfilled them (see `EnsureResult::deferred_checks`).
+    std::vector<ArrivingConstraint> arriving_checks{};
 
     /// The same for foreign keys: the new keys this operation adds on a
     /// column the same run adds, which every row already there would hold the
     /// column's default in, not NULL -- an `add_foreign_key`, or a
     /// `rebuild_table` one of whose reasons is such a key. Empty otherwise.
     /// See `DeferredForeignKey::new_columns`.
-    std::vector<std::string> arriving_foreign_keys{};
+    std::vector<ArrivingConstraint> arriving_foreign_keys{};
 };
 
 struct SchemaDiff {
@@ -468,6 +481,23 @@ struct DiffOptions {
     /// Give `verify_schema()` the same, so the gate refuses what the deploy
     /// would.
     ValidateOptions validation{};
+
+    /// Hold back, rather than refuse, a new CHECK or foreign key on a column
+    /// this run adds to a table with rows, where the rows would break it at
+    /// the column's default (SCH-0044). The column goes in, the constraint is
+    /// reported in `EnsureResult::deferred_checks` or
+    /// `EnsureResult::deferred_foreign_keys`, the fingerprint is not recorded,
+    /// and the next `ensure_schema()` -- after an `after_columns` migration
+    /// has backfilled the rows -- adds it, or refuses it if a row still
+    /// breaks it.
+    ///
+    /// Off by default, and off a run refuses such a constraint on its first
+    /// run with nothing applied, as before. `migrate_and_ensure()` turns it on
+    /// for its first `ensure_schema()` when an `after_columns` migration is
+    /// pending; set it here to run the passes by hand. A foreign key into a
+    /// table the same run creates waits for the seed whatever this says
+    /// (`EnsureResult::deferred_foreign_keys`).
+    bool hold_back_for_backfill = false;
 };
 
 /// Compare the model against a live schema.

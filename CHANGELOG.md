@@ -18,61 +18,79 @@ one ran after the CHECK was refused (Helbreath R45, HB-0569:
 - **`MigrationPhase::after_columns`**, and `-- phase: after_columns` in a
   migration file. It runs after `ensure_schema()` has added the model's new
   columns and before the CHECKs and keys on them it held back.
-- **`ensure_schema()` holds back a new CHECK, or a new foreign key, on a column
-  the same run adds** to a table with rows, where the settled diff finds the
-  rows would break it at the column's default (or cannot be asked). The column
-  goes in, the constraint waits, and it is reported in the new
+- **`DiffOptions::hold_back_for_backfill`** (off by default). With it on,
+  `ensure_schema()` holds back a new CHECK, or a new foreign key, on a column
+  the same run adds to a table with rows, where the rows would break it at the
+  column's default (or cannot be asked). The column goes in, the constraint
+  waits, and it is reported in the new
   `EnsureResult::deferred_checks` (struct `DeferredCheck`) or in
   `deferred_foreign_keys` with `DeferredForeignKey::new_columns`, and in
   `diff.notices`. As with SCH-0039 the fingerprint is not recorded and the
   library writes no log. The next `ensure_schema()` adds the constraint, put
   to the rows as any new one: refused, naming the rows, if any still break it.
-  Nothing is weakened: without a backfill the CHECK is refused as before, one
-  run later, and under `allow_destructive` the engine refuses it.
+  With the option off -- the default, and a bare `ensure_schema()` -- nothing
+  changes from rc.20: such a constraint is refused on the first run with
+  nothing applied.
+- **`allow_destructive`.** With the option off it behaves as in rc.20. With it
+  on, a constraint the rows break is held back under `allow_destructive` too,
+  since that option never gets a CHECK or key past rows that break it; in the
+  run after the backfill, `allow_destructive` takes it past the library's own
+  refusal and the engine refuses it instead if a row still breaks it.
 - **Never held back:** a CHECK on a column already there, one that replaces a
   live CHECK under its name, one the rows keep at the default (a nullable
   column arriving NULL, a default that satisfies it), a recreated key, and
   anything on a table this run creates. On SQLite, where the CHECK or key
-  comes with a table rebuild, it waits while that rebuild is destructive, and
-  the rebuild after the backfill adds it. The MySQL family adds the column by
+  comes with a table rebuild, its own probe decides: a rebuild destructive for
+  another reason (a dropped column under `allow_destructive`) does not hold
+  back a CHECK the rows keep. The rebuild after the backfill adds what waited. The MySQL family adds the column by
   `ALTER` and the constraint by its own `ALTER` in the later run.
-- **`migrate_and_ensure()` runs the new pass:** before_schema, `ensure_schema()`,
-  after_columns, `ensure_schema()` only when something waited for the backfill,
+- **`migrate_and_ensure()` runs the new pass:** before_schema, `ensure_schema()`
+  (with `hold_back_for_backfill` on only when an after_columns migration is
+  pending in the ledger), after_columns, `ensure_schema()` only when something waited for the backfill,
   after_schema, and the post-seed `ensure_schema()` only when a key waits for a
   seed. A key the first pass deferred for a seed keeps waiting through the pass
-  after the backfill. `StartupResult::columns` and
+  after the backfill; one that waits for both says so in its notice, which
+  names the referenced schema where it is another
+  (`DeferredForeignKey::referenced_schema`). If the pass after the backfill
+  refuses a constraint, the column stays and the after_columns migration is
+  recorded; fix the rows with a `before_schema` migration in the next release,
+  since the column is no longer new and nothing is held back for it. `StartupResult::columns` and
   `StartupResult::post_columns` report the new steps. With nothing held back a
   startup costs what it did plus one `migrate()` pass.
 
 ### Upgrading from rc.20
 
 - New: `MigrationPhase::after_columns` (declared last, so the earlier values
-  keep theirs), `DeferredCheck`, `EnsureResult::deferred_checks`,
-  `DeferredForeignKey::new_columns` and `DeferredForeignKey::waits_for_seed`
-  (true by default, as every rc.19 deferral was),
-  `SchemaOperation::arriving_checks`, `SchemaOperation::arriving_foreign_keys`,
+  keep theirs), `DiffOptions::hold_back_for_backfill`, `DeferredCheck`,
+  `EnsureResult::deferred_checks`, `DeferredForeignKey::new_columns`,
+  `DeferredForeignKey::waits_for_seed` (true by default, as every rc.19
+  deferral was) and `DeferredForeignKey::referenced_schema`,
+  `ArrivingConstraint`, `SchemaOperation::arriving_checks`,
+  `SchemaOperation::arriving_foreign_keys`,
   `StartupResult::columns` and `StartupResult::post_columns`. Each new member is
   the last of its struct, so source that names members, or initialises the
   earlier ones by position, compiles unchanged.
-- **ABI break.** `EnsureResult`, `DeferredForeignKey`, `SchemaOperation` and
-  `StartupResult` change size and layout. Rebuild everything that links
+- **ABI break.** `DiffOptions`, `EnsureResult`, `DeferredForeignKey`,
+  `SchemaOperation` and `StartupResult` change size and layout. Rebuild everything that links
   Schemata; mixing objects built against rc.20 headers with this library is
   undefined behaviour.
-- **Behaviour change.** A model that adds a column with a default plus a CHECK,
-  or a key, the rows break at that default used to be refused on the first
-  `ensure_schema()` with nothing applied. That run now adds the column and
-  holds the constraint back, and the refusal, if no backfill sets the rows,
-  comes from the next `ensure_schema()`. A caller of a bare `ensure_schema()`
-  must check `deferred_checks` as it checks `deferred_foreign_keys`, or call
-  `migrate_and_ensure()`. A switch on `MigrationPhase` without a default gains
-  a case.
+- **No behaviour change by default.** A bare `ensure_schema()`, and
+  `migrate_and_ensure()` with no after_columns migration pending, refuse a CHECK
+  or key the rows break at a new column's default on the first run, as in
+  rc.20. A caller that sets `hold_back_for_backfill` must check
+  `deferred_checks` as it checks `deferred_foreign_keys`. A switch on
+  `MigrationPhase` without a default gains a case.
 - To backfill, add the `UPDATE` as an `after_columns` migration (or file with
   `-- phase: after_columns`) and start with `migrate_and_ensure()`, or by hand:
 
   ```cpp
+  schemata::DiffOptions hold;
+  hold.hold_back_for_backfill = true;
   schemata::migrate(*db, all, {.phase = MigrationPhase::before_schema});
-  schemata::ensure_schema(*db, model);
+  schemata::ensure_schema(*db, model, hold);
   schemata::migrate(*db, all, {.phase = MigrationPhase::after_columns});
+  // WARNING: refuses a key the first call deferred for the seed; a run that
+  // holds back both needs migrate_and_ensure().
   schemata::ensure_schema(*db, model);  // adds what waited for the backfill
   schemata::migrate(*db, all, {.phase = MigrationPhase::after_schema});
   schemata::ensure_schema(*db, model);  // adds a key that waited for the seed

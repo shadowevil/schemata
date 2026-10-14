@@ -84,7 +84,8 @@ struct DirectoryOptions {
 ///
 /// - `-- phase: <value>`: `any`, `before_schema`, `after_columns` or
 ///   `after_schema`, ignoring case, as `Migration::phase`. Any other value is
-///   refused, naming the file and the four. A file without one takes `DirectoryOptions::default_phase`.
+///   refused, naming the file and the four. A file without one takes
+///   `DirectoryOptions::default_phase`.
 /// - `-- baseline`: the file is a baseline -- see below. It takes no value.
 /// - `-- <note_directive>: <value>`: the value is `Migration::note`, where
 ///   `DirectoryOptions::note_directive` names one.

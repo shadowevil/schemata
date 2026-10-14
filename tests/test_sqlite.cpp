@@ -521,7 +521,14 @@ SQLITE_SCHEMA_TEST(a_baseline_filled_before_the_new_table_waits_for_the_seed)
 SQLITE_SCHEMA_TEST(a_key_still_orphaned_after_the_seed_is_refused)
 SQLITE_SCHEMA_TEST(a_deferring_run_forgets_the_fingerprint_it_had)
 SQLITE_SCHEMA_TEST(migrate_and_ensure_runs_the_post_seed_pass)
+SQLITE_SCHEMA_TEST(a_key_into_a_table_already_there_is_not_deferred)
 SQLITE_SCHEMA_TEST(a_key_into_a_table_already_there_waits_for_the_backfill)
+SQLITE_SCHEMA_TEST(a_backfill_that_misses_a_row_fails_the_post_columns_pass)
+SQLITE_SCHEMA_TEST(a_check_on_a_new_and_an_old_column_waits_for_the_backfill)
+SQLITE_SCHEMA_TEST(a_new_key_column_into_a_new_table_waits_for_both)
+SQLITE_SCHEMA_TEST(a_check_that_cannot_be_asked_on_a_new_column_waits_for_the_backfill)
+SQLITE_SCHEMA_TEST(a_kept_check_is_not_held_for_another_reasons_rebuild)
+SQLITE_SCHEMA_TEST(a_breaking_check_waits_under_allow_destructive)
 SQLITE_SCHEMA_TEST(a_check_on_a_new_column_waits_for_the_after_columns_backfill)
 SQLITE_SCHEMA_TEST(migrate_and_ensure_runs_the_after_columns_pass)
 SQLITE_SCHEMA_TEST(after_columns_migrations_run_once)
@@ -3906,9 +3913,6 @@ TEST(sqlite, a_check_naming_a_column_the_run_adds_is_asked_with_the_value_the_ro
     CHECK(drift.report().find("on column 'extra' this run adds") != std::string::npos);
     CHECK(drift.report().find("1 row(s) break CHECK (\"extra\" < 3) with 'extra' = 5, the "
                               "first keyed (id) = ('1')") != std::string::npos);
-    // The column goes in and the CHECK waits for a backfill (SCH-0044); with
-    // none, the next run puts it to the rows and refuses it.
-    CHECK_EQ(schemata::ensure_schema(*db, model).deferred_checks.size(), std::size_t{1});
     CHECK_THROWS_AS(schemata::ensure_schema(*db, model), schemata::schema_error);
     CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM ck_items"), std::int64_t{1});
 
@@ -3940,6 +3944,44 @@ TEST(sqlite, a_check_naming_a_column_the_run_adds_is_asked_with_the_value_the_ro
              std::int64_t{1});
     CHECK_THROWS_AS(db->execute("INSERT INTO ck_items (id, qty, extra, note) VALUES (4, 1, 2, "
                                 "0)"),
+                    schemata::check_violation);
+}
+
+TEST(sqlite, an_added_columns_check_waits_for_a_backfill_on_opt_in) {
+    // SCH-0044: the same refusal as above, held back instead under
+    // DiffOptions::hold_back_for_backfill -- the column goes in, the CHECK
+    // waits, and the run after the backfill adds it, or refuses it without one.
+    auto db = memory_db();
+    db->execute("CREATE TABLE ck_levels (id INTEGER PRIMARY KEY)");
+    db->execute("INSERT INTO ck_levels (id) VALUES (1), (2)");
+
+    Column id;
+    id.name        = "id";
+    id.type        = ColumnType::int64;
+    id.primary_key = true;
+    Column lvl;
+    lvl.name        = "lvl";
+    lvl.type        = ColumnType::int64;
+    lvl.default_sql = "0";
+    lvl.check       = "lvl <> '0'";
+    Table table;
+    table.name    = "ck_levels";
+    table.columns = {id, lvl};
+    Model model;
+    model.add_table(table);
+
+    schemata::DiffOptions hold;
+    hold.hold_back_for_backfill = true;
+    const auto held = schemata::ensure_schema(*db, model, hold);
+    CHECK_EQ(held.deferred_checks.size(), std::size_t{1});
+    CHECK_EQ(count_of(*db, "SELECT COUNT(*) FROM ck_levels WHERE lvl = 0"), std::int64_t{2});
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, model), schemata::schema_error);
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, model, hold), schemata::schema_error);
+
+    db->execute("UPDATE ck_levels SET lvl = 1");
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model, hold));
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_THROWS_AS(db->execute("INSERT INTO ck_levels (id, lvl) VALUES (3, 0)"),
                     schemata::check_violation);
 }
 
@@ -3981,16 +4023,9 @@ TEST(sqlite, the_value_an_added_column_gives_is_read_as_the_column_holds_it) {
         CHECK(drift.report().find(std::format("2 row(s) break CHECK ({}) with 'lvl' = 0, the "
                                               "first keyed (id) = ('1')",
                                               rule)) != std::string::npos);
-        // Held back for a backfill (SCH-0044), then refused without one.
-        CHECK_EQ(schemata::ensure_schema(*db, grown(ColumnType::int64, false, "0", rule))
-                     .deferred_checks.size(),
-                 std::size_t{1});
         CHECK_THROWS_AS(
             schemata::ensure_schema(*db, grown(ColumnType::int64, false, "0", rule)),
             schemata::schema_error);
-        db->execute("DROP TABLE ck_levels");
-        db->execute("CREATE TABLE ck_levels (id INTEGER PRIMARY KEY)");
-        db->execute("INSERT INTO ck_levels (id) VALUES (1), (2)");
     }
 
     // TRUE, FALSE and a negative number are read the same way, and so is an

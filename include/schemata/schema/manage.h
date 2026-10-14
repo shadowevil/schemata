@@ -26,7 +26,8 @@ struct DeferredForeignKey {
     /// The table it references: created by this run where `waits_for_seed`.
     std::string referenced_table;
 
-    /// The key's columns this run adds (SCH-0044), where the rows already
+    /// Under `DiffOptions::hold_back_for_backfill`, the key's columns this
+    /// run adds (SCH-0044), where the rows already
     /// there would reference nothing at the new column's default: the key
     /// waits for an `after_columns` migration to backfill them. Empty when
     /// the key names no new column.
@@ -36,6 +37,9 @@ struct DeferredForeignKey {
     /// created, to be seeded by an `after_schema` migration (SCH-0039).
     /// False for a key held back only for its new columns.
     bool waits_for_seed = true;
+
+    /// The schema of the table it references; empty for the connection's own.
+    std::string referenced_schema{};
 };
 
 /// A CHECK `ensure_schema()` held back from a run, to be added by the next
@@ -97,11 +101,13 @@ struct EnsureResult {
     /// it is not empty -- or call `migrate_and_ensure()`, which does.
     std::vector<DeferredForeignKey> deferred_foreign_keys{};
 
-    /// New CHECKs this run did not add (SCH-0044): each names a column this
-    /// same run adds to a table that already had rows, and the rows, given
-    /// the column's default, would break it -- a column added `DEFAULT 0`
-    /// under `CHECK (usage NOT IN (1,2,3) OR blend_mode = 1)`. Empty when
-    /// nothing was held back.
+    /// New CHECKs this run did not add (SCH-0044), under
+    /// `DiffOptions::hold_back_for_backfill`: each names a column this same
+    /// run adds to a table that already had rows, and the rows, given the
+    /// column's default, would break it -- a column added `DEFAULT 0` under
+    /// `CHECK (usage NOT IN (1,2,3) OR blend_mode = 1)`. Always empty with the
+    /// option off, which refuses such a CHECK on the first run with nothing
+    /// applied. Empty when nothing was held back.
     ///
     /// The column goes in; the CHECK waits, so an `after_columns` migration
     /// can backfill the rows before it applies. A new foreign key on such a
@@ -109,7 +115,9 @@ struct EnsureResult {
     /// `new_columns`. The next `ensure_schema()` adds them, put to the rows
     /// as any new constraint is: refused, naming the rows, if any still break
     /// one. Nothing is weakened -- a held-back constraint is only ever added
-    /// later or refused. As for a deferred key, the fingerprint is not
+    /// later or refused. It is held back under `allow_destructive` too: that
+    /// option does not get a CHECK past rows that break it, and the engine
+    /// refuses it in the later run if a row still does. As for a deferred key, the fingerprint is not
     /// recorded, each is in `diff.notices` too, and the library writes no
     /// log: a caller that runs a bare `ensure_schema()` must check this list,
     /// or call `migrate_and_ensure()`, which runs the `after_columns` pass
@@ -118,7 +126,8 @@ struct EnsureResult {
     /// A CHECK on a column already there is never held back, nor one that
     /// takes the place of a live CHECK under its name, nor one the rows keep
     /// at the default. On SQLite, where the CHECK comes with a table rebuild,
-    /// it is held back while that rebuild is destructive.
+    /// its own probe decides, not the rebuild: one destructive for another
+    /// reason does not hold back a CHECK the rows keep.
     std::vector<DeferredCheck> deferred_checks{};
 };
 
@@ -175,7 +184,9 @@ struct StartupResult {
 /// The phased startup in one call:
 ///
 /// 1. `migrate()` the `before_schema` pass;
-/// 2. `ensure_schema()`;
+/// 2. `ensure_schema()`, with `DiffOptions::hold_back_for_backfill` on only
+///    when an `after_columns` migration is pending -- otherwise as given, so
+///    a CHECK on a new column the rows break is refused here, as in rc.20;
 /// 3. `migrate()` the `after_columns` pass;
 /// 4. only when step 2 held back a CHECK or a foreign key on a column it
 ///    added (`EnsureResult::deferred_checks`), `ensure_schema()` again, which
@@ -193,9 +204,13 @@ struct StartupResult {
 /// nothing to wait for costs the three passes and one `ensure_schema()`.
 /// For a model that holds back only one kind, the same as by hand:
 ///
+///     DiffOptions hold;
+///     hold.hold_back_for_backfill = true;  // only with a backfill to run
 ///     migrate(db, all, {.phase = MigrationPhase::before_schema});
-///     ensure_schema(db, model);
+///     ensure_schema(db, model, hold);
 ///     migrate(db, all, {.phase = MigrationPhase::after_columns});
+///     // WARNING: if the run above also deferred a key for the seed, this
+///     // call refuses it -- use migrate_and_ensure() for that model.
 ///     ensure_schema(db, model);  // only when a CHECK was held back
 ///     migrate(db, all, {.phase = MigrationPhase::after_schema});
 ///     ensure_schema(db, model);  // only when a key was deferred

@@ -2352,6 +2352,40 @@ namespace {
     }
 }
 
+/// Whether the rows still break one arriving constraint, as the settled diff
+/// left its operation. An `add_check` or `add_foreign_key` is the constraint
+/// alone, and its severity says. A rebuild may be destructive for some other
+/// reason, so the constraint's own probes are asked again: it still breaks
+/// where a count is not zero, where one cannot be asked, and where it has no
+/// probe to ask -- it cannot be asked beforehand.
+[[nodiscard]] bool still_breaks(driver::Connection& connection, const SchemaOperation& op,
+                                const ArrivingConstraint& arriving) {
+    if (op.severity != Severity::destructive) {
+        return false;
+    }
+    if (op.kind != OperationKind::rebuild_table || arriving.probes.empty()) {
+        return true;
+    }
+    for (const auto& probe : arriving.probes) {
+        try {
+            auto stmt = connection.prepare(probe.count_sql);
+            if (!stmt->step() || stmt->get_int64(0) != 0) {
+                return true;
+            }
+        } catch (const query_error&) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] const ArrivingConstraint* arriving_named(
+    const std::vector<ArrivingConstraint>& list, std::string_view name) {
+    const auto it = std::ranges::find_if(
+        list, [&](const ArrivingConstraint& a) { return a.name == name; });
+    return it == list.end() ? nullptr : &*it;
+}
+
 /// The new foreign keys a run holds back. Each is new to a table that
 /// already has rows, and the settled diff still finds it destructive:
 ///
@@ -2360,9 +2394,10 @@ namespace {
 ///   table has a row the empty table cannot satisfy. Added after the seed, it
 ///   goes in. A key into another schema is never one: this run creates
 ///   nothing there.
-/// - It names a column the same run adds (SCH-0044): every row takes the
-///   column's default there, which references nothing. An `after_columns`
-///   migration backfills the rows, and the next run adds it.
+/// - Under `backfill` (`DiffOptions::hold_back_for_backfill`), it names a
+///   column the same run adds (SCH-0044), whose default the rows would
+///   reference nothing with. An `after_columns` migration backfills the
+///   rows, and the next run adds it.
 /// - It is in `held`: the key the first pass of `migrate_and_ensure()`
 ///   deferred for the seed, which its pass after the backfill keeps waiting,
 ///   though the table it references is no longer new to that run.
@@ -2371,7 +2406,7 @@ namespace {
 /// gives up a live key, which no seed or backfill makes safer to give up.
 [[nodiscard]] std::vector<DeferredForeignKey> deferrable_keys(
     driver::Connection& connection, const Model& model, const SchemaSnapshot& snapshot,
-    const SchemaDiff& diff, const std::vector<DeferredForeignKey>& held) {
+    const SchemaDiff& diff, const std::vector<DeferredForeignKey>& held, bool backfill) {
     std::set<std::string> created;
     for (const auto& op : diff.operations) {
         if (op.kind == OperationKind::create_table) {
@@ -2399,8 +2434,8 @@ namespace {
                 continue;
             }
             std::vector<std::string> arriving;
-            if (std::ranges::find(op.arriving_foreign_keys, fk.name) !=
-                op.arriving_foreign_keys.end()) {
+            const auto* candidate = arriving_named(op.arriving_foreign_keys, fk.name);
+            if (backfill && candidate != nullptr && still_breaks(connection, op, *candidate)) {
                 for (const auto& column : fk.columns) {
                     if (live->find_column(column) == nullptr) {
                         arriving.push_back(column);
@@ -2417,21 +2452,24 @@ namespace {
                 continue;
             }
             keys.push_back(DeferredForeignKey{wanted->name, fk.name, fk.referenced_table,
-                                              std::move(arriving), seed});
+                                              std::move(arriving), seed,
+                                              fk.referenced_schema});
         }
     }
     return keys;
 }
 
-/// The new CHECKs a run holds back (SCH-0044): each names a column the same
-/// run adds, and the settled diff still finds the operation adding it
-/// destructive -- the rows, at the column's default, break it, or could not
-/// be asked. An `after_columns` migration backfills them, and the next run
-/// adds the CHECK, asking the rows again. Which CHECKs qualify is the
-/// differ's to say (`SchemaOperation::arriving_checks`): never one on a
-/// column already there, nor one replacing a live CHECK under its name.
-[[nodiscard]] std::vector<DeferredCheck> deferrable_checks(const Model&      model,
-                                                           const SchemaDiff& diff) {
+/// The new CHECKs a run holds back under `DiffOptions::hold_back_for_backfill`
+/// (SCH-0044): each names a column the same run adds, and the rows, at the
+/// column's default, still break it -- or it cannot be asked. Its own probes
+/// decide, not the rebuild it comes with. An `after_columns` migration
+/// backfills the rows, and the next run adds the CHECK, asking them again.
+/// Which CHECKs qualify is the differ's to say
+/// (`SchemaOperation::arriving_checks`): never one on a column already there,
+/// nor one replacing a live CHECK under its name.
+[[nodiscard]] std::vector<DeferredCheck> deferrable_checks(driver::Connection& connection,
+                                                           const Model&        model,
+                                                           const SchemaDiff&   diff) {
     std::vector<DeferredCheck> checks;
     for (const auto& op : diff.operations) {
         if (op.severity != Severity::destructive || op.arriving_checks.empty()) {
@@ -2441,19 +2479,23 @@ namespace {
         if (wanted == nullptr) {
             continue;
         }
-        for (const auto& name : op.arriving_checks) {
+        for (const auto& arriving : op.arriving_checks) {
+            if (!still_breaks(connection, op, arriving)) {
+                continue;
+            }
             std::string expression;
             for (const auto& check : wanted->checks) {
-                if (check.name == name) {
+                if (check.name == arriving.name) {
                     expression = check.expression;
                 }
             }
             for (const auto& column : wanted->columns) {
-                if (column.check && column_check_name(wanted->name, column.name) == name) {
+                if (column.check &&
+                    column_check_name(wanted->name, column.name) == arriving.name) {
                     expression = *column.check;
                 }
             }
-            checks.push_back(DeferredCheck{wanted->name, name, std::move(expression)});
+            checks.push_back(DeferredCheck{wanted->name, arriving.name, std::move(expression)});
         }
     }
     return checks;
@@ -2496,20 +2538,34 @@ void note_deferred(SchemaDiff& diff, const std::vector<DeferredForeignKey>& keys
         return out;
     };
     for (const auto& key : keys) {
+        const auto referenced =
+            key.referenced_schema.empty()
+                ? detail::format("'{}'", key.referenced_table)
+                : detail::format("'{}'.'{}'", key.referenced_schema, key.referenced_table);
+        if (key.waits_for_seed && !key.new_columns.empty()) {
+            diff.notices.push_back(detail::format(
+                "foreign key '{}' on '{}' deferred: {} is created by this run and has no rows "
+                "yet, and the key names {} this run adds, which the rows already there take "
+                "the default in. Backfill them (an after_columns migration), seed {} (an "
+                "after_schema migration) and run ensure_schema() again, which adds the key, or "
+                "refuses it if rows still reference nothing.",
+                key.name, key.table, referenced, quoted(key.new_columns), referenced));
+            continue;
+        }
         if (key.waits_for_seed) {
             diff.notices.push_back(detail::format(
-                "foreign key '{}' on '{}' deferred: '{}' is created by this run and has no rows "
+                "foreign key '{}' on '{}' deferred: {} is created by this run and has no rows "
                 "yet. Seed it (an after_schema migration) and run ensure_schema() again, which "
                 "adds the key, or refuses it if rows still reference nothing.",
-                key.name, key.table, key.referenced_table));
+                key.name, key.table, referenced));
             continue;
         }
         diff.notices.push_back(detail::format(
             "foreign key '{}' on '{}' deferred: it names {} this run adds, and the rows "
-            "already there would reference nothing in '{}' at the default. Backfill them (an "
+            "already there would reference nothing in {} at the default. Backfill them (an "
             "after_columns migration) and run ensure_schema() again, which adds the key, or "
             "refuses it if rows still reference nothing.",
-            key.name, key.table, quoted(key.new_columns), key.referenced_table));
+            key.name, key.table, quoted(key.new_columns), referenced));
     }
     for (const auto& check : checks) {
         diff.notices.push_back(detail::format(
@@ -2526,11 +2582,14 @@ void note_deferred(SchemaDiff& diff, const std::vector<DeferredForeignKey>& keys
 template <typename Plan>
 void plan_holding_back(driver::Connection& connection, const Model& model,
                        const SchemaSnapshot& snapshot, const std::vector<DeferredForeignKey>& held,
-                       EnsureResult& result, const Plan& plan) {
+                       const DiffOptions& options, EnsureResult& result, const Plan& plan) {
     plan(model);
+    const bool backfill = options.hold_back_for_backfill;
     result.deferred_foreign_keys =
-        deferrable_keys(connection, model, snapshot, result.diff, held);
-    result.deferred_checks = deferrable_checks(model, result.diff);
+        deferrable_keys(connection, model, snapshot, result.diff, held, backfill);
+    if (backfill) {
+        result.deferred_checks = deferrable_checks(connection, model, result.diff);
+    }
     if (result.deferred_foreign_keys.empty() && result.deferred_checks.empty()) {
         return;
     }
@@ -2584,7 +2643,7 @@ EnsureResult ensure_mysql_family(driver::Connection& connection, const Model& mo
     // A key into a table this run creates waits for the next run (SCH-0039);
     // a CHECK or a key the rows break at a new column's default waits for the
     // backfill (SCH-0044).
-    plan_holding_back(connection, model, snapshot, held, result, plan);
+    plan_holding_back(connection, model, snapshot, held, options, result, plan);
     guard_destructive(result.diff, options);
 
     // Last before the first statement, and still under the lock: the copy is
@@ -2690,7 +2749,7 @@ EnsureResult ensure_sqlite(driver::Connection& connection, const Model& model,
                 // As on the MySQL family: what waits is added by the next
                 // run's rebuild, once the new table has rows (SCH-0039) or
                 // the backfill has set them (SCH-0044).
-                plan_holding_back(connection, model, snapshot, held, result, plan);
+                plan_holding_back(connection, model, snapshot, held, options, result, plan);
                 guard_destructive(result.diff, options);
 
                 if (!suspended && suspends_foreign_keys(result.diff)) {
@@ -2900,9 +2959,24 @@ StartupResult migrate_and_ensure(driver::Connection&           connection,
     auto passes = migrate_options;
 
     StartupResult result;
-    passes.phase   = MigrationPhase::before_schema;
-    result.before  = migrate(connection, migrations, passes);
-    result.schema  = ensure_schema(connection, model, schema_options);
+    passes.phase  = MigrationPhase::before_schema;
+    result.before = migrate(connection, migrations, passes);
+
+    // The first pass holds back for a backfill only when there is one to
+    // run: an after_columns migration the ledger has not recorded. Otherwise
+    // it refuses such a constraint at once, as a bare ensure_schema() does.
+    auto first = schema_options;
+    if (!first.hold_back_for_backfill &&
+        std::ranges::any_of(migrations, [](const Migration& m) {
+            return m.phase == MigrationPhase::after_columns;
+        })) {
+        const auto pending = pending_migrations(connection, migrations, migrate_options.schema);
+        first.hold_back_for_backfill = std::ranges::any_of(migrations, [&](const Migration& m) {
+            return m.phase == MigrationPhase::after_columns &&
+                   std::ranges::find(pending, m.id) != pending.end();
+        });
+    }
+    result.schema  = ensure_schema(connection, model, first);
     passes.phase   = MigrationPhase::after_columns;
     result.columns = migrate(connection, migrations, passes);
 
@@ -2912,8 +2986,9 @@ StartupResult migrate_and_ensure(driver::Connection&           connection,
     const EnsureResult* last = &result.schema;
     const bool backfilled =
         !result.schema.deferred_checks.empty() ||
-        std::ranges::any_of(result.schema.deferred_foreign_keys,
-                            [](const DeferredForeignKey& key) { return !key.waits_for_seed; });
+        std::ranges::any_of(result.schema.deferred_foreign_keys, [](const DeferredForeignKey& key) {
+            return !key.new_columns.empty();
+        });
     if (backfilled) {
         std::vector<DeferredForeignKey> seeded;
         for (const auto& key : result.schema.deferred_foreign_keys) {

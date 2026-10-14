@@ -2617,7 +2617,8 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
     // would go without it.
     std::set<const DesiredCheck*> redefining;
     for (const SnapshotCheck* live : retired) {
-        if (const DesiredCheck* by = redefined_by_model(*live, actual, desired, declares, dialect)) {
+        if (const DesiredCheck* by =
+                redefined_by_model(*live, actual, desired, declares, dialect)) {
             redefining.insert(by);
         }
     }
@@ -2783,7 +2784,7 @@ void diff_checks(SchemaDiff& diff, const Table& wanted, const SnapshotTable& act
             op.statements.push_back(
                 add_check_sql(wanted.name, check.name, check.expression, dialect));
             if (arrives) {
-                op.arriving_checks.push_back(check.name);
+                op.arriving_checks.push_back(ArrivingConstraint{check.name, op.probes});
             }
         } else {
             // One statement: the DROP, or MariaDB's MODIFY, then the ADD.
@@ -3944,7 +3945,7 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
             op.new_foreign_keys.push_back(fk.name);
         }
         if (arrives) {
-            op.arriving_foreign_keys.push_back(fk.name);
+            op.arriving_foreign_keys.push_back(ArrivingConstraint{fk.name, op.probes});
         }
         op.description =
             live != nullptr
@@ -4232,11 +4233,14 @@ void diff_foreign_keys(SchemaDiff& diff, const Table& wanted, const SnapshotTabl
         if (!reason.new_foreign_key.empty()) {
             op.new_foreign_keys.push_back(reason.new_foreign_key);
         }
+        // Each with its own reason's probes: the rebuild as a whole may be
+        // destructive for something else.
         if (!reason.arriving_check.empty()) {
-            op.arriving_checks.push_back(reason.arriving_check);
+            op.arriving_checks.push_back(ArrivingConstraint{reason.arriving_check, reason.probes});
         }
         if (!reason.arriving_foreign_key.empty()) {
-            op.arriving_foreign_keys.push_back(reason.arriving_foreign_key);
+            op.arriving_foreign_keys.push_back(
+                ArrivingConstraint{reason.arriving_foreign_key, reason.probes});
         }
         detail += detail.empty() ? "" : "; ";
         detail += reason.description;
