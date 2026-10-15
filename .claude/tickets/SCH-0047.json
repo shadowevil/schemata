@@ -1,20 +1,22 @@
 {
   "id": "SCH-0047",
   "summary": "Cut v0.1.0-rc.22",
-  "status": "in_progress",
+  "status": "done",
   "severity": "medium",
   "owner_area": "release",
   "target_patch": "v0.1.0-rc.22",
   "tags": [],
   "author": "pm",
   "created": "2026-10-14T23:51:14Z",
-  "updated": "2026-10-14T23:51:14Z",
+  "updated": "2026-10-15T00:16:56Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "453e58e"
+    ],
     "files": [],
     "tickets": [
       "SCH-0046"
     ]
   },
-  "body": "Cut v0.1.0-rc.22 (SCH-0046) for Helbreath; user authorized cutting once tests pass and Helbreath is ready.\n"
+  "body": "Cut v0.1.0-rc.22 (SCH-0046) for Helbreath; user authorized cutting once tests pass and Helbreath is ready.\n\nRelease commit 453e58e688610b7afc8019342010b65b45cbe9b4 (Cut v0.1.0-rc.22), not pushed, not tagged. CHANGELOG Unreleased renamed to v0.1.0-rc.22 -- 2026-10-14; Upgrading from rc.21 already covered all SCH-0046 points, no line over 80. rc.21 baseline e2f8e9c added to tests/upgrade/upgrade.cmake (comment + list); out/build/dual reconfigured with it. Verified on 453e58e: MSVC Debug/Release 0 warnings; ctest Debug 16/16, Release 14/14; WSL GCC Debug 8/8, Release 8/8, 0 warnings; sqlite_floor 3.34.1/3.35.5/3.37.2 each 8/8. Live counts (information_schema): 3307 hbw_accounts 14, admin_dashboard 6, characters 14, commerce 4, logistics 25, q224_control 2, world 84 (all match); 3306 hb_gamedata 9, hb_player 12, hb_world 44. No leftover schemata_test_* after the suite (one seen mid-run was cleaned by the suite itself); nothing dropped.\n\nTagged v0.1.0-rc.22 on 453e58e (dual MSVC D16/R14, GCC 8/8 x2, SQLite floors 8/8).\n"
 }
