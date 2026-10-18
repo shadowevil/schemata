@@ -43,6 +43,13 @@ void materialise(const Table& table, const driver::Statement& row, void* entity)
 /// error naming that column, not a null.
 void materialise_by_name(const Table& table, const driver::Statement& row, void* entity);
 
+/// Fill one entity from the current row, starting at result column `first`.
+///
+/// `materialise` with an offset, for a row that carries more than one entity
+/// side by side -- a join's -- where this one's columns begin part-way along.
+/// `materialise(table, row, e)` is `materialise_at(table, row, 0, e)`.
+void materialise_at(const Table& table, const driver::Statement& row, int first, void* entity);
+
 /// Fill an entity of a known type.
 template <typename T>
 void materialise_into(const Table& table, const driver::Statement& row, T& entity) {

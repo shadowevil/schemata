@@ -9,7 +9,7 @@ entities back out of a database that already exists.
 
 > **Status: usable, not yet stable.** Drivers, model, DDL, schema reader and
 > differ, `ensure_schema`/`verify_schema`, the query DSL -- filters,
-> `include()`, projection, aggregates and grouping, relationship filters,
+> `include()`, two-table joins, projection, aggregates and grouping, relationship filters,
 > set-based writes, multi-row inserts and upserts, and a typed raw-SQL escape
 > hatch -- the materialiser, the change tracker, the connection pool and
 > `Context`, and the scaffolder all work and are tested against live SQLite,
@@ -250,6 +250,31 @@ statements: the `FROM` clause stays one table, so a parent with two matching
 children still comes back once and `count()` still agrees with the row count.
 The inner predicate names members of the *related* entity; naming one of the
 queried entity is refused, because inside the subquery it is not in scope.
+
+### Joining two tables
+
+```cpp
+using schemata::col;
+
+auto friends = ctx.join<CharacterFriend, Character>(
+                      col(&CharacterFriend::other_character_id) == col(&Character::id))
+                   .where(col(&CharacterFriend::character_id) == me)
+                   .order_by(&Character::name)
+                   .take(50)
+                   .to_vector();          // std::vector<std::pair<CharacterFriend, Character>>
+
+for (const auto& [link, other] : friends) { /* other.name */ }
+```
+
+One `INNER JOIN` statement, returning both entities. The filter, extra `on()`
+terms (a multi-column key is `on()` called once per column pair) and the
+ordering may name members of either side. Every select-list column is
+aliased by side and position, so two tables that both map `id` never collide.
+`left_join<A, B>()` returns `std::pair<A, std::optional<B>>`, empty where
+nothing matched. Two different entities only -- no self-joins, no third
+table, no projection or grouping over a join, and tables in the connection's
+default schema, as with `Query<T>`. Free-function form:
+`schemata::join<A, B>(conn, model, on)`.
 
 ### Set-based writes
 

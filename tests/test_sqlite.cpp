@@ -1266,6 +1266,23 @@ SQLITE_INCLUDE_TEST(a_text_key_that_matches_exactly_still_loads)
 SQLITE_INCLUDE_TEST(any_does_not_pay_for_an_include)
 
 // ---------------------------------------------------------------------------
+// Two-table joins (SCH-0049), run identically against every engine
+// ---------------------------------------------------------------------------
+
+#include "join_roundtrip.h"
+
+#define SQLITE_JOIN_TEST(name) TEST(sqlite, name) { sch_test::join_roundtrip::name([] { return schemata::sqlite(":memory:"); }); }
+
+SQLITE_JOIN_TEST(fifty_friends_with_names_in_one_statement)
+SQLITE_JOIN_TEST(colliding_columns_land_on_their_own_side)
+SQLITE_JOIN_TEST(a_filter_on_either_side_narrows)
+SQLITE_JOIN_TEST(order_and_take_page_the_join)
+SQLITE_JOIN_TEST(an_empty_join_returns_no_rows)
+SQLITE_JOIN_TEST(a_multi_column_key_joins_on_every_column)
+SQLITE_JOIN_TEST(a_left_join_keeps_unmatched_rows_empty)
+SQLITE_JOIN_TEST(a_member_of_neither_side_is_refused)
+
+// ---------------------------------------------------------------------------
 // The table rebuild. SQLite only: no other engine needs one
 // ---------------------------------------------------------------------------
 
