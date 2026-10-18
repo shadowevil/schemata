@@ -1,0 +1,21 @@
+{
+  "id": "SCH-0050",
+  "summary": "Cut v0.1.0-rc.23",
+  "status": "in_progress",
+  "severity": "medium",
+  "owner_area": "release",
+  "target_patch": "v0.1.0-rc.23",
+  "tags": [],
+  "author": "pm",
+  "created": "2026-10-18T05:34:42Z",
+  "updated": "2026-10-18T05:34:42Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "SCH-0048",
+      "SCH-0049"
+    ]
+  },
+  "body": "Cut v0.1.0-rc.23 (SCH-0048, SCH-0049) for Helbreath R47/R48; user authorized cutting once tests pass and Helbreath is ready.\n"
+}

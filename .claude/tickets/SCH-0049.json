@@ -1,0 +1,22 @@
+{
+  "id": "SCH-0049",
+  "summary": "Joined select: two-table JOIN returning both tables' columns (R48, optional)",
+  "status": "done",
+  "severity": "low",
+  "owner_area": "query",
+  "target_patch": "v0.1.0-rc.23",
+  "tags": [],
+  "author": "peer",
+  "created": "2026-10-18T03:25:30Z",
+  "updated": "2026-10-18T05:34:42Z",
+  "links": {
+    "commits": [
+      "739a03f",
+      "1e18d40",
+      "9ac8a67"
+    ],
+    "files": [],
+    "tickets": []
+  },
+  "body": "From Helbreath SDL3 (R48, low, optional). A world entry reads character_friends / character_ignores rows (character_id = X), then each other_character_id's name from characters. Helbreath will use where::in for the IN-list form; this ticket is only the join half: a select over character_friends JOIN characters ON other_character_id = characters.id, filtered on character_id, returning both tables' columns.\n\nAcceptance: a 50-friend list with names in one statement.\n\nTriage: optional per the peer; a workaround exists (where::in). Filed open pending the user's call on scope (a join API is a larger query-surface design).\n\nUser approved building it (2026-10-17). Started in a worktree in parallel with SCH-0048.\n\nReview round 2 CLEAN (1e18d40); merged into main as 9ac8a67 (CHANGELOG conflict resolved, both sections kept).\n"
+}
