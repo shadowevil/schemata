@@ -17,6 +17,7 @@
 #include <string_view>
 #include <vector>
 
+#include <schemata/context/context.h>
 #include <schemata/core/error.h>
 #include <schemata/driver/driver.h>
 #include <schemata/model/entity.h>
@@ -322,6 +323,83 @@ inline void a_member_of_neither_side_is_refused(const OpenFn& open) {
     auto bare =
         schemata::join<CharacterFriend, Character>(*db, friends_model(), schemata::Predicate{});
     CHECK_THROWS_AS((void)bare.to_vector(), schemata::query_build_error);
+}
+
+inline void skip_without_take_pages_from_the_offset(const OpenFn& open) {
+    auto db = open();
+    seed_friends(*db);
+
+    const auto rows = schemata::join<CharacterFriend, Character>(*db, friends_model(), friend_on())
+                          .where(col(&CharacterFriend::character_id) == std::int64_t{1})
+                          .order_by(&Character::id)
+                          .skip(45)
+                          .to_vector();
+    CHECK_EQ(rows.size(), std::size_t{5});
+    CHECK_EQ(rows.front().second.id, std::int64_t{47});
+    CHECK_EQ(rows.back().second.id, std::int64_t{51});
+}
+
+inline void count_ignores_take_and_skip(const OpenFn& open) {
+    auto db = open();
+    seed_friends(*db);
+
+    const auto q = schemata::join<CharacterFriend, Character>(*db, friends_model(), friend_on())
+                       .where(col(&CharacterFriend::character_id) == std::int64_t{1})
+                       .order_by(&Character::id)
+                       .take(3)
+                       .skip(10);
+    CHECK_EQ(q.to_vector().size(), std::size_t{3});
+    CHECK_EQ(q.count(), std::int64_t{50});
+}
+
+inline void a_context_joins_and_left_joins(const OpenFn& open) {
+    auto db = open();
+    seed_friends(*db);
+    schemata::Context ctx(*db, friends_model());
+
+    const auto inner = ctx.join<CharacterFriend, Character>(friend_on())
+                           .where(col(&CharacterFriend::character_id) == std::int64_t{2})
+                           .order_by(&CharacterFriend::id)
+                           .to_vector();
+    CHECK_EQ(inner.size(), std::size_t{3});
+    CHECK_EQ(inner[0].second.name, std::string("c01"));
+
+    const auto left = ctx.left_join<CharacterFriend, Character>(friend_on())
+                          .where(col(&CharacterFriend::character_id) == std::int64_t{2})
+                          .order_by(&CharacterFriend::id)
+                          .to_vector();
+    CHECK_EQ(left.size(), std::size_t{4});
+    CHECK(!left[3].second.has_value());
+    const auto all = ctx.left_join<CharacterFriend, Character>(friend_on()).count();
+    CHECK_EQ(all, std::int64_t{54});
+}
+
+inline void a_left_join_filter_on_the_right_drops_unmatched_rows(const OpenFn& open) {
+    // WHERE semantics: a where() on B's columns is applied after the join,
+    // so the rows with no B (NULL there) fail it and are dropped.
+    auto db = open();
+    seed_friends(*db);
+
+    const auto filtered =
+        schemata::left_join<CharacterFriend, Character>(*db, friends_model(), friend_on())
+            .where(col(&CharacterFriend::character_id) == std::int64_t{2})
+            .where(col(&Character::level) >= 50)
+            .to_vector();
+    CHECK_EQ(filtered.size(), std::size_t{1});
+    CHECK_EQ(filtered[0].second->id, std::int64_t{1});
+
+    // The same condition in on() narrows which B matches and keeps every A.
+    const auto kept =
+        schemata::left_join<CharacterFriend, Character>(*db, friends_model(), friend_on())
+            .on(col(&Character::level) >= 50)
+            .where(col(&CharacterFriend::character_id) == std::int64_t{2})
+            .order_by(&CharacterFriend::id)
+            .to_vector();
+    CHECK_EQ(kept.size(), std::size_t{4});
+    CHECK(kept[0].second.has_value());
+    CHECK(!kept[1].second.has_value());
+    CHECK(!kept[2].second.has_value());
+    CHECK(!kept[3].second.has_value());
 }
 
 } // namespace sch_test::join_roundtrip

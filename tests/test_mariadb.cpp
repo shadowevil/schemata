@@ -668,6 +668,10 @@ MARIADB_JOIN_TEST(an_empty_join_returns_no_rows)
 MARIADB_JOIN_TEST(a_multi_column_key_joins_on_every_column)
 MARIADB_JOIN_TEST(a_left_join_keeps_unmatched_rows_empty)
 MARIADB_JOIN_TEST(a_member_of_neither_side_is_refused)
+MARIADB_JOIN_TEST(skip_without_take_pages_from_the_offset)
+MARIADB_JOIN_TEST(count_ignores_take_and_skip)
+MARIADB_JOIN_TEST(a_context_joins_and_left_joins)
+MARIADB_JOIN_TEST(a_left_join_filter_on_the_right_drops_unmatched_rows)
 
 // ---------------------------------------------------------------------------
 // Ordered migrations, run identically against every engine

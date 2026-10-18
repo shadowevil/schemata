@@ -22,7 +22,10 @@ friend, or hand-written SQL through `from_sql()`: `include()` and
   a join with no `ON` condition.
 - **`left_join<A, B>()`** and `Context::left_join<A, B>(on)` return
   `std::pair<A, std::optional<B>>`, empty where nothing matched (read from a
-  NULL in `B`'s key; a keyless `B` is refused).
+  NULL in `B`'s key; a keyless `B` is refused). A `where()` on `B`'s columns
+  has WHERE semantics: it runs after the join, so it drops the rows with no
+  matching `B`. To keep them, put the condition in `on()` instead, which
+  narrows which `B` matches: `.on(col(&B::level) >= 50)`.
 - **Column-name collisions** are aliased: every select-list column is
   `AS "l<n>"` or `AS "r<n>"` by side and position.
 - **Not supported:** self-joins (one entity on both sides; refused at compile
@@ -39,6 +42,7 @@ Nothing to change: every existing signature is unchanged. ABI: new
 functions (`materialise_at`, `JoinPlan`), no changed struct layout. A program
 that defines its own `join` or `left_join` in a namespace it opens alongside
 `using namespace schemata;` may see an ambiguity.
+
 ## v0.1.0-rc.22 -- 2026-10-14
 
 ### A before_seed hook in migrate_and_ensure() (SCH-0046)
