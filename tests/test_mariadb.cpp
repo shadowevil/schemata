@@ -653,6 +653,27 @@ MARIADB_INCLUDE_TEST(a_text_key_that_matches_exactly_still_loads)
 MARIADB_INCLUDE_TEST(any_does_not_pay_for_an_include)
 
 // ---------------------------------------------------------------------------
+// Two-table joins (SCH-0049), run identically against every engine
+// ---------------------------------------------------------------------------
+
+#include "join_roundtrip.h"
+
+#define MARIADB_JOIN_TEST(name) TEST(mariadb, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MARIADB_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::join_roundtrip::name([&scratch] { return scratch.connect(); }); }
+
+MARIADB_JOIN_TEST(fifty_friends_with_names_in_one_statement)
+MARIADB_JOIN_TEST(colliding_columns_land_on_their_own_side)
+MARIADB_JOIN_TEST(a_filter_on_either_side_narrows)
+MARIADB_JOIN_TEST(order_and_take_page_the_join)
+MARIADB_JOIN_TEST(an_empty_join_returns_no_rows)
+MARIADB_JOIN_TEST(a_multi_column_key_joins_on_every_column)
+MARIADB_JOIN_TEST(a_left_join_keeps_unmatched_rows_empty)
+MARIADB_JOIN_TEST(a_member_of_neither_side_is_refused)
+MARIADB_JOIN_TEST(skip_without_take_pages_from_the_offset)
+MARIADB_JOIN_TEST(count_ignores_take_and_skip)
+MARIADB_JOIN_TEST(a_context_joins_and_left_joins)
+MARIADB_JOIN_TEST(a_left_join_filter_on_the_right_drops_unmatched_rows)
+
+// ---------------------------------------------------------------------------
 // Ordered migrations, run identically against every engine
 // ---------------------------------------------------------------------------
 

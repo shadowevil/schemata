@@ -48,6 +48,7 @@ add_library(sch_core STATIC
     driver/statement_kind.cpp
     model/model.cpp
     query/bulk.cpp
+    query/join.cpp
     query/materialise.cpp
     query/named_table.cpp
     query/plan.cpp
@@ -115,6 +116,7 @@ target_sources(sch_core PUBLIC
         "${PROJECT_SOURCE_DIR}/include/schemata/model/entity.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/model/model.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/query/bulk.h"
+        "${PROJECT_SOURCE_DIR}/include/schemata/query/join.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/query/materialise.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/query/plan.h"
         "${PROJECT_SOURCE_DIR}/include/schemata/query/query.h"

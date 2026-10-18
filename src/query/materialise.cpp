@@ -182,15 +182,20 @@ Value read_column(const driver::Statement& row, int index, ColumnType type) {
 }
 
 void materialise(const Table& table, const driver::Statement& row, void* entity) {
+    materialise_at(table, row, 0, entity);
+}
+
+void materialise_at(const Table& table, const driver::Statement& row, int first,
+                    void* entity) {
     // Checked once rather than trusted: fed a statement with fewer columns,
     // the SQLite driver's accessors have no bounds check and quietly yield
     // NULL, while the MySQL driver throws std::out_of_range -- an unmapped
     // type outside the D11 hierarchy. Neither is a useful answer.
-    if (row.column_count() < static_cast<int>(table.columns.size())) {
+    if (first < 0 || row.column_count() - first < static_cast<int>(table.columns.size())) {
         throw query_build_error(detail::format(
             "schemata: '{}' has {} mapped column(s) but the result has {}; "
             "the statement does not select what this entity maps",
-            table.name, table.columns.size(), row.column_count()));
+            table.name, table.columns.size(), row.column_count() - (first < 0 ? 0 : first)));
     }
 
     for (std::size_t i = 0; i < table.columns.size(); ++i) {
@@ -203,7 +208,7 @@ void materialise(const Table& table, const driver::Statement& row, void* entity)
                 "schemata: column '{}.{}' has no accessor and cannot be materialised",
                 table.name, column.name));
         }
-        read_into(table, column, row, static_cast<int>(i), entity);
+        read_into(table, column, row, first + static_cast<int>(i), entity);
     }
 }
 
