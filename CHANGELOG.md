@@ -3,7 +3,7 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## Unreleased
+## v0.1.0-rc.24 -- 2026-10-18
 
 ### Joins by table and column name, across schemas (SCH-0051)
 
@@ -21,7 +21,7 @@ resolves tables through `find<A>()` and names them unqualified.
   row at a time, and `RowView::get_text()` returns views.
 - **`JoinSpec`**: `left` and `right` (`JoinTable`: `target`, `table`,
   `columns`, `alias`), `kind` (`JoinKind::inner` or `left`), `on` (a list of
-  `JoinOn{left_column, right_column}` equalities, ANDed) and `on_filter`
+  `JoinOn{left, right}` equalities, ANDed) and `on_filter`
   (further `ON` terms, as a `RowFilter`).
 - **Schema targets:** each side has its own `TableTarget`, so two schemas on
   one connection can be joined on MySQL and MariaDB with no `USE` sent. On
@@ -47,6 +47,8 @@ resolves tables through `find<A>()` and names them unqualified.
   types them, side by side, as `select_rows()` does. An empty column list then
   means every mapped column, and an empty order means each modelled side's key.
   Without a model an empty column list is refused.
+- **Order:** with neither side modelled and no `order_by`, there is no
+  `ORDER BY`, so `LIMIT`/`OFFSET` pages have no fixed order.
 - Also refused with `query_build_error`: an empty `on`, an alias holding a dot,
   and an unknown column against the model. A table the schema does not have
   surfaces as the engine's error.

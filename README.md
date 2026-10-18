@@ -506,6 +506,8 @@ auto name_at = rows.column_index(schemata::JoinSide::right, "name");
   does, as `select_rows()` does. An empty `on`, an unknown column or qualifier,
   and (without a model) an empty column list are refused with
   `query_build_error`. SQLite refuses a target schema with `schema_error`.
+- With neither side modelled and no `order_by`, there is no `ORDER BY`, so
+  `LIMIT`/`OFFSET` pages have no fixed order.
 
 ### When the builder is not enough
 

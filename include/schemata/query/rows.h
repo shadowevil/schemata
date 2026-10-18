@@ -866,7 +866,8 @@ struct JoinReadOptions {
     /// The order, first column first, each named as a filter names one
     /// (`"characters.name"`). Empty is the key of each side the model holds,
     /// left first, ascending, in the overload taking a model; otherwise no
-    /// `ORDER BY` at all.
+    /// `ORDER BY` at all. With neither side modelled and no `order_by`,
+    /// `LIMIT`/`OFFSET` pages therefore have no fixed order.
     std::vector<OrderBy> order_by{};
 
     /// `LIMIT ?`, bound; unset reads every row.

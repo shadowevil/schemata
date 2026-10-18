@@ -41,6 +41,7 @@ find_package(Git REQUIRED)
 #   a57b643  v0.1.0-rc.20, the last before a migration could run after new columns
 #   e2f8e9c  v0.1.0-rc.21, the last before migrate_and_ensure() had a before_seed hook
 #   453e58e  v0.1.0-rc.22, the last before a delete could take a limit or a query a join
+#   3e898d7  v0.1.0-rc.23, the last before the rows API could join by table name
 #
 # A cache variable, so a build directory configured before a baseline was
 # added keeps its old list until it is given the new one.
@@ -66,6 +67,7 @@ set(SCHEMATA_UPGRADE_BASELINES
     "a57b643036eec0c8f96a808ea7306977cf9ff7b4"
     "e2f8e9cf718f2fa503f4404d51eb16b5a15341de"
     "453e58e688610b7afc8019342010b65b45cbe9b4"
+    "3e898d7cb466fd830db876e7433b9d447d90e23d"
     CACHE STRING "Commits whose databases this build must take over")
 
 set(_upgrade_root "${CMAKE_BINARY_DIR}/upgrade")
