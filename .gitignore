@@ -86,3 +86,6 @@ Thumbs.db
 
 # The ticket CLI writes through a short-lived .tmp file; a killed run can leave one behind.
 .claude/tickets/*.tmp
+
+# Project-local scratch (system temp folders are off limits on this machine).
+.claude/scratch/

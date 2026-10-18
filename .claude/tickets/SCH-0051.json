@@ -1,0 +1,20 @@
+{
+  "id": "SCH-0051",
+  "summary": "Name-based, schema-targeted join in the rows API (R49)",
+  "status": "in_progress",
+  "severity": "medium",
+  "owner_area": "query",
+  "target_patch": "v0.1.0-rc.24",
+  "tags": [],
+  "author": "peer",
+  "created": "2026-10-18T15:00:51Z",
+  "updated": "2026-10-18T15:00:51Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "SCH-0049"
+    ]
+  },
+  "body": "From Helbreath SDL3 (R49, low-medium; blocks adopting SCH-0049). Vendoring rc.23.\n\nGap (from rc.23 join.h / join.cpp):\n(1) JoinQuery<A,B> resolves tables via model.find<A>()/find<B>() and builds ON/WHERE from member pointers. Helbreath builds models at run time (table_builder -> model.add_table) with no C++ entity types, so find<A>() throws. There is no join by table and column NAME, as select_rows/RowFilter offer.\n(2) No schema target: append_from emits quote_identifier(table) with no schema and no TableTarget, so it reads the session default schema. Helbreath sessions stay on information_schema and every table is qualified (R19/R29).\n\nAsk: a name-based join in the rows API, e.g. select_rows(conn, JoinSpec{left {schema/target, table}, right {schema/target, table}, kind inner|left, on = {(\"left_col\",\"right_col\"), ...}}, RowFilter naming \"table.column\", order/limit), returning rows with both tables' columns (string_view cells as R33). Cross-schema allowed (two physical schemas on one connection).\n\nAcceptance: from a session defaulted to information_schema, hb_player.character_friends JOIN hb_player.characters ON character_friends.other_character_id = characters.id WHERE character_friends.character_id = ? returns a 50-row list with names in one statement; the statement cache keeps its entries; a left join keeps unmatched left rows.\n"
+}
