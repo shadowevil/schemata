@@ -673,6 +673,17 @@ MARIADB_JOIN_TEST(count_ignores_take_and_skip)
 MARIADB_JOIN_TEST(a_context_joins_and_left_joins)
 MARIADB_JOIN_TEST(a_left_join_filter_on_the_right_drops_unmatched_rows)
 
+// Joins by table and column name (SCH-0051)
+#include "rows_join_roundtrip.h"
+
+#define MARIADB_ROWS_JOIN_TEST(name) TEST(mariadb, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MARIADB_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::rows_join_roundtrip::name([&scratch] { return scratch.connect(); }); }
+
+MARIADB_ROWS_JOIN_TEST(a_join_by_name_reads_fifty_friends_with_names)
+MARIADB_ROWS_JOIN_TEST(a_left_join_by_name_keeps_unmatched_left_rows)
+MARIADB_ROWS_JOIN_TEST(join_by_name_keeps_colliding_columns_apart)
+MARIADB_ROWS_JOIN_TEST(join_by_name_orders_and_pages)
+MARIADB_ROWS_JOIN_TEST(join_by_name_refusals)
+
 // ---------------------------------------------------------------------------
 // Ordered migrations, run identically against every engine
 // ---------------------------------------------------------------------------
@@ -862,6 +873,7 @@ MARIADB_ROWS_TEST(a_context_reads_and_writes_by_name)
 
 // What the MySQL family alone does with them.
 MARIADB_TEST(rows_by_name_reach_a_named_schema_without_moving_the_session)
+MARIADB_TEST(a_join_by_name_reaches_two_named_schemas_from_information_schema)
 MARIADB_TEST(an_update_counts_the_rows_it_matched_with_or_without_found_rows)
 MARIADB_TEST(starts_with_reads_a_range_of_the_columns_index)
 MARIADB_TEST(insert_row_reads_a_tables_generated_key_once_per_connection)

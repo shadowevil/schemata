@@ -279,6 +279,8 @@ predicate is accepted, as a filtered cross join. Two different entities only
 -- no self-joins, no third table, no projection or grouping over a join, and
 tables in the connection's default schema, as with `Query<T>`.
 Free-function form: `schemata::join<A, B>(conn, model, on)`.
+For a model built at run time, or tables in other schemas, the rows API joins
+by table and column name instead: see `JoinSpec` below.
 
 ### Set-based writes
 
@@ -463,6 +465,47 @@ half short text) took about 0.9 ms through `select_rows()` and 0.55 ms through
 1 ms. `Value` hands its text or bytes over without a copy with
 `std::move(v).take_text()`, `take_blob()` or `take()`. See
 `<schemata/query/rows.h>`.
+
+A join by name, `JoinSpec`, reads two tables in one statement, each in its own
+target schema, so one connection can join across two schemas. It needs no C++
+entity types:
+
+```cpp
+schemata::TableTarget player;
+player.schema = "hb_player";                         // the session can stay on information_schema
+
+schemata::JoinSpec friends;
+friends.left  = {player, "character_friends", {"id", "other_character_id"}};
+friends.right = {player, "characters", {"id", "name"}};
+friends.kind  = schemata::JoinKind::inner;           // or left
+friends.on    = {{"other_character_id", "id"}};      // left column = right column, ANDed
+
+schemata::JoinReadOptions read;
+read.order_by = {schemata::OrderBy::asc("characters.name")};
+auto rows = schemata::select_rows(*db, friends,
+                                  where::eq("character_friends.character_id", me), read);
+// rows.columns: "character_friends.id", "character_friends.other_character_id",
+//               "characters.id", "characters.name"; rows.right_begin == 2
+auto name_at = rows.column_index(schemata::JoinSide::right, "name");
+```
+
+- Filters, orders and `on_filter` name a column as `"<alias>.<column>"`. The
+  alias is the side's table unless `JoinTable::alias` sets one. Both sides may
+  have an `id`. The same table name in two schemas needs an alias on one side,
+  and is refused without one. A bare column is taken only when a model holds
+  both tables and exactly one of them maps the column. Anywhere else it is
+  refused as ambiguous.
+- The statement calls the sides `l` and `r`, whatever their aliases, so one
+  shape of join is one statement text and the cache lends it again.
+- A left join keeps every left row, and an unmatched row's right cells are
+  NULL. A `filter` on a right column is a WHERE, so it drops those rows. Put
+  the condition in `JoinSpec::on_filter` to keep them.
+- `for_each_row(*db, friends, filter, read, fn)` reads it a row at a time, and
+  `RowView::get_text()` returns views.
+- The overloads taking a model check names against it and type values as it
+  does, as `select_rows()` does. An empty `on`, an unknown column or qualifier,
+  and (without a model) an empty column list are refused with
+  `query_build_error`. SQLite refuses a target schema with `schema_error`.
 
 ### When the builder is not enough
 

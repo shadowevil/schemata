@@ -1286,6 +1286,17 @@ SQLITE_JOIN_TEST(count_ignores_take_and_skip)
 SQLITE_JOIN_TEST(a_context_joins_and_left_joins)
 SQLITE_JOIN_TEST(a_left_join_filter_on_the_right_drops_unmatched_rows)
 
+// Joins by table and column name (SCH-0051)
+#include "rows_join_roundtrip.h"
+
+#define SQLITE_ROWS_JOIN_TEST(name) TEST(sqlite, name) { sch_test::rows_join_roundtrip::name([] { return schemata::sqlite(":memory:"); }); }
+
+SQLITE_ROWS_JOIN_TEST(a_join_by_name_reads_fifty_friends_with_names)
+SQLITE_ROWS_JOIN_TEST(a_left_join_by_name_keeps_unmatched_left_rows)
+SQLITE_ROWS_JOIN_TEST(join_by_name_keeps_colliding_columns_apart)
+SQLITE_ROWS_JOIN_TEST(join_by_name_orders_and_pages)
+SQLITE_ROWS_JOIN_TEST(join_by_name_refusals)
+
 // ---------------------------------------------------------------------------
 // The table rebuild. SQLite only: no other engine needs one
 // ---------------------------------------------------------------------------

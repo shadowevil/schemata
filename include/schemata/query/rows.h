@@ -19,6 +19,7 @@
 #include <schemata/core/value.h>
 #include <schemata/driver/driver.h>
 #include <schemata/model/model.h>
+#include <schemata/query/join_kind.h>
 #include <schemata/query/table_target.h>
 #include <schemata/sql/dialect.h>
 #include <schemata/sql/expr.h>
@@ -766,5 +767,201 @@ std::int64_t delete_rows(driver::Connection& connection, std::string_view table,
 std::int64_t delete_rows(driver::Connection& connection, const Model& model,
                          std::string_view table, const RowFilter& filter,
                          const DeleteLimit& limit, const TableTarget& target = {});
+
+// ---------------------------------------------------------------------------
+// Joins by name
+// ---------------------------------------------------------------------------
+
+/// One side of a `JoinSpec`: a table, the schema it is in, the columns read
+/// from it, and the name filters and orders call it by.
+struct JoinTable {
+    /// The schema the table is in, as for every call of this header: empty
+    /// for the connection's default schema. Each side has its own, so the two
+    /// tables can be in two schemas of one connection. Refused on SQLite with
+    /// `schema_error`, as everywhere (`TableTarget`).
+    TableTarget target{};
+
+    /// The table: a bare name, quoted as one name.
+    std::string table{};
+
+    /// The columns read from this side, in order. Empty means every column
+    /// the model maps on the table, in the overload taking a model that holds
+    /// it, and is refused otherwise -- as `select_rows()` refuses it. A column
+    /// named twice is refused.
+    std::vector<std::string> columns{};
+
+    /// What a filter, an order or a result column calls this side:
+    /// `"<alias>.<column>"`. Empty, the default, is `table`. Give one side an
+    /// alias where both sides have the same table name -- one table in two
+    /// schemas -- which is refused otherwise. Compared without regard to ASCII
+    /// case, and may not hold a dot. Never sent: the statement calls the two
+    /// sides `l` and `r` whatever their aliases, so one shape of join is one
+    /// statement text.
+    std::string alias{};
+};
+
+/// A column of the left side equal to a column of the right side: one term of
+/// a join's `ON`. Each is a bare column of its own side, not qualified.
+struct JoinOn {
+    std::string left{};
+    std::string right{};
+};
+
+/// A two-table join by table and column name: what `select_rows()` and
+/// `for_each_row()` take in place of a table.
+///
+///     schemata::TableTarget player;
+///     player.schema = "hb_player";
+///     schemata::JoinSpec friends;
+///     friends.left  = {player, "character_friends", {"id", "other_character_id"}};
+///     friends.right = {player, "characters", {"id", "name"}};
+///     friends.on    = {{"other_character_id", "id"}};
+///     auto rows = schemata::select_rows(*db, friends,
+///                                       where::eq("character_friends.character_id", me));
+///     // rows.columns: "character_friends.id", "character_friends.other_character_id",
+///     //               "characters.id", "characters.name"
+///
+/// One statement:
+///
+///     SELECT l.c1 AS l0, ..., r.c1 AS r0, ...
+///       FROM [schema.]left AS l {INNER|LEFT} JOIN [schema.]right AS r
+///         ON l.a = r.b [AND ...] [AND <on_filter>]
+///      [WHERE <filter>] [ORDER BY ...] [LIMIT ? [OFFSET ?]]
+///
+/// **Naming a column** in a filter, an order or `on_filter`:
+/// `"<alias>.<column>"`, the alias being the side's (`JoinTable::alias`, or its
+/// table). That is unambiguous whatever the tables are called and whatever
+/// columns they share: both sides may have an `id`, and both may be one table
+/// name in two schemas as long as one side has an alias. A bare `"column"` is
+/// taken only where the overload takes a model that holds both tables and
+/// exactly one of them maps the column; anywhere else it is refused as
+/// ambiguous, with `query_build_error`. A qualifier naming neither side is
+/// refused too.
+///
+/// **Left join:** every left row is kept; where no right row matched, every
+/// right-side cell reads as NULL (`RowView::is_null()`, or a null `Value`).
+/// Test a right column that is never NULL in a stored row -- its key -- to tell
+/// the two apart. A `filter` on a right column is a WHERE, not an ON: it runs
+/// after the join, so it drops the rows with no right match. To keep them, put
+/// the condition in `on_filter`, which narrows which right row matches.
+struct JoinSpec {
+    JoinTable left{};
+    JoinTable right{};
+    JoinKind  kind = JoinKind::inner;
+
+    /// The column equalities, combined with AND: one for a single-column key,
+    /// several for a composite one. Empty is refused: a join with no `ON` is a
+    /// cross join, never what a join meant.
+    std::vector<JoinOn> on{};
+
+    /// More of the `ON` condition, ANDed after `on`, naming columns as a
+    /// filter does: `where::ge("characters.level", 50)`. For a left join, the
+    /// place for a condition on the right side that should not drop left rows.
+    RowFilter on_filter{};
+};
+
+/// How a join is read: the order and how many rows. As `ReadOptions`, less the
+/// target, which each side of the `JoinSpec` carries.
+struct JoinReadOptions {
+    /// The order, first column first, each named as a filter names one
+    /// (`"characters.name"`). Empty is the key of each side the model holds,
+    /// left first, ascending, in the overload taking a model; otherwise no
+    /// `ORDER BY` at all.
+    std::vector<OrderBy> order_by{};
+
+    /// `LIMIT ?`, bound; unset reads every row.
+    std::optional<std::size_t> limit{};
+
+    /// `OFFSET ?`, bound, as `ReadOptions::offset`.
+    std::size_t offset = 0;
+};
+
+/// Which side of a join.
+enum class JoinSide : std::uint8_t { left, right };
+
+/// What a join `select_rows()` read: a `RowSet` whose columns are the left
+/// side's then the right side's, each `"<alias>.<column>"`, so
+/// `column_index("characters.name")` finds one. Where each side starts is
+/// kept too.
+struct JoinRowSet : RowSet {
+    /// The position of the first right-side column: the count of left ones.
+    std::size_t right_begin = 0;
+
+    /// The two sides' aliases, as the column names carry them.
+    std::string left_alias{};
+    std::string right_alias{};
+
+    using RowSet::column_index;
+
+    /// Where `column` of `side` is among `columns`, compared without regard
+    /// to ASCII case; nothing where that side does not have it.
+    [[nodiscard]] std::optional<std::size_t> column_index(JoinSide         side,
+                                                          std::string_view column) const;
+};
+
+namespace detail {
+
+[[nodiscard]] std::int64_t for_each_joined_row(driver::Connection& connection,
+                                               const Model* model, const JoinSpec& join,
+                                               const RowFilter&       filter,
+                                               const JoinReadOptions& options,
+                                               RowVisitor             visit);
+
+template <typename F>
+std::int64_t for_each_joined_rows(driver::Connection& connection, const Model* model,
+                                  const JoinSpec& join, const RowFilter& filter,
+                                  const JoinReadOptions& options, F& fn) {
+    if constexpr (std::is_function_v<F>) {
+        F* pointer = &fn;
+        return for_each_joined_row(connection, model, join, filter, options,
+                                   visitor<F*>(pointer));
+    } else {
+        return for_each_joined_row(connection, model, join, filter, options, visitor<F>(fn));
+    }
+}
+
+} // namespace detail
+
+/// Read the two tables of `join`, joined, the rows `filter` matches: one
+/// statement, through the statement cache. The same shape of join -- tables,
+/// schemas, columns, `ON`, the filter's shape, the order, whether there is a
+/// limit -- is the same statement text, so a call repeated with other values
+/// is lent the statement the last one left in the cache.
+///
+/// Values are typed as `select_rows()` types them: by the model where it holds
+/// that side's table, and otherwise as the engine hands them back. Every name
+/// is checked as `select_rows()` checks it, against the model where it holds
+/// the side's table.
+///
+/// \throws query_build_error for a name refused (see `JoinSpec`), an empty
+///         `on`, two sides of one alias, or a column the model does not map;
+///         schema_error for a target schema refused; whatever the driver
+///         raises otherwise -- a table the schema does not have among it.
+[[nodiscard]] JoinRowSet select_rows(driver::Connection& connection, const JoinSpec& join,
+                                     const RowFilter&       filter  = {},
+                                     const JoinReadOptions& options = {});
+
+[[nodiscard]] JoinRowSet select_rows(driver::Connection& connection, const Model& model,
+                                     const JoinSpec& join, const RowFilter& filter = {},
+                                     const JoinReadOptions& options = {});
+
+/// Read a join a row at a time into `fn`, as the table form of
+/// `for_each_row()` does: `RowView::get_text()` is a view of the row, valid
+/// until `fn` returns, and `RowView::columns()` are `"<alias>.<column>"`, left
+/// side first, so `column_index("characters.name")` finds one.
+template <typename F>
+    requires std::invocable<F&, const RowView&>
+std::int64_t for_each_row(driver::Connection& connection, const JoinSpec& join,
+                          const RowFilter& filter, const JoinReadOptions& options, F&& fn) {
+    return detail::for_each_joined_rows(connection, nullptr, join, filter, options, fn);
+}
+
+template <typename F>
+    requires std::invocable<F&, const RowView&>
+std::int64_t for_each_row(driver::Connection& connection, const Model& model,
+                          const JoinSpec& join, const RowFilter& filter,
+                          const JoinReadOptions& options, F&& fn) {
+    return detail::for_each_joined_rows(connection, &model, join, filter, options, fn);
+}
 
 } // namespace schemata

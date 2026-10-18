@@ -3,6 +3,71 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## Unreleased
+
+### Joins by table and column name, across schemas (SCH-0051)
+
+Helbreath builds its models at run time, so it has no C++ entity types for
+`JoinQuery<A, B>`, and its sessions stay on `information_schema` with every
+table qualified (R49). The typed join of SCH-0049 serves neither case: it
+resolves tables through `find<A>()` and names them unqualified.
+
+- **`select_rows(connection, [model,] const JoinSpec&, filter = {},
+  const JoinReadOptions& = {})`** (in `<schemata/query/rows.h>`) returns a
+  `JoinRowSet`. That is a `RowSet` whose `columns` are the left side's and then
+  the right side's, each named `"<alias>.<column>"`, plus `right_begin`,
+  `left_alias`, `right_alias` and `column_index(JoinSide, column)`.
+  **`for_each_row(connection, [model,] join, filter, options, fn)`** reads one
+  row at a time, and `RowView::get_text()` returns views.
+- **`JoinSpec`**: `left` and `right` (`JoinTable`: `target`, `table`,
+  `columns`, `alias`), `kind` (`JoinKind::inner` or `left`), `on` (a list of
+  `JoinOn{left_column, right_column}` equalities, ANDed) and `on_filter`
+  (further `ON` terms, as a `RowFilter`).
+- **Schema targets:** each side has its own `TableTarget`, so two schemas on
+  one connection can be joined on MySQL and MariaDB with no `USE` sent. On
+  SQLite a target schema is refused with `schema_error`, as in every other rows
+  call.
+- **Naming:** filters, orders and `on_filter` name `"<alias>.<column>"`. The
+  alias is the side's table unless `JoinTable::alias` sets one, and it is
+  compared without regard to ASCII case. A table name used on both sides (one
+  table in two schemas) needs an alias on one side and is refused without one.
+  A bare column is accepted only when a model holds both tables and exactly
+  one of them maps the column. Otherwise it is refused as ambiguous. A
+  qualifier naming neither side is refused too.
+- **SQL:** `SELECT l.c AS l0, ..., r.c AS r0 ... FROM [s.]a AS l
+  {INNER|LEFT} JOIN [s.]b AS r ON l.x = r.y [AND ...] [WHERE ...] [ORDER BY
+  ...] [LIMIT ? [OFFSET ?]]`. The correlation names are always `l` and `r`, so
+  one join shape is one statement text and the statement cache keeps and
+  lends it. The select list and the `FROM ... JOIN ... ON` are built by the
+  same helpers as `JoinPlan`'s (now shared, internally).
+- **Left join:** unmatched left rows are kept, and their right cells read as
+  NULL. A `filter` on a right column is a WHERE, which drops those rows. Put
+  the condition in `on_filter` to keep them.
+- **With a model:** names are validated against it and values are typed as it
+  types them, side by side, as `select_rows()` does. An empty column list then
+  means every mapped column, and an empty order means each modelled side's key.
+  Without a model an empty column list is refused.
+- Also refused with `query_build_error`: an empty `on`, an alias holding a dot,
+  and an unknown column against the model. A table the schema does not have
+  surfaces as the engine's error.
+- `JoinKind` moved to the new header `<schemata/query/join_kind.h>`, which
+  `join.h` and `rows.h` both include. It is the same type in the same namespace.
+
+### Upgrading from rc.23
+
+Nothing to change. Every existing signature, type layout and behaviour is
+unchanged. Rebuild against the new headers.
+
+- **ABI:** additive only. The new types are `JoinTable`, `JoinOn`, `JoinSpec`,
+  `JoinReadOptions`, `JoinSide` and `JoinRowSet`. The new functions are the
+  `select_rows()` and `for_each_row()` overloads taking a `JoinSpec`,
+  `JoinRowSet::column_index(JoinSide, ...)` and
+  `detail::for_each_joined_row()`. No existing type gained or lost a member.
+  `JoinPlan`'s layout is as it was, and only its implementation now calls the
+  shared SQL helpers.
+- **Source:** code that names `JoinKind` keeps compiling through
+  `<schemata/query/join.h>` or `<schemata/query/rows.h>`.
+
 ## v0.1.0-rc.23 -- 2026-10-18
 
 ### A limited delete for batched purges (SCH-0048)

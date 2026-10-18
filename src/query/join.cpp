@@ -7,8 +7,38 @@
 #include <schemata/core/identifier.h>
 
 #include "core/format.h"
+#include "query/join_sql.h"
 
 namespace schemata {
+
+namespace detail {
+
+void append_join_column(SqlFragment& out, bool& first, std::string_view qualifier,
+                        std::string_view column, char side, std::size_t index,
+                        Dialect dialect) {
+    if (!first) {
+        out.text += ", ";
+    }
+    first = false;
+    out.text += qualifier;
+    out.text += '.';
+    out.text += quote_identifier(column, dialect);
+    out.text += " AS ";
+    out.text += quote_identifier(std::string(1, side) + std::to_string(index), dialect);
+}
+
+void append_join_from(SqlFragment& out, std::string_view left, JoinKind kind,
+                      std::string_view right, const SqlFragment& on) {
+    out.text += " FROM ";
+    out.text += left;
+    out.text += kind == JoinKind::left ? " LEFT JOIN " : " INNER JOIN ";
+    out.text += right;
+    out.text += " ON ";
+    out.text += on.text;
+    out.params.insert(out.params.end(), on.params.begin(), on.params.end());
+}
+
+} // namespace detail
 
 JoinPlan::JoinPlan(const Model& model, const Table& left, const Table& right, Dialect dialect,
                    JoinKind kind)
@@ -93,14 +123,9 @@ void JoinPlan::append_from(SqlFragment& out) const {
             "equality that relates them",
             left_->name, right_->name));
     }
-    out.text += " FROM ";
-    out.text += quote_identifier(left_->name, dialect_);
-    out.text += kind_ == JoinKind::left ? " LEFT JOIN " : " INNER JOIN ";
-    out.text += quote_identifier(right_->name, dialect_);
-    out.text += " ON ";
-    const auto on = emit_expr(*on_.node(), dialect_, resolver());
-    out.text += on.text;
-    out.params.insert(out.params.end(), on.params.begin(), on.params.end());
+    detail::append_join_from(out, quote_identifier(left_->name, dialect_), kind_,
+                             quote_identifier(right_->name, dialect_),
+                             emit_expr(*on_.node(), dialect_, resolver()));
 }
 
 void JoinPlan::append_where(SqlFragment& out) const {
@@ -121,14 +146,10 @@ SqlFragment JoinPlan::select_sql() const {
     // their columns, and never longer than an identifier may be.
     bool first = true;
     const auto list = [&](const Table& table, char side) {
+        const auto qualifier = quote_identifier(table.name, dialect_);
         for (std::size_t i = 0; i < table.columns.size(); ++i) {
-            if (!first) {
-                out.text += ", ";
-            }
-            first = false;
-            out.text += quote_identifier(table.name, dialect_) + "." +
-                        quote_identifier(table.columns[i].name, dialect_) + " AS " +
-                        quote_identifier(std::string(1, side) + std::to_string(i), dialect_);
+            detail::append_join_column(out, first, qualifier, table.columns[i].name, side, i,
+                                       dialect_);
         }
     };
     list(*left_, 'l');

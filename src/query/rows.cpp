@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -15,6 +16,7 @@
 
 #include "core/format.h"
 #include "driver/session_facts.h"
+#include "query/join_sql.h"
 #include "query/named_table.h"
 #include "schema/target_schema.h"
 
@@ -214,7 +216,14 @@ struct FilterEmitter {
     std::string_view subject;
     SqlFragment      out;
 
+    /// How a column name becomes SQL, where it is not quoted as it is: a
+    /// join's, which qualifies it with its side.
+    const std::function<std::string(const std::string&)>* resolve = nullptr;
+
     [[nodiscard]] std::string column(const std::string& name) const {
+        if (resolve != nullptr) {
+            return (*resolve)(name);
+        }
         detail::require_quotable(name, detail::format("a column name in {}", subject));
         return quote_identifier(name, dialect);
     }
@@ -343,6 +352,30 @@ void append_where(SqlFragment& sql, const RowFilter& filter, Dialect dialect,
     sql.text += clause.text;
     sql.params.insert(sql.params.end(), std::make_move_iterator(clause.params.begin()),
                       std::make_move_iterator(clause.params.end()));
+}
+
+/// ` LIMIT ? [OFFSET ?]`, bound, as a read by name pages: nothing for neither,
+/// and each engine's "no limit" for an offset alone.
+void append_paging(SqlFragment& sql, Dialect dialect, std::optional<std::size_t> limit,
+                   std::size_t offset) {
+    constexpr auto most = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max());
+    if (limit.has_value()) {
+        sql.text += " LIMIT ?";
+        sql.params.emplace_back(static_cast<std::int64_t>(std::min(*limit, most)));
+    } else if (offset != 0) {
+        // Neither family has an OFFSET without a LIMIT; each has its own
+        // spelling of none.
+        sql.text += " LIMIT ?";
+        if (dialect == Dialect::sqlite) {
+            sql.params.emplace_back(std::int64_t{-1});
+        } else {
+            sql.params.emplace_back(std::numeric_limits<std::uint64_t>::max());
+        }
+    }
+    if (offset != 0) {
+        sql.text += " OFFSET ?";
+        sql.params.emplace_back(static_cast<std::int64_t>(std::min(offset, most)));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -632,24 +665,7 @@ SqlFragment select_rows_sql(Dialect dialect, std::string_view schema, std::strin
         sql.text += order_by[i].descending ? " DESC" : " ASC";
     }
 
-    constexpr auto most = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max());
-    if (limit.has_value()) {
-        sql.text += " LIMIT ?";
-        sql.params.emplace_back(static_cast<std::int64_t>(std::min(*limit, most)));
-    } else if (offset != 0) {
-        // Neither family has an OFFSET without a LIMIT; each has its own
-        // spelling of none.
-        sql.text += " LIMIT ?";
-        if (dialect == Dialect::sqlite) {
-            sql.params.emplace_back(std::int64_t{-1});
-        } else {
-            sql.params.emplace_back(std::numeric_limits<std::uint64_t>::max());
-        }
-    }
-    if (offset != 0) {
-        sql.text += " OFFSET ?";
-        sql.params.emplace_back(static_cast<std::int64_t>(std::min(offset, most)));
-    }
+    append_paging(sql, dialect, limit, offset);
     return sql;
 }
 
@@ -1471,5 +1487,321 @@ std::int64_t delete_rows(driver::Connection& connection, const Model& model,
                          const DeleteLimit& limit, const TableTarget& target) {
     return delete_limited(connection, &model, table, filter, limit, target);
 }
+
+// ---------------------------------------------------------------------------
+// Joins by name
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// One side of a join, settled: its table, the name filters call it by, the
+/// letter the statement calls it by, and its columns.
+struct JoinSideRead {
+    Access                     access;
+    std::string                alias;
+    char                       letter = 'l';
+    std::string                quoted_letter;
+    std::vector<std::string>   columns;
+    std::vector<const Column*> mapped;
+};
+
+/// A join read, settled: both sides, the result's columns as
+/// `"<alias>.<column>"`, the model's column for each, and the statement.
+struct JoinRead {
+    JoinSideRead               left;
+    JoinSideRead               right;
+    std::string                call;
+    std::string                shown;
+    std::vector<std::string>   columns;
+    std::vector<const Column*> mapped;
+    SqlFragment                sql;
+};
+
+[[nodiscard]] JoinSideRead settle_side(driver::Connection& connection, const Model* model,
+                                       const JoinTable& side, char letter,
+                                       std::string_view which, std::string_view call) {
+    JoinSideRead out;
+    out.access        = settle(connection, model, side.table, side.target, call);
+    out.letter        = letter;
+    out.quoted_letter = quote_identifier(std::string(1, letter), connection.dialect());
+    out.alias         = side.alias.empty() ? side.table : side.alias;
+    detail::require_quotable(out.alias, detail::format("{}'s {} alias", call, which));
+    if (out.alias.find('.') != std::string::npos) {
+        throw query_build_error(detail::format(
+            "schemata: {} calls its {} side '{}', which holds a dot, so '{}.column' could "
+            "not say where the side's name ends; give the side an alias without one "
+            "(JoinTable::alias)",
+            call, which, out.alias, out.alias));
+    }
+
+    const Access& access = out.access;
+    if (side.columns.empty()) {
+        if (access.modelled == nullptr) {
+            throw query_build_error(detail::format(
+                "schemata: {} names no columns for its {} side. Without a model holding the "
+                "table there is no list to read, and SELECT * would read whatever the table "
+                "has today into positions written against the columns it had before. Name "
+                "the columns.",
+                access.call, which));
+        }
+        for (const Column& column : access.modelled->columns) {
+            out.columns.push_back(column.name);
+            out.mapped.push_back(&column);
+        }
+    } else {
+        out.columns = side.columns;
+        for (const auto& name : side.columns) {
+            out.mapped.push_back(check_column(access, name, "a column name"));
+        }
+        detail::require_distinct(side.columns, "the column list", access.shown);
+    }
+    return out;
+}
+
+/// A column a filter, an order or `on_filter` names, as SQL: `l`.`c` or
+/// `r`.`c`. See `JoinSpec` for the naming.
+[[nodiscard]] std::string join_column(const JoinRead& read, std::string_view name,
+                                      Dialect dialect, std::string_view what) {
+    const auto dot = name.find('.');
+    if (dot != std::string_view::npos) {
+        const auto qualifier = name.substr(0, dot);
+        const auto column    = name.substr(dot + 1);
+        for (const JoinSideRead* side : {&read.left, &read.right}) {
+            if (detail::same_name(qualifier, side->alias)) {
+                (void)check_column(side->access, column, what);
+                return side->quoted_letter + "." + quote_identifier(column, dialect);
+            }
+        }
+        throw query_build_error(detail::format(
+            "schemata: {} names '{}', whose qualifier '{}' is neither side of the join; "
+            "name a column as '{}.column' or '{}.column'",
+            read.call, detail::before_nul(name), detail::before_nul(qualifier),
+            read.left.alias, read.right.alias));
+    }
+
+    detail::require_quotable(name, detail::format("{} in {}", what, read.call));
+    const Table* left  = read.left.access.modelled;
+    const Table* right = read.right.access.modelled;
+    if (left != nullptr && right != nullptr) {
+        const bool on_left  = detail::mapped_column(*left, name) != nullptr;
+        const bool on_right = detail::mapped_column(*right, name) != nullptr;
+        if (on_left != on_right) {
+            const JoinSideRead& side = on_left ? read.left : read.right;
+            return side.quoted_letter + "." + quote_identifier(name, dialect);
+        }
+        if (!on_left) {
+            throw query_build_error(detail::format(
+                "schemata: the model maps no column '{}' on '{}' or on '{}'", name,
+                read.left.access.shown, read.right.access.shown));
+        }
+    }
+    throw query_build_error(detail::format(
+        "schemata: {} names the column '{}' without saying which side it is on, which is "
+        "ambiguous; name it as '{}.{}' or '{}.{}'",
+        read.call, name, read.left.alias, name, read.right.alias, name));
+}
+
+/// A filter over the join as SQL, without `WHERE`; empty for an empty filter
+/// and for `where::all()`.
+[[nodiscard]] SqlFragment join_filter_sql(const JoinRead& read, const RowFilter& filter,
+                                          Dialect dialect, std::string_view what) {
+    if (filter.empty() || filter.node()->op == RowFilterOp::all) {
+        return {};
+    }
+    const std::function<std::string(const std::string&)> resolve =
+        [&](const std::string& name) { return join_column(read, name, dialect, what); };
+    FilterEmitter emitter{dialect, what, {}, &resolve};
+    emitter.write(*filter.node());
+    return std::move(emitter.out);
+}
+
+[[nodiscard]] JoinRead plan_join(driver::Connection& connection, const Model* model,
+                                 const JoinSpec& join, const RowFilter& filter,
+                                 const JoinReadOptions& options, std::string_view call) {
+    const Dialect dialect = connection.dialect();
+
+    JoinRead read;
+    read.left  = settle_side(connection, model, join.left, 'l', "left", call);
+    read.right = settle_side(connection, model, join.right, 'r', "right", call);
+    read.shown = detail::format("{} JOIN {}", read.left.access.shown, read.right.access.shown);
+    read.call  = detail::format("{} on '{}'", call, read.shown);
+
+    if (detail::same_name(read.left.alias, read.right.alias)) {
+        throw query_build_error(detail::format(
+            "schemata: both sides of {} are called '{}', so '{}.column' could mean either; "
+            "give one side an alias (JoinTable::alias)",
+            read.call, read.left.alias, read.left.alias));
+    }
+    if (join.on.empty()) {
+        throw query_build_error(detail::format(
+            "schemata: {} has no ON condition; pass the column equalities that relate the "
+            "two sides (JoinSpec::on)",
+            read.call));
+    }
+
+    for (const JoinSideRead* side : {&read.left, &read.right}) {
+        for (std::size_t i = 0; i < side->columns.size(); ++i) {
+            read.columns.push_back(side->alias + "." + side->columns[i]);
+            read.mapped.push_back(side->mapped[i]);
+        }
+    }
+
+    SqlFragment& sql = read.sql;
+    sql.text         = "SELECT ";
+    bool first       = true;
+    for (const JoinSideRead* side : {&read.left, &read.right}) {
+        for (std::size_t i = 0; i < side->columns.size(); ++i) {
+            detail::append_join_column(sql, first, side->quoted_letter, side->columns[i],
+                                       side->letter, i, dialect);
+        }
+    }
+
+    SqlFragment on;
+    for (std::size_t i = 0; i < join.on.size(); ++i) {
+        (void)check_column(read.left.access, join.on[i].left, "an ON column name");
+        (void)check_column(read.right.access, join.on[i].right, "an ON column name");
+        on.text += i == 0 ? "" : " AND ";
+        on.text += read.left.quoted_letter + "." + quote_identifier(join.on[i].left, dialect);
+        on.text += " = ";
+        on.text += read.right.quoted_letter + "." + quote_identifier(join.on[i].right, dialect);
+    }
+    auto extra = join_filter_sql(read, join.on_filter, dialect, "the join's on_filter");
+    if (!extra.text.empty()) {
+        on.text += " AND (" + extra.text + ")";
+        on.params.insert(on.params.end(), std::make_move_iterator(extra.params.begin()),
+                         std::make_move_iterator(extra.params.end()));
+    }
+    detail::append_join_from(
+        sql, detail::qualified_table(read.left.access, dialect) + " AS " + read.left.quoted_letter,
+        join.kind,
+        detail::qualified_table(read.right.access, dialect) + " AS " + read.right.quoted_letter,
+        on);
+
+    auto where = join_filter_sql(read, filter, dialect, "a filter's column name");
+    if (!where.text.empty()) {
+        sql.text += " WHERE " + where.text;
+        sql.params.insert(sql.params.end(), std::make_move_iterator(where.params.begin()),
+                          std::make_move_iterator(where.params.end()));
+    }
+
+    std::vector<std::string> order;
+    for (const OrderBy& by : options.order_by) {
+        order.push_back(join_column(read, by.column, dialect, "an order_by column name") +
+                        (by.descending ? " DESC" : " ASC"));
+    }
+    if (order.empty()) {
+        for (const JoinSideRead* side : {&read.left, &read.right}) {
+            if (side->access.modelled == nullptr) {
+                continue;
+            }
+            for (const Column* key : side->access.modelled->key_columns()) {
+                order.push_back(side->quoted_letter + "." +
+                                quote_identifier(key->name, dialect) + " ASC");
+            }
+        }
+    }
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        sql.text += i == 0 ? " ORDER BY " : ", ";
+        sql.text += order[i];
+    }
+    append_paging(sql, dialect, options.limit, options.offset);
+
+    require_parameter_room(connection, read.left.access, sql);
+    return read;
+}
+
+/// Run `body` against both sides' target schemas, as `on_target()` does one.
+template <typename Body>
+auto on_targets(driver::Connection& connection, const JoinRead& read, Body&& body) {
+    detail::require_target(connection, read.left.access);
+    detail::require_target(connection, read.right.access);
+    try {
+        return body();
+    } catch (const database_error& e) {
+        detail::refuse_lost_target(connection, read.left.access, e.native_code());
+        detail::refuse_lost_target(connection, read.right.access, e.native_code());
+        throw;
+    }
+}
+
+[[nodiscard]] JoinRowSet read_joined(driver::Connection& connection, const Model* model,
+                                     const JoinSpec& join, const RowFilter& filter,
+                                     const JoinReadOptions& options) {
+    JoinRead   read = plan_join(connection, model, join, filter, options, "select_rows()");
+    JoinRowSet out;
+    out.rows = on_targets(connection, read, [&] {
+        auto stmt = connection.prepare_cached(read.sql.text);
+        bind_params(*stmt, read.sql.params);
+        std::vector<std::vector<Value>> rows;
+        const std::size_t               width = read.columns.size();
+        const std::size_t               split = read.left.columns.size();
+        while (stmt->step()) {
+            std::vector<Value> row;
+            row.reserve(width);
+            for (std::size_t i = 0; i < width; ++i) {
+                const auto& shown = i < split ? read.left.access.shown : read.right.access.shown;
+                row.push_back(cell_value(*stmt, static_cast<int>(i), read.mapped[i], shown));
+            }
+            rows.push_back(std::move(row));
+        }
+        return rows;
+    });
+    out.right_begin = read.left.columns.size();
+    out.left_alias  = std::move(read.left.alias);
+    out.right_alias = std::move(read.right.alias);
+    out.columns     = std::move(read.columns);
+    return out;
+}
+
+} // namespace
+
+std::optional<std::size_t> JoinRowSet::column_index(JoinSide         side,
+                                                    std::string_view column) const {
+    const bool         left   = side == JoinSide::left;
+    const std::string& alias  = left ? left_alias : right_alias;
+    const std::size_t  begin  = left ? 0 : right_begin;
+    const std::size_t  end    = left ? std::min(right_begin, columns.size()) : columns.size();
+    const std::size_t  prefix = alias.size() + 1;
+    for (std::size_t i = begin; i < end; ++i) {
+        const std::string_view name = columns[i];
+        if (name.size() > prefix && detail::same_name(name.substr(prefix), column)) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+JoinRowSet select_rows(driver::Connection& connection, const JoinSpec& join,
+                       const RowFilter& filter, const JoinReadOptions& options) {
+    return read_joined(connection, nullptr, join, filter, options);
+}
+
+JoinRowSet select_rows(driver::Connection& connection, const Model& model, const JoinSpec& join,
+                       const RowFilter& filter, const JoinReadOptions& options) {
+    return read_joined(connection, &model, join, filter, options);
+}
+
+namespace detail {
+
+std::int64_t for_each_joined_row(driver::Connection& connection, const Model* model,
+                                 const JoinSpec& join, const RowFilter& filter,
+                                 const JoinReadOptions& options, RowVisitor visit) {
+    const JoinRead read = plan_join(connection, model, join, filter, options, "for_each_row()");
+    return on_targets(connection, read, [&] {
+        auto stmt = connection.prepare_cached(read.sql.text);
+        bind_params(*stmt, read.sql.params);
+        const RowView row(*stmt, read.columns, read.mapped, read.shown);
+        std::int64_t  seen = 0;
+        while (stmt->step()) {
+            ++seen;
+            if (!visit.call(visit.callable, row)) {
+                break;
+            }
+        }
+        return seen;
+    });
+}
+
+} // namespace detail
 
 } // namespace schemata

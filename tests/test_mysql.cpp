@@ -486,6 +486,17 @@ MYSQL_JOIN_TEST(count_ignores_take_and_skip)
 MYSQL_JOIN_TEST(a_context_joins_and_left_joins)
 MYSQL_JOIN_TEST(a_left_join_filter_on_the_right_drops_unmatched_rows)
 
+// Joins by table and column name (SCH-0051)
+#include "rows_join_roundtrip.h"
+
+#define MYSQL_ROWS_JOIN_TEST(name) TEST(mysql, name) { auto options = sch_test::server_options(kPrefix, kPort); if (!options) { SKIP("SCHEMATA_TEST_MYSQL_USER not set"); } sch_test::ScratchDatabase scratch(*options, kConnect); sch_test::rows_join_roundtrip::name([&scratch] { return scratch.connect(); }); }
+
+MYSQL_ROWS_JOIN_TEST(a_join_by_name_reads_fifty_friends_with_names)
+MYSQL_ROWS_JOIN_TEST(a_left_join_by_name_keeps_unmatched_left_rows)
+MYSQL_ROWS_JOIN_TEST(join_by_name_keeps_colliding_columns_apart)
+MYSQL_ROWS_JOIN_TEST(join_by_name_orders_and_pages)
+MYSQL_ROWS_JOIN_TEST(join_by_name_refusals)
+
 // ---------------------------------------------------------------------------
 // Ordered migrations, run identically against every engine
 // ---------------------------------------------------------------------------
@@ -675,6 +686,7 @@ MYSQL_ROWS_TEST(a_context_reads_and_writes_by_name)
 
 // What the MySQL family alone does with them.
 MYSQL_TEST(rows_by_name_reach_a_named_schema_without_moving_the_session)
+MYSQL_TEST(a_join_by_name_reaches_two_named_schemas_from_information_schema)
 MYSQL_TEST(an_update_counts_the_rows_it_matched_with_or_without_found_rows)
 MYSQL_TEST(starts_with_reads_a_range_of_the_columns_index)
 MYSQL_TEST(insert_row_reads_a_tables_generated_key_once_per_connection)

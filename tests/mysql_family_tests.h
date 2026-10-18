@@ -20,6 +20,7 @@
 #include "sample_model.h"
 #include "bulk_roundtrip.h"
 #include "rows_roundtrip.h"
+#include "rows_join_roundtrip.h"
 
 #include <schemata/context/context.h>
 #include <schemata/context/pool.h>
@@ -9327,6 +9328,114 @@ inline void rows_by_name_reach_a_named_schema_without_moving_the_session(
         auto       stmt   = db->prepare_cached("SELECT 1");
         CHECK_EQ(db->cached_statements(), before - 1);
     }
+    CHECK_EQ(current_schema(*db), std::string("information_schema"));
+}
+
+/// SCH-0051, Helbreath's R49: a join by name from a session on
+/// information_schema, every table qualified by its own side's target. The
+/// acceptance case in one schema (50 friends with names in one statement),
+/// then across two -- the same table name in both, told apart by an alias --
+/// with the session's schema and the statement cache as they were, and a
+/// schema the server does not have refused by name.
+inline void a_join_by_name_reaches_two_named_schemas_from_information_schema(
+    std::string_view p, std::uint16_t port, const ConnectFn& c) {
+    using schemata::OrderBy;
+    using schemata::Value;
+    namespace where = schemata::where;
+    auto player = scratch(p, port, c);
+    auto world  = scratch(p, port, c);
+    sch_test::join_roundtrip::seed_friends(player.db());
+    sch_test::join_roundtrip::seed_friends(world.db());
+    world.db().execute("UPDATE characters SET name = CONCAT('w_', name)");
+
+    auto options     = scratch_options(p, port, player);
+    options.database = "information_schema";
+    auto db          = c(options);
+    schemata::driver::StatementCacheOptions cache;
+    cache.max_statements = 32;
+    db->set_statement_cache(cache);
+
+    schemata::TableTarget in_player;
+    in_player.schema = player.name();
+    schemata::TableTarget in_world;
+    in_world.schema = world.name();
+
+    // The acceptance case: player.character_friends JOIN player.characters.
+    schemata::JoinSpec friends;
+    friends.left  = {in_player, "character_friends", {"id", "other_character_id"}, {}};
+    friends.right = {in_player, "characters", {"id", "name"}, {}};
+    friends.on    = {{"other_character_id", "id"}};
+    schemata::JoinReadOptions by_name;
+    by_name.order_by = {OrderBy::asc("characters.name")};
+    const auto read = [&](const schemata::JoinSpec& join, std::int64_t who) {
+        return schemata::select_rows(*db, join, where::eq("character_friends.character_id", who),
+                                     by_name);
+    };
+    const auto fifty = read(friends, 1);
+    CHECK_EQ(fifty.rows.size(), std::size_t{50});
+    CHECK(fifty.rows.front()[3] == Value("c02"));
+    CHECK(fifty.rows.back()[3] == Value("c51"));
+    CHECK_EQ(current_schema(*db), std::string("information_schema"));
+
+    const auto kept = db->cached_statements();
+    CHECK(kept >= std::size_t{1});
+    CHECK_EQ(read(friends, 2).rows.size(), std::size_t{3});
+    CHECK_EQ(read(friends, 1).rows.size(), std::size_t{50});
+    CHECK_EQ(db->cached_statements(), kept);
+
+    // Across two schemas: the friend rows in player, the names in world. The
+    // two `characters` tables are one name, so the world side has an alias.
+    schemata::JoinSpec across = friends;
+    across.right.target       = in_world;
+    schemata::JoinReadOptions by_world_name;
+    by_world_name.order_by = {OrderBy::desc("characters.name")};
+    const auto crossed     = schemata::select_rows(
+        *db, across, where::eq("character_friends.character_id", 1), by_world_name);
+    CHECK_EQ(crossed.rows.size(), std::size_t{50});
+    CHECK(crossed.rows.front()[3] == Value("w_c51"));
+
+    schemata::JoinSpec twins;
+    twins.left        = {in_player, "characters", {"id", "name"}, {}};
+    twins.right       = {in_world, "characters", {"id", "name"}, "w"};
+    twins.on          = {{"id", "id"}};
+    schemata::JoinReadOptions page;
+    page.order_by = {OrderBy::asc("w.id")};
+    page.limit    = 3;
+    const auto both = schemata::select_rows(*db, twins, where::le("characters.level", 98), page);
+    CHECK_EQ(both.rows.size(), std::size_t{3});
+    CHECK(both.rows[0][0] == Value(std::int64_t{2}));
+    CHECK(both.rows[0][1] == Value("c02"));
+    CHECK(both.rows[0][3] == Value("w_c02"));
+    CHECK_EQ(both.columns[3], std::string("w.name"));
+
+    // Without the alias, both sides are 'characters': refused, nothing sent.
+    schemata::JoinSpec unnamed = twins;
+    unnamed.right.alias.clear();
+    const auto twin = sch_test::bulk_roundtrip::message_of<schemata::query_build_error>(
+        [&] { (void)schemata::select_rows(*db, unnamed); });
+    CHECK(twin.find("give one side an alias") != std::string::npos);
+
+    // A left join across the schemas keeps the friend whose character is gone.
+    schemata::JoinSpec left_across = across;
+    left_across.kind               = schemata::JoinKind::left;
+    const auto with_ghost          = schemata::select_rows(
+        *db, left_across, where::eq("character_friends.character_id", 2), by_name);
+    CHECK_EQ(with_ghost.rows.size(), std::size_t{4});
+    std::size_t ghosts = 0;
+    for (const auto& row : with_ghost.rows) {
+        ghosts += row[2].is_null() && row[3].is_null() ? 1 : 0;
+    }
+    CHECK_EQ(ghosts, std::size_t{1});
+
+    // A schema the server does not have is refused by name.
+    schemata::JoinSpec lost        = friends;
+    lost.right.target.schema       = "schemata_test_no_such_schema";
+    const auto unknown = sch_test::bulk_roundtrip::message_of<schemata::schema_error>(
+        [&] { (void)schemata::select_rows(*db, lost); });
+    CHECK(unknown.find("no schema 'schemata_test_no_such_schema'") != std::string::npos);
+
+    CHECK_EQ(read(friends, 1).rows.size(), std::size_t{50});
+    CHECK(db->cached_statements() >= kept);
     CHECK_EQ(current_schema(*db), std::string("information_schema"));
 }
 

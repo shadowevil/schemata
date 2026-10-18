@@ -9,20 +9,12 @@
 #include <schemata/core/error.h>
 #include <schemata/driver/driver.h>
 #include <schemata/model/model.h>
+#include <schemata/query/join_kind.h>
 #include <schemata/query/plan.h>
 #include <schemata/query/query.h>
 #include <schemata/sql/expr.h>
 
 namespace schemata {
-
-/// Which rows of the right-hand table a join keeps.
-enum class JoinKind : std::uint8_t {
-    /// Only pairs the `ON` condition matches.
-    inner,
-
-    /// Every left row, with the right one absent where nothing matched.
-    left,
-};
 
 /// Everything about a two-table join that does not depend on the entity
 /// types: the SQL building, the member resolution and the dialect.
@@ -41,6 +33,8 @@ enum class JoinKind : std::uint8_t {
 ///
 /// Tables are named as `Query<T>` names them: unqualified, in the
 /// connection's default schema.
+/// For tables in other schemas, or a model with no C++ entity types, join by
+/// table and column name instead: `JoinSpec` in `<schemata/query/rows.h>`.
 class JoinPlan {
 public:
     JoinPlan(const Model& model, const Table& left, const Table& right, Dialect dialect,
