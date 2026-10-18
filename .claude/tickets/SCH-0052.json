@@ -1,20 +1,22 @@
 {
   "id": "SCH-0052",
   "summary": "Cut v0.1.0-rc.24",
-  "status": "in_progress",
+  "status": "done",
   "severity": "medium",
   "owner_area": "release",
   "target_patch": "v0.1.0-rc.24",
   "tags": [],
   "author": "pm",
   "created": "2026-10-18T15:59:18Z",
-  "updated": "2026-10-18T15:59:18Z",
+  "updated": "2026-10-18T16:21:44Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "ea70255"
+    ],
     "files": [],
     "tickets": [
       "SCH-0051"
     ]
   },
-  "body": "Cut v0.1.0-rc.24 (SCH-0051) for Helbreath R49; user authorized cutting once tests pass and Helbreath is ready.\n"
+  "body": "Cut v0.1.0-rc.24 (SCH-0051) for Helbreath R49; user authorized cutting once tests pass and Helbreath is ready.\n\nrc.24 cut commit ea70255a28e2700928531eeb2bcfd4caab05e488 (not pushed, not tagged). CHANGELOG Unreleased -> v0.1.0-rc.24 -- 2026-10-18; Upgrading-from-rc.23 checked against git diff v0.1.0-rc.23..HEAD -- include/ (accurate; fixed JoinOn members in feature list: left/right, not left_column/right_column); no rc.24 line over 80 cols; no-fixed-order note added to CHANGELOG, README join-by-name, JoinReadOptions doc. rc.23 baseline 3e898d7 added to upgrade.cmake (comment + list); out/build/dual reconfigured with cached list + 3e898d7. Verified: MSVC Debug/Release 0 warnings 0 errors; ctest Debug 16/16, Release 14/14; WSL GCC Debug 8/8, Release 8/8, 0 warnings; sqlite_floor 8/8. Live counts (information_schema, read-only): 3307 hbw_accounts 14, admin_dashboard 6, characters 14, commerce 4, logistics 25, q224_control 2, world 84 (all as expected); 3306 hb_gamedata 9, hb_logistics 3, hb_player 15, hb_world 46 (unchanged). No leftover schemata_test_* after the suite (one seen mid-run was the suite's own, gone after); nothing dropped.\n\nTagged v0.1.0-rc.24 on ea70255 (dual MSVC D16/R14, GCC 8/8 x2, SQLite floors 8/8).\n"
 }
