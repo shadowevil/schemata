@@ -692,6 +692,41 @@ SqlFragment delete_rows_sql(Dialect dialect, std::string_view schema, std::strin
     return sql;
 }
 
+SqlFragment delete_rows_sql(Dialect dialect, std::string_view schema, std::string_view table,
+                            const RowFilter& filter, const std::vector<OrderBy>& order_by,
+                            std::int64_t limit, const std::vector<std::string>& row_key) {
+    const auto target = qualified_table(schema, table, dialect);
+    const auto order_and_limit = [&](SqlFragment& sql) {
+        for (std::size_t i = 0; i < order_by.size(); ++i) {
+            sql.text += i == 0 ? " ORDER BY " : ", ";
+            sql.text += quote_identifier(order_by[i].column, dialect);
+            sql.text += order_by[i].descending ? " DESC" : " ASC";
+        }
+        sql.text += " LIMIT ?";
+        sql.params.emplace_back(limit);
+    };
+
+    SqlFragment sql;
+    sql.text = "DELETE FROM " + target;
+    if (dialect != Dialect::sqlite) {
+        append_where(sql, filter, dialect, detail::format("the filter on '{}'", table));
+        order_and_limit(sql);
+        return sql;
+    }
+
+    std::string key;
+    for (std::size_t i = 0; i < row_key.size(); ++i) {
+        key += i == 0 ? "" : ", ";
+        key += quote_identifier(row_key[i], dialect);
+    }
+    const std::string compared = row_key.size() == 1 ? key : "(" + key + ")";
+    sql.text += " WHERE " + compared + " IN (SELECT " + key + " FROM " + target;
+    append_where(sql, filter, dialect, detail::format("the filter on '{}'", table));
+    order_and_limit(sql);
+    sql.text += ")";
+    return sql;
+}
+
 std::string insert_row_sql(Dialect dialect, std::string_view schema, std::string_view table,
                            const std::vector<std::string>& columns) {
     std::string sql = "INSERT INTO " + qualified_table(schema, table, dialect);
@@ -1216,6 +1251,108 @@ void send(driver::Connection& connection, const SqlFragment& sql) {
     });
 }
 
+/// What a limited delete on SQLite picks its rows by: the rowid, under the
+/// first of its three names no column takes, or a WITHOUT ROWID table's
+/// primary-key columns.
+[[nodiscard]] std::vector<std::string> sqlite_row_key(driver::Connection& connection,
+                                                      const Access&       access) {
+    const auto table = detail::qualified_table(access, Dialect::sqlite);
+    std::vector<std::string> names;
+    std::vector<std::pair<std::int64_t, std::string>> keys;
+    {
+        auto info    = connection.prepare("PRAGMA table_info(" + table + ")");
+        int  name_at = -1;
+        int  pk_at   = -1;
+        for (int i = 0; i < info->column_count(); ++i) {
+            if (detail::same_name(info->column_name(i), "name")) {
+                name_at = i;
+            } else if (detail::same_name(info->column_name(i), "pk")) {
+                pk_at = i;
+            }
+        }
+        while (info->step()) {
+            if (name_at < 0 || pk_at < 0) {
+                continue;
+            }
+            names.push_back(info->get_string(name_at));
+            if (const auto position = info->get_int64(pk_at); position > 0) {
+                keys.emplace_back(position, names.back());
+            }
+        }
+    }
+    if (names.empty()) {
+        // No such table: the statement itself names that, as the plain delete does.
+        return {"rowid"};
+    }
+
+    for (const std::string_view alias : {"rowid", "_rowid_", "oid"}) {
+        const bool taken = std::any_of(names.begin(), names.end(), [&](const std::string& n) {
+            return detail::same_name(n, alias);
+        });
+        if (taken) {
+            continue;
+        }
+        try {
+            // Prepared, never stepped: a WITHOUT ROWID table has no rowid to name.
+            (void)connection.prepare("SELECT " + std::string(alias) + " FROM " + table +
+                                     " LIMIT 0");
+            return {std::string(alias)};
+        } catch (const database_error&) {
+            break;
+        }
+    }
+
+    if (keys.empty()) {
+        throw query_build_error(detail::format(
+            "schemata: {} with a limit has no way to name a row: its columns take every name "
+            "of the rowid (rowid, _rowid_, oid) and it has no primary key",
+            access.call));
+    }
+    std::sort(keys.begin(), keys.end());
+    std::vector<std::string> out;
+    for (auto& [position, name] : keys) {
+        out.push_back(std::move(name));
+    }
+    return out;
+}
+
+[[nodiscard]] std::int64_t delete_limited(driver::Connection& connection, const Model* model,
+                                          std::string_view table, const RowFilter& filter,
+                                          const DeleteLimit& limit, const TableTarget& target) {
+    const Access access = settle(connection, model, table, target, "delete_rows()");
+    if (limit.limit == 0) {
+        throw query_build_error(detail::format(
+            "schemata: {} was given a limit of 0, which would delete nothing. A limit is the "
+            "most rows one call deletes; the plain delete_rows() has none.",
+            access.call));
+    }
+    check_filter(access, filter);
+    require_condition(access, filter);
+
+    std::vector<OrderBy> order = limit.order_by;
+    for (const OrderBy& by : order) {
+        (void)check_column(access, by.column, "an order_by column name");
+    }
+    if (order.empty() && access.modelled != nullptr) {
+        for (const Column* key : access.modelled->key_columns()) {
+            order.push_back(OrderBy::asc(key->name));
+        }
+    }
+    constexpr auto most  = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max());
+    const auto     count = static_cast<std::int64_t>(std::min(limit.limit, most));
+
+    return on_target(connection, access, [&] {
+        const Dialect dialect = connection.dialect();
+        const auto    row_key = dialect == Dialect::sqlite ? sqlite_row_key(connection, access)
+                                                           : std::vector<std::string>{};
+        const auto sql = detail::delete_rows_sql(dialect, access.target.name, access.table,
+                                                 filter, order, count, row_key);
+        require_parameter_room(connection, access, sql);
+        send(connection, sql);
+        return connection.affected_rows();
+    });
+}
+
 } // namespace
 
 RowSet select_rows(driver::Connection& connection, std::string_view table,
@@ -1287,6 +1424,18 @@ std::int64_t delete_rows(driver::Connection& connection, const Model& model,
                          std::string_view table, const RowFilter& filter,
                          const TableTarget& target) {
     return delete_matching(connection, &model, table, filter, target);
+}
+
+std::int64_t delete_rows(driver::Connection& connection, std::string_view table,
+                         const RowFilter& filter, const DeleteLimit& limit,
+                         const TableTarget& target) {
+    return delete_limited(connection, nullptr, table, filter, limit, target);
+}
+
+std::int64_t delete_rows(driver::Connection& connection, const Model& model,
+                         std::string_view table, const RowFilter& filter,
+                         const DeleteLimit& limit, const TableTarget& target) {
+    return delete_limited(connection, &model, table, filter, limit, target);
 }
 
 } // namespace schemata

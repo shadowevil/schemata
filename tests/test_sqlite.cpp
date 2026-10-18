@@ -5193,12 +5193,67 @@ SQLITE_ROWS_TEST(count_and_max_read_one_value)
 SQLITE_ROWS_TEST(insert_row_returns_the_generated_key)
 SQLITE_ROWS_TEST(update_rows_counts_the_rows_matched)
 SQLITE_ROWS_TEST(delete_rows_counts_its_own_table)
+SQLITE_ROWS_TEST(a_limited_delete_purges_in_batches)
+SQLITE_ROWS_TEST(a_limited_delete_orders_and_refuses)
+SQLITE_ROWS_TEST(a_limited_delete_with_a_model_takes_the_key_order)
 SQLITE_ROWS_TEST(a_write_refuses_an_empty_filter)
 SQLITE_ROWS_TEST(a_name_no_identifier_can_be_is_refused)
 SQLITE_ROWS_TEST(for_each_row_reads_in_place_and_stops_when_told)
 SQLITE_ROWS_TEST(a_text_view_is_the_rows_own_text)
 SQLITE_ROWS_TEST(a_view_outlives_a_second_read_of_its_column)
 SQLITE_ROWS_TEST(a_context_reads_and_writes_by_name)
+
+// A limited delete picks its rows by rowid, under a name no column takes, and
+// on a WITHOUT ROWID table by its primary key, one column or several.
+TEST(sqlite, a_limited_delete_names_its_rows_on_every_kind_of_table) {
+    using schemata::OrderBy;
+    using schemata::Value;
+    namespace where = schemata::where;
+    auto db = schemata::sqlite(":memory:");
+    const auto count = [&](std::string_view table) {
+        return schemata::rows_from_sql<std::int64_t>(
+                   *db, std::string("SELECT COUNT(*) FROM ") + std::string(table))
+            .front();
+    };
+    const auto fill = [&](std::string_view ddl, std::string_view table) {
+        db->execute(ddl);
+        for (std::int64_t i = 1; i <= 10; ++i) {
+            db->execute(std::format("INSERT INTO {} (a, b, at) VALUES ({}, {}, {})", table,
+                                    i % 2, i, 11 - i));
+        }
+    };
+
+    fill("CREATE TABLE wr (a BIGINT, b BIGINT, at BIGINT, PRIMARY KEY (a, b)) WITHOUT ROWID",
+         "wr");
+    CHECK_EQ(schemata::delete_rows(*db, "wr", where::lt("at", 6), {3, {OrderBy::asc("at")}}),
+             std::int64_t{3});
+    CHECK_EQ(count("wr"), std::int64_t{7});
+    CHECK_EQ(schemata::rows_from_sql<std::int64_t>(*db, "SELECT MIN(at) FROM wr").front(),
+             std::int64_t{4});
+
+    fill("CREATE TABLE w1 (b BIGINT PRIMARY KEY, a BIGINT, at BIGINT) WITHOUT ROWID", "w1");
+    CHECK_EQ(schemata::delete_rows(*db, "w1", where::all(), {4, {OrderBy::desc("b")}}),
+             std::int64_t{4});
+    CHECK_EQ(schemata::rows_from_sql<std::int64_t>(*db, "SELECT MAX(b) FROM w1").front(),
+             std::int64_t{6});
+
+    // A column named rowid: the rowid is reached as _rowid_ instead.
+    db->execute("CREATE TABLE shadow (rowid BIGINT, a BIGINT, b BIGINT, at BIGINT)");
+    for (std::int64_t i = 1; i <= 10; ++i) {
+        db->execute(std::format(
+            "INSERT INTO shadow (rowid, a, b, at) VALUES (7, {}, {}, {})", i % 2, i, i));
+    }
+    CHECK_EQ(schemata::delete_rows(*db, "shadow", where::all(), {4, {OrderBy::asc("at")}}),
+             std::int64_t{4});
+    CHECK_EQ(count("shadow"), std::int64_t{6});
+
+    // Every name of the rowid taken, and no key: refused.
+    db->execute("CREATE TABLE hidden (rowid BIGINT, _rowid_ BIGINT, oid BIGINT)");
+    db->execute("INSERT INTO hidden VALUES (1, 1, 1)");
+    CHECK_THROWS_AS(schemata::delete_rows(*db, "hidden", where::all(), {1}),
+                    schemata::query_build_error);
+    CHECK_EQ(count("hidden"), std::int64_t{1});
+}
 
 // SQLite's generated key is a rowid alias: a table's one primary-key column
 // declared exactly INTEGER, in a rowid table, and not DESC. Every other key

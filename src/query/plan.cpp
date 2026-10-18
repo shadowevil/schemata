@@ -388,7 +388,8 @@ SqlFragment QueryPlan::delete_sql() const {
         throw query_build_error(
             "schemata: take() and skip() do not apply to remove(); SQLite cannot express a "
             "limited DELETE, so it would mean something different on each engine. Select "
-            "the rows first and delete them by key.");
+            "the rows first and delete them by key, or for a bounded batch call delete_rows() "
+            "with a DeleteLimit.");
     }
     if (!groups_.empty() || !projection_.empty() || distinct_ || !having_.empty()) {
         throw query_build_error(

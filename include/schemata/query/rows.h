@@ -333,6 +333,25 @@ struct ReadOptions : TableTarget {
     std::size_t offset = 0;
 };
 
+/// How many rows a limited `delete_rows()` deletes, and which go first.
+///
+/// No default constructor, so a `{}` passed for the old overloads' `target`
+/// still means a `TableTarget`: `{1000}` and `{1000, {OrderBy::asc("at")}}`
+/// are the spellings.
+struct DeleteLimit {
+    DeleteLimit(std::size_t most, std::vector<OrderBy> order = {})
+        : limit(most), order_by(std::move(order)) {}
+
+    /// The most rows one call deletes. 0 is refused.
+    std::size_t limit;
+
+    /// Which rows go first, first column first: `{OrderBy::asc("sent_at")}`
+    /// deletes the oldest. Empty, the default, is the primary key ascending
+    /// where the call takes a `Model` that holds the table, and otherwise
+    /// whichever rows the engine finds first.
+    std::vector<OrderBy> order_by;
+};
+
 /// What `select_rows()` read: the columns, in the order read, and a row of
 /// values for each row, parallel to them.
 struct RowSet {
@@ -445,6 +464,22 @@ inline constexpr char like_escape = '!';
 
 [[nodiscard]] SqlFragment delete_rows_sql(Dialect dialect, std::string_view schema,
                                           std::string_view table, const RowFilter& filter);
+
+/// A delete of at most `limit` rows, taken in `order_by`'s order.
+///
+/// - MySQL family: `DELETE FROM t WHERE ... ORDER BY ... LIMIT ?`.
+/// - SQLite, where `DELETE ... LIMIT` needs a compile option builds rarely
+///   carry: `DELETE FROM t WHERE k IN (SELECT k FROM t WHERE ... ORDER BY ...
+///   LIMIT ?)`, `k` being `row_key` -- one name, the rowid (or an alias of
+///   it), or a WITHOUT ROWID table's primary-key columns, compared as a row
+///   value where there are several. `row_key` is not read on the MySQL family.
+///
+/// `limit` is bound as given; `delete_rows()` refuses 0.
+[[nodiscard]] SqlFragment delete_rows_sql(Dialect dialect, std::string_view schema,
+                                          std::string_view table, const RowFilter& filter,
+                                          const std::vector<OrderBy>&     order_by,
+                                          std::int64_t                    limit,
+                                          const std::vector<std::string>& row_key);
 
 /// `INSERT INTO t (a, b) VALUES (?, ?)`; with no columns, a row of defaults:
 /// `DEFAULT VALUES` on SQLite, `() VALUES ()` on the MySQL family.
@@ -687,5 +722,35 @@ std::int64_t delete_rows(driver::Connection& connection, std::string_view table,
 std::int64_t delete_rows(driver::Connection& connection, const Model& model,
                          std::string_view table, const RowFilter& filter,
                          const TableTarget& target = {});
+
+/// Delete at most `limit.limit` of the rows `filter` matches, the first ones
+/// in `limit.order_by`'s order: a batched purge, one bounded statement at a
+/// time, so no one statement holds its locks for long.
+///
+///     while (schemata::delete_rows(conn, "chat_messages",
+///                                  where::lt("sent_at", cutoff),
+///                                  {1000, {OrderBy::asc("sent_at")}}) > 0) {
+///     }
+///
+/// - MySQL family: `DELETE FROM t WHERE ... ORDER BY ... LIMIT ?`.
+/// - SQLite: `DELETE FROM t WHERE rowid IN (SELECT rowid FROM t WHERE ...
+///   ORDER BY ... LIMIT ?)`, as `DELETE ... LIMIT` needs
+///   SQLITE_ENABLE_UPDATE_DELETE_LIMIT. A WITHOUT ROWID table is keyed on its
+///   primary key instead. Which applies is asked of the table on each call
+///   (`PRAGMA table_info` and a probe prepared, not run), so this costs two
+///   more prepares than the plain delete on SQLite.
+///
+/// A `limit` of 0 is refused with `query_build_error`, as is an empty filter:
+/// `where::all()` reaches every row, `limit` at a time.
+///
+/// \returns the rows deleted from `table`, at most `limit`; 0 once nothing
+///          matches. Cascades are not counted, as for the plain delete.
+std::int64_t delete_rows(driver::Connection& connection, std::string_view table,
+                         const RowFilter& filter, const DeleteLimit& limit,
+                         const TableTarget& target = {});
+
+std::int64_t delete_rows(driver::Connection& connection, const Model& model,
+                         std::string_view table, const RowFilter& filter,
+                         const DeleteLimit& limit, const TableTarget& target = {});
 
 } // namespace schemata

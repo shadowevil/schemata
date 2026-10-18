@@ -399,6 +399,19 @@ that alternate still nest, one level each.
   without `found_rows`.
 - `delete_rows()` returns the rows deleted from its own table; what `ON DELETE
   CASCADE` takes elsewhere is not counted.
+- `delete_rows(..., filter, DeleteLimit{n, order})` deletes at most `n` rows,
+  the first in `order`, and returns how many: a batched purge, called until it
+  returns 0. `DELETE ... ORDER BY ... LIMIT ?` on MySQL and MariaDB; on SQLite,
+  whose stock builds have no `DELETE ... LIMIT`, `DELETE ... WHERE rowid IN
+  (SELECT rowid ... ORDER BY ... LIMIT ?)`, or the primary key on a WITHOUT
+  ROWID table. A limit of 0 is refused.
+
+  ```cpp
+  using schemata::OrderBy;
+  while (schemata::delete_rows(*db, "chat_messages", where::lt("sent_at", cutoff),
+                               {1000, {OrderBy::asc("sent_at")}}) > 0) {
+  }
+  ```
 - `insert_row()` returns the generated key where the table has one -- an
   AUTO_INCREMENT column, SQLite's INTEGER PRIMARY KEY -- the value written where
   the caller wrote the key, and nothing for a table without one.

@@ -307,6 +307,24 @@ TEST(core, the_other_reads_and_writes_by_name_are_one_statement_each) {
     CHECK_EQ(detail::delete_rows_sql(Dialect::sqlite, "", "t", where::all()).text,
              std::string(R"(DELETE FROM "t")"));
 
+    const std::vector<OrderBy> oldest{OrderBy::asc("at"), OrderBy::desc("id")};
+    const auto limited_mysql = detail::delete_rows_sql(Dialect::mysql, "s", "t",
+                                                       where::lt("at", 9), oldest, 1000, {});
+    CHECK_EQ(limited_mysql.text,
+             std::string("DELETE FROM `s`.`t` WHERE `at` < ? ORDER BY `at` ASC, `id` DESC "
+                         "LIMIT ?"));
+    CHECK_EQ(limited_mysql.params.size(), std::size_t{2});
+    CHECK(limited_mysql.params[1] == Value(std::int64_t{1000}));
+    CHECK_EQ(detail::delete_rows_sql(Dialect::sqlite, "", "t", where::lt("at", 9), oldest, 5,
+                                     {"rowid"})
+                 .text,
+             std::string(R"(DELETE FROM "t" WHERE "rowid" IN (SELECT "rowid" FROM "t" WHERE )"
+                         R"("at" < ? ORDER BY "at" ASC, "id" DESC LIMIT ?))"));
+    CHECK_EQ(detail::delete_rows_sql(Dialect::sqlite, "", "t", where::all(), {}, 5, {"a", "b"})
+                 .text,
+             std::string(R"(DELETE FROM "t" WHERE ("a", "b") IN (SELECT "a", "b" FROM "t" )"
+                         R"(LIMIT ?))"));
+
     CHECK_EQ(detail::insert_row_sql(Dialect::mysql, "s", "t", {"a", "b"}),
              std::string("INSERT INTO `s`.`t` (`a`, `b`) VALUES (?, ?)"));
     CHECK_EQ(detail::insert_row_sql(Dialect::sqlite, "", "t", {}),

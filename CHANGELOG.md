@@ -3,6 +3,48 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## Unreleased
+
+### A limited delete for batched purges (SCH-0048)
+
+A purge of expired rows, such as Helbreath's week-old chat, wants bounded
+statements of about 1,000 rows each so that none holds its locks for long.
+`delete_rows()` took no limit, and `Query::remove()` refuses `take()`.
+
+- **`DeleteLimit`** (in `<schemata/query/rows.h>`): `limit` and `order_by`,
+  built as `{n}` or `{n, {OrderBy::asc("sent_at"), ...}}`. It has no default
+  constructor, so a `{}` passed as the old overloads' `target` still means a
+  `TableTarget`. A literal `{0}` is ambiguous; spell it `DeleteLimit{0}`.
+- **`delete_rows(connection, [model,] table, filter, const DeleteLimit&,
+  target = {})`** and `Context::delete_rows(table, filter, limit, target)`
+  delete at most `limit` rows and return the number deleted, which is 0 once
+  nothing matches. The rows deleted are the first in `order_by`'s order. Each
+  column sorts ascending or descending, and any number of columns can be
+  given. An empty `order_by` is the primary key ascending where the call takes
+  a model holding the table, and otherwise no order.
+  - MySQL and MariaDB: `DELETE FROM t WHERE ... ORDER BY ... LIMIT ?`.
+  - SQLite, where `DELETE ... LIMIT` needs SQLITE_ENABLE_UPDATE_DELETE_LIMIT:
+    `DELETE FROM t WHERE rowid IN (SELECT rowid FROM t WHERE ... ORDER BY ...
+    LIMIT ?)`. The first of `rowid`, `_rowid_` and `oid` that no column takes
+    is used. A WITHOUT ROWID table is keyed on its primary key, compared as a
+    row value when the key has several columns. A table whose columns take
+    all three rowid names and that has no primary key is refused. Each call
+    checks the table with `PRAGMA table_info` and a probe that is prepared but
+    never stepped. This works from the 3.34.1 floor up.
+  - A limit of 0 and an empty filter are refused with `query_build_error`.
+    `where::all()` with a limit deletes every row, `limit` at a time.
+- `detail::delete_rows_sql()` gains an overload taking the order, the limit
+  and SQLite's row key.
+- `Query::remove()` still refuses `take()` and `skip()`.
+
+#### Upgrading from rc.22
+
+Nothing to change. The existing `delete_rows()` and `Context::delete_rows()`
+signatures and their behaviour are unchanged, and so is every existing call,
+`{}` targets included. The ABI change is additive only: new functions and a
+new struct, with no existing type's layout changed. Rebuild against the new
+headers, as with every rc.
+
 ## v0.1.0-rc.22 -- 2026-10-14
 
 ### A before_seed hook in migrate_and_ensure() (SCH-0046)

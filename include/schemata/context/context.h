@@ -341,6 +341,13 @@ public:
         return schemata::delete_rows(*connection_, *model_, table, filter, target);
     }
 
+    /// Delete at most `limit.limit` of the rows a filter matches, in
+    /// `limit.order_by`'s order. See `schemata::delete_rows()`.
+    std::int64_t delete_rows(std::string_view table, const RowFilter& filter,
+                             const DeleteLimit& limit, const TableTarget& target = {}) {
+        return schemata::delete_rows(*connection_, *model_, table, filter, limit, target);
+    }
+
     /// Apply every pending change.
     ///
     /// Opens a transaction of its own unless one is already open on this
