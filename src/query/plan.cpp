@@ -381,15 +381,14 @@ SqlFragment QueryPlan::delete_sql() const {
         // deletes ten rows, and `to_sql()` -- the documented way to check --
         // would show a LIMIT the DELETE never carried.
         //
-        // Honouring it is not available either: MySQL accepts
-        // DELETE ... LIMIT, a stock SQLite build does not, so supporting it
-        // would mean the same code doing different things on the two
-        // engines.
+        // Nor is it honoured here. A stock SQLite build has no
+        // DELETE ... LIMIT; delete_rows() with a DeleteLimit spells one per
+        // engine (a rowid subquery on SQLite), and the batched delete lives
+        // there, with its order stated, rather than behind take().
         throw query_build_error(
-            "schemata: take() and skip() do not apply to remove(); SQLite cannot express a "
-            "limited DELETE, so it would mean something different on each engine. Select "
-            "the rows first and delete them by key, or for a bounded batch call delete_rows() "
-            "with a DeleteLimit.");
+            "schemata: take() and skip() do not apply to remove(). For a bounded batch, "
+            "call delete_rows() with a DeleteLimit, which takes a limit and an order on "
+            "every engine; or select the rows first and delete them by key.");
     }
     if (!groups_.empty() || !projection_.empty() || distinct_ || !having_.empty()) {
         throw query_build_error(

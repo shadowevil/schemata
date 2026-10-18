@@ -404,12 +404,15 @@ that alternate still nest, one level each.
   returns 0. `DELETE ... ORDER BY ... LIMIT ?` on MySQL and MariaDB; on SQLite,
   whose stock builds have no `DELETE ... LIMIT`, `DELETE ... WHERE rowid IN
   (SELECT rowid ... ORDER BY ... LIMIT ?)`, or the primary key on a WITHOUT
-  ROWID table. A limit of 0 is refused.
+  ROWID table. A limit of 0 is refused. Without a model, name a unique order
+  (end it on the key). An empty or tied order leaves the choice of rows to the
+  engine, which MySQL flags as unsafe for statement-based replication
+  (warning 1592).
 
   ```cpp
   using schemata::OrderBy;
-  while (schemata::delete_rows(*db, "chat_messages", where::lt("sent_at", cutoff),
-                               {1000, {OrderBy::asc("sent_at")}}) > 0) {
+  const schemata::DeleteLimit batch{1000, {OrderBy::asc("sent_at"), OrderBy::asc("id")}};
+  while (schemata::delete_rows(*db, "chat_messages", where::lt("sent_at", cutoff), batch) > 0) {
   }
   ```
 - `insert_row()` returns the generated key where the table has one -- an

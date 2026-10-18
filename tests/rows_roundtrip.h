@@ -455,32 +455,45 @@ inline void a_limited_delete_orders_and_refuses(const OpenFn& open) {
     fill_chat(*db, 30);
 
     // Newest first: sent_at 30, 29, 28.
-    CHECK_EQ(schemata::delete_rows(*db, "chat", where::all(), {3, {OrderBy::desc("sent_at")}}),
+    CHECK_EQ(schemata::delete_rows(*db, "chat", where::all(), schemata::DeleteLimit{3, {OrderBy::desc("sent_at")}}),
              std::int64_t{3});
     CHECK_EQ(scalar(*db, "SELECT MAX(sent_at) FROM chat"), std::int64_t{27});
     CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM chat"), std::int64_t{27});
 
     // Room 0 first, then the oldest within it: ids 30, 27 (sent_at 1, 4).
-    CHECK_EQ(schemata::delete_rows(*db, "chat", where::all(),
-                                   {2, {OrderBy::asc("room"), OrderBy::asc("sent_at")}}),
+    CHECK_EQ(schemata::delete_rows(*db, "chat", where::all(), schemata::DeleteLimit{2, {OrderBy::asc("room"), OrderBy::asc("sent_at")}}),
              std::int64_t{2});
     CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM chat WHERE id IN (30, 27)"), std::int64_t{0});
     CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM chat WHERE id = 24"), std::int64_t{1});
 
     // More than match: the matches, then 0. No order: any rows, counted right.
-    CHECK_EQ(schemata::delete_rows(*db, "chat", where::eq("room", 1), {1000}), std::int64_t{9});
-    CHECK_EQ(schemata::delete_rows(*db, "chat", where::eq("room", 1), {1000}), std::int64_t{0});
+    CHECK_EQ(schemata::delete_rows(*db, "chat", where::eq("room", 1), schemata::DeleteLimit{1000}), std::int64_t{9});
+    CHECK_EQ(schemata::delete_rows(*db, "chat", where::eq("room", 1), schemata::DeleteLimit{1000}), std::int64_t{0});
     CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM chat"), std::int64_t{16});
 
     const auto zero = message_of<schemata::query_build_error>(
         [&] { (void)schemata::delete_rows(*db, "chat", where::all(), schemata::DeleteLimit{0}); });
     CHECK(zero.find("limit of 0") != std::string::npos);
-    CHECK_THROWS_AS(schemata::delete_rows(*db, "chat", schemata::RowFilter{}, {5}),
+    CHECK_THROWS_AS(schemata::delete_rows(*db, "chat", schemata::RowFilter{}, schemata::DeleteLimit{5}),
                     schemata::query_build_error);
     CHECK_THROWS_AS(
-        schemata::delete_rows(*db, model(), "rows_items", where::all(),
-                              {5, {OrderBy::asc("nope")}}),
+        schemata::delete_rows(*db, model(), "rows_items", where::all(), schemata::DeleteLimit{5, {OrderBy::asc("nope")}}),
         schemata::query_build_error);
+    CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM chat"), std::int64_t{16});
+
+    // Without a model, an order column the table lacks: the server names it;
+    // SQLite, which would read "nope" as a string and so order by nothing, is
+    // refused by the library from the table's own columns. Nothing deleted.
+    const auto unknown_order = [&] {
+        (void)schemata::delete_rows(*db, "chat", where::all(),
+                                    schemata::DeleteLimit{5, {OrderBy::asc("nope")}});
+    };
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        CHECK(message_of<schemata::query_build_error>(unknown_order).find("'nope'") !=
+              std::string::npos);
+    } else {
+        CHECK_THROWS_AS(unknown_order(), schemata::database_error);
+    }
     CHECK_EQ(scalar(*db, "SELECT COUNT(*) FROM chat"), std::int64_t{16});
 
     // The old overloads still take a braced target.
@@ -488,7 +501,7 @@ inline void a_limited_delete_orders_and_refuses(const OpenFn& open) {
 
     // Every row, a few at a time.
     std::int64_t calls = 0;
-    while (schemata::delete_rows(*db, "chat", where::all(), {5}) > 0) {
+    while (schemata::delete_rows(*db, "chat", where::all(), schemata::DeleteLimit{5}) > 0) {
         ++calls;
     }
     CHECK_EQ(calls, std::int64_t{4});
@@ -498,13 +511,12 @@ inline void a_limited_delete_orders_and_refuses(const OpenFn& open) {
 /// With a model and no order, the key ascending; through a Context too.
 inline void a_limited_delete_with_a_model_takes_the_key_order(const OpenFn& open) {
     auto db = open_with_items(open);
-    CHECK_EQ(schemata::delete_rows(*db, model(), "rows_items", where::gt("qty", 0), {2}),
+    CHECK_EQ(schemata::delete_rows(*db, model(), "rows_items", where::gt("qty", 0), schemata::DeleteLimit{2}),
              std::int64_t{2});
     CHECK_EQ(scalar(*db, "SELECT MIN(id) FROM rows_items"), std::int64_t{3});
 
     schemata::Context ctx(*db, model());
-    CHECK_EQ(ctx.delete_rows("rows_items", where::all(),
-                             {1, {schemata::OrderBy::desc("id")}}),
+    CHECK_EQ(ctx.delete_rows("rows_items", where::all(), schemata::DeleteLimit{1, {schemata::OrderBy::desc("id")}}),
              std::int64_t{1});
     CHECK_EQ(scalar(*db, "SELECT MAX(id) FROM rows_items"), std::int64_t{4});
 }

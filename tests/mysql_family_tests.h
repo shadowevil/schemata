@@ -9293,6 +9293,20 @@ inline void rows_by_name_reach_a_named_schema_without_moving_the_session(
     CHECK_EQ(session_int(s.db(), "SELECT COUNT(*) FROM t"), std::int64_t{1});
     CHECK(held());
 
+    // A limited delete reaches the named schema too, in its order (SCH-0048).
+    s.db().execute("CREATE TABLE expiring (id INT PRIMARY KEY, at INT NOT NULL)");
+    s.db().execute("INSERT INTO expiring VALUES (1, 30), (2, 10), (3, 20), (4, 40)");
+    CHECK_EQ(schemata::delete_rows(*db, "expiring", where::lt("at", 35),
+                                   schemata::DeleteLimit{2, {schemata::OrderBy::asc("at")}},
+                                   other),
+             std::int64_t{2});
+    CHECK_EQ(session_int(s.db(), "SELECT COUNT(*) FROM expiring WHERE id IN (1, 4)"),
+             std::int64_t{2});
+    CHECK_EQ(schemata::delete_rows(*db, "expiring", where::lt("at", 35),
+                                   schemata::DeleteLimit{2}, other),
+             std::int64_t{1});
+    CHECK(held());
+
     // By alias, resolved as ensure_schema() resolves one.
     schemata::TableTarget by_alias;
     by_alias.schema          = "world";

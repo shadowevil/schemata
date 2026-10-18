@@ -5225,14 +5225,14 @@ TEST(sqlite, a_limited_delete_names_its_rows_on_every_kind_of_table) {
 
     fill("CREATE TABLE wr (a BIGINT, b BIGINT, at BIGINT, PRIMARY KEY (a, b)) WITHOUT ROWID",
          "wr");
-    CHECK_EQ(schemata::delete_rows(*db, "wr", where::lt("at", 6), {3, {OrderBy::asc("at")}}),
+    CHECK_EQ(schemata::delete_rows(*db, "wr", where::lt("at", 6), schemata::DeleteLimit{3, {OrderBy::asc("at")}}),
              std::int64_t{3});
     CHECK_EQ(count("wr"), std::int64_t{7});
     CHECK_EQ(schemata::rows_from_sql<std::int64_t>(*db, "SELECT MIN(at) FROM wr").front(),
              std::int64_t{4});
 
     fill("CREATE TABLE w1 (b BIGINT PRIMARY KEY, a BIGINT, at BIGINT) WITHOUT ROWID", "w1");
-    CHECK_EQ(schemata::delete_rows(*db, "w1", where::all(), {4, {OrderBy::desc("b")}}),
+    CHECK_EQ(schemata::delete_rows(*db, "w1", where::all(), schemata::DeleteLimit{4, {OrderBy::desc("b")}}),
              std::int64_t{4});
     CHECK_EQ(schemata::rows_from_sql<std::int64_t>(*db, "SELECT MAX(b) FROM w1").front(),
              std::int64_t{6});
@@ -5243,16 +5243,65 @@ TEST(sqlite, a_limited_delete_names_its_rows_on_every_kind_of_table) {
         db->execute(std::format(
             "INSERT INTO shadow (rowid, a, b, at) VALUES (7, {}, {}, {})", i % 2, i, i));
     }
-    CHECK_EQ(schemata::delete_rows(*db, "shadow", where::all(), {4, {OrderBy::asc("at")}}),
+    CHECK_EQ(schemata::delete_rows(*db, "shadow", where::all(), schemata::DeleteLimit{4, {OrderBy::asc("at")}}),
              std::int64_t{4});
     CHECK_EQ(count("shadow"), std::int64_t{6});
 
     // Every name of the rowid taken, and no key: refused.
     db->execute("CREATE TABLE hidden (rowid BIGINT, _rowid_ BIGINT, oid BIGINT)");
     db->execute("INSERT INTO hidden VALUES (1, 1, 1)");
-    CHECK_THROWS_AS(schemata::delete_rows(*db, "hidden", where::all(), {1}),
+    CHECK_THROWS_AS(schemata::delete_rows(*db, "hidden", where::all(), schemata::DeleteLimit{1}),
                     schemata::query_build_error);
     CHECK_EQ(count("hidden"), std::int64_t{1});
+}
+
+namespace limited_delete {
+struct Pair {
+    std::int64_t a  = 0;
+    std::int64_t b  = 0;
+    std::int64_t at = 0;
+};
+} // namespace limited_delete
+
+template <>
+struct schemata::Entity<limited_delete::Pair> {
+    static void describe(schemata::EntityBuilder<limited_delete::Pair>& e) {
+        e.table("pairs");
+        e.key("a", &limited_delete::Pair::a);
+        e.key("b", &limited_delete::Pair::b);
+        SCH_PROP(e, at);
+    }
+};
+
+// With a model and no order, a WITHOUT ROWID table's composite key, ascending,
+// picks the rows; a target schema is refused (SCH-0048).
+TEST(sqlite, a_limited_delete_takes_a_composite_key_order) {
+    using schemata::DeleteLimit;
+    using schemata::OrderBy;
+    using schemata::Value;
+    namespace where = schemata::where;
+    auto db = schemata::sqlite(":memory:");
+    schemata::Model model;
+    model.add<limited_delete::Pair>();
+    const auto ints = [&](std::string_view sql) {
+        return schemata::rows_from_sql<std::int64_t>(*db, sql);
+    };
+
+    db->execute("CREATE TABLE pairs (a BIGINT, b BIGINT, at BIGINT, PRIMARY KEY (a, b)) "
+                "WITHOUT ROWID");
+    db->execute("INSERT INTO pairs VALUES (2, 1, 0), (1, 2, 0), (1, 1, 0), (2, 2, 0)");
+    CHECK_EQ(schemata::delete_rows(*db, model, "pairs", where::all(), DeleteLimit{3}),
+             std::int64_t{3});
+    // (1, 1), (1, 2), (2, 1) went; (2, 2) is left.
+    CHECK(ints("SELECT a * 10 + b FROM pairs") == std::vector<std::int64_t>{22});
+
+    // A SQLite connection is one database: a target schema is refused, as it
+    // is for every other call, before anything is sent.
+    schemata::TableTarget aux;
+    aux.schema = "aux";
+    CHECK_THROWS_AS(schemata::delete_rows(*db, "pairs", where::all(), DeleteLimit{1}, aux),
+                    schemata::schema_error);
+    CHECK(ints("SELECT COUNT(*) FROM pairs") == std::vector<std::int64_t>{1});
 }
 
 // SQLite's generated key is a rowid alias: a table's one primary-key column

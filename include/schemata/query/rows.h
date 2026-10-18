@@ -335,11 +335,11 @@ struct ReadOptions : TableTarget {
 
 /// How many rows a limited `delete_rows()` deletes, and which go first.
 ///
-/// No default constructor, so a `{}` passed for the old overloads' `target`
-/// still means a `TableTarget`: `{1000}` and `{1000, {OrderBy::asc("at")}}`
-/// are the spellings.
+/// Spelled `DeleteLimit{1000}` or `DeleteLimit{1000, {OrderBy::asc("at")}}`:
+/// the constructor is explicit and there is no default one, so a bare `{}`
+/// passed for the old overloads' `target` still means a `TableTarget`.
 struct DeleteLimit {
-    DeleteLimit(std::size_t most, std::vector<OrderBy> order = {})
+    explicit DeleteLimit(std::size_t most, std::vector<OrderBy> order = {})
         : limit(most), order_by(std::move(order)) {}
 
     /// The most rows one call deletes. 0 is refused.
@@ -347,8 +347,15 @@ struct DeleteLimit {
 
     /// Which rows go first, first column first: `{OrderBy::asc("sent_at")}`
     /// deletes the oldest. Empty, the default, is the primary key ascending
-    /// where the call takes a `Model` that holds the table, and otherwise
-    /// whichever rows the engine finds first.
+    /// where the call takes a `Model` that holds the table, and otherwise no
+    /// `ORDER BY` at all: whichever rows the engine finds first.
+    ///
+    /// **Without a model, name an order, and a unique one.** With no order, or
+    /// one that ties, which rows go is up to the engine and can differ from
+    /// run to run. Under MySQL/MariaDB statement-based replication, it can
+    /// differ between the primary and a replica: the server flags such a
+    /// `DELETE ... LIMIT` as unsafe (warning 1592) and replicas can drift.
+    /// End the order on the primary key, or on another unique column.
     std::vector<OrderBy> order_by;
 };
 
@@ -727,10 +734,13 @@ std::int64_t delete_rows(driver::Connection& connection, const Model& model,
 /// in `limit.order_by`'s order: a batched purge, one bounded statement at a
 /// time, so no one statement holds its locks for long.
 ///
+///     const DeleteLimit batch{1000, {OrderBy::asc("sent_at"), OrderBy::asc("id")}};
 ///     while (schemata::delete_rows(conn, "chat_messages",
-///                                  where::lt("sent_at", cutoff),
-///                                  {1000, {OrderBy::asc("sent_at")}}) > 0) {
+///                                  where::lt("sent_at", cutoff), batch) > 0) {
 ///     }
+///
+/// See `DeleteLimit::order_by` on choosing a unique order without a model,
+/// for statement-based replication.
 ///
 /// - MySQL family: `DELETE FROM t WHERE ... ORDER BY ... LIMIT ?`.
 /// - SQLite: `DELETE FROM t WHERE rowid IN (SELECT rowid FROM t WHERE ...
@@ -739,6 +749,10 @@ std::int64_t delete_rows(driver::Connection& connection, const Model& model,
 ///   primary key instead. Which applies is asked of the table on each call
 ///   (`PRAGMA table_info` and a probe prepared, not run), so this costs two
 ///   more prepares than the plain delete on SQLite.
+///
+/// On SQLite an `order_by` column the table does not have is refused with
+/// `query_build_error`, model or not, since SQLite would read the quoted name
+/// as a string and order by nothing; the servers raise their own error.
 ///
 /// A `limit` of 0 is refused with `query_build_error`, as is an empty filter:
 /// `where::all()` reaches every row, `limit` at a time.

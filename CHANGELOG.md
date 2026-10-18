@@ -12,9 +12,9 @@ statements of about 1,000 rows each so that none holds its locks for long.
 `delete_rows()` took no limit, and `Query::remove()` refuses `take()`.
 
 - **`DeleteLimit`** (in `<schemata/query/rows.h>`): `limit` and `order_by`,
-  built as `{n}` or `{n, {OrderBy::asc("sent_at"), ...}}`. It has no default
-  constructor, so a `{}` passed as the old overloads' `target` still means a
-  `TableTarget`. A literal `{0}` is ambiguous; spell it `DeleteLimit{0}`.
+  spelled `DeleteLimit{n}` or `DeleteLimit{n, {OrderBy::asc("sent_at"), ...}}`.
+  Its constructor is explicit and it has no default one, so a bare `{}` passed
+  as the old overloads' `target` still means a `TableTarget`.
 - **`delete_rows(connection, [model,] table, filter, const DeleteLimit&,
   target = {})`** and `Context::delete_rows(table, filter, limit, target)`
   delete at most `limit` rows and return the number deleted, which is 0 once
@@ -22,6 +22,11 @@ statements of about 1,000 rows each so that none holds its locks for long.
   column sorts ascending or descending, and any number of columns can be
   given. An empty `order_by` is the primary key ascending where the call takes
   a model holding the table, and otherwise no order.
+  - **Without a model, name a unique order.** With no order, or one that
+    ties, the engine picks the rows, and the pick can differ between runs. On
+    MySQL and MariaDB under statement-based replication it can also differ
+    between primary and replica: the server flags such a `DELETE ... LIMIT`
+    as unsafe (warning 1592). End the order on the primary key.
   - MySQL and MariaDB: `DELETE FROM t WHERE ... ORDER BY ... LIMIT ?`.
   - SQLite, where `DELETE ... LIMIT` needs SQLITE_ENABLE_UPDATE_DELETE_LIMIT:
     `DELETE FROM t WHERE rowid IN (SELECT rowid FROM t WHERE ... ORDER BY ...
@@ -31,11 +36,16 @@ statements of about 1,000 rows each so that none holds its locks for long.
     all three rowid names and that has no primary key is refused. Each call
     checks the table with `PRAGMA table_info` and a probe that is prepared but
     never stepped. This works from the 3.34.1 floor up.
+  - On SQLite, an `order_by` column the table does not have is refused with
+    `query_build_error`, even without a model. SQLite would otherwise read
+    `"nope"` as a string literal and delete in no order at all. On MySQL and
+    MariaDB the server's error surfaces as `database_error`.
   - A limit of 0 and an empty filter are refused with `query_build_error`.
     `where::all()` with a limit deletes every row, `limit` at a time.
 - `detail::delete_rows_sql()` gains an overload taking the order, the limit
   and SQLite's row key.
-- `Query::remove()` still refuses `take()` and `skip()`.
+- `Query::remove()` still refuses `take()` and `skip()`, and its message now
+  points to `delete_rows()` with a `DeleteLimit`.
 
 #### Upgrading from rc.22
 

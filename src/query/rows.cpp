@@ -1070,6 +1070,21 @@ void send(driver::Connection& connection, const SqlFragment& sql) {
     }
 }
 
+/// `PRAGMA "aux".name("t")`: a schema-qualified SQLite pragma names the
+/// schema before the pragma, not inside its argument.
+[[nodiscard]] std::string sqlite_pragma(const Access& access, std::string_view pragma) {
+    std::string sql = "PRAGMA ";
+    if (!access.target.name.empty()) {
+        sql += quote_identifier(access.target.name, Dialect::sqlite);
+        sql += '.';
+    }
+    sql += pragma;
+    sql += '(';
+    sql += quote_identifier(access.table, Dialect::sqlite);
+    sql += ')';
+    return sql;
+}
+
 /// The column the engine fills with a generated key, as the engine describes
 /// the table: an AUTO_INCREMENT column on the MySQL family, a rowid alias on
 /// SQLite. Asked once per connection, table and target schema.
@@ -1111,7 +1126,7 @@ void send(driver::Connection& connection, const SqlFragment& sql) {
         // INTEGER -- not INT, not BIGINT -- in a rowid table, and not
         // INTEGER PRIMARY KEY DESC. The last two give the key an index of its
         // own, which index_list reports with the origin 'pk'.
-        auto info = connection.prepare("PRAGMA table_info(" + table + ")");
+        auto info = connection.prepare(sqlite_pragma(access, "table_info"));
         const int name_at = column_of(*info, "name");
         const int type_at = column_of(*info, "type");
         const int pk_at   = column_of(*info, "pk");
@@ -1127,7 +1142,7 @@ void send(driver::Connection& connection, const SqlFragment& sql) {
             }
         }
         if (keys == 1 && !candidate.empty()) {
-            auto      indexes   = connection.prepare("PRAGMA index_list(" + table + ")");
+            auto      indexes   = connection.prepare(sqlite_pragma(access, "index_list"));
             const int origin_at = column_of(*indexes, "origin");
             bool      own_index = false;
             while (indexes->step()) {
@@ -1254,13 +1269,18 @@ void send(driver::Connection& connection, const SqlFragment& sql) {
 /// What a limited delete on SQLite picks its rows by: the rowid, under the
 /// first of its three names no column takes, or a WITHOUT ROWID table's
 /// primary-key columns.
-[[nodiscard]] std::vector<std::string> sqlite_row_key(driver::Connection& connection,
-                                                      const Access&       access) {
+///
+/// Also refuses an order column the table does not have: SQLite reads an
+/// unknown double-quoted name as a string literal, so `ORDER BY "nope"` would
+/// order by a constant and delete whichever rows it met first.
+[[nodiscard]] std::vector<std::string> sqlite_row_key(driver::Connection&         connection,
+                                                      const Access&               access,
+                                                      const std::vector<OrderBy>& order) {
     const auto table = detail::qualified_table(access, Dialect::sqlite);
     std::vector<std::string> names;
     std::vector<std::pair<std::int64_t, std::string>> keys;
     {
-        auto info    = connection.prepare("PRAGMA table_info(" + table + ")");
+        auto info    = connection.prepare(sqlite_pragma(access, "table_info"));
         int  name_at = -1;
         int  pk_at   = -1;
         for (int i = 0; i < info->column_count(); ++i) {
@@ -1283,6 +1303,19 @@ void send(driver::Connection& connection, const SqlFragment& sql) {
     if (names.empty()) {
         // No such table: the statement itself names that, as the plain delete does.
         return {"rowid"};
+    }
+    for (const OrderBy& by : order) {
+        const bool known = std::any_of(names.begin(), names.end(), [&](const std::string& n) {
+            return detail::same_name(n, by.column);
+        });
+        const bool rowid = detail::same_name(by.column, "rowid") ||
+                           detail::same_name(by.column, "_rowid_") ||
+                           detail::same_name(by.column, "oid");
+        if (!known && !rowid) {
+            throw query_build_error(detail::format(
+                "schemata: {} is ordered by '{}', and the table has no such column",
+                access.call, detail::before_nul(by.column)));
+        }
     }
 
     for (const std::string_view alias : {"rowid", "_rowid_", "oid"}) {
@@ -1343,7 +1376,7 @@ void send(driver::Connection& connection, const SqlFragment& sql) {
 
     return on_target(connection, access, [&] {
         const Dialect dialect = connection.dialect();
-        const auto    row_key = dialect == Dialect::sqlite ? sqlite_row_key(connection, access)
+        const auto    row_key = dialect == Dialect::sqlite ? sqlite_row_key(connection, access, order)
                                                            : std::vector<std::string>{};
         const auto sql = detail::delete_rows_sql(dialect, access.target.name, access.table,
                                                  filter, order, count, row_key);
