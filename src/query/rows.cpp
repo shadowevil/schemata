@@ -1071,7 +1071,8 @@ void send(driver::Connection& connection, const SqlFragment& sql) {
 }
 
 /// `PRAGMA "aux".name("t")`: a schema-qualified SQLite pragma names the
-/// schema before the pragma, not inside its argument.
+/// schema before the pragma, not inside its argument. The schema branch is
+/// unreachable while SQLite refuses target schemas.
 [[nodiscard]] std::string sqlite_pragma(const Access& access, std::string_view pragma) {
     std::string sql = "PRAGMA ";
     if (!access.target.name.empty()) {

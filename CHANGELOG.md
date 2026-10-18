@@ -3,7 +3,7 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## Unreleased
+## v0.1.0-rc.23 -- 2026-10-18
 
 ### A limited delete for batched purges (SCH-0048)
 
@@ -47,14 +47,6 @@ statements of about 1,000 rows each so that none holds its locks for long.
 - `Query::remove()` still refuses `take()` and `skip()`, and its message now
   points to `delete_rows()` with a `DeleteLimit`.
 
-#### Upgrading from rc.22
-
-Nothing to change. The existing `delete_rows()` and `Context::delete_rows()`
-signatures and their behaviour are unchanged, and so is every existing call,
-`{}` targets included. The ABI change is additive only: new functions and a
-new struct, with no existing type's layout changed. Rebuild against the new
-headers, as with every rc.
-
 ### Two-table joins (SCH-0049)
 
 A friend list with each friend's name (Helbreath R48) took one statement per
@@ -64,7 +56,8 @@ friend, or hand-written SQL through `from_sql()`: `include()` and
 - **`JoinQuery<A, B, Kind>`** (new header `<schemata/query/join.h>`, also in
   `<schemata/schemata.h>`), started with `schemata::join<A, B>(conn, model, on)`
   or `Context::join<A, B>(on)`. One statement,
-  `SELECT ... FROM a INNER JOIN b ON ...`, read as `std::vector<std::pair<A, B>>`.
+  `SELECT ... FROM a INNER JOIN b ON ...`, read as
+  `std::vector<std::pair<A, B>>`.
   `where()`, `on()` (more `ON` terms, combined with AND -- a multi-column key),
   `order_by()`, `take()`, `skip()`, `first()`, `count()` and `to_sql()`.
   Filters, `ON` terms and orderings may name members of either entity; a
@@ -86,12 +79,22 @@ friend, or hand-written SQL through `from_sql()`: `include()` and
   `<schemata/query/materialise.h>`) fills an entity from result columns
   starting at `first`; `materialise()` is now that at 0.
 
-#### Upgrading from rc.22
+### Upgrading from rc.22
 
-Nothing to change: every existing signature is unchanged. ABI: new
-functions (`materialise_at`, `JoinPlan`), no changed struct layout. A program
-that defines its own `join` or `left_join` in a namespace it opens alongside
-`using namespace schemata;` may see an ambiguity.
+Nothing to change: every existing signature and its behaviour is unchanged,
+and so is every existing call, `{}` targets passed to `delete_rows()`
+included. Rebuild against the new headers, as with every rc.
+
+- **ABI:** additive only. New types (`DeleteLimit`, `JoinKind`, `JoinPlan`,
+  `JoinQuery`), new functions (the `delete_rows()` overloads taking a
+  `DeleteLimit`, `materialise_at()`, `join()`, `left_join()`) and new
+  `Context` members. No existing type's layout changed.
+- **One message changed:** `Query::remove()` with `take()` or `skip()` still
+  throws `query_build_error`, but its text now points to `delete_rows()` with
+  a `DeleteLimit`. Code that matches on the old text needs updating.
+- **Name lookup:** a program that defines its own `join` or `left_join` in a
+  namespace it opens alongside `using namespace schemata;` may see an
+  ambiguity.
 
 ## v0.1.0-rc.22 -- 2026-10-14
 

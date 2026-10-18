@@ -274,10 +274,11 @@ aliased by side and position, so two tables that both map `id` never collide.
 nothing matched. In a left join, a `where()` on `B`'s columns is a WHERE, not
 an ON: it runs after the join and drops the rows with no `B`. To keep them,
 put the condition in `on()`, which only narrows which `B` matches --
-`.on(col(&Character::level) >= 50)`. Two different entities only -- no self-joins, no third
-table, no projection or grouping over a join, and tables in the connection's
-default schema, as with `Query<T>`. Free-function form:
-`schemata::join<A, B>(conn, model, on)`.
+`.on(col(&Character::level) >= 50)`. An `on()` holding only a non-equality
+predicate is accepted, as a filtered cross join. Two different entities only
+-- no self-joins, no third table, no projection or grouping over a join, and
+tables in the connection's default schema, as with `Query<T>`.
+Free-function form: `schemata::join<A, B>(conn, model, on)`.
 
 ### Set-based writes
 
