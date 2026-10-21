@@ -1,21 +1,101 @@
 {
-  "abi": { "color": "#c586c0", "description": "Binary compatibility: layout, exported symbols, module interface units." },
-  "api": { "color": "#4fc1ff", "description": "The public interface a consumer writes against: names, signatures, semantics." },
-  "bug": { "color": "#f14c4c", "description": "Behaves wrongly; not a design question." },
-  "build": { "color": "#d7ba7d", "description": "CMake, presets, compilers, the CI workflow." },
-  "cleanup": { "color": "#808080", "description": "Dead code, dead data, structure; no behaviour change intended." },
-  "copy": { "color": "#ce9178", "description": "Copying a table's rows (the copy step of a rebuild or a migration)." },
-  "diff": { "color": "#dcdcaa", "description": "The schema differ: model against database, and the plan it makes." },
-  "docs": { "color": "#9cdcfe", "description": "A doc, the documentation site or the CHANGELOG is wrong, stale or missing." },
-  "mariadb": { "color": "#89d185", "description": "The MariaDB driver or MariaDB-only behaviour." },
-  "migration": { "color": "#b5cea8", "description": "Migrations: the .sql files, baselines, applying and recording them." },
-  "mysql": { "color": "#3794ff", "description": "The MySQL driver or MySQL-only behaviour." },
-  "peer_helbreath": { "color": "#e2a0ff", "description": "Sent to us by the Helbreath project's session (tickets.md sect. 5a)." },
-  "performance": { "color": "#cca700", "description": "Timing, allocations, round trips, cost." },
-  "query": { "color": "#4ec9b0", "description": "The query builder, filters and the SQL it emits." },
-  "requirement": { "color": "#75beff", "description": "A requirement a consumer states (for Helbreath, an R-number)." },
-  "security": { "color": "#f48771", "description": "Injection, credentials, anything an attacker could use." },
-  "sqlite": { "color": "#569cd6", "description": "The SQLite driver or SQLite-only behaviour." },
-  "test": { "color": "#b180d7", "description": "The test suite, fixtures, verification evidence." },
-  "tooling": { "color": "#6a9955", "description": "Scripts and tools under tools/ (this ticket system included)." }
+  "format": 2,
+  "next_id": 20,
+  "tags": {
+    "1": {
+      "name": "abi",
+      "color": "#c586c0",
+      "description": "Binary compatibility: layout, exported symbols, module interface units."
+    },
+    "2": {
+      "name": "api",
+      "color": "#4fc1ff",
+      "description": "The public interface a consumer writes against: names, signatures, semantics."
+    },
+    "3": {
+      "name": "bug",
+      "color": "#f14c4c",
+      "description": "Behaves wrongly; not a design question."
+    },
+    "4": {
+      "name": "build",
+      "color": "#d7ba7d",
+      "description": "CMake, presets, compilers, the CI workflow."
+    },
+    "5": {
+      "name": "cleanup",
+      "color": "#808080",
+      "description": "Dead code, dead data, structure; no behaviour change intended."
+    },
+    "6": {
+      "name": "copy",
+      "color": "#ce9178",
+      "description": "Copying a table's rows (the copy step of a rebuild or a migration)."
+    },
+    "7": {
+      "name": "diff",
+      "color": "#dcdcaa",
+      "description": "The schema differ: model against database, and the plan it makes."
+    },
+    "8": {
+      "name": "docs",
+      "color": "#9cdcfe",
+      "description": "A doc, the documentation site or the CHANGELOG is wrong, stale or missing."
+    },
+    "9": {
+      "name": "mariadb",
+      "color": "#89d185",
+      "description": "The MariaDB driver or MariaDB-only behaviour."
+    },
+    "10": {
+      "name": "migration",
+      "color": "#b5cea8",
+      "description": "Migrations: the .sql files, baselines, applying and recording them."
+    },
+    "11": {
+      "name": "mysql",
+      "color": "#3794ff",
+      "description": "The MySQL driver or MySQL-only behaviour."
+    },
+    "12": {
+      "name": "peer_helbreath",
+      "color": "#e2a0ff",
+      "description": "Sent to us by the Helbreath project's session (tickets.md sect. 5a)."
+    },
+    "13": {
+      "name": "performance",
+      "color": "#cca700",
+      "description": "Timing, allocations, round trips, cost."
+    },
+    "14": {
+      "name": "query",
+      "color": "#4ec9b0",
+      "description": "The query builder, filters and the SQL it emits."
+    },
+    "15": {
+      "name": "requirement",
+      "color": "#75beff",
+      "description": "A requirement a consumer states (for Helbreath, an R-number)."
+    },
+    "16": {
+      "name": "security",
+      "color": "#f48771",
+      "description": "Injection, credentials, anything an attacker could use."
+    },
+    "17": {
+      "name": "sqlite",
+      "color": "#569cd6",
+      "description": "The SQLite driver or SQLite-only behaviour."
+    },
+    "18": {
+      "name": "test",
+      "color": "#b180d7",
+      "description": "The test suite, fixtures, verification evidence."
+    },
+    "19": {
+      "name": "tooling",
+      "color": "#6a9955",
+      "description": "Scripts and tools under tools/ (this ticket system included)."
+    }
+  }
 }

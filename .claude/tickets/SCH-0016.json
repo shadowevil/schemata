@@ -6,11 +6,11 @@
   "owner_area": "schema",
   "target_patch": "backlog",
   "tags": [
-    "requirement",
-    "mysql",
-    "mariadb",
-    "diff",
-    "performance"
+    15,
+    11,
+    9,
+    7,
+    13
   ],
   "author": "user",
   "created": "2026-10-01T00:57:33Z",

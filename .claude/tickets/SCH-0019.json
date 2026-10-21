@@ -6,9 +6,9 @@
   "owner_area": "model",
   "target_patch": "backlog",
   "tags": [
-    "requirement",
-    "api",
-    "diff"
+    15,
+    2,
+    7
   ],
   "author": "user",
   "created": "2026-10-01T00:58:29Z",

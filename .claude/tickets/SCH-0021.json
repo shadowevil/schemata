@@ -6,11 +6,11 @@
   "owner_area": "query",
   "target_patch": "0.1.0-rc.15",
   "tags": [
-    "peer_helbreath",
-    "requirement",
-    "performance",
-    "mysql",
-    "query"
+    12,
+    15,
+    13,
+    11,
+    14
   ],
   "author": "peer",
   "created": "2026-10-01T01:37:39Z",

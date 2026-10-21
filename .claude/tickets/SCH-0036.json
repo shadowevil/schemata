@@ -6,9 +6,9 @@
   "owner_area": "schema",
   "target_patch": "backlog",
   "tags": [
-    "mysql",
-    "diff",
-    "bug"
+    11,
+    7,
+    3
   ],
   "author": "pm",
   "created": "2026-10-11T12:56:17Z",

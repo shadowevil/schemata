@@ -6,11 +6,11 @@
   "owner_area": "schema",
   "target_patch": "0.1.0-rc.15",
   "tags": [
-    "peer_helbreath",
-    "requirement",
-    "bug",
-    "mysql",
-    "diff"
+    12,
+    15,
+    3,
+    11,
+    7
   ],
   "author": "peer",
   "created": "2026-10-01T00:22:49Z",

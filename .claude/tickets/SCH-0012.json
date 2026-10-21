@@ -6,9 +6,9 @@
   "owner_area": "schema",
   "target_patch": "backlog",
   "tags": [
-    "performance",
-    "copy",
-    "mysql"
+    13,
+    6,
+    11
   ],
   "author": "pm",
   "created": "2026-10-01T00:06:08Z",

@@ -6,11 +6,11 @@
   "owner_area": "model",
   "target_patch": "0.1.0-rc.14",
   "tags": [
-    "peer_helbreath",
-    "requirement",
-    "bug",
-    "mysql",
-    "performance"
+    12,
+    15,
+    3,
+    11,
+    13
   ],
   "author": "peer",
   "created": "2026-09-30T15:00:22Z",

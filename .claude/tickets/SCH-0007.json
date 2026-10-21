@@ -6,8 +6,8 @@
   "owner_area": "release",
   "target_patch": "0.1.0-rc.14",
   "tags": [
-    "build",
-    "test"
+    4,
+    18
   ],
   "author": "pm",
   "created": "2026-09-30T18:28:00Z",

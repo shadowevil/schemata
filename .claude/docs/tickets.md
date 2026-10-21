@@ -3,7 +3,7 @@
 Tickets are Schemata's queue of findings and asks. The system was adopted from the Helbreath project on
 2026-09-30 at the user's request (Helbreath's `src/tools/tickets/` and `.claude/tickets/`, adapted), so the
 two boards work the same way and can hand issues to each other (sect. 5a). Since then the ticket system's
-source belongs to the `Ticket Master` session (sect. 6); we run its release 1.2.2. **Chat is still where a
+source belongs to the `Ticket Master` session (sect. 6); we run its release 1.3.0. **Chat is still where a
 finding is reported; the ticket is where it is kept.** The `tickets` project skill
 (`.claude/skills/tickets/SKILL.md`) is the procedure for reading, filing, updating and closing; this doc holds
 the rules it follows. Where they differ, this doc wins.
@@ -18,9 +18,11 @@ Contents: 1. where tickets live - 2. the fields - 3. filing and updating (the CL
 |---|---|
 | `.claude/tickets/SCH-NNNN.json` | one ticket per file, named after its id |
 | `.claude/tickets/config.json` | the per-project settings (below): the CLI and viewer read everything project-specific from it, so the code is the same in every project |
-| `.claude/tickets/tags.json` | every tag: name -> `{ "color": "#rrggbb", "description": "..." }` |
+| `.claude/tickets/tags.json` | the tag store: every tag, numbered, with its name, colour and description (sect. 3) |
+| `.claude/tickets/tags.json.lock` | present only while `author.py` changes the tag store (sect. 3); git-ignored |
 | `.claude/tickets/ticket.schema.json` | the JSON Schema every ticket must satisfy - the one spec for the fields |
 | `tools/tickets/tickets.py` | the CLI: the only way tickets are created and edited |
+| `tools/tickets/author.py` | the authoring tool for agents: the tag store, the tag groups, drafts and new tickets (sect. 3). It writes through `tickets.py` |
 | `tools/tickets/serve.py` | the read-only viewer service (sect. 4) |
 | `tools/tickets/{index.html,app.js,style.css,manifest.webmanifest,icons/}` | the viewer page; no build step. `index.html` and `manifest.webmanifest` are templates `serve.py` fills from `config.json`: never hand-edit them |
 | `tools/tickets/make_icons.py` | bakes the three icons from `icon_text` on `icon_color` (stdlib only) |
@@ -50,6 +52,7 @@ Every other key takes its default, which gives the marker `schemata-tickets`, th
 | `server_version` | no: the HTTP `Server` header | `viewer_service` |
 | `icon_text` | no: the icon letters (A-Z, 0-9) | `id_prefix` without the hyphen, first 3 characters |
 | `icon_color` | no: the icons' background, `#rrggbb` in either case. A bad value stops the CLI, the viewer and `make_icons.py` with an error naming the key | `#007acc` (Visual Studio blue); ours `#68217a` |
+| `tag_groups` | no: the tags every ticket must carry, as a list of `{"name", "tags": [tag names], "min", "max"}` (sect. 3) | no groups |
 | `tool_dir` | no: the tool folder, relative to the repo root (inside the project, not the root, not `.claude/tickets`). The optional hooks guard it, and Ticket Master's `release.py identify` compares it | the hooks: the folder of their own `viewer_script` key if you set one, else the first of `tools/tickets` and `src/tools/tickets` that holds `tickets.py`. `identify`: the first of `src/tools/tickets` and `tools/tickets` that holds it |
 
 Files are UTF-8, pretty-printed (2 spaces), LF, in a fixed field order - the CLI writes them that way, so
@@ -66,7 +69,7 @@ backup.
 | `id` | `SCH-` + four or more digits; the file name |
 | `summary` | one line (max 200) saying what is wrong or wanted; a line break is refused |
 | `body` | GitHub-flavoured markdown (tables, task lists, fenced code, links, images): the finding, the **measured facts**, the ask, and "done when". Cite code by function or `file:line (as of <date>)`. A peer board's ticket is cited here, by id and absolute JSON path (sect. 5a) |
-| `tags` | names from `tags.json`; add a tag there first (with a colour readable on both themes). Names are `[a-z0-9_]`, so the peer tag is `peer_helbreath` |
+| `tags` | ids from the tag store, `tags.json`, e.g. `[1, 4]`. You give and read them by name: the CLI and `author.py` store the id. Add a tag first with `author.py tags add` (with a colour readable on both themes). The tag groups say which a ticket must carry (sect. 3; we set none). The peer tag is `peer_helbreath` |
 | `status` | `open` / `in_progress` / `in_review` / `blocked` / `done` / `wont_do`. The viewer shows `open` as a gray **TODO** and `in_review` as **In review**; the stored values stay as written. `in_review` counts as active |
 | `severity` | `critical` (loses or corrupts data, or blocks everyone) / `high` (blocks a consumer or a test, or gives false evidence) / `medium` (wrong behaviour with a workaround) / `low` (cleanup, cosmetics, questions) |
 | `owner_area` | the area the fix lands in: `core` (values, identifiers, errors, version) / `model` (declaring tables, columns, keys) / `schema` (the differ, managing and migrating a database) / `query` (the builder, filters, bulk) / `drivers` (sqlite, mysql, mariadb) / `docs` (docs, the documentation site, CHANGELOG) / `tests` / `build` (CMake, presets, CI) / `release` (tags, versions, packaging) / `tooling` (`tools/`, this ticket system included) |
@@ -90,13 +93,13 @@ python tools/tickets/tickets.py set SCH-0005 --status in_progress
 python tools/tickets/tickets.py set SCH-0005 --status in_review
 python tools/tickets/tickets.py set SCH-0005 --status done --link-commit 1a2b3c4
 python tools/tickets/tickets.py set 5 --add-tag migration --remove-tag diff --severity low
-python tools/tickets/tickets.py set SCH-0005 --body-file <scratchpad>/body.md
-python tools/tickets/tickets.py set SCH-0005 --append-body-file <scratchpad>/addition.md
+python tools/tickets/tickets.py set SCH-0005 --body-file .claude/scratch/<role>/<task>/body.md
+python tools/tickets/tickets.py set SCH-0005 --append-body-file .claude/scratch/<role>/<task>/addition.md
 python tools/tickets/tickets.py list --active --owner drivers
 python tools/tickets/tickets.py list --tag mysql --severity high,medium --text deadlock
 python tools/tickets/tickets.py show SCH-0005
 python tools/tickets/tickets.py validate
-python tools/tickets/tickets.py import <scratchpad>/records.json --dry-run
+python tools/tickets/tickets.py import .claude/scratch/<role>/<task>/records.json --dry-run
 ```
 
 `import` creates many tickets from one JSON file, with their original dates. It is for migrating from another
@@ -104,18 +107,87 @@ tracker (Ticket Master's `ADOPTING.md`, "Migrating from another tracker"), not f
 
 - `new` takes the next free id; `--body-file -` reads the body from stdin. Defaults: `--status open`,
   `--target next`.
+- **The new ticket's id is the one `new` prints**: `created <id> - <summary>`, from `tickets.py new` and from
+  `author.py new` alike; `author.py new --json` gives it as `id` in its JSON object. Never work it out beforehand,
+  and never use `draft`'s preview. Another writer can take the next id first, and `new` then takes the one after
+  it. Report and link the id from there.
 - Adding findings or results is `--append-body-file`, never a rewrite of what is there (the `tickets` skill
   has the procedure).
 - `set` changes only what is passed; `--tags` replaces the list, `--add-tag` / `--remove-tag` edit it,
-  `--link-*` append. It refuses to write a ticket that would fail validation (unknown tag, dangling link,
-  bad value) and leaves the file untouched.
+  `--link-*` append. It refuses to write a ticket that would fail validation (unknown tag, a broken tag group,
+  dangling link, bad value) and leaves the file untouched. Since it checks the changed ticket, it can repair one
+  (a summary too long, a missing field). It refuses up front only a ticket it cannot work on (another id in the
+  file, `tags` or a `links` entry not a list, `links` not an object): `ERROR <id> cannot be changed with set: ...`.
+- `show` prints an invalid ticket as far as it reads, then `WARNING <id> is invalid (...); run validate`.
 - `list` filters: `--status` (comma list), `--active` (open, in_progress, in_review, blocked), `--severity`,
   `--owner`, `--target`, `--tag` (all must match), `--text` (summary or body).
-- `validate` checks every file against the schema, file name = id, duplicate ids, tags defined in
-  `tags.json`, ticket links that resolve, `updated` not before `created`. It exits 1 on any problem - run it
+- `validate` checks every file against the schema, file name = id, duplicate ids, tags held by the tag store,
+  the tag groups, ticket links that resolve, `updated` not before `created`. It exits 1 on any problem - run it
   after editing tickets, and before a commit that touches `.claude/tickets/`.
-- A body file lives in the session's scratchpad directory, never in the repository, and is deleted after
-  use; `--body-file -` needs no file at all.
+- A body file lives in `.claude/scratch/<role>/<task>/` inside this project (git-ignored; never a system temp
+  folder), never among the tickets, and is deleted after use; `--body-file -` needs no file at all. A body
+  file that cannot be read stops the command with one `ERROR` line naming it.
+- Options are written in full: an abbreviation such as `--body` is a usage error.
+
+### Tags, tag groups and `author.py`
+
+**The tag store**, `.claude/tickets/tags.json`, numbers the tags:
+
+```
+{ "format": 2, "next_id": 10,
+  "tags": { "1": { "name": "bug", "color": "#e5484d", "description": "Behaves wrongly." } } }
+```
+
+Ids are given in order from `next_id` and never reused or renumbered. A name is unique, lowercase letters,
+digits and `_`, with at least one letter or `_`. A ticket stores ids; everyone reads and types names. Renaming a
+tag changes only the store.
+
+**Tag groups**, in `config.json`, say how many tags of a set every ticket must carry. They are written with tag
+names. `min` defaults to 0 and `max` to `null` (any number):
+
+```
+"tag_groups": [ { "name": "type", "tags": ["bug", "cleanup", "docs"], "min": 1, "max": 1 } ]
+```
+
+`new`, `set`, `import` and `author.py new` refuse a ticket that breaks a group, and `validate` fails it. A
+ticket that breaks one cannot change at all until its tags are fixed, in the same call:
+`set <id> --status in_progress --add-tag bug`. A group naming a tag the store lacks is a config error, and every
+writer refuses until it is fixed.
+
+**`author.py`** is the agents' authoring tool: flags and JSON, never a prompt. `--json` prints one JSON object
+(`{"ok": true, ...}` or `{"ok": false, "errors": [...]}`). Exit 0 is done; 1 is refused. A refusal writes nothing,
+except a `--convert-all` that stops part-way, which says how many tickets it converted; run it again.
+
+```
+python tools/tickets/author.py tags [--unused] [--group <g>]      the store: id, name, tickets using it, groups
+python tools/tickets/author.py tags add <name> --color "#rrggbb" --description "..."
+python tools/tickets/author.py tags rename <old name or id> <new name>
+python tools/tickets/author.py rules                               the tag groups, as rules
+python tools/tickets/author.py draft <the flags of tickets.py new>  the ticket new would write, or its problems
+python tools/tickets/author.py draft --from-json <file, or - for stdin>
+python tools/tickets/author.py new <the same input as draft>        writes it; prints created <id> - <summary>
+```
+
+- **File through `draft`, then `new`.** `draft` writes nothing. Field problems come first; the tags and the tag
+  groups are checked once the fields pass, so a missing group, such as
+  `tag group type: pick exactly 1 of bug, cleanup, docs (has none)`, may show only on the next `draft`.
+- **`--from-json`** takes one JSON object with the keys of an `import` record: `summary`, `severity`, `owner`,
+  `author`, and optionally `status`, `target`, `tags` (names), `body` and `links`. `new` sets `id`, `created` and
+  `updated`.
+- **Quote a colour:** unquoted, `#` starts a comment in the shell. After `tags rename`, a tag group in
+  `config.json` that names the old name must be changed by hand; the command warns.
+- **`tags rename` waits for the conversion.** It refuses, writing nothing, while any ticket still carries the old
+  name as text, because that ticket would lose the tag: run `author.py --convert-all` first, then rename. It also
+  refuses while an unconverted ticket carries the new name as text that `tags.json` lacks, and while any ticket
+  file doesn't read, since it can't be checked (`tickets.py validate` names those files).
+- **The lock.** `tags add`, `tags rename`, `tags --probe` and a real `--convert` / `--convert-all` hold
+  `.claude/tickets/tags.json.lock` (git-ignored) while they work. One that waits 30 s refuses with an `ERROR`
+  naming the file. If no `tickets.py` or `author.py` is running, one was killed while it held the lock: delete
+  the file. Nothing deletes it automatically.
+- **Moving a 1.2 store** (`tags.json` a name map, tickets holding names) is `author.py tags --probe`, then
+  `author.py --convert-all`, each first with `--dry-run`. The ticket system's `UPGRADING.md`, sect. 7, has the
+  steps.
+
 
 ## 4. The viewer
 
@@ -155,7 +227,8 @@ python tools/tickets/serve.py --foreground run in this console, Ctrl+C to stop
   Never change firewall settings from a script or agent. Use `--local-only` for tests so no prompt appears.
 - **Read-only.** GET only (everything else is 405). The whole site is a fixed route table: `/`, the page files,
   the three icons, `/lib/marked.min.js`, `/lib/purify.min.js` (served from `tools/tickets/lib/`),
-  `/api/tickets` (every ticket plus the tags, read fresh from disk per request, `Cache-Control: no-store`),
+  `/api/tickets` (every ticket, the tag store keyed by id, its `tag_format`, the `tag_groups` and any
+  `problems`, read fresh from disk per request, `Cache-Control: no-store`),
   `/api/events` (the live stream below) and `/api/health`. Anything else is 404 - no directory listing and no
   path traversal (a path is matched exactly, never joined). It sends a Content-Security-Policy allowing
   scripts only from itself.
@@ -278,12 +351,12 @@ running viewer. Nobody else edits them.
   matches a release outside its Settings rows is what lets `release.py identify` tell which version we run.
   (Our 1.0.0 copy carried local changes, queued upstream as B6, B7 and B9; 1.1.0 ships all three, so none
   remain.)
-- **Releases.** We run its release 1.2.2. When Ticket Master announces one, the PM files it as a request
+- **Releases.** We run its release 1.3.0. When Ticket Master announces one, the PM files it as a request
   (sect. 5a, the provenance line naming `Ticket Master`), sets that ticket `in_progress` for the upgrade, and
   follows Ticket Master's `docs/UPGRADING.md`: take the release whole, keep our configuration, have a skill or
   hook change reviewed by a separate read-only agent before install, record the version in the skill's
   Settings, commit, and tell Ticket Master the version we now run. 1.1.0 was adopted under SCH-0008, 1.2.0
-  under SCH-0009, 1.2.1 under SCH-0010, 1.2.2 under SCH-0024.
+  under SCH-0009, 1.2.1 under SCH-0010, 1.2.2 under SCH-0024, 1.3.0 under SCH-0053.
 - **Hooks** (optional). Where installed, the ticket-system hooks live in `.claude/hooks/tickets/`, write their
   logs to `build/hooks/tickets/`, and only log; they never block. One of them (T2) looks for an `in_progress`
   or `in_review` ticket requested by Ticket Master before a write into the tool's source. Installing them in a

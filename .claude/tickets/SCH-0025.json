@@ -6,9 +6,9 @@
   "owner_area": "schema",
   "target_patch": "0.1.0-rc.15",
   "tags": [
-    "bug",
-    "mysql",
-    "diff"
+    3,
+    11,
+    7
   ],
   "author": "pm",
   "created": "2026-10-01T01:48:17Z",

@@ -6,9 +6,9 @@
   "owner_area": "query",
   "target_patch": "backlog",
   "tags": [
-    "requirement",
-    "api",
-    "query"
+    15,
+    2,
+    14
   ],
   "author": "user",
   "created": "2026-10-01T00:57:35Z",

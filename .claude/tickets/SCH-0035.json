@@ -6,9 +6,9 @@
   "owner_area": "schema",
   "target_patch": "backlog",
   "tags": [
-    "sqlite",
-    "diff",
-    "bug"
+    17,
+    7,
+    3
   ],
   "author": "pm",
   "created": "2026-10-11T12:56:16Z",

@@ -6,11 +6,11 @@
   "owner_area": "schema",
   "target_patch": "0.1.0-rc.18",
   "tags": [
-    "diff",
-    "mysql",
-    "mariadb",
-    "sqlite",
-    "requirement"
+    7,
+    11,
+    9,
+    17,
+    15
   ],
   "author": "user",
   "created": "2026-10-11T11:37:16Z",
