@@ -8,9 +8,11 @@
   "tags": [],
   "author": "pm",
   "created": "2026-10-21T15:14:05Z",
-  "updated": "2026-10-21T15:18:47Z",
+  "updated": "2026-10-21T15:18:48Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "9f627be"
+    ],
     "files": [],
     "tickets": [
       "SCH-0024"
