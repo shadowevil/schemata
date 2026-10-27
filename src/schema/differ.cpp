@@ -4728,6 +4728,15 @@ struct ExtraTables {
     if (model_declares(desired, actual, live.name) || !live.shadow_of.empty()) {
         return false;
     }
+    // A table another model owns, which a key of this one references
+    // (SCH-0054): never this model's to drop, extras or not.
+    for (const auto& table : desired.tables()) {
+        for (const auto& fk : table.foreign_keys) {
+            if (fk.unowned && actual.same_table_name(fk.referenced_table, live.name)) {
+                return false;
+            }
+        }
+    }
     if (model_retires(desired, actual, live.name)) {
         return true;
     }

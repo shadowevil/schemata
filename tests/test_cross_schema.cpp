@@ -257,6 +257,63 @@ TEST(core, a_key_into_this_schema_by_name_must_name_a_mapped_table) {
     CHECK(said("FK_orphans_parents_parent_id"));
 }
 
+TEST(core, an_unowned_key_validates_and_is_refused_into_a_mapped_table) {
+    Table child;
+    child.name = "children";
+    Column id;
+    id.name        = "id";
+    id.type        = ColumnType::int64;
+    id.primary_key = true;
+    child.columns.push_back(id);
+    Column parent = id;
+    parent.name        = "parent_id";
+    parent.primary_key = false;
+    child.columns.push_back(parent);
+
+    ForeignKey fk;
+    fk.columns            = {"parent_id"};
+    fk.referenced_table   = "parents";
+    fk.referenced_columns = {"id"};
+    fk.unowned            = true;
+    child.foreign_keys.push_back(fk);
+
+    const auto said = [](const std::vector<std::string>& problems, std::string_view text) {
+        return std::any_of(problems.begin(), problems.end(), [&](const std::string& p) {
+            return p.find(text) != std::string::npos;
+        });
+    };
+
+    for (const auto dialect : {Dialect::sqlite, Dialect::mysql, Dialect::mariadb}) {
+        Model unowned;
+        unowned.add_table(child);
+        CHECK(unowned.validate(dialect).empty());
+
+        // The same key, owned, is still refused into a table nobody maps.
+        Table owned = child;
+        owned.foreign_keys.front().unowned = false;
+        Model plain;
+        plain.add_table(owned);
+        CHECK(said(plain.validate(dialect), "which this model does not map"));
+
+        // Unowned into a table this model maps.
+        Table parents;
+        parents.name = "parents";
+        parents.columns.push_back(id);
+        Model mapped;
+        mapped.add_table(child).add_table(parents);
+        CHECK(said(mapped.validate(dialect), "as unowned, but this model maps 'parents'"));
+    }
+
+    // Owned and unowned fingerprint apart.
+    Model a;
+    a.add_table(child);
+    Table owned = child;
+    owned.foreign_keys.front().unowned = false;
+    Model b;
+    b.add_table(owned);
+    CHECK(a.fingerprint(Dialect::sqlite) != b.fingerprint(Dialect::sqlite));
+}
+
 TEST(core, a_foreign_key_name_is_unique_across_a_server_schema) {
     Model model;
     model.add<XsPlayerItem>().add<XsNamedKey>();

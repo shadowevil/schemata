@@ -2597,6 +2597,15 @@ void note_deferred(SchemaDiff& diff, const std::vector<DeferredForeignKey>& keys
             key.referenced_schema.empty()
                 ? detail::format("'{}'", key.referenced_table)
                 : detail::format("'{}'.'{}'", key.referenced_schema, key.referenced_table);
+        if (key.waits_for_table) {
+            diff.notices.push_back(detail::format(
+                "foreign key '{}' on '{}' deferred: it references {}, a table this model does "
+                "not own, and that table does not exist yet. Once its owner has created it, "
+                "run ensure_schema() again, which adds the key, or refuses it if rows "
+                "reference nothing in it.",
+                key.name, key.table, referenced));
+            continue;
+        }
         if (key.waits_for_seed && !key.new_columns.empty()) {
             diff.notices.push_back(detail::format(
                 "foreign key '{}' on '{}' deferred: {} is created by this run, or a seed is "
@@ -2634,22 +2643,120 @@ void note_deferred(SchemaDiff& diff, const std::vector<DeferredForeignKey>& keys
     }
 }
 
+/// The keys into tables another model owns (SCH-0054) whose table is not
+/// there yet, which wait for their owner; and a refusal for any whose table is
+/// there but whose referenced columns are neither its primary key nor a unique
+/// index over exactly them -- which no engine takes a key onto, and SQLite
+/// would take and then fail every write through.
+[[nodiscard]] std::vector<DeferredForeignKey> unowned_keys(const Model&          model,
+                                                           const SchemaSnapshot& snapshot) {
+    std::vector<DeferredForeignKey> waiting;
+    std::vector<std::string>        problems;
+    for (const auto& table : model.tables()) {
+        for (const auto& fk : table.foreign_keys) {
+            if (!fk.unowned) {
+                continue;
+            }
+            const SnapshotTable* parent = snapshot.find(fk.referenced_table);
+            if (parent == nullptr) {
+                DeferredForeignKey key{table.name, fk.name, fk.referenced_table};
+                key.waits_for_seed  = false;
+                key.waits_for_table = true;
+                waiting.push_back(std::move(key));
+                continue;
+            }
+            bool complete = true;
+            for (const auto& name : fk.referenced_columns) {
+                if (parent->find_column(name) == nullptr) {
+                    complete = false;
+                    problems.push_back(detail::format(
+                        "foreign key '{}' on '{}' references column '{}' of '{}', which that "
+                        "table does not have",
+                        fk.name, table.name, name, parent->name));
+                }
+            }
+            if (!complete) {
+                continue;
+            }
+            std::vector<std::string> primary;
+            for (const auto& column : parent->columns) {
+                if (column.primary_key) {
+                    primary.push_back(column.name);
+                }
+            }
+            const auto same_set = [](std::vector<std::string> a, std::vector<std::string> b) {
+                if (a.size() != b.size()) {
+                    return false;
+                }
+                const auto fold = [](std::string& s) {
+                    for (auto& ch : s) {
+                        if (ch >= 'A' && ch <= 'Z') {
+                            ch = static_cast<char>(ch - 'A' + 'a');
+                        }
+                    }
+                };
+                std::ranges::for_each(a, fold);
+                std::ranges::for_each(b, fold);
+                std::ranges::sort(a);
+                std::ranges::sort(b);
+                return a == b;
+            };
+            bool unique = same_set(primary, fk.referenced_columns);
+            for (const auto& index : parent->indexes) {
+                unique = unique ||
+                         ((index.unique || index.primary) && !index.expression &&
+                          !index.partial && !index.prefix &&
+                          same_column_list(index.columns, fk.referenced_columns));
+            }
+            if (!unique) {
+                problems.push_back(detail::format(
+                    "foreign key '{}' on '{}' references ({}) of '{}', a table this model does "
+                    "not own, and those columns are neither its primary key nor a unique index "
+                    "over exactly them. Its owner has to give it one",
+                    fk.name, table.name, column_list(fk.referenced_columns), parent->name));
+            }
+        }
+    }
+    if (!problems.empty()) {
+        std::string message = detail::format(
+            "schemata: {} foreign key(s) into a table this model does not own cannot be made:\n",
+            problems.size());
+        for (const auto& p : problems) {
+            message += detail::format("  - {}\n", p);
+        }
+        throw schema_error(message);
+    }
+    return waiting;
+}
+
 /// Plan, then hold back what the rows cannot take yet and plan again without
 /// it. `plan` sets `result.diff` from the model it is given.
 template <typename Plan>
 void plan_holding_back(driver::Connection& connection, const Model& model,
                        const SchemaSnapshot& snapshot, const Holding& held,
                        const DiffOptions& options, EnsureResult& result, const Plan& plan) {
-    plan(model);
+    // A key into a table another model owns and has not created yet waits
+    // for it (SCH-0054), held back the way a key waiting for a seed is.
+    const auto waiting = unowned_keys(model, snapshot);
+    const Model owned_only = waiting.empty() ? Model{} : without(model, waiting, {});
+    const Model& first     = waiting.empty() ? model : owned_only;
+
+    plan(first);
     const bool backfill = options.hold_back_for_backfill;
     result.deferred_foreign_keys =
-        deferrable_keys(connection, model, snapshot, result.diff, held, backfill);
+        deferrable_keys(connection, first, snapshot, result.diff, held, backfill);
     if (backfill) {
-        result.deferred_checks = deferrable_checks(connection, model, result.diff);
+        result.deferred_checks = deferrable_checks(connection, first, result.diff);
     }
     if (result.deferred_foreign_keys.empty() && result.deferred_checks.empty()) {
+        if (!waiting.empty()) {
+            result.deferred_foreign_keys = waiting;
+            note_deferred(result.diff, result.deferred_foreign_keys, result.deferred_checks);
+        }
         return;
     }
+    result.deferred_foreign_keys.insert(result.deferred_foreign_keys.begin(), waiting.begin(),
+                                        waiting.end());
     plan(without(model, result.deferred_foreign_keys, result.deferred_checks));
     note_deferred(result.diff, result.deferred_foreign_keys, result.deferred_checks);
 }

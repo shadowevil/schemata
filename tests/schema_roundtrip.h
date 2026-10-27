@@ -3993,4 +3993,186 @@ inline void a_breaking_check_waits_under_allow_destructive(const OpenFn& open) {
     CHECK_EQ(ac_checks(*db2), std::size_t{0});
 }
 
+// SCH-0054: a key into a table another model owns, in the same database.
+// Login's model owns uo_accounts; World's owns uo_characters only.
+
+struct UoAccount {
+    std::int64_t id = 0;
+    std::string  name;
+};
+
+struct UoCharacter {
+    std::int64_t id         = 0;
+    std::int64_t account_id = 0;
+    std::string  name;
+};
+
+struct UoBadCharacter {
+    std::int64_t id = 0;
+    std::string  account_name;
+};
+
+} // namespace sch_test::schema_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::UoAccount> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::UoAccount>& e) {
+        e.table("uo_accounts");
+        SCH_KEY(e, id);
+        SCH_PROP(e, name).max_length(20);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::UoCharacter> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::UoCharacter>& e) {
+        e.table("uo_characters");
+        SCH_KEY(e, id);
+        SCH_PROP(e, account_id);
+        SCH_PROP(e, name).max_length(20);
+        e.references_unowned({"account_id"}, "uo_accounts", {"id"})
+            .on_delete(schemata::ReferentialAction::cascade);
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::UoBadCharacter> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::UoBadCharacter>& e) {
+        e.table("uo_bad_characters");
+        SCH_KEY(e, id);
+        SCH_PROP(e, account_name).max_length(20);
+        e.references_unowned({"account_name"}, "uo_accounts", {"name"});
+    }
+};
+
+namespace sch_test::schema_roundtrip {
+
+inline Model uo_login_model() {
+    Model m;
+    m.add<UoAccount>();
+    return m;
+}
+
+inline Model uo_world_model() {
+    Model m;
+    m.add<UoCharacter>();
+    return m;
+}
+
+/// The owner's table as the engine stores its definition.
+[[nodiscard]] inline std::string uo_accounts_ddl(schemata::driver::Connection& db) {
+    if (db.dialect() == schemata::Dialect::sqlite) {
+        auto stmt = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'uo_accounts'");
+        return stmt->step() ? stmt->get_string(0) : std::string{};
+    }
+    auto stmt = db.prepare("SHOW CREATE TABLE uo_accounts");
+    return stmt->step() ? stmt->get_string(1) : std::string{};
+}
+
+[[nodiscard]] inline std::size_t uo_character_keys(schemata::driver::Connection& db) {
+    const auto  snapshot = schemata::read_schema(db);
+    const auto* table    = snapshot.find("uo_characters");
+    return table == nullptr ? std::size_t{99} : table->foreign_keys.size();
+}
+
+inline void an_unowned_key_into_an_owners_table_syncs_and_cascades(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, uo_login_model());
+    db->execute("INSERT INTO uo_accounts (id, name) VALUES (1, 'ann'), (2, 'bob')");
+    const auto before = uo_accounts_ddl(*db);
+    CHECK(!before.empty());
+
+    const auto world = uo_world_model();
+    const auto first = schemata::ensure_schema(*db, world);
+    CHECK(first.deferred_foreign_keys.empty());
+    CHECK_EQ(uo_character_keys(*db), std::size_t{1});
+    CHECK_EQ(uo_accounts_ddl(*db), before);
+    CHECK(schemata::verify_schema(*db, world).empty());
+    CHECK_EQ(schemata::recorded_fingerprint(*db), world.fingerprint(db->dialect()));
+
+    db->execute("INSERT INTO uo_characters (id, account_id, name) VALUES "
+                "(10, 1, 'a1'), (11, 1, 'a2'), (20, 2, 'b1')");
+    db->execute("DELETE FROM uo_accounts WHERE id = 1");
+    CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM uo_characters"), std::int64_t{1});
+
+    // A second run is a no-op, read or not, and the owner's table is never
+    // an extra to this model, even when extras are dropped.
+    CHECK(schemata::ensure_schema(*db, world).skipped_by_fingerprint);
+    schemata::DiffOptions reread;
+    reread.ignore_fingerprint = true;
+    reread.drop_extra_tables  = true;
+    const auto again = schemata::ensure_schema(*db, world, reread);
+    CHECK(again.diff.operations.empty());
+    CHECK_EQ(again.applied, std::size_t{0});
+    CHECK_EQ(uo_accounts_ddl(*db), before);
+    CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM uo_accounts"), std::int64_t{1});
+}
+
+inline void an_unowned_key_waits_for_its_table_and_is_added_later(const OpenFn& open) {
+    auto       db    = open();
+    const auto world = uo_world_model();
+
+    const auto first = schemata::ensure_schema(*db, world);
+    CHECK_EQ(first.deferred_foreign_keys.size(), std::size_t{1});
+    if (!first.deferred_foreign_keys.empty()) {
+        const auto& key = first.deferred_foreign_keys.front();
+        CHECK_EQ(key.table, std::string("uo_characters"));
+        CHECK_EQ(key.referenced_table, std::string("uo_accounts"));
+        CHECK(key.waits_for_table);
+        CHECK(!key.waits_for_seed);
+    }
+    CHECK(!first.diff.notices.empty());
+    CHECK(schemata::read_schema(*db).find("uo_accounts") == nullptr);
+    CHECK_EQ(uo_character_keys(*db), std::size_t{0});
+    CHECK(schemata::recorded_fingerprint(*db) != world.fingerprint(db->dialect()));
+
+    // Still waiting: the next run defers it again rather than failing.
+    CHECK_EQ(schemata::ensure_schema(*db, world).deferred_foreign_keys.size(), std::size_t{1});
+
+    schemata::ensure_schema(*db, uo_login_model());
+    const auto second = schemata::ensure_schema(*db, world);
+    CHECK(second.deferred_foreign_keys.empty());
+    CHECK_EQ(uo_character_keys(*db), std::size_t{1});
+    CHECK(schemata::verify_schema(*db, world).empty());
+    CHECK_EQ(schemata::recorded_fingerprint(*db), world.fingerprint(db->dialect()));
+}
+
+inline void an_unowned_key_onto_columns_that_are_not_a_key_is_refused(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, uo_login_model());
+    const auto before = uo_accounts_ddl(*db);
+    Model      bad;
+    bad.add<UoBadCharacter>();
+    bool said = false;
+    try {
+        schemata::ensure_schema(*db, bad);
+    } catch (const schemata::schema_error& e) {
+        const std::string what = e.what();
+        said = what.find("uo_accounts") != std::string::npos &&
+               what.find("account_name") != std::string::npos &&
+               what.find("(name)") != std::string::npos;
+    }
+    CHECK(said);
+    CHECK(schemata::read_schema(*db).find("uo_bad_characters") == nullptr);
+    CHECK_EQ(uo_accounts_ddl(*db), before);
+}
+
+inline void an_unowned_key_over_orphaned_rows_is_destructive(const OpenFn& open) {
+    auto       db    = open();
+    const auto world = uo_world_model();
+    schemata::ensure_schema(*db, world);  // deferred: no uo_accounts yet
+    db->execute("INSERT INTO uo_characters (id, account_id, name) VALUES (1, 9, 'lost')");
+    schemata::ensure_schema(*db, uo_login_model());
+
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, world), schemata::schema_error);
+    CHECK_EQ(uo_character_keys(*db), std::size_t{0});
+    CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM uo_characters"), std::int64_t{1});
+
+    // Once the row has a parent, the key goes in.
+    db->execute("INSERT INTO uo_accounts (id, name) VALUES (9, 'found')");
+    const auto healed = schemata::ensure_schema(*db, world);
+    CHECK(healed.deferred_foreign_keys.empty());
+    CHECK_EQ(uo_character_keys(*db), std::size_t{1});
+}
+
 } // namespace sch_test::schema_roundtrip

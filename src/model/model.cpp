@@ -497,6 +497,10 @@ std::string Model::fingerprint(Dialect dialect) const {
                 h.add("S");
                 h.add(f->referenced_schema);
             }
+            // Only when set, as the alias: every owned key hashes as before.
+            if (f->unowned) {
+                h.add("U");
+            }
             h.add(f->referenced_table);
             for (const auto& c : f->referenced_columns) {
                 h.add(c);
@@ -1611,7 +1615,34 @@ std::vector<std::string> Model::validate(Dialect                dialect,
             // a table built at run time -- has only the name to go on, so the
             // name has to be one of this model's tables. One from belongs_to
             // was resolved from the entity and cannot miss.
-            if (!elsewhere) {
+            // A key into a table another model owns (SCH-0054) has only the
+            // live table to be checked against, which ensure_schema() does.
+            // It must not be one of this model's tables, and is never into
+            // another schema.
+            if (fk.unowned) {
+                if (elsewhere) {
+                    problems.push_back(detail::format(
+                        "foreign key '{}' on '{}' is declared unowned and names schema '{}'; "
+                        "references_unowned() is for a table of this same database only",
+                        fk.name, table.name, fk.referenced_schema));
+                } else if (fk.referenced_table.empty()) {
+                    problems.push_back(detail::format(
+                        "foreign key '{}' on '{}' is declared unowned and names no table",
+                        fk.name, table.name));
+                } else if (find_table(fk.referenced_table) != nullptr) {
+                    problems.push_back(detail::format(
+                        "foreign key '{}' on '{}' references '{}' as unowned, but this model "
+                        "maps '{}'. Reference it with references() or belongs_to",
+                        fk.name, table.name, fk.referenced_table, fk.referenced_table));
+                } else if (std::ranges::any_of(retired_tables_, [&](const std::string& r) {
+                               return r == fk.referenced_table;
+                           })) {
+                    problems.push_back(detail::format(
+                        "foreign key '{}' on '{}' references '{}' as unowned, and this model "
+                        "retires '{}'; a table another model owns is not this one's to drop",
+                        fk.name, table.name, fk.referenced_table, fk.referenced_table));
+                }
+            } else if (!elsewhere) {
                 if (const Table* target = find_table(fk.referenced_table); target == nullptr) {
                     problems.push_back(detail::format(
                         "foreign key '{}' on '{}' references table '{}', which this model "

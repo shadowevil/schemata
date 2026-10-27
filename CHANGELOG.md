@@ -3,6 +3,50 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## Unreleased
+
+### Keys into a table another model owns (SCH-0054)
+
+A model can now declare a foreign key into a table of the same database that
+it does not map -- the shared `players.db` case, where Login's model owns
+`accounts` and World's owns `characters`:
+
+```cpp
+e.references_unowned({"account_id"}, "accounts", {"id"})
+    .on_delete(schemata::ReferentialAction::cascade);
+```
+
+It takes the same `on_delete`, `on_update` and `constraint_name` options as
+`references()`, on SQLite, MySQL and MariaDB. Same database only; the schema
+alias form of `references()` is unchanged and stays MySQL only.
+
+- The referenced table is never created, altered, dropped or rebuilt, and is
+  never an extra table, even under `drop_extra_tables`.
+- `ensure_schema()` checks the live table: the referenced columns must be its
+  primary key or a unique index over exactly them, or the run is refused with
+  a `schema_error` naming the table and columns.
+- While the table does not exist the key is deferred through the SCH-0039
+  path: it is in `deferred_foreign_keys`, with the new
+  `DeferredForeignKey::waits_for_table` set, and in `diff.notices`; the
+  fingerprint is not recorded, and a later run adds the key once the table is
+  there.
+- New keys over orphaned rows are destructive, as any new key is.
+- `validate()` refuses an unowned key into a table the model maps, one that
+  names a schema, or one into a table the model retires. Plain `references()`
+  into an unmapped table is still refused.
+
+### Upgrading from rc.24
+
+Nothing to change. Every existing signature and behaviour is unchanged.
+
+- **ABI:** `ForeignKey` gained `bool unowned = false` and
+  `DeferredForeignKey` gained `bool waits_for_table = false`, each as its last
+  member, so aggregate initialisers written before keep their meaning. The new
+  function is `EntityBuilder::references_unowned()`. Rebuild against the new
+  headers.
+- **Fingerprint:** unchanged for every existing model; only an unowned key adds
+  to it.
+
 ## v0.1.0-rc.24 -- 2026-10-18
 
 ### Joins by table and column name, across schemas (SCH-0051)

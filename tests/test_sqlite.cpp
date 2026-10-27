@@ -571,6 +571,10 @@ SQLITE_SCHEMA_TEST(a_renamed_primary_key_keeps_the_keys_onto_it)
 SQLITE_SCHEMA_TEST(a_rename_on_a_mixed_case_table_does_not_churn_its_check)
 SQLITE_SCHEMA_TEST(a_rename_chain_or_case_only_rename_is_refused)
 SQLITE_SCHEMA_TEST(a_view_and_a_trigger_follow_a_renamed_column)
+SQLITE_SCHEMA_TEST(an_unowned_key_into_an_owners_table_syncs_and_cascades)
+SQLITE_SCHEMA_TEST(an_unowned_key_waits_for_its_table_and_is_added_later)
+SQLITE_SCHEMA_TEST(an_unowned_key_onto_columns_that_are_not_a_key_is_refused)
+SQLITE_SCHEMA_TEST(an_unowned_key_over_orphaned_rows_is_destructive)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine

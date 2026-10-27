@@ -202,6 +202,29 @@ across attached databases, and for MariaDB. With an empty schema,
 `references()` declares a key onto a table of this model by name -- the way to
 declare a composite key on any engine.
 
+### Keys into a table another model owns
+
+Two programs sharing one database can each declare only their own tables and
+still cross-reference them. `references_unowned()` declares a key into a table
+of the same database that this model does not map, on every engine:
+
+```cpp
+// World's model holds characters; Login's model owns accounts.
+e.references_unowned({"account_id"}, "accounts", {"id"})
+    .on_delete(schemata::ReferentialAction::cascade);
+```
+
+`ensure_schema()` never creates, alters, drops or rebuilds `accounts`, and
+never treats it as an extra table, `drop_extra_tables` or not. It checks the
+live table: the referenced columns must be its primary key or a unique index
+over exactly them, or the run is refused with a `schema_error` naming both.
+While `accounts` does not exist yet the key is deferred -- reported in
+`EnsureResult::deferred_foreign_keys` (`waits_for_table`) and `diff.notices`,
+with the fingerprint left unrecorded -- and a later run adds it once the owner
+has created the table. Rows already there are put to the key as for any new
+key: ones referencing nothing make it destructive. On SQLite adding the key
+rebuilds this model's table, never the owner's.
+
 ### Aggregates, projection and grouping
 
 `select()` names what comes back: mapped members, aggregates, or both. One
