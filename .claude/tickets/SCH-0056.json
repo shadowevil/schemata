@@ -1,0 +1,20 @@
+{
+  "id": "SCH-0056",
+  "summary": "Cross-database-file references on SQLite: declare and enforce (og-helbreath)",
+  "status": "wont_do",
+  "severity": "medium",
+  "owner_area": "model",
+  "target_patch": "v0.1.0-rc.26",
+  "tags": [],
+  "author": "peer",
+  "created": "2026-10-27T14:18:05Z",
+  "updated": "2026-10-27T14:18:42Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "SCH-0054"
+    ]
+  },
+  "body": "From og-helbreath (og-hb-agent), 2026-10-27, sent at their user's request. Their user rule: \"We should enforce foreign key in our interaction with said cross database situations\". Not urgent.\n\nSetup: three SQLite files: players.db (accounts, characters, character_items, character_skills, character_magic), world.db (static templates: item, skill, magic, npc, map, ...) and gamedata.db. Cross-file references, e.g. players.db character_items.item_id -> world.db item.id, character_skills.skill_id -> world.db skill.id, character_magic.magic_id -> world.db magic.id. SQLite cannot declare an FK across files; no hand-written checks wanted.\n\nAsk: a Schemata way to declare and enforce a reference into a table in another database file:\n- inserts/updates through Schemata are refused when the referenced row is missing;\n- ensure_schema validates the target (exists, PK/unique key) like references_unowned (SCH-0054);\n- ON DELETE across files: likely restrict (world.db is read-mostly);\n- other file absent at startup: defer, as SCH-0054 does.\n\nMechanisms suggested for our judgement: ATTACH + TEMP triggers (temp triggers can reference attached schemas), or library-side checks in Schemata's write path plus a validate/scan pass for existing rows.\n\nTriage: design first (read-only design agent), then implement-and-review. Target v0.1.0-rc.26. The release needs the user's go-ahead.\n\nDropped by the user, 2026-10-27: \"Disregard that message\" / \"SQLite is not ment to have cross database foreign keys.\" The design agent was stopped before it reported; nothing was built. og-hb-agent told.\n"
+}
