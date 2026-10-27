@@ -4176,3 +4176,187 @@ inline void an_unowned_key_over_orphaned_rows_is_destructive(const OpenFn& open)
 }
 
 } // namespace sch_test::schema_roundtrip
+
+namespace sch_test::schema_roundtrip {
+
+// An owner table with a composite primary key and a unique non-key column.
+struct UoSlot {
+    std::int64_t realm = 0;
+    std::int64_t slot  = 0;
+    std::string  code;
+};
+
+// Children of it, each declared by a builder chosen at run time.
+struct UoSlotChild {
+    std::int64_t id    = 0;
+    std::int64_t realm = 0;
+    std::int64_t slot  = 0;
+    std::string  code;
+};
+
+/// Which key a UoSlotChild declares; read by its describe().
+enum class UoSlotRef { in_order, reversed, unique_code };
+inline UoSlotRef& uo_slot_ref() {
+    static UoSlotRef ref = UoSlotRef::in_order;
+    return ref;
+}
+
+} // namespace sch_test::schema_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::UoSlot> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::UoSlot>& e) {
+        e.table("uo_slots");
+        SCH_KEY(e, realm);
+        SCH_KEY(e, slot);
+        SCH_PROP(e, code).max_length(20).unique();
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::UoSlotChild> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::UoSlotChild>& e) {
+        using sch_test::schema_roundtrip::UoSlotRef;
+        e.table("uo_slot_children");
+        SCH_KEY(e, id);
+        SCH_PROP(e, realm);
+        SCH_PROP(e, slot);
+        SCH_PROP(e, code).max_length(20);
+        switch (sch_test::schema_roundtrip::uo_slot_ref()) {
+        case UoSlotRef::in_order:
+            e.references_unowned({"realm", "slot"}, "uo_slots", {"realm", "slot"});
+            break;
+        case UoSlotRef::reversed:
+            e.references_unowned({"slot", "realm"}, "uo_slots", {"slot", "realm"});
+            break;
+        case UoSlotRef::unique_code:
+            e.references_unowned({"code"}, "uo_slots", {"code"});
+            break;
+        }
+    }
+};
+
+namespace sch_test::schema_roundtrip {
+
+[[nodiscard]] inline Model uo_slot_child_model(UoSlotRef ref) {
+    uo_slot_ref() = ref;
+    Model m;
+    m.add<UoSlotChild>();
+    return m;
+}
+
+[[nodiscard]] inline std::size_t uo_slot_child_keys(schemata::driver::Connection& db) {
+    const auto  snapshot = schemata::read_schema(db);
+    const auto* table    = snapshot.find("uo_slot_children");
+    return table == nullptr ? std::size_t{99} : table->foreign_keys.size();
+}
+
+inline void an_unowned_key_onto_a_composite_or_unique_key_is_matched_per_engine(
+    const OpenFn& open) {
+    auto db = open();
+    {
+        Model owner;
+        owner.add<UoSlot>();
+        schemata::ensure_schema(*db, owner);
+    }
+    db->execute("INSERT INTO uo_slots (realm, slot, code) VALUES (1, 2, 'x')");
+
+    // The primary key in its own order: every engine takes it.
+    CHECK(schemata::ensure_schema(*db, uo_slot_child_model(UoSlotRef::in_order))
+              .deferred_foreign_keys.empty());
+    CHECK_EQ(uo_slot_child_keys(*db), std::size_t{1});
+    db->execute("DROP TABLE uo_slot_children");
+
+    // A unique column that is not the primary key.
+    CHECK(schemata::ensure_schema(*db, uo_slot_child_model(UoSlotRef::unique_code))
+              .deferred_foreign_keys.empty());
+    CHECK_EQ(uo_slot_child_keys(*db), std::size_t{1});
+    db->execute("INSERT INTO uo_slot_children (id, realm, slot, code) VALUES (1, 0, 0, 'x')");
+    db->execute("DROP TABLE uo_slot_children");
+
+    // The primary key's columns reversed: SQLite matches a set, InnoDB needs
+    // the index order and is refused with our message, before any statement.
+    const auto reversed = uo_slot_child_model(UoSlotRef::reversed);
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        schemata::ensure_schema(*db, reversed);
+        CHECK_EQ(uo_slot_child_keys(*db), std::size_t{1});
+    } else {
+        bool said = false;
+        try {
+            schemata::ensure_schema(*db, reversed);
+        } catch (const schemata::schema_error& e) {
+            const std::string what = e.what();
+            said = what.find("(slot, realm)") != std::string::npos &&
+                   what.find("uo_slots") != std::string::npos &&
+                   what.find("in that order") != std::string::npos;
+        }
+        CHECK(said);
+        CHECK(schemata::read_schema(*db).find("uo_slot_children") == nullptr);
+    }
+    uo_slot_ref() = UoSlotRef::in_order;
+}
+
+/// A model naming the owner's table in another case: the same table wherever
+/// the engine folds table names (SQLite always; a server per its setting).
+struct UoCasedCharacter {
+    std::int64_t id         = 0;
+    std::int64_t account_id = 0;
+};
+
+} // namespace sch_test::schema_roundtrip
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::UoCasedCharacter> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::UoCasedCharacter>& e) {
+        e.table("uo_cased_characters");
+        SCH_KEY(e, id);
+        SCH_PROP(e, account_id);
+        e.references_unowned({"account_id"}, "UO_Accounts", {"id"});
+    }
+};
+
+namespace sch_test::schema_roundtrip {
+
+inline void an_unowned_key_finds_its_table_in_another_case(const OpenFn& open) {
+    auto db = open();
+    schemata::ensure_schema(*db, uo_login_model());
+    if (!schemata::read_schema(*db).folds_table_names) {
+        return;  // a case-sensitive server: UO_Accounts is another table
+    }
+    Model cased;
+    cased.add<UoCasedCharacter>();
+    const auto first = schemata::ensure_schema(*db, cased);
+    CHECK(first.deferred_foreign_keys.empty());
+    const auto  snapshot = schemata::read_schema(*db);
+    const auto* table    = snapshot.find("uo_cased_characters");
+    CHECK(table != nullptr && table->foreign_keys.size() == 1);
+    CHECK(schemata::verify_schema(*db, cased).empty());
+    CHECK(schemata::ensure_schema(*db, cased).skipped_by_fingerprint);
+}
+
+inline void migrate_and_ensure_waits_for_an_unowned_table(const OpenFn& open) {
+    auto       db    = open();
+    const auto world = uo_world_model();
+    const std::vector<schemata::Migration> none;
+
+    const auto first = schemata::migrate_and_ensure(*db, none, world);
+    CHECK_EQ(first.schema.deferred_foreign_keys.size(), std::size_t{1});
+    if (!first.schema.deferred_foreign_keys.empty()) {
+        CHECK(first.schema.deferred_foreign_keys.front().waits_for_table);
+    }
+    // The post-seed pass finds the table still missing and keeps waiting.
+    CHECK(first.post_seed.has_value());
+    if (first.post_seed) {
+        CHECK_EQ(first.post_seed->deferred_foreign_keys.size(), std::size_t{1});
+    }
+    CHECK_EQ(uo_character_keys(*db), std::size_t{0});
+
+    schemata::ensure_schema(*db, uo_login_model());
+    const auto second = schemata::migrate_and_ensure(*db, none, world);
+    CHECK(second.schema.deferred_foreign_keys.empty());
+    CHECK(!second.post_seed.has_value());
+    CHECK_EQ(uo_character_keys(*db), std::size_t{1});
+    CHECK_EQ(schemata::recorded_fingerprint(*db), world.fingerprint(db->dialect()));
+}
+
+} // namespace sch_test::schema_roundtrip

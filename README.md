@@ -225,6 +225,16 @@ has created the table. Rows already there are put to the key as for any new
 key: ones referencing nothing make it destructive. On SQLite adding the key
 rebuilds this model's table, never the owner's.
 
+On SQLite the referenced columns may be the primary key or a unique index in
+any order; on MySQL and MariaDB they must match it in its own column order.
+Nothing compares the two sides' types or collations, since the other model is
+not known here: a mismatch surfaces as the engine's own error when the key is
+added (MySQL 3780, MariaDB 1005 errno 150). Keep both programs' columns alike.
+
+Do not turn on `drop_extra_tables` for either program on a shared database:
+the owner's model does not map the other program's tables either, and a run
+with it on would propose dropping them.
+
 ### Aggregates, projection and grouping
 
 `select()` names what comes back: mapped members, aggregates, or both. One

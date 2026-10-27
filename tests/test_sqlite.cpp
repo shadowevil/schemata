@@ -575,6 +575,9 @@ SQLITE_SCHEMA_TEST(an_unowned_key_into_an_owners_table_syncs_and_cascades)
 SQLITE_SCHEMA_TEST(an_unowned_key_waits_for_its_table_and_is_added_later)
 SQLITE_SCHEMA_TEST(an_unowned_key_onto_columns_that_are_not_a_key_is_refused)
 SQLITE_SCHEMA_TEST(an_unowned_key_over_orphaned_rows_is_destructive)
+SQLITE_SCHEMA_TEST(an_unowned_key_onto_a_composite_or_unique_key_is_matched_per_engine)
+SQLITE_SCHEMA_TEST(an_unowned_key_finds_its_table_in_another_case)
+SQLITE_SCHEMA_TEST(migrate_and_ensure_waits_for_an_unowned_table)
 
 // ---------------------------------------------------------------------------
 // Querying, run identically against every engine

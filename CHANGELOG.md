@@ -30,6 +30,13 @@ alias form of `references()` is unchanged and stays MySQL only.
   `DeferredForeignKey::waits_for_table` set, and in `diff.notices`; the
   fingerprint is not recorded, and a later run adds the key once the table is
   there.
+- SQLite matches the referenced columns to the primary key or a unique index
+  in any order; MySQL and MariaDB need them in the index's own order.
+- The two sides' types and collations are not compared: a mismatch surfaces as
+  the engine's own error when the key is added.
+- On a shared database, leave `drop_extra_tables` off in every program: the
+  owner's model does not map the other program's tables, and would propose
+  dropping them.
 - New keys over orphaned rows are destructive, as any new key is.
 - `validate()` refuses an unowned key into a table the model maps, one that
   names a schema, or one into a table the model retires. Plain `references()`

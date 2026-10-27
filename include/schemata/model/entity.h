@@ -465,8 +465,13 @@ public:
     /// in this table's definition, so adding it rebuilds this table only.
     ///
     /// When the schema is ensured the live table is checked: the referenced
-    /// columns must be its primary key or a unique index over exactly them,
-    /// or the run is refused with a `schema_error` naming both. While the
+    /// columns must be its primary key or a unique index over exactly them --
+    /// in any order on SQLite, in the index's own order on MySQL and MariaDB
+    /// -- or the run is refused with a `schema_error` naming both. The two
+    /// sides' types and collations are not compared; a mismatch is the
+    /// engine's own error when the key is added. On a shared database leave
+    /// `drop_extra_tables` off in every program: the owner's model does not
+    /// map this table either, and would propose dropping it. While the
     /// table does not exist yet -- its owner has not run -- the key is
     /// deferred, in `EnsureResult::deferred_foreign_keys` and `diff.notices`,
     /// the fingerprint is not recorded, and a later run adds the key once the

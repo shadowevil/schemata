@@ -302,6 +302,18 @@ TEST(core, an_unowned_key_validates_and_is_refused_into_a_mapped_table) {
         Model mapped;
         mapped.add_table(child).add_table(parents);
         CHECK(said(mapped.validate(dialect), "as unowned, but this model maps 'parents'"));
+
+        // The same, with the table named in another case: folded as the
+        // differ folds names, so still the model's own.
+        Table cased = parents;
+        cased.name  = "Parents";
+        Model mapped_cased;
+        mapped_cased.add_table(child).add_table(cased);
+        CHECK(said(mapped_cased.validate(dialect), "as unowned, but this model maps"));
+
+        Model retiring;
+        retiring.add_table(child).retire_table("PARENTS");
+        CHECK(said(retiring.validate(dialect), "and this model retires 'parents'"));
     }
 
     // Owned and unowned fingerprint apart.

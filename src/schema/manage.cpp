@@ -2701,19 +2701,27 @@ void note_deferred(SchemaDiff& diff, const std::vector<DeferredForeignKey>& keys
                 std::ranges::sort(b);
                 return a == b;
             };
-            bool unique = same_set(primary, fk.referenced_columns);
+            // SQLite matches a key to its parent's PRIMARY KEY or UNIQUE
+            // index as a set of columns. InnoDB needs an index whose columns
+            // are the referenced ones in order -- the primary key included,
+            // which the snapshot holds as the index PRIMARY, in key order.
+            const bool any_order = snapshot.dialect == Dialect::sqlite;
+            const auto matches   = [&](const std::vector<std::string>& columns) {
+                return any_order ? same_set(columns, fk.referenced_columns)
+                                 : same_column_list(columns, fk.referenced_columns);
+            };
+            bool unique = any_order && matches(primary);
             for (const auto& index : parent->indexes) {
-                unique = unique ||
-                         ((index.unique || index.primary) && !index.expression &&
-                          !index.partial && !index.prefix &&
-                          same_column_list(index.columns, fk.referenced_columns));
+                unique = unique || ((index.unique || index.primary) && !index.expression &&
+                                    !index.partial && !index.prefix && matches(index.columns));
             }
             if (!unique) {
                 problems.push_back(detail::format(
                     "foreign key '{}' on '{}' references ({}) of '{}', a table this model does "
                     "not own, and those columns are neither its primary key nor a unique index "
-                    "over exactly them. Its owner has to give it one",
-                    fk.name, table.name, column_list(fk.referenced_columns), parent->name));
+                    "over exactly them{}. Its owner has to give it one",
+                    fk.name, table.name, column_list(fk.referenced_columns), parent->name,
+                    any_order ? "" : ", in that order"));
             }
         }
     }

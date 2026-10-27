@@ -1619,6 +1619,18 @@ std::vector<std::string> Model::validate(Dialect                dialect,
             // live table to be checked against, which ensure_schema() does.
             // It must not be one of this model's tables, and is never into
             // another schema.
+            // Folded as the differ folds table names: a folding server, or
+            // SQLite, takes `Accounts` and `accounts` for one table.
+            const auto same_name = [](std::string_view a, std::string_view b) {
+                return a.size() == b.size() &&
+                       std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+                           const auto low = [](char c) {
+                               return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a')
+                                                           : c;
+                           };
+                           return low(x) == low(y);
+                       });
+            };
             if (fk.unowned) {
                 if (elsewhere) {
                     problems.push_back(detail::format(
@@ -1629,13 +1641,15 @@ std::vector<std::string> Model::validate(Dialect                dialect,
                     problems.push_back(detail::format(
                         "foreign key '{}' on '{}' is declared unowned and names no table",
                         fk.name, table.name));
-                } else if (find_table(fk.referenced_table) != nullptr) {
+                } else if (std::ranges::any_of(tables_, [&](const Table& t) {
+                               return same_name(t.name, fk.referenced_table);
+                           })) {
                     problems.push_back(detail::format(
                         "foreign key '{}' on '{}' references '{}' as unowned, but this model "
                         "maps '{}'. Reference it with references() or belongs_to",
                         fk.name, table.name, fk.referenced_table, fk.referenced_table));
                 } else if (std::ranges::any_of(retired_tables_, [&](const std::string& r) {
-                               return r == fk.referenced_table;
+                               return same_name(r, fk.referenced_table);
                            })) {
                     problems.push_back(detail::format(
                         "foreign key '{}' on '{}' references '{}' as unowned, and this model "
