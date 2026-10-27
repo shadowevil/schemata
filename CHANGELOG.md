@@ -3,7 +3,7 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## Unreleased
+## v0.1.0-rc.25 -- 2026-10-27
 
 ### Keys into a table another model owns (SCH-0054)
 
@@ -53,6 +53,9 @@ Nothing to change. Every existing signature and behaviour is unchanged.
   headers.
 - **Fingerprint:** unchanged for every existing model; only an unowned key adds
   to it.
+- **Column order:** an unowned key's referenced columns are matched to the
+  primary key or a unique index in any order on SQLite, and in the index's own
+  order on MySQL and MariaDB. Table names are folded as each engine folds them.
 
 ## v0.1.0-rc.24 -- 2026-10-18
 
