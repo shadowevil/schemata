@@ -3,7 +3,7 @@
 Tickets are Schemata's queue of findings and asks. The system was adopted from the Helbreath project on
 2026-09-30 at the user's request (Helbreath's `src/tools/tickets/` and `.claude/tickets/`, adapted), so the
 two boards work the same way and can hand issues to each other (sect. 5a). Since then the ticket system's
-source belongs to the `Ticket Master` session (sect. 6); we run its release 1.3.0. **Chat is still where a
+source belongs to the `Ticket Master` session (sect. 6); we run its release 1.5.2. **Chat is still where a
 finding is reported; the ticket is where it is kept.** The `tickets` project skill
 (`.claude/skills/tickets/SKILL.md`) is the procedure for reading, filing, updating and closing; this doc holds
 the rules it follows. Where they differ, this doc wins.
@@ -20,15 +20,18 @@ Contents: 1. where tickets live - 2. the fields - 3. filing and updating (the CL
 | `.claude/tickets/config.json` | the per-project settings (below): the CLI and viewer read everything project-specific from it, so the code is the same in every project |
 | `.claude/tickets/tags.json` | the tag store: every tag, numbered, with its name, colour and description (sect. 3) |
 | `.claude/tickets/tags.json.lock` | present only while `author.py` changes the tag store (sect. 3); git-ignored |
-| `.claude/tickets/ticket.schema.json` | the JSON Schema every ticket must satisfy - the one spec for the fields |
+| `.claude/tickets/ticket.schema.json` | the JSON Schema every ticket must satisfy - the one spec for the fields. Its `x-project-owned` list names the values that are ours (the id patterns and the four enums), which an update keeps |
+| `.claude/tickets/README.md` | the agents README: what changed for agents, per release, and `ACTION` lines for this copy; rewritten by the viewer's one-click update (sect. 4), first written by `tickets.py readme`. Read it when the CLI says `tickets: store updated to ...` |
 | `tools/tickets/tickets.py` | the CLI: the only way tickets are created and edited |
 | `tools/tickets/author.py` | the authoring tool for agents: the tag store, the tag groups, drafts and new tickets (sect. 3). It writes through `tickets.py` |
 | `tools/tickets/serve.py` | the read-only viewer service (sect. 4) |
 | `tools/tickets/{index.html,app.js,style.css,manifest.webmanifest,icons/}` | the viewer page; no build step. `index.html` and `manifest.webmanifest` are templates `serve.py` fills from `config.json`: never hand-edit them |
 | `tools/tickets/make_icons.py` | bakes the three icons from `icon_text` on `icon_color` (stdlib only) |
+| `tools/tickets/VERSION` | the release this copy is at |
+| `tools/tickets/{updater.py,updater_helper.py,schema_merge.py}` | the viewer's one-click update (sect. 4) and its schema merge |
 | `tools/tickets/lib/marked/`, `tools/tickets/lib/dompurify/` | the vendored markdown renderer and sanitiser the page loads, each with its `LICENSE` and `refresh.md` |
 | `.claude/hooks/tickets/` | the optional ticket-system hooks, if installed (sect. 6); log-only. Not installed here as of 2026-09-30 |
-| `build/tickets/` | the viewer's pid file and log; machine-local, git-ignored |
+| `build/tickets/` | the viewer's pid file and log, the updater's work area, backup and status (`update/`), and the staged skill, hooks and rules doc (`staged/<version>/`); machine-local, git-ignored |
 
 None of this is part of the library. CMake adds only `tools/scaffold` from `tools/`, so nothing under
 `tools/tickets/` is built, installed or packaged.
@@ -46,14 +49,16 @@ Every other key takes its default, which gives the marker `schemata-tickets`, th
 | `store_name` | yes: the name the viewer and CLI show | error |
 | `first_ticket_number` | no | `1` |
 | `short_name` | no: the home-screen name | `store_name` |
+| `page_title` | no: the viewer's page title and heading, any string, used as written (1.4.0); an empty string falls back to `<store_name> Tickets`. A non-string stops the CLI and the viewer with an error naming the key | `store_name` + ` Tickets` |
 | `viewer_port` | for `serve.py`, unless `--port` is given | error naming the key |
 | `viewer_service` | no: the `/api/health` marker | lowercase `store_name`, other characters as `-`, plus `-tickets` |
 | `theme_key` | no: the browser storage key for the theme | `viewer_service` + `-theme` |
 | `server_version` | no: the HTTP `Server` header | `viewer_service` |
 | `icon_text` | no: the icon letters (A-Z, 0-9) | `id_prefix` without the hyphen, first 3 characters |
 | `icon_color` | no: the icons' background, `#rrggbb` in either case. A bad value stops the CLI, the viewer and `make_icons.py` with an error naming the key | `#007acc` (Visual Studio blue); ours `#68217a` |
+| `tool_dir` | no: the tool folder, relative to the repo root (inside the project, not the root, not `.claude/tickets`). The optional hooks guard it, and the source's `release.py identify` compares it | the hooks: the folder of their own `viewer_script` key if you set one, else the first of `tools/tickets` and `src/tools/tickets` that holds `tickets.py`. `identify`: the first of `src/tools/tickets` and `tools/tickets` that holds it |
 | `tag_groups` | no: the tags every ticket must carry, as a list of `{"name", "tags": [tag names], "min", "max"}` (sect. 3) | no groups |
-| `tool_dir` | no: the tool folder, relative to the repo root (inside the project, not the root, not `.claude/tickets`). The optional hooks guard it, and Ticket Master's `release.py identify` compares it | the hooks: the folder of their own `viewer_script` key if you set one, else the first of `tools/tickets` and `src/tools/tickets` that holds `tickets.py`. `identify`: the first of `src/tools/tickets` and `tools/tickets` that holds it |
+| `update_source` | no: the absolute path of the maintainer's `ticket-system/` folder on this machine, for the viewer's one-click update (sect. 4). A non-string stops the viewer with an error naming the key. Ours is `C:\Users\ShadowEvil\source\master-ticket-site\ticket-system` (SCH-0057) | updates off: no badge |
 
 Files are UTF-8, pretty-printed (2 spaces), LF, in a fixed field order - the CLI writes them that way, so
 every ticket diffs alike. They are tracked in git like any doc; the store is committed, and git is its
@@ -70,15 +75,17 @@ backup.
 | `summary` | one line (max 200) saying what is wrong or wanted; a line break is refused |
 | `body` | GitHub-flavoured markdown (tables, task lists, fenced code, links, images): the finding, the **measured facts**, the ask, and "done when". Cite code by function or `file:line (as of <date>)`. A peer board's ticket is cited here, by id and absolute JSON path (sect. 5a) |
 | `tags` | ids from the tag store, `tags.json`, e.g. `[1, 4]`. You give and read them by name: the CLI and `author.py` store the id. Add a tag first with `author.py tags add` (with a colour readable on both themes). The tag groups say which a ticket must carry (sect. 3; we set none). The peer tag is `peer_helbreath` |
-| `status` | `open` / `in_progress` / `in_review` / `blocked` / `done` / `wont_do`. The viewer shows `open` as a gray **TODO** and `in_review` as **In review**; the stored values stay as written. `in_review` counts as active |
+| `status` | `open` / `in_progress` / `in_review` / `user_review` / `verified` / `blocked` / `done` / `wont_do`. The viewer shows `open` as a gray **TODO**, `in_review` as **In review**, `user_review` as a highlighted **User review** and `verified` as **Verified**; the stored values stay as written. Everything but `done` and `wont_do` counts as active. `user_review` and `verified` are 1.4.0 (sect. 5 says when to use each) |
 | `severity` | `critical` (loses or corrupts data, or blocks everyone) / `high` (blocks a consumer or a test, or gives false evidence) / `medium` (wrong behaviour with a workaround) / `low` (cleanup, cosmetics, questions) |
 | `owner_area` | the area the fix lands in: `core` (values, identifiers, errors, version) / `model` (declaring tables, columns, keys) / `schema` (the differ, managing and migrating a database) / `query` (the builder, filters, bulk) / `drivers` (sqlite, mysql, mariadb) / `docs` (docs, the documentation site, CHANGELOG) / `tests` / `build` (CMake, presets, CI) / `release` (tags, versions, packaging) / `tooling` (`tools/`, this ticket system included) |
 | `target_patch` | free text: `next`, a version (`0.1.0-rc.13`), or `backlog` for work nobody has scheduled |
 | `created`, `updated` | ISO 8601 UTC to the second (`2026-09-29T21:40:00Z`). The CLI sets both; `set` bumps `updated` |
 | `author` | who filed it: `user` / `pm` (the main session) / `agent` (a dispatched implementer) / `reviewer` (the PM, filing a dispatched reviewer's finding; a reviewer edits nothing, sect. 5) / `peer` (the PM, filing an issue a peer project's session sent; sect. 5a) |
-| `links.tickets` | related tickets **on this board** - `SCH-` ids that must exist (`validate` fails a dangling one). A peer's id (Helbreath's `HB-`) is not accepted here; it goes in the body |
+| `links.blocks`, `links.blocked_by`, `links.relates_to` | typed links to tickets **on this board** (1.4.0) - `SCH-` ids that must exist (`validate` fails a dangling one or a link to itself). All optional: a ticket without them validates as before, and a writer adds the list at its first link and drops it when it empties. A block is written on **both** tickets (A `blocks` B is B `blocked_by` A). A peer's id (Helbreath's `HB-`) is not accepted here; it goes in the body |
+| `links.tickets` | the untyped list from before 1.4.0, still read, as relates-to. New links use the typed lists |
 | `links.files` | repo-relative paths, optionally `path:line` or `path:line-line` |
 | `links.commits` | commit hashes (7-40 hex), e.g. the commit that fixed it |
+| `comments` | optional list of `{author, at, body}`, oldest first, appended by `comment` (sect. 3); `author` is the `author` enum, `at` a UTC timestamp, `body` markdown. Never edited. The viewer shows them newest first |
 
 ## 3. Filing and updating - the CLI
 
@@ -91,10 +98,15 @@ python tools/tickets/tickets.py new --summary "MariaDB ENUM default is lost on a
     --body-file - --link-file src/drivers/mysql/mysql_driver.cpp --link-ticket <SCH-id>
 python tools/tickets/tickets.py set SCH-0005 --status in_progress
 python tools/tickets/tickets.py set SCH-0005 --status in_review
+python tools/tickets/tickets.py set SCH-0005 --status verified
+python tools/tickets/tickets.py set SCH-0005 --status user_review
 python tools/tickets/tickets.py set SCH-0005 --status done --link-commit 1a2b3c4
 python tools/tickets/tickets.py set 5 --add-tag migration --remove-tag diff --severity low
 python tools/tickets/tickets.py set SCH-0005 --body-file .claude/scratch/<role>/<task>/body.md
 python tools/tickets/tickets.py set SCH-0005 --append-body-file .claude/scratch/<role>/<task>/addition.md
+python tools/tickets/tickets.py set SCH-0005 --blocked-by SCH-0002 --relates 7
+python tools/tickets/tickets.py set SCH-0005 --remove-blocked-by SCH-0002
+python tools/tickets/tickets.py comment SCH-0005 --author pm --body-file .claude/scratch/<role>/<task>/comment.md
 python tools/tickets/tickets.py list --active --owner drivers
 python tools/tickets/tickets.py list --tag mysql --severity high,medium --text deadlock
 python tools/tickets/tickets.py show SCH-0005
@@ -118,12 +130,35 @@ tracker (Ticket Master's `ADOPTING.md`, "Migrating from another tracker"), not f
   dangling link, bad value) and leaves the file untouched. Since it checks the changed ticket, it can repair one
   (a summary too long, a missing field). It refuses up front only a ticket it cannot work on (another id in the
   file, `tags` or a `links` entry not a list, `links` not an object): `ERROR <id> cannot be changed with set: ...`.
-- `show` prints an invalid ticket as far as it reads, then `WARNING <id> is invalid (...); run validate`.
-- `list` filters: `--status` (comma list), `--active` (open, in_progress, in_review, blocked), `--severity`,
+- **Typed links** (1.4.0): `new` and `set` take `--block`, `--blocked-by` and `--relates` (ids or bare numbers,
+  comma-separated, repeatable), and `set` also `--remove-block`, `--remove-blocked-by` and `--remove-relates`
+  (which also clears the id from the old `links.tickets`). A block is written on **both** tickets, and each other
+  ticket must exist and be usable: the command checks every ticket it will write first, and writes none if one
+  fails (`updated <id> (the other side of the blocks)` names the others). A link to the ticket itself is refused.
+  `list` adds `[blocked by <ids>]` and `[N comment(s)]` after a summary.
+- **Comments** (1.4.0) are CLI-only; the viewer stays read-only. `comment <id> --author <enum> --body-file <file|->`
+  appends `{author, at, body}` and bumps `updated`; an empty body is refused. A comment is never edited or
+  removed: correct one with a later comment.
+- **Mentions are derived, never stored.** A `SCH-NNNN` in a body or a comment (outside inline code and fenced
+  code, and not part of a longer word) is a mention: **just write the id** in the text, there is nothing to run.
+  The viewer links it, and the ticket's detail shows "Mentions" and "Mentioned by" groups; `show` prints
+  `mentions:` and `mentioned by:` lines.
+- `show` prints an invalid ticket as far as it reads, then `WARNING <id> is invalid (...); run validate`. It prints
+  the typed links, the mentions and then the comments, newest first.
+- `list` filters: `--status` (comma list), `--active` (open, in_progress, in_review, user_review, verified, blocked), `--severity`,
   `--owner`, `--target`, `--tag` (all must match), `--text` (summary or body).
 - `validate` checks every file against the schema, file name = id, duplicate ids, tags held by the tag store,
-  the tag groups, ticket links that resolve, `updated` not before `created`. It exits 1 on any problem - run it
-  after editing tickets, and before a commit that touches `.claude/tickets/`.
+  the tag groups, ticket links that resolve (typed ones too; none to the ticket itself), a block listed on both
+  tickets (`links.blocks names X, but X's links.blocked_by lacks Y: run tickets.py set ...`), no ticket both
+  blocking and blocked by the same one, a comment not dated before its ticket, `updated` not before `created`.
+  It prints `WARNING <id>: mentions <ids> in its body or comments, which is not in the store` (a warning, not a
+  failure) for a mentioned id with no ticket, and `WARNING N done ticket(s) have no commit link (<ids>)` for done
+  tickets closed before the writers refused that. It exits 1 on any problem - run it
+  after editing tickets, and before a commit that touches `.claude/tickets/`. A tag whose entry in `tags.json` is
+  invalid (a bad colour, say) is reported first as the `tags.json` problem, then on each ticket carrying it as
+  `<file>: tag id N: its entry in tags.json is invalid (the tags.json problem for tag N says why)` or
+  `<file>: tag '<name>': its entry in tags.json is invalid (...)`, and on a tag group naming it as
+  `config.json tag_groups[i] ('<g>'): tag(s) "<a>", "<b>" have an invalid entry in tags.json (...)`. Fix the entry.
 - A body file lives in `.claude/scratch/<role>/<task>/` inside this project (git-ignored; never a system temp
   folder), never among the tickets, and is deleted after use; `--body-file -` needs no file at all. A body
   file that cannot be read stops the command with one `ERROR` line naming it.
@@ -139,8 +174,9 @@ tracker (Ticket Master's `ADOPTING.md`, "Migrating from another tracker"), not f
 ```
 
 Ids are given in order from `next_id` and never reused or renumbered. A name is unique, lowercase letters,
-digits and `_`, with at least one letter or `_`. A ticket stores ids; everyone reads and types names. Renaming a
-tag changes only the store.
+digits and `_`, with at least one letter or `_`. **A hyphen is not allowed in a tag name**: write `_` where an
+`owner_area` value has `-`, so the tag for `re-docs` is `re_docs` (the tools do not convert it for you). A ticket
+stores ids; everyone reads and types names. Renaming a tag changes only the store.
 
 **Tag groups**, in `config.json`, say how many tags of a set every ticket must carry. They are written with tag
 names. `min` defaults to 0 and `max` to `null` (any number):
@@ -166,14 +202,20 @@ python tools/tickets/author.py rules                               the tag group
 python tools/tickets/author.py draft <the flags of tickets.py new>  the ticket new would write, or its problems
 python tools/tickets/author.py draft --from-json <file, or - for stdin>
 python tools/tickets/author.py new <the same input as draft>        writes it; prints created <id> - <summary>
+python tools/tickets/author.py comment <id> --author pm --body-file <file, or - for stdin>
 ```
 
 - **File through `draft`, then `new`.** `draft` writes nothing. Field problems come first; the tags and the tag
   groups are checked once the fields pass, so a missing group, such as
   `tag group type: pick exactly 1 of bug, cleanup, docs (has none)`, may show only on the next `draft`.
 - **`--from-json`** takes one JSON object with the keys of an `import` record: `summary`, `severity`, `owner`,
-  `author`, and optionally `status`, `target`, `tags` (names), `body` and `links`. `new` sets `id`, `created` and
-  `updated`.
+  `author`, and optionally `status`, `target`, `tags` (names), `body`, `links` (`tickets`, `files`, `commits` and,
+  from 1.4.0, `blocks`, `blocked_by`, `relates_to`). `new` sets `id`, `created` and `updated`. `comments` is
+  refused: create the ticket, then add each comment with `comment`.
+- **Typed links and comments through `author.py`** (1.4.0): `draft` and `new` take `--block`, `--blocked-by` and
+  `--relates`; `new` writes the other side of each block on the ticket it names, which must exist, and prints
+  `updated <ids> (the other side of its blocks)`. `comment` does what `tickets.py comment` does and, with
+  `--json`, returns `id`, `comment` and `comments` (the count).
 - **Quote a colour:** unquoted, `#` starts a comment in the shell. After `tags rename`, a tag group in
   `config.json` that names the old name must be changed by hand; the command warns.
 - **`tags rename` waits for the conversion.** It refuses, writing nothing, while any ticket still carries the old
@@ -184,6 +226,10 @@ python tools/tickets/author.py new <the same input as draft>        writes it; p
   `.claude/tickets/tags.json.lock` (git-ignored) while they work. One that waits 30 s refuses with an `ERROR`
   naming the file. If no `tickets.py` or `author.py` is running, one was killed while it held the lock: delete
   the file. Nothing deletes it automatically.
+- **A killed tag store write.** A tag store write (`author.py tags ...`) killed part-way leaves
+  `tags.store-<pid>.tmp` beside `tags.json`, which is unchanged. `tickets.py import --abort-interrupted` removes it
+  once that process is gone, and keeps and names one whose process still runs. The killed write also leaves
+  `tags.json.lock`: delete it by hand once no `tickets.py` or `author.py` is running, as the lock refusal says.
 - **Moving a 1.2 store** (`tags.json` a name map, tickets holding names) is `author.py tags --probe`, then
   `author.py --convert-all`, each first with `--dry-run`. The ticket system's `UPGRADING.md`, sect. 7, has the
   steps.
@@ -192,61 +238,75 @@ python tools/tickets/author.py new <the same input as draft>        writes it; p
 ## 4. The viewer
 
 ```
-python tools/tickets/serve.py              ensure it is running; prints the URLs
-python tools/tickets/serve.py --local-only same, but bound to 127.0.0.1 (no LAN, no firewall prompt)
-python tools/tickets/serve.py --stop       stop the recorded server
-python tools/tickets/serve.py --foreground run in this console, Ctrl+C to stop
+python tools/tickets/serve.py                   ensure it is running, bound to 127.0.0.1; prints the URLs
+python tools/tickets/serve.py --all-interfaces  same, bound to 0.0.0.0: the LAN (a phone, another PC) can reach it
+python tools/tickets/serve.py --stop            stop the recorded server
+python tools/tickets/serve.py --foreground      run in this console, Ctrl+C to stop
 ```
 
-- **Port 18510**, from `viewer_port` in `config.json`. On this PC 18480 is Helbreath's ticket viewer and
-  18490 and 18500 are held by other services; the test suite's database servers are 3306 (MySQL) and 3307
-  (MariaDB). Never stop anything on 18480, 18490 or 18500. The default bind is `0.0.0.0` so the user's phone
-  on the same network can open it; it prints `http://127.0.0.1:18510/` and `http://<LAN IPv4>:18510/` for the
-  default-route adapter's private address (or a line saying it has none).
-- **Every ticket viewer's port is in 18000-19000 and unique on this PC** (user rule, 2026-09-30). The adopters
-  table in Ticket Master's `ticket-system/README.md` is the list of ports taken; a new port is neither in it
-  nor listening. Never stop anything on another project's port.
-- **In a Claude session it runs as a background task**, so the user can see it running: `serve.py --stop`
-  (clears a detached one), then `python -u tools/tickets/serve.py --foreground` with run-in-background. A
-  foreground run records its PID like a detached one and echoes every log line (requests, live-stream
-  connects) to its output. Closing the session ends it; the next session starts it again.
-- **Starting is idempotent and cheap**: if our server already answers `/api/health` on the port with our
-  marker (`viewer_service`, ours the default `schemata-tickets`), it prints the URLs and exits 0. Otherwise it
-  starts itself **detached** (no console window, survives the calling shell), records
-  `{pid, port, bind, script, started, service, cwd, created}` in `build/tickets/serve.pid`, waits for the
-  health answer and exits 0. It refuses (exit 1) if something else holds the port. To change the binding
-  (LAN <-> local-only), `--stop` first. The log is `build/tickets/serve.log` (restarted past 512 KB).
+- **Port `18510`**, from `viewer_port` in `config.json`.
+  On this PC 18480 is Helbreath's ticket viewer and 18490 and 18500 are held by other services; the test
+  suite's database servers are 3306 (MySQL) and 3307 (MariaDB). Never stop anything on 18480, 18490 or 18500.
+  **Since 1.4.0 the default bind is `127.0.0.1`**: only this PC reaches it, and no firewall prompt appears.
+  `--all-interfaces` is the opt-in for the user's phone or another machine on the network (a tool on the same PC, such as a master
+  site, reaches it over 127.0.0.1 and needs no flag); it prints `http://127.0.0.1:18510/` and the LAN address the PC is reached on.
+  `--local-only`, the opt-out before 1.4.0, is still accepted and changes nothing.
+- **Every ticket viewer's port is unique on this machine.** 18000-19000 is the suggested range. If your machine has
+  its own rule for viewer ports (for example a dashboard that only scans a range), that rule wins. A new port is
+  not listening and not configured by another board on this machine; on the maintainer's machine, the Adopters table
+  in the maintainer's `ticket-system/README.md` lists the ports taken. Never stop anything on another project's
+  port.
+- **In a Claude session it runs as a background task**, so the user can see it running: `serve.py --stop` (clears
+  a detached one), then `python -u tools/tickets/serve.py --foreground` with run-in-background. A foreground run
+  records its PID like a detached one and echoes every log line (requests, live-stream connects) to its output.
+  Closing the session ends it; the next session starts it again.
+- **Starting is idempotent and cheap**: if our server already answers `/api/health` on the port with our marker
+  (`viewer_service`, ours the default `schemata-tickets`), it prints the URLs and exits 0. Otherwise it starts itself **detached** (no console window,
+  survives the calling shell), records `{pid, port, bind, script, started, service, cwd, created}` in `build/tickets/serve.pid`, waits
+  for the health answer and exits 0. It refuses (exit 1) if something else holds the port. To change the binding
+  (localhost <-> `--all-interfaces`), `--stop` first. The log is `build/tickets/serve.log` (restarted past 512 KB).
   `build/` is git-ignored and is not the CMake build tree (`out/`).
 - **`--stop` stops only the recorded PID**, and only after confirming it is this server - its `/api/health`
-  reports that PID with our marker (from `config.json`, then the one recorded in `serve.pid`, for when the
-  config is broken or its `viewer_service` changed while the viewer ran), or its command line names this
-  `serve.py` (absolute, or relative to the recorded folder while the process's creation time still matches the
-  record). It never stops anything by name; a stale pid file, or one whose PID a later process has taken, is
-  cleared.
-- **First LAN start: Windows asks once to let python.exe through the firewall. Choose Private networks only.**
-  Never change firewall settings from a script or agent. Use `--local-only` for tests so no prompt appears.
-- **Read-only.** GET only (everything else is 405). The whole site is a fixed route table: `/`, the page files,
-  the three icons, `/lib/marked.min.js`, `/lib/purify.min.js` (served from `tools/tickets/lib/`),
-  `/api/tickets` (every ticket, the tag store keyed by id, its `tag_format`, the `tag_groups` and any
-  `problems`, read fresh from disk per request, `Cache-Control: no-store`),
-  `/api/events` (the live stream below) and `/api/health`. Anything else is 404 - no directory listing and no
-  path traversal (a path is matched exactly, never joined). It sends a Content-Security-Policy allowing
-  scripts only from itself.
-- **Live updates**: `/api/events` is a server-sent-events stream. Each open page's stream checks the ticket
-  folder every second (a digest of file names, sizes and mtimes) and pushes a `tickets` event on connect and
-  on every change; the page reloads when the version differs from the one it holds. The refresh icon turns
-  green while the stream is connected. A dropped stream reconnects after 3 s and catches up by comparing
-  versions. The refresh button and coming back into view still reload too.
-- **The page**: Visual Studio 2022 look, Dark by default, Light from the top-bar toggle (remembered per
-  browser under `theme_key`, ours the default `schemata-tickets-theme`; `?theme=light|dark` forces one for a
-  visit without storing it). A filter bar (status, severity, tag, owner, patch, sort, search), a count per
-  status (tap to filter), a sortable list (key, summary + tag chips, severity, status, owner, updated) and the
-  selected ticket's detail: metadata, links (ticket links open that ticket; files and commits are text) and
-  the body rendered by marked and sanitised by DOMPurify. `#SCH-0005` in the URL selects a ticket, so a link
-  can point at one; a bare `SCH-NNNN` in a body becomes a link. A peer's `HB-NNNN` stays text: it is not on
+  reports that PID with our marker (from `config.json`, then the one recorded in `serve.pid`, for when the config
+  is broken or its `viewer_service` changed while the viewer ran), or its command line names this `serve.py`
+  (absolute, or relative to the recorded folder while the process's creation time still matches the record). It
+  never stops anything by name; a stale pid file, or one whose PID a later process has taken, is cleared.
+- **First `--all-interfaces` start: Windows asks once to let python.exe through the firewall. Choose Private networks only.**
+  Never change firewall settings from a script or agent. The default bind is localhost, so tests raise no prompt.
+- **Read-only.** GET only (everything else is 405), but for the one update request below. The whole site is a fixed
+  route table: `/`, the page files,
+  the three icons, `/lib/marked.min.js`, `/lib/purify.min.js` (served from `tools/tickets/lib/`), `/api/tickets`
+  (every ticket, the tag store keyed by id, its `tag_format`, the `tag_groups` and any `problems`, read fresh
+  from disk per request, `Cache-Control: no-store`), `/api/events` (the
+  live stream below), `/api/health`, `/api/update` and `/api/update/status`. Anything else is 404 - no directory
+  listing and no path traversal (a path is matched exactly, never joined). It sends a Content-Security-Policy
+  allowing scripts only from itself, and never a CORS header.
+- **The one-click update** (1.5.0; the source's `docs/upgrading/self-update.md`). With `update_source` set, the
+  page shows a badge, "Update x.y.z", when a newer release is tagged there; a click shows its changelog and asks to
+  confirm. The update exports the release from its tag, checks every file against its manifest, merges the schema
+  (our `x-project-owned` values kept; a local edit elsewhere stops it), backs up, replaces the tool files and the
+  schema, runs `validate` and restarts the viewer; any failure puts the backup back. The skill, the hooks and this
+  doc are only staged in `build/tickets/staged/<version>/` for review, and nothing is committed: the PM reviews and
+  commits. The one POST, `/api/update/apply`, is accepted only from this PC, with `Host` and `Origin` naming
+  `127.0.0.1:18510`, `localhost:18510` or `[::1]:18510` and the page's token (made at start, memory only, never given to a LAN
+  client); anything else is 403. Without `update_source` there is no badge and the POST is always 403. A
+  `serve.py` start after an update that was cut off part-way puts the backup back first.
+- **Live updates**: `/api/events` is a server-sent-events stream. Each open page's stream checks the ticket folder
+  every second (a digest of file names, sizes and mtimes) and pushes a `tickets` event on connect and on every
+  change; the page reloads when the version differs from the one it holds. The refresh icon turns green while the
+  stream is connected. A dropped stream reconnects after 3 s and catches up by comparing versions. The refresh
+  button and coming back into view still reload too.
+- **The page**: Visual Studio 2022 look, Dark by default, Light from the top-bar toggle (remembered per browser
+  under `theme_key`, ours the default `schemata-tickets-theme`; `?theme=light|dark` forces one for a visit without storing it). A filter bar (status,
+  severity, tag, owner, patch, sort, search), a count per status (tap to filter), a sortable list (key, summary +
+  tag chips, severity, status, owner, updated) and the selected ticket's detail: the subject, the tags, the body
+  rendered by marked and sanitised by DOMPurify, the linked tickets (blocked by, blocks, relates to, plus
+  "Mentions" and "Mentioned by"; each opens that ticket; files and commits are text), then the comments, newest
+  first, 10 at a time with a "load more" button. `#SCH-0005` in the URL selects a ticket, so a link can point
+  at one; a bare `SCH-NNNN` in a body or comment becomes a link. A peer's `HB-NNNN` stays text: it is not on
   this board.
-- **On a phone** (under 900 px): the list is full screen, a ticket opens as its own view with a back control,
-  and the phone's back gesture works (the hash is the history). Filters sit in a bottom sheet. Nothing scrolls
+- **On a phone** (under 900 px): the list is full screen, a ticket opens as its own view with a back control, and
+  the phone's back gesture works (the hash is the history). Filters sit in a bottom sheet. Nothing scrolls
   sideways at 360 px - a wide table or code block scrolls inside its own box.
 - **Add to Home Screen** (iOS Safari, Android Chrome) opens it full screen with its own icon and `short_name`
   (`SCH Tickets`): purple, "SCH", so it tells apart from Helbreath's blue "HB". The icons are baked by
@@ -258,24 +318,33 @@ python tools/tickets/serve.py --foreground run in this console, Ctrl+C to stop
 
 ## 5. Rules
 
-- **One ticket per distinct finding.** Two observations of the same fault go in one ticket (say so in the
-  body); one observation with two separate fixes is two tickets, linked.
-- **Measure before filing**: the body carries the real numbers, the engine and version it was seen on, and
-  where the code is. Say what is NOT known rather than guessing.
+- **One ticket per distinct finding.** Two observations of the same fault go in one ticket (say so in the body);
+  one observation with two separate fixes is two tickets, linked.
+- **Measure before filing**: the body carries the real numbers, the engine and version it was seen on, and where the code is. Say what is NOT known rather
+  than guessing.
 - **Status tracks the work, live** (the user, 2026-09-30: "It is your job to keep track of the work on the
-  tickets. Please ensure that happens reliably"; `CLAUDE.md`). Set a ticket `in_progress` when an agent is
-  dispatched on it (or the PM starts it), `in_review` when the work is done and handed to a reviewer (or the
-  user) for review, back to `in_progress` if the review sends it back, `blocked` with a body line saying on
-  what, and back to `open` if the work is dropped. Work with no ticket gets one when it starts, so the board
-  always shows what is active.
-- **Close with evidence**: `set <id> --status done --link-commit <hash>`, and add a line to the body saying
-  what verified it (the test or check and its result). Reviewed work is `done` only after the review passes.
+  tickets. Please ensure that happens reliably"; `CLAUDE.md`). Set a ticket `in_progress` when an agent is dispatched on it (or the
+  PM starts it), `in_review` when the work is done and handed to a reviewer for review, back to `in_progress` if
+  the review sends it back, `verified` once the review has passed and the checks are green (only landing it is
+  left: the commit, merge or delivery), `blocked` with a body line saying on what, and back to `open` if the work
+  is dropped. Work with no ticket gets one when it starts, so the board always shows what is active.
+- **`user_review` hands a ticket to the user** (1.4.0): set it, from any active status, when the ticket needs the
+  user to look at something or decide, with a body line or a comment saying what. The viewer highlights it, so
+  the user finds what waits on them. Once the user has answered, move it on (`in_progress`, `verified`, ...).
+- **Close with evidence**: `set <id> --status done --link-commit <hash>`, and add a line to the body saying what
+  verified it (the check and its result). Reviewed work is `done` only after the review passes, usually from
+  `verified`, and `done` always needs the commit link: `set`, `new` and `author.py new`/`draft` refuse status
+  `done` while `links.commits` is empty and the same command adds none (`--link-commit <hash>`, or `links.commits`
+  in `--from-json`). `import` still takes an old done ticket without one, and `validate` only warns about it.
   `wont_do` needs a line saying why.
-- **Who writes.** The PM (the main session) files and updates tickets and owns severity and `target_patch`.
-  A dispatched implementer may file and update tickets for the work it was given and names every id it
-  touched in its report. A reviewer reports its findings; the PM files them (a reviewer edits nothing).
+- **Who writes.** The PM (the main session) files and updates tickets and owns severity and `target_patch` calls
+  on tickets the user filed, and anything the user must decide. A dispatched agent files and updates tickets in
+  its own area, or for the work it was given, and names every id it touched in its report. A reviewer edits
+  nothing: it reports its findings and the PM files them.
 - A ticket that becomes a design question moves its reasoning to a plan (`docs/plans/`) or
   `docs/DESIGN.md` and links it; the ticket keeps the ask.
+<!-- project:begin rules -->
+<!-- project:end rules -->
 
 ## 5a. Exchanging issues with another project's board
 
@@ -335,37 +404,41 @@ step). Only the user's own messages do that.
 
 ## 6. The ticket system itself
 
-**The `Ticket Master` session owns the ticket system's source**: the CLI, the viewer, the schema format, the
-`tickets` skill, this doc's template, the optional hooks, and their versions (the user, 2026-09-30). Its
-source is `C:\Users\ShadowEvil\source\master-ticket-site\ticket-system`. **We own our board**: the tickets,
-their status, `config.json`, `tags.json`, our `owner_area` / `author` enums, the skill's Settings rows and the
-running viewer. Nobody else edits them.
+**The ticket system's maintainer owns its source** (the skill's Settings, ticket system source): the CLI, the
+viewer, the schema format, the `tickets` skill, this doc's template, the optional hooks, and their versions. On
+the maintainer's machine that is the `Ticket Master` session (user, 2026-09-30). **We own our board**: the
+tickets, their status, `config.json`, `tags.json`, our `owner_area` / `author` enums, the skill's Settings rows
+and the running viewer. Nobody else edits them. Our source is
+`C:\Users\ShadowEvil\source\master-ticket-site\ticket-system`.
 
-- **A fault in the ticket system, or a change we want in it, goes to Ticket Master as a plain message**, sent
-  by the PM: what we saw against what we expected, recreation steps, and the version we run (the skill's
-  Settings). Ticket Master keeps no board: it records the report on its backlog (`B<n>` in its `BACKLOG.md`),
-  confirms in a line and files no ticket (the icon colour key, for one, was its B31, shipped in 1.2.0). We
-  file no ticket on our board just for the report; when it comes out of ticketed work, the B-number is
-  recorded on that ticket (`CLAUDE.md`).
-- **No local fork.** We never change our copy of the tool, the skill or the hooks on our own; a copy that
-  matches a release outside its Settings rows is what lets `release.py identify` tell which version we run.
-  (Our 1.0.0 copy carried local changes, queued upstream as B6, B7 and B9; 1.1.0 ships all three, so none
-  remain.)
-- **Releases.** We run its release 1.3.0. When Ticket Master announces one, the PM files it as a request
-  (sect. 5a, the provenance line naming `Ticket Master`), sets that ticket `in_progress` for the upgrade, and
-  follows Ticket Master's `docs/UPGRADING.md`: take the release whole, keep our configuration, have a skill or
-  hook change reviewed by a separate read-only agent before install, record the version in the skill's
-  Settings, commit, and tell Ticket Master the version we now run. 1.1.0 was adopted under SCH-0008, 1.2.0
-  under SCH-0009, 1.2.1 under SCH-0010, 1.2.2 under SCH-0024, 1.3.0 under SCH-0053.
+- **A fault in the ticket system, or a change we want in it, goes to the maintainer**, sent by the PM: an issue on
+  the GitHub repo, or, on the maintainer's machine, a plain message to Ticket Master. Give what we saw against what
+  we expected, recreation steps, and the version we run (the skill's Settings). An issue is public: the PM drafts
+  it, with no private paths and no ticket text the user hasn't approved, shows it to the user, and posts it only
+  with their OK. Ticket Master keeps no board: it
+  records the report on its backlog, confirms in a line and files no ticket. We file no ticket on our board for
+  it either; when the report comes out of ticketed work, the B-number is recorded on that ticket (`CLAUDE.md`).
+- **No local fork.** We never change our copy of the tool, the skill or the hooks on our own; a copy that matches a
+  release outside its Settings rows is what lets `release.py identify` tell which version we run.
+- **Releases.** We run release 1.5.2. When the maintainer releases (Ticket Master announces it, or a new release appears on GitHub), the
+  PM files it as a request (sect. 5a, the provenance line naming `Ticket Master` either way), sets that ticket
+  `in_progress` for the upgrade, and follows the source's `docs/UPGRADING.md`: take the release whole, keep our
+  configuration, have a skill or hook change reviewed by a separate read-only agent before install, record the
+  version in the skill's Settings, commit, and tell the maintainer the version we now run (Ticket Master on the
+  maintainer's machine, else the user). **From 1.5.0, with `update_source` set,** the upgrade is the viewer's
+  badge (sect. 4): the user clicks it; the PM then works through `.claude/tickets/README.md`'s `ACTION` lines
+  (the staged skill, hooks and doc, reviewed before install), commits, and tells the maintainer.
+  1.1.0 was adopted under SCH-0008, 1.2.0 under SCH-0009, 1.2.1 under SCH-0010, 1.2.2 under SCH-0024, 1.3.0 under
+  SCH-0053, and 1.4.0 to 1.5.2 under SCH-0057.
 - **Hooks** (optional). Where installed, the ticket-system hooks live in `.claude/hooks/tickets/`, write their
-  logs to `build/hooks/tickets/`, and only log; they never block. One of them (T2) looks for an `in_progress`
-  or `in_review` ticket requested by Ticket Master before a write into the tool's source. Installing them in a
-  project is that project's choice, and every hook write is staged and reviewed first; a global install needs
-  the user's approval. We have not installed them.
+  logs to `build/hooks/tickets/`, and only log; they never block. One of them (T2) looks for an `in_progress` or
+  `in_review` ticket whose provenance line names `Ticket Master` before a write into the tool's source. Installing them in a project is that project's
+  choice, and every hook write is staged and reviewed first; a global install needs the user's approval. We have not installed them.
 
 ## 7. What is not built
 
 - No editing from the page - it is view-only.
-- No comments, assignees beyond `owner_area`, or history beyond `git log` of the file.
-- No authentication: anyone on the LAN who can reach port 18510 can read the tickets. Use `--local-only` on an
-  untrusted network.
+- No editing of comments, no commenting from the page (comments are written by the CLI), no assignees beyond
+  `owner_area`, and no history beyond `git log` of the file.
+- No authentication: anyone who can reach port `18510` can read the tickets. The default bind is localhost; do
+  not use `--all-interfaces` on an untrusted network.

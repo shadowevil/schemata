@@ -2,7 +2,15 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "ticket.schema.json",
   "title": "Schemata ticket",
-  "description": "One ticket per file, .claude/tickets/SCH-NNNN.json. Edit with tools/tickets/tickets.py; rules in .claude/docs/tickets.md. tickets.py validate enforces this schema plus the cross-file checks a schema cannot express (file name = id, tags defined in tags.json, ticket links resolve).",
+  "description": "One ticket per file, .claude/tickets/<id>.json. Edit with tickets.py in the tool folder (src/tools/tickets or tools/tickets); rules in .claude/docs/tickets.md. tickets.py validate enforces this schema plus the cross-file checks a schema cannot express (file name = id, tags held by the tag store tags.json, the tag groups in config.json, ticket links resolve, no ticket links to itself, a block is listed on both tickets).",
+  "x-project-owned": [
+    "/properties/id/pattern",
+    "/$defs/ticket_ids/items/pattern",
+    "/properties/status/enum",
+    "/properties/severity/enum",
+    "/properties/owner_area/enum",
+    "/properties/author/enum"
+  ],
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -54,16 +62,41 @@
     },
     "status": {
       "type": "string",
-      "enum": ["open", "in_progress", "in_review", "blocked", "done", "wont_do"]
+      "enum": [
+        "open",
+        "in_progress",
+        "in_review",
+        "user_review",
+        "verified",
+        "blocked",
+        "done",
+        "wont_do"
+      ]
     },
     "severity": {
       "type": "string",
-      "enum": ["critical", "high", "medium", "low"]
+      "enum": [
+        "critical",
+        "high",
+        "medium",
+        "low"
+      ]
     },
     "owner_area": {
       "description": "The area of the library the fix lands in (.claude/docs/tickets.md sect. 2).",
       "type": "string",
-      "enum": ["core", "model", "schema", "query", "drivers", "docs", "tests", "build", "release", "tooling"]
+      "enum": [
+        "core",
+        "model",
+        "schema",
+        "query",
+        "drivers",
+        "docs",
+        "tests",
+        "build",
+        "release",
+        "tooling"
+      ]
     },
     "target_patch": {
       "description": "Free text: 'next', a version such as '0.1.0-rc.13', or 'backlog'.",
@@ -80,12 +113,22 @@
     "author": {
       "description": "Who filed it: the user, the PM session, a dispatched implementer (agent), the PM filing a dispatched reviewer's finding (reviewer; a reviewer edits nothing), or the PM on behalf of a peer project's session (peer).",
       "type": "string",
-      "enum": ["user", "pm", "agent", "reviewer", "peer"]
+      "enum": [
+        "user",
+        "pm",
+        "agent",
+        "reviewer",
+        "peer"
+      ]
     },
     "links": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["commits", "files", "tickets"],
+      "required": [
+        "commits",
+        "files",
+        "tickets"
+      ],
       "properties": {
         "commits": {
           "type": "array",
@@ -105,18 +148,59 @@
           }
         },
         "tickets": {
-          "description": "Tickets on this board only; each must exist. A peer board's id goes in the body.",
-          "type": "array",
-          "uniqueItems": true,
-          "items": {
+          "description": "Related tickets, untyped (before 1.4.0); read as relates-to.",
+          "$ref": "#/$defs/ticket_ids"
+        },
+        "blocks": {
+          "description": "Tickets this one blocks; each lists this one in its blocked_by. Optional: writers add it as needed.",
+          "$ref": "#/$defs/ticket_ids"
+        },
+        "blocked_by": {
+          "description": "Tickets that block this one; each lists this one in its blocks. Optional.",
+          "$ref": "#/$defs/ticket_ids"
+        },
+        "relates_to": {
+          "description": "Related tickets. Optional.",
+          "$ref": "#/$defs/ticket_ids"
+        }
+      }
+    },
+    "comments": {
+      "description": "Optional. Appended by tickets.py comment, oldest first; the viewer shows the newest first.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "author",
+          "at",
+          "body"
+        ],
+        "properties": {
+          "author": {
+            "$ref": "#/properties/author"
+          },
+          "at": {
+            "$ref": "#/$defs/utc_timestamp"
+          },
+          "body": {
+            "description": "GitHub-flavoured markdown.",
             "type": "string",
-            "pattern": "^SCH-[0-9]{4,}$"
+            "minLength": 1
           }
         }
       }
     }
   },
   "$defs": {
+    "ticket_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^SCH-[0-9]{4,}$"
+      }
+    },
     "utc_timestamp": {
       "description": "ISO 8601 UTC to the second, e.g. 2026-09-29T21:40:00Z.",
       "type": "string",
