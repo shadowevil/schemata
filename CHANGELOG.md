@@ -3,6 +3,28 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## Unreleased
+
+### Renaming a key column that has a CHECK works on MySQL 8.4 (SCH-0061)
+
+Renaming (`renamed_from`) a column that is in a foreign key, on either side (a
+child's key column, or a column another table's key references), and that has
+a CHECK failed on MySQL 8.4 with error 1846: the one ALTER that dropped the
+CHECK, renamed the column and put the CHECK back needs ALGORITHM=COPY for the
+CHECK, and renaming a key column cannot run as COPY. For such a column the
+rename now runs as two statements: the CHECK comes off with the rename and the
+index rename (which can run INPLACE), then the CHECK is added back under the
+model's name on its own. The same on MariaDB, for one rule on both servers.
+Every other rename stays one statement. If the second statement fails, the
+column has no CHECK until the next run, which finds it missing against the
+model and adds it again.
+
+### Upgrading from rc.26
+
+Behaviour change: such a rename now applies instead of failing on MySQL. A
+rename's `SchemaOperation` carries two statements instead of one for a key
+column with a CHECK. No API or ABI change.
+
 ## v0.1.0-rc.26 -- 2026-11-03
 
 ### A numeric default on a new decimal or double column is probed (SCH-0058)

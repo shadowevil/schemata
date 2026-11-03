@@ -5683,16 +5683,60 @@ void rename_in(std::vector<std::string>& names, std::string_view from, std::stri
                     return statement.starts_with(head) ? statement.substr(head.size())
                                                        : statement;
                 };
+                //
+                // Except when the column is in a foreign key, on either side:
+                // MySQL 8.4 refuses that ALTER (1846), since ADD CHECK needs
+                // ALGORITHM=COPY and renaming a key column cannot run as COPY.
+                // Then the CHECKs come off with the rename (which can run
+                // INPLACE) and go back in a statement of their own. The rule is
+                // the same on MariaDB, for one rule on both servers. If the
+                // second statement fails the table is without those CHECKs
+                // until the next run, which finds them missing against the
+                // model and adds them again.
+                const auto in_key = [&](const std::vector<std::string>& cols) {
+                    return std::any_of(cols.begin(), cols.end(),
+                                       [&](const std::string& c) { return same_name(c, from); });
+                };
+                bool keyed = std::any_of(live.foreign_keys.begin(), live.foreign_keys.end(),
+                                         [&](const SnapshotForeignKey& fk) {
+                                             return in_key(fk.columns);
+                                         }) ||
+                             std::any_of(live.referenced_from.begin(), live.referenced_from.end(),
+                                         [&](const auto& inbound) {
+                                             return in_key(inbound.referenced_columns);
+                                         });
+                for (const auto& other : renamed.tables) {
+                    for (const auto& fk : other.foreign_keys) {
+                        if (fk.referenced_schema.empty() &&
+                            actual.same_table_name(fk.referenced_table, live.name) &&
+                            in_key(fk.referenced_columns)) {
+                            keyed = true;
+                        }
+                    }
+                }
+                const bool  split = keyed && !checks_back.empty();
                 std::string combined;
                 for (const auto& name : dropped_checks) {
                     combined += clause(drop_check_sql(live.name, name, dialect)) + ", ";
                 }
                 combined += clause(alter);
+                std::string back;
                 for (const auto& [name, expression] : checks_back) {
-                    combined += ", " + clause(add_check_sql(live.name, name, expression, dialect));
+                    back += (back.empty() ? "" : ", ") +
+                            clause(add_check_sql(live.name, name, expression, dialect));
                 }
-                op.statements.push_back(detail::format(
-                    "ALTER TABLE {} {}", quote_identifier(live.name, dialect), combined));
+                if (split) {
+                    op.statements.push_back(detail::format(
+                        "ALTER TABLE {} {}", quote_identifier(live.name, dialect), combined));
+                    op.statements.push_back(detail::format(
+                        "ALTER TABLE {} {}", quote_identifier(live.name, dialect), back));
+                } else {
+                    if (!back.empty()) {
+                        combined += ", " + back;
+                    }
+                    op.statements.push_back(detail::format(
+                        "ALTER TABLE {} {}", quote_identifier(live.name, dialect), combined));
+                }
             } else {
                 op.statements.push_back(std::move(alter));
                 op.statements.insert(op.statements.end(), after.begin(), after.end());

@@ -2890,6 +2890,31 @@ inline void a_rename_from_a_declared_column_is_refused(const OpenFn& open) {
 }
 
 
+struct RnFkParent {
+    std::int32_t id = 0;
+};
+struct RnFkBefore {
+    std::int32_t id  = 0;
+    std::int32_t grp = 0;
+};
+struct RnFkAfter {
+    std::int32_t id     = 0;
+    std::int32_t grp_id = 0;
+};
+struct RnCkParentBefore {
+    std::int32_t id = 0;
+};
+struct RnCkParentAfter {
+    std::int32_t pid = 0;
+};
+struct RnCkChild {
+    std::int32_t id        = 0;
+    std::int32_t parent_id = 0;
+};
+struct RnCkChildAfter {
+    std::int32_t id        = 0;
+    std::int32_t parent_id = 0;
+};
 struct RnPkParentBefore {
     std::int32_t id = 0;
     std::string  name;
@@ -2926,6 +2951,69 @@ struct RnCaseOnly {
 
 } // namespace sch_test::schema_roundtrip
 
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnFkParent> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnFkParent>& e) {
+        e.table("rn_fk_parents");
+        SCH_KEY(e, id);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnFkBefore> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnFkBefore>& e) {
+        using T = sch_test::schema_roundtrip::RnFkBefore;
+        e.table("rn_fk_items");
+        SCH_KEY(e, id);
+        SCH_PROP(e, grp).check("grp >= 1");
+        e.index({"grp"}, true, "ux_rn_fk_grp");
+        e.belongs_to<sch_test::schema_roundtrip::RnFkParent>(&T::grp);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnFkAfter> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnFkAfter>& e) {
+        using T = sch_test::schema_roundtrip::RnFkAfter;
+        e.table("rn_fk_items");
+        SCH_KEY(e, id);
+        SCH_PROP(e, grp_id).renamed_from("grp").check("grp_id >= 1");
+        e.index({"grp_id"}, true, "ux_rn_fk_grp_id");
+        e.belongs_to<sch_test::schema_roundtrip::RnFkParent>(&T::grp_id);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnCkParentBefore> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnCkParentBefore>& e) {
+        e.table("rn_ck_parents");
+        SCH_KEY(e, id).check("id >= 1");
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnCkParentAfter> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnCkParentAfter>& e) {
+        e.table("rn_ck_parents");
+        SCH_KEY(e, pid).renamed_from("id").check("pid >= 1");
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnCkChild> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnCkChild>& e) {
+        using T = sch_test::schema_roundtrip::RnCkChild;
+        e.table("rn_ck_children");
+        SCH_KEY(e, id);
+        SCH_PROP(e, parent_id);
+        e.belongs_to<sch_test::schema_roundtrip::RnCkParentBefore>(&T::parent_id);
+    }
+};
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::RnCkChildAfter> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::RnCkChildAfter>& e) {
+        using T = sch_test::schema_roundtrip::RnCkChildAfter;
+        e.table("rn_ck_children");
+        SCH_KEY(e, id);
+        SCH_PROP(e, parent_id);
+        e.belongs_to<sch_test::schema_roundtrip::RnCkParentAfter>(&T::parent_id);
+    }
+};
 template <>
 struct schemata::Entity<sch_test::schema_roundtrip::RnPkParentBefore> {
     static void describe(EntityBuilder<sch_test::schema_roundtrip::RnPkParentBefore>& e) {
@@ -3025,6 +3113,79 @@ inline void a_rename_is_one_statement_on_the_servers(const OpenFn& open) {
         CHECK(sql.find("DROP ") != std::string::npos);
     }
     CHECK(seen);
+}
+
+/// A column in a foreign key, with a CHECK and a UNIQUE index, renamed with rows
+/// present (SCH-0061): MySQL 8.4 refuses the one-ALTER form (1846), so the
+/// CHECK goes back in a statement of its own.
+inline void a_renamed_key_column_with_a_check_and_an_index_keeps_its_rows(const OpenFn& open) {
+    auto  db = open();
+    Model before;
+    before.add<RnFkParent>().add<RnFkBefore>();
+    (void)schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO rn_fk_parents (id) VALUES (1), (2), (3)");
+    db->execute("INSERT INTO rn_fk_items (id, grp) VALUES (10, 1), (11, 2), (12, 3)");
+
+    Model after;
+    after.add<RnFkParent>().add<RnFkAfter>();
+    const auto drift = schemata::verify_schema(*db, after);
+    CHECK(!drift.has_destructive());
+    if (db->dialect() != schemata::Dialect::sqlite) {
+        for (const auto& op : drift.operations) {
+            if (op.kind == schemata::OperationKind::rename_column && op.object == "grp_id") {
+                CHECK_EQ(op.statements.size(), std::size_t{2});
+            }
+        }
+    }
+    CHECK_NOTHROW((void)schemata::ensure_schema(*db, after));
+
+    auto stmt = db->prepare("SELECT COUNT(*) FROM rn_fk_items WHERE grp_id >= 1");
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->get_int64(0), std::int64_t{3});
+    stmt.reset();
+    CHECK_THROWS_AS(db->execute("INSERT INTO rn_fk_items (id, grp_id) VALUES (13, 0)"),
+                    schemata::constraint_violation);
+    CHECK_THROWS_AS(db->execute("INSERT INTO rn_fk_items (id, grp_id) VALUES (13, 1)"),
+                    schemata::constraint_violation);  // the UNIQUE index
+    const auto snapshot = schemata::read_schema(*db);
+    const auto* items   = snapshot.find("rn_fk_items");
+    CHECK(items != nullptr);
+    CHECK(items->find_index("ux_rn_fk_grp_id") != nullptr);
+    CHECK(items->find_index("ux_rn_fk_grp") == nullptr);
+    CHECK_EQ(items->foreign_keys.size(), std::size_t{1});
+    CHECK(rn_lower(items->foreign_keys[0].columns.at(0)) == "grp_id");
+    const auto again = schemata::verify_schema(*db, after);
+    if (!again.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__, again.report());
+    }
+}
+
+/// The parent side: a column another table's key references, with a CHECK.
+inline void a_renamed_referenced_column_with_a_check_keeps_its_rows(const OpenFn& open) {
+    auto  db = open();
+    Model before;
+    before.add<RnCkParentBefore>().add<RnCkChild>();
+    (void)schemata::ensure_schema(*db, before);
+    db->execute("INSERT INTO rn_ck_parents (id) VALUES (1), (2), (3)");
+    db->execute("INSERT INTO rn_ck_children (id, parent_id) VALUES (10, 1), (11, 2)");
+
+    Model after;
+    after.add<RnCkParentAfter>().add<RnCkChildAfter>();
+    CHECK(!schemata::verify_schema(*db, after).has_destructive());
+    CHECK_NOTHROW((void)schemata::ensure_schema(*db, after));
+
+    auto stmt = db->prepare("SELECT COUNT(*) FROM rn_ck_parents WHERE pid >= 1");
+    CHECK(stmt->step());
+    CHECK_EQ(stmt->get_int64(0), std::int64_t{3});
+    stmt.reset();
+    CHECK_THROWS_AS(db->execute("INSERT INTO rn_ck_parents (pid) VALUES (0)"),
+                    schemata::constraint_violation);
+    CHECK_THROWS_AS(db->execute("INSERT INTO rn_ck_children (id, parent_id) VALUES (12, 99)"),
+                    schemata::constraint_violation);
+    const auto again = schemata::verify_schema(*db, after);
+    if (!again.empty()) {
+        ::sch_test::fail(__FILE__, __LINE__, again.report());
+    }
 }
 
 /// A primary key column renamed, with a key from another table onto it.
