@@ -1040,15 +1040,16 @@ struct RebuildReason {
 /// declared type, whose affinity the cast carries. NULL is NULL everywhere.
 /// A `real` column holds an IEEE double while a bare literal is an exact
 /// decimal on the MySQL family (`0.1 * 3 = 0.3` is true on the literal, false
-/// on the double), so there the value is cast to DOUBLE.
+/// on the double), so there the value is multiplied by 1E0, which makes it a
+/// double. Not CAST(... AS DOUBLE), which MySQL accepts only from 8.0.17 (the
+/// idiom of the average in expr.cpp).
 [[nodiscard]] std::string arriving_sql(const Column& column, const std::string& value,
                                        Dialect dialect) {
     if (value == "NULL") {
         return value;
     }
     if (is_mysql_family(dialect)) {
-        return column.type == ColumnType::real ? detail::format("CAST({} AS DOUBLE)", value)
-                                               : value;
+        return column.type == ColumnType::real ? detail::format("({} * 1E0)", value) : value;
     }
     return detail::format("CAST({} AS {})", value, column_type_sql(column, dialect, false));
 }
