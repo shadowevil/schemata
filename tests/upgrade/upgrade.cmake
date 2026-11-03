@@ -43,6 +43,7 @@ find_package(Git REQUIRED)
 #   453e58e  v0.1.0-rc.22, the last before a delete could take a limit or a query a join
 #   3e898d7  v0.1.0-rc.23, the last before the rows API could join by table name
 #   ea70255  v0.1.0-rc.24, the last before a key could name a table another model owns
+#   5d11dd7  v0.1.0-rc.25, the last before a numeric default on a new decimal or double column was probed
 #
 # A cache variable, so a build directory configured before a baseline was
 # added keeps its old list until it is given the new one.
@@ -70,6 +71,7 @@ set(SCHEMATA_UPGRADE_BASELINES
     "453e58e688610b7afc8019342010b65b45cbe9b4"
     "3e898d7cb466fd830db876e7433b9d447d90e23d"
     "ea70255a28e2700928531eeb2bcfd4caab05e488"
+    "5d11dd7b1c57534c6997f7cf1e97f232784b9002"
     CACHE STRING "Commits whose databases this build must take over")
 
 set(_upgrade_root "${CMAKE_BINARY_DIR}/upgrade")

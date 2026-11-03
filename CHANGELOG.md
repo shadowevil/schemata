@@ -3,7 +3,7 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## Unreleased
+## v0.1.0-rc.26 -- 2026-11-03
 
 ### A numeric default on a new decimal or double column is probed (SCH-0058)
 
@@ -19,15 +19,15 @@ decimals over their precision or scale stay unknowable, and integer and
 boolean behaviour is unchanged. A decimal default is compared exactly, written
 to the column's scale; a `double` default is compared as the double the column
 holds (`(<literal> * 1E0)` on MySQL and MariaDB, which gives a double on every
-supported version, so `0.1 * 3 = 0.3`
-is false, as it will be once the CHECK is added). `float` columns stay
-unknowable. SQLite casts the literal to the column's declared type.
+supported version, so `0.1 * 3 = 0.3` is false, as it will be once the CHECK
+is added). `float` columns stay unknowable. SQLite casts the literal to the
+column's declared type.
 
 ### Upgrading from rc.25
 
 Behaviour change, fewer refusals: a run that was refused for such a CHECK now
 applies. An `after_columns` backfill written to get round the refusal still
-runs and does no harm; it may be dropped.
+runs and does no harm; it may be dropped. No API or ABI change.
 
 ## v0.1.0-rc.25 -- 2026-10-27
 

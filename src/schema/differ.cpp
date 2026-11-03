@@ -954,11 +954,11 @@ struct RebuildReason {
 /// nullable column with no default or a default of NULL, or its default where
 /// that is a plain integer, TRUE or FALSE on a column holding numbers, or a
 /// plain numeric literal (sign, digits, one point) on a decimal it fits or a
-/// double. Nothing for any other: a default that is an expression, a time, a string, which
-/// the column's collation or affinity would read otherwise than the rule
-/// does, a NOT NULL column with none, or an identity column, which the engine
-/// numbers. As the default is written; `arriving_sql` gives it as the rule is
-/// to read it.
+/// double. Nothing for any other: a default that is an expression, a time, a
+/// string, which the column's collation or affinity would read otherwise than
+/// the rule does, a NOT NULL column with none, or an identity column, which
+/// the engine numbers. As the default is written; `arriving_sql` gives it as
+/// the rule is to read it.
 [[nodiscard]] std::optional<std::string> arriving_value(const Column& column) {
     if (column.identity) {
         return std::nullopt;
