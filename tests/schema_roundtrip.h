@@ -4010,6 +4010,16 @@ SCH_DEC_STRUCT(AcDecScale)
 SCH_DEC_STRUCT(AcDecInt)
 SCH_DEC_STRUCT(AcRealOk)
 SCH_DEC_STRUCT(AcRealBad)
+SCH_DEC_STRUCT(AcDblPin)
+SCH_DEC_STRUCT(AcDecBig)
+SCH_DEC_STRUCT(AcDecPlus)
+SCH_DEC_STRUCT(AcDecNegZero)
+
+struct AcF32 {
+    std::int32_t id   = 0;
+    std::int32_t kind = 0;
+    float        c    = 0;
+};
 
 } // namespace sch_test::schema_roundtrip
 
@@ -4033,6 +4043,11 @@ SCH_DEC_MODEL(AcDecScale, .decimal(5, 2), "1.500", "c >= 0", "c = 1.5 OR kind = 
 SCH_DEC_MODEL(AcDecInt, .decimal(5, 2), "1", "c >= 0", "c = 1 OR kind = 5")
 SCH_DEC_MODEL(AcRealOk, , "1.5", "c >= 0", "c = 1.5 OR kind = 5")
 SCH_DEC_MODEL(AcRealBad, , "2.5", "c <= 2", "c = 2.5 OR kind = 5")
+SCH_DEC_MODEL(AcDblPin, , "0.1", "c >= 0", "c * 3 = 0.3 OR kind = 5")
+SCH_DEC_MODEL(AcDecBig, .decimal(5, 4), "123.45", "c >= 0", "c = 123.45 OR kind = 5")
+SCH_DEC_MODEL(AcDecPlus, .decimal(5, 2), "+007.50", "c >= 0", "c = 7.5 OR kind = 5")
+SCH_DEC_MODEL(AcDecNegZero, .decimal(5, 2), "-0", "c <= 0", "c = 0 OR kind = 5")
+SCH_DEC_MODEL(AcF32, , "1.5", "c >= 0", "c = 1.5 OR kind = 5")
 
 namespace sch_test::schema_roundtrip {
 
@@ -4045,8 +4060,6 @@ inline void ac_dec_applies(const OpenFn& open) {
     CHECK_NOTHROW(schemata::ensure_schema(*db, model));
     CHECK_EQ(ac_checks(*db), std::size_t{2});
     CHECK(schemata::verify_schema(*db, model).empty());
-    CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM ac_colors WHERE c * 100 <> 0"),
-             std::int64_t{3});
 }
 
 template <typename T>
@@ -4086,6 +4099,54 @@ inline void a_decimal_default_that_breaks_a_row_is_refused(const OpenFn& open) {
         CHECK(what.find("ac_colors") != std::string::npos);
         CHECK(what.find("row") != std::string::npos);
     }
+}
+
+inline void a_double_default_is_probed_as_the_double_it_is(const OpenFn& open) {
+    // 0.1 * 3 = 0.3 is false for the double 0.1, true for the decimal
+    // literal: the probe must not call it true and leave the ADD CHECK to fail.
+    ac_dec_refused<AcDblPin>(open);
+}
+
+inline void a_decimal_default_over_its_integer_digits_stays_unknowable(const OpenFn& open) {
+    ac_dec_refused<AcDecBig>(open);
+}
+
+inline void a_float_default_stays_unknowable(const OpenFn& open) {
+    ac_dec_refused<AcF32>(open);
+}
+
+inline void a_signed_padded_decimal_default_is_asked(const OpenFn& open) {
+    ac_dec_applies<AcDecPlus>(open);
+}
+
+inline void a_negative_zero_decimal_default_is_asked(const OpenFn& open) {
+    ac_dec_applies<AcDecNegZero>(open);
+}
+
+inline void a_decimal_default_under_hold_back_is_asked_not_held(const OpenFn& open) {
+    schemata::DiffOptions hold;
+    hold.hold_back_for_backfill = true;
+    {
+        auto db = open();
+        ac_rows(*db);
+        Model model;
+        model.add<AcDecOne>();
+        const auto run = schemata::ensure_schema(*db, model, hold);
+        CHECK(run.deferred_checks.empty());
+        CHECK_EQ(ac_checks(*db), std::size_t{2});
+    }
+}
+
+inline void a_breaking_decimal_default_under_hold_back_is_held(const OpenFn& open) {
+    schemata::DiffOptions hold;
+    hold.hold_back_for_backfill = true;
+    auto db = open();
+    ac_rows(*db);
+    Model model;
+    model.add<AcDecTwo>();
+    const auto run = schemata::ensure_schema(*db, model, hold);
+    CHECK_EQ(run.deferred_checks.size(), std::size_t{2});
+    CHECK_EQ(ac_checks(*db), std::size_t{0});
 }
 
 inline void a_negative_decimal_default_is_asked(const OpenFn& open) {

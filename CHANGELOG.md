@@ -16,8 +16,11 @@ was refused as destructive although every row would hold. Now it applies in
 one `ensure_schema()`. A default that breaks a row is still refused, naming
 the rows. Expressions, `CURRENT_TIMESTAMP`, quoted strings, exponents and
 decimals over their precision or scale stay unknowable, and integer and
-boolean behaviour is unchanged. MySQL and MariaDB compare the literal as an
-exact decimal; SQLite casts it to the column's declared type.
+boolean behaviour is unchanged. A decimal default is compared exactly, written
+to the column's scale; a `double` default is compared as the double the column
+holds (`CAST(<literal> AS DOUBLE)` on MySQL and MariaDB, so `0.1 * 3 = 0.3`
+is false, as it will be once the CHECK is added). `float` columns stay
+unknowable. SQLite casts the literal to the column's declared type.
 
 ### Upgrading from rc.25
 

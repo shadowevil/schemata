@@ -954,8 +954,7 @@ struct RebuildReason {
 /// nullable column with no default or a default of NULL, or its default where
 /// that is a plain integer, TRUE or FALSE on a column holding numbers, or a
 /// plain numeric literal (sign, digits, one point) on a decimal it fits or a
-/// double. Nothing
-/// for any other: a default that is an expression, a time, a string, which
+/// double. Nothing for any other: a default that is an expression, a time, a string, which
 /// the column's collation or affinity would read otherwise than the rule
 /// does, a NOT NULL column with none, or an identity column, which the engine
 /// numbers. As the default is written; `arriving_sql` gives it as the rule is
@@ -1016,6 +1015,13 @@ struct RebuildReason {
                 integral > static_cast<std::size_t>(std::max(0, precision - scale))) {
                 return std::nullopt;
             }
+            // Written to the column's scale, as the server stores it.
+            std::string padded = text;
+            if (scale > 0) {
+                padded += point == std::string::npos ? "." : "";
+                padded.append(static_cast<std::size_t>(scale) - frac, '0');
+            }
+            return signed_literal ? tokens[0].text + padded : padded;
         }
     } else if (!std::all_of(number.text.begin(), number.text.end(),
                             [](char c) { return c >= '0' && c <= '9'; })) {
@@ -1032,10 +1038,17 @@ struct RebuildReason {
 /// string into the number 0 and is false, where `(0) <> '0'` compares a
 /// number with a string and is true. There the value is cast to the column's
 /// declared type, whose affinity the cast carries. NULL is NULL everywhere.
+/// A `real` column holds an IEEE double while a bare literal is an exact
+/// decimal on the MySQL family (`0.1 * 3 = 0.3` is true on the literal, false
+/// on the double), so there the value is cast to DOUBLE.
 [[nodiscard]] std::string arriving_sql(const Column& column, const std::string& value,
                                        Dialect dialect) {
-    if (is_mysql_family(dialect) || value == "NULL") {
+    if (value == "NULL") {
         return value;
+    }
+    if (is_mysql_family(dialect)) {
+        return column.type == ColumnType::real ? detail::format("CAST({} AS DOUBLE)", value)
+                                               : value;
     }
     return detail::format("CAST({} AS {})", value, column_type_sql(column, dialect, false));
 }

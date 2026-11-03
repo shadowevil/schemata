@@ -1,14 +1,14 @@
 {
   "id": "SCH-0058",
   "summary": "Read a numeric literal default on DECIMAL/REAL columns when probing arriving CHECKs (R50)",
-  "status": "in_progress",
+  "status": "in_review",
   "severity": "low",
   "owner_area": "schema",
   "target_patch": "v0.1.0-rc.26",
   "tags": [],
   "author": "peer",
   "created": "2026-11-03T18:31:52Z",
-  "updated": "2026-11-03T19:16:46Z",
+  "updated": "2026-11-03T20:08:27Z",
   "links": {
     "commits": [],
     "files": [],
@@ -16,5 +16,5 @@
       "SCH-0044"
     ]
   },
-  "body": "From Helbreath (hba-game), R50, 2026-11-03. Report: C:\\Users\\ShadowEvil\\source\\Helbreath-SDL\\Helbreath\\.claude\\design\\plans\\completed\\mysql_transition\\schemata_reports\\2026-11-03-decimal-default-arriving-check.md\n\nSeen: on MySQL 8.4.8, a model adds `proc_chance DECIMAL(5,4) NOT NULL DEFAULT 1.0000` to hb_world.item_effects (98 rows) together with `CHECK (proc_chance BETWEEN 0 AND 1)` and `CHECK (proc_chance = 1 OR trigger_type = 5)`. ensure_schema refuses both CHECKs as destructive (\"cannot be asked about beforehand\"). Raw MySQL accepts the same change in one or three ALTERs, and both rules hold afterwards.\n\nCause: src/schema/differ.cpp arriving_value(const Column&) (~953-992) knows the arriving value only for NULL or an integer/TRUE/FALSE literal on an integer or boolean column; a decimal or real column with a literal default is treated as unknowable.\n\nAsk: arriving_value also reads a numeric literal default on a decimal (and real) column: optional sign, digits, one decimal point, within the column's precision and scale. The CHECK is then probed at that default, as the integer path does. arriving_sql needs nothing new on MySQL; SQLite's existing CAST applies.\n\nAcceptance:\n- DECIMAL(5,4) NOT NULL DEFAULT 1.0000 with both CHECKs, added to a table with rows, applies in ONE ensure_schema() with no allow_destructive and no after_columns file.\n- The same with DEFAULT 2.0000 is refused as now, naming the rows that break it.\n\nWorkaround in place on their side (an after_columns migration that only enables the hold-back); nothing blocked. User approved starting, 2026-11-03.\n\nImplemented in src/schema/differ.cpp arriving_value: numeric literal defaults on decimal (fit to precision/scale) and double are now probed. Tests added (6+1 per engine). Verified: MSVC Debug 16/16 and Release 14/14 with 0 warnings, GCC Debug and Release 8/8, sqlite floor 3.34.1, 3.35.5, 3.37.2 all pass.\n"
+  "body": "From Helbreath (hba-game), R50, 2026-11-03. Report: C:\\Users\\ShadowEvil\\source\\Helbreath-SDL\\Helbreath\\.claude\\design\\plans\\completed\\mysql_transition\\schemata_reports\\2026-11-03-decimal-default-arriving-check.md\n\nSeen: on MySQL 8.4.8, a model adds `proc_chance DECIMAL(5,4) NOT NULL DEFAULT 1.0000` to hb_world.item_effects (98 rows) together with `CHECK (proc_chance BETWEEN 0 AND 1)` and `CHECK (proc_chance = 1 OR trigger_type = 5)`. ensure_schema refuses both CHECKs as destructive (\"cannot be asked about beforehand\"). Raw MySQL accepts the same change in one or three ALTERs, and both rules hold afterwards.\n\nCause: src/schema/differ.cpp arriving_value(const Column&) (~953-992) knows the arriving value only for NULL or an integer/TRUE/FALSE literal on an integer or boolean column; a decimal or real column with a literal default is treated as unknowable.\n\nAsk: arriving_value also reads a numeric literal default on a decimal (and real) column: optional sign, digits, one decimal point, within the column's precision and scale. The CHECK is then probed at that default, as the integer path does. arriving_sql needs nothing new on MySQL; SQLite's existing CAST applies.\n\nAcceptance:\n- DECIMAL(5,4) NOT NULL DEFAULT 1.0000 with both CHECKs, added to a table with rows, applies in ONE ensure_schema() with no allow_destructive and no after_columns file.\n- The same with DEFAULT 2.0000 is refused as now, naming the rows that break it.\n\nWorkaround in place on their side (an after_columns migration that only enables the hold-back); nothing blocked. User approved starting, 2026-11-03.\n\nImplemented in src/schema/differ.cpp arriving_value: numeric literal defaults on decimal (fit to precision/scale) and double are now probed. Tests added (6+1 per engine). Verified: MSVC Debug 16/16 and Release 14/14 with 0 warnings, GCC Debug and Release 8/8, sqlite floor 3.34.1, 3.35.5, 3.37.2 all pass.\n\nReview fixes landed: double probed as CAST(x AS DOUBLE) on MySQL/MariaDB, decimal padded to scale, extra tests, CHANGELOG. Verified: MSVC Debug 16/16, Release 14/14 (mysql test hit one unrelated lock-wait timeout in a deadlock test on first run, passed on rerun), GCC Debug/Release 8/8, sqlite floor 3.34.1/3.35.5/3.37.2 pass.\n"
 }
