@@ -1,0 +1,18 @@
+{
+  "id": "SCH-0059",
+  "summary": "Flaky lock-wait timeout in a_deadlock_victim test on MySQL (possible parallel suites)",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "tests",
+  "target_patch": "next",
+  "tags": [],
+  "author": "reviewer",
+  "created": "2026-11-03T20:23:07Z",
+  "updated": "2026-11-03T20:23:07Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": []
+  },
+  "body": "Seen during SCH-0058 verification (2026-11-03): on one MSVC Release ctest run, `mysql` failed on `a_deadlock_victim_does_not_carry_on_outside_its_transaction` with mysql 1205 (lock wait timeout); a rerun of `mysql` alone passed, and the reviewer's two later runs passed. Not caused by SCH-0058 (it touches only the arriving-value probe).\n\nSuspected: timing/contention. `mysql` and `mysql_upgrade` both use the server on 3306 (and `mariadb`/`mariadb_upgrade` on 3307); if ctest ever runs them in parallel they can contend. Unverified whether the failing run was parallel.\n\nPossible fix: serialise each server's suites in CMake (e.g. ctest RESOURCE_LOCK per server), and/or check the test's lock timeout. Low; parked unless it recurs.\n"
+}
