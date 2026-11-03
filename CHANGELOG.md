@@ -3,6 +3,28 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
+## Unreleased
+
+### A numeric default on a new decimal or double column is probed (SCH-0058)
+
+A CHECK on a column the same run adds is now asked of the existing rows at
+the column's default when that is a plain numeric literal (optional sign,
+digits, at most one decimal point) on a `DECIMAL(p,s)` column it fits, or on a
+`double` column. Before, only NULL and integer/boolean literals were known,
+so `DECIMAL(5,4) NOT NULL DEFAULT 1.0000` with `CHECK (c BETWEEN 0 AND 1)`
+was refused as destructive although every row would hold. Now it applies in
+one `ensure_schema()`. A default that breaks a row is still refused, naming
+the rows. Expressions, `CURRENT_TIMESTAMP`, quoted strings, exponents and
+decimals over their precision or scale stay unknowable, and integer and
+boolean behaviour is unchanged. MySQL and MariaDB compare the literal as an
+exact decimal; SQLite casts it to the column's declared type.
+
+### Upgrading from rc.25
+
+Behaviour change, fewer refusals: a run that was refused for such a CHECK now
+applies. An `after_columns` backfill written to get round the refusal still
+runs and does no harm; it may be dropped.
+
 ## v0.1.0-rc.25 -- 2026-10-27
 
 ### Keys into a table another model owns (SCH-0054)

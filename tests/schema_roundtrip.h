@@ -3993,6 +3993,125 @@ inline void a_breaking_check_waits_under_allow_destructive(const OpenFn& open) {
     CHECK_EQ(ac_checks(*db2), std::size_t{0});
 }
 
+// SCH-0058: a numeric literal default on a decimal or double column is a value
+// the arriving CHECK can be asked with beforehand.
+
+#define SCH_DEC_STRUCT(NAME)                                                         \
+    struct NAME {                                                                    \
+        std::int32_t id   = 0;                                                       \
+        std::int32_t kind = 0;                                                       \
+        double       c    = 0;                                                       \
+    };
+
+SCH_DEC_STRUCT(AcDecOne)
+SCH_DEC_STRUCT(AcDecTwo)
+SCH_DEC_STRUCT(AcDecNeg)
+SCH_DEC_STRUCT(AcDecScale)
+SCH_DEC_STRUCT(AcDecInt)
+SCH_DEC_STRUCT(AcRealOk)
+SCH_DEC_STRUCT(AcRealBad)
+
+} // namespace sch_test::schema_roundtrip
+
+#define SCH_DEC_MODEL(NAME, DEC, DEFAULT, CHECK1, CHECK2)                            \
+    template <>                                                                      \
+    struct schemata::Entity<sch_test::schema_roundtrip::NAME> {                      \
+        static void describe(EntityBuilder<sch_test::schema_roundtrip::NAME>& e) {   \
+            e.table("ac_colors");                                                    \
+            SCH_KEY(e, id);                                                          \
+            SCH_PROP(e, kind);                                                       \
+            SCH_PROP(e, c) DEC.default_sql(DEFAULT);                                 \
+            e.check("ck_ac_c_one", CHECK1);                                          \
+            e.check("ck_ac_c_two", CHECK2);                                          \
+        }                                                                            \
+    };
+
+SCH_DEC_MODEL(AcDecOne, .decimal(5, 4), "1.0000", "c BETWEEN 0 AND 1", "c = 1 OR kind = 5")
+SCH_DEC_MODEL(AcDecTwo, .decimal(5, 4), "2.0000", "c BETWEEN 0 AND 1", "c = 1 OR kind = 5")
+SCH_DEC_MODEL(AcDecNeg, .decimal(5, 2), "-1.5", "c < 0", "c = -1.5 OR kind = 5")
+SCH_DEC_MODEL(AcDecScale, .decimal(5, 2), "1.500", "c >= 0", "c = 1.5 OR kind = 5")
+SCH_DEC_MODEL(AcDecInt, .decimal(5, 2), "1", "c >= 0", "c = 1 OR kind = 5")
+SCH_DEC_MODEL(AcRealOk, , "1.5", "c >= 0", "c = 1.5 OR kind = 5")
+SCH_DEC_MODEL(AcRealBad, , "2.5", "c <= 2", "c = 2.5 OR kind = 5")
+
+namespace sch_test::schema_roundtrip {
+
+template <typename T>
+inline void ac_dec_applies(const OpenFn& open) {
+    auto db = open();
+    ac_rows(*db);
+    Model model;
+    model.add<T>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model));
+    CHECK_EQ(ac_checks(*db), std::size_t{2});
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM ac_colors WHERE c * 100 <> 0"),
+             std::int64_t{3});
+}
+
+template <typename T>
+inline void ac_dec_refused(const OpenFn& open) {
+    auto db = open();
+    ac_rows(*db);
+    Model model;
+    model.add<T>();
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, model), schemata::schema_error);
+}
+
+inline void a_decimal_default_is_asked_of_the_rows_in_one_run(const OpenFn& open) {
+    auto db = open();
+    ac_rows(*db);
+    Model model;
+    model.add<AcDecOne>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model));
+    CHECK_EQ(ac_checks(*db), std::size_t{2});
+    CHECK_EQ(count_rows(*db, "SELECT COUNT(*) FROM ac_colors WHERE c = 1"), std::int64_t{3});
+    CHECK(schemata::verify_schema(*db, model).empty());
+    CHECK_THROWS_AS(db->execute("INSERT INTO ac_colors (id, kind, c) VALUES (9, 1, 0.5)"),
+                    std::exception);
+    CHECK_THROWS_AS(db->execute("INSERT INTO ac_colors (id, kind, c) VALUES (9, 5, 1.5)"),
+                    std::exception);
+}
+
+inline void a_decimal_default_that_breaks_a_row_is_refused(const OpenFn& open) {
+    auto db = open();
+    ac_rows(*db);
+    Model model;
+    model.add<AcDecTwo>();
+    try {
+        (void)schemata::ensure_schema(*db, model);
+        ::sch_test::fail(__FILE__, __LINE__, "expected the breaking default to be refused");
+    } catch (const schemata::schema_error& e) {
+        const std::string what = e.what();
+        CHECK(what.find("ac_colors") != std::string::npos);
+        CHECK(what.find("row") != std::string::npos);
+    }
+}
+
+inline void a_negative_decimal_default_is_asked(const OpenFn& open) {
+    ac_dec_applies<AcDecNeg>(open);
+}
+
+inline void a_decimal_default_over_its_scale_stays_unknowable(const OpenFn& open) {
+    ac_dec_refused<AcDecScale>(open);
+}
+
+inline void an_integer_default_on_a_decimal_column_is_asked(const OpenFn& open) {
+    ac_dec_applies<AcDecInt>(open);
+}
+
+inline void a_double_default_is_asked_of_the_rows(const OpenFn& open) {
+    ac_dec_applies<AcRealOk>(open);
+}
+
+inline void a_double_default_that_breaks_a_row_is_refused(const OpenFn& open) {
+    auto db = open();
+    ac_rows(*db);
+    Model model;
+    model.add<AcRealBad>();
+    CHECK_THROWS_AS(schemata::ensure_schema(*db, model), schemata::schema_error);
+}
+
 // SCH-0054: a key into a table another model owns, in the same database.
 // Login's model owns uo_accounts; World's owns uo_characters only.
 

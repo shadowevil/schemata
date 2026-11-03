@@ -952,7 +952,9 @@ struct RebuildReason {
 
 /// The value a column this run adds gives every row already there: NULL for a
 /// nullable column with no default or a default of NULL, or its default where
-/// that is a plain integer, TRUE or FALSE on a column holding numbers. Nothing
+/// that is a plain integer, TRUE or FALSE on a column holding numbers, or a
+/// plain numeric literal (sign, digits, one point) on a decimal it fits or a
+/// double. Nothing
 /// for any other: a default that is an expression, a time, a string, which
 /// the column's collation or affinity would read otherwise than the rule
 /// does, a NOT NULL column with none, or an identity column, which the engine
@@ -969,10 +971,11 @@ struct RebuildReason {
     if (tokens.size() == 1 && detail::is_keyword(tokens[0], "NULL")) {
         return column.nullable ? std::optional<std::string>("NULL") : std::nullopt;
     }
-    if (!is_integer(column.type) && column.type != ColumnType::boolean) {
+    const bool numeric = column.type == ColumnType::decimal || column.type == ColumnType::real;
+    if (!is_integer(column.type) && column.type != ColumnType::boolean && !numeric) {
         return std::nullopt;
     }
-    if (tokens.size() == 1 &&
+    if (!numeric && tokens.size() == 1 &&
         (detail::is_keyword(tokens[0], "TRUE") || detail::is_keyword(tokens[0], "FALSE"))) {
         return detail::upper(tokens[0].text);
     }
@@ -983,9 +986,39 @@ struct RebuildReason {
         return std::nullopt;
     }
     const auto& number = tokens.back();
-    if (number.kind != detail::SqlToken::Kind::number || number.text.empty() ||
-        !std::all_of(number.text.begin(), number.text.end(),
-                     [](char c) { return c >= '0' && c <= '9'; })) {
+    if (number.kind != detail::SqlToken::Kind::number || number.text.empty()) {
+        return std::nullopt;
+    }
+    if (numeric) {
+        // Digits with at most one point, a digit on each side of it; no
+        // exponent. A decimal must also fit its precision and scale, as the
+        // server would not round or refuse it otherwise.
+        const auto&       text  = number.text;
+        const auto        point = text.find('.');
+        const std::size_t whole = point == std::string::npos ? text.size() : point;
+        const std::size_t frac  = point == std::string::npos ? 0 : text.size() - point - 1;
+        const auto        digit = [](char c) { return c >= '0' && c <= '9'; };
+        if (whole == 0 || (point != std::string::npos && frac == 0) ||
+            std::count(text.begin(), text.end(), '.') > 1 ||
+            !std::all_of(text.begin(), text.end(),
+                         [&](char c) { return digit(c) || c == '.'; })) {
+            return std::nullopt;
+        }
+        if (column.type == ColumnType::decimal) {
+            const int         precision = column.precision.value_or(default_decimal_precision);
+            const int         scale     = column.scale.value_or(0);
+            std::size_t       lead      = 0;
+            while (lead + 1 < whole && text[lead] == '0') {
+                ++lead;
+            }
+            const std::size_t integral = (whole - lead == 1 && text[lead] == '0') ? 0 : whole - lead;
+            if (frac > static_cast<std::size_t>(scale) ||
+                integral > static_cast<std::size_t>(std::max(0, precision - scale))) {
+                return std::nullopt;
+            }
+        }
+    } else if (!std::all_of(number.text.begin(), number.text.end(),
+                            [](char c) { return c >= '0' && c <= '9'; })) {
         return std::nullopt;
     }
     return signed_literal ? tokens[0].text + number.text : number.text;
