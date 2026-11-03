@@ -1,0 +1,20 @@
+{
+  "id": "SCH-0060",
+  "summary": "Cut v0.1.0-rc.26",
+  "status": "in_progress",
+  "severity": "medium",
+  "owner_area": "release",
+  "target_patch": "v0.1.0-rc.26",
+  "tags": [],
+  "author": "pm",
+  "created": "2026-11-03T20:53:00Z",
+  "updated": "2026-11-03T20:53:00Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "SCH-0058"
+    ]
+  },
+  "body": "Cut v0.1.0-rc.26 (SCH-0058, decimal/real arriving defaults, Helbreath R50). The user approved the cut and the push on 2026-11-03 (\"Yes\").\n"
+}
