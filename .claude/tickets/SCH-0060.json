@@ -1,20 +1,22 @@
 {
   "id": "SCH-0060",
   "summary": "Cut v0.1.0-rc.26",
-  "status": "in_progress",
+  "status": "done",
   "severity": "medium",
   "owner_area": "release",
   "target_patch": "v0.1.0-rc.26",
   "tags": [],
   "author": "pm",
   "created": "2026-11-03T20:53:00Z",
-  "updated": "2026-11-03T20:53:00Z",
+  "updated": "2026-11-03T21:14:25Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "12e656c"
+    ],
     "files": [],
     "tickets": [
       "SCH-0058"
     ]
   },
-  "body": "Cut v0.1.0-rc.26 (SCH-0058, decimal/real arriving defaults, Helbreath R50). The user approved the cut and the push on 2026-11-03 (\"Yes\").\n"
+  "body": "Cut v0.1.0-rc.26 (SCH-0058, decimal/real arriving defaults, Helbreath R50). The user approved the cut and the push on 2026-11-03 (\"Yes\").\n\nRelease commit 12e656cca6512e7d8ae5ae1d0546fb850d60dc81 \"Cut v0.1.0-rc.26\" (local, not pushed or tagged).\nVerified on that commit: MSVC Debug and Release build 0 warnings (grep of full logs), ctest Debug 16/16 and Release 14/14 with MySQL and MariaDB live; GCC Debug and Release 8/8 each, 0 warnings; SQLite floor 3.34.1, 3.35.5, 3.37.2 each 8/8.\nLive counts (information_schema): hbw_* 3307 match (accounts 14, admin_dashboard 6, characters 14, commerce 4, logistics 25, q224_control 2, world 84). hb_* 3306: gamedata 13, logistics 3, player 19 (was 17), world 68 (was 61). No leftover schemata_test_* schemas.\n\nTagged v0.1.0-rc.26 on 12e656c (dual MSVC D16/R14, GCC 8/8 x2, SQLite floors 3.34.1/3.35.5/3.37.2 8/8). Pushed main and the tag under the user's approval (2026-11-03).\n"
 }
