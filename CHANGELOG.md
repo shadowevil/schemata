@@ -3,7 +3,7 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## Unreleased
+## v0.1.0-rc.27 -- 2026-11-05
 
 ### Renaming a key column that has a CHECK works on MySQL 8.4 (SCH-0061)
 

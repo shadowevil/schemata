@@ -1,7 +1,7 @@
 {
   "id": "SCH-0063",
   "summary": "Probe quoted numeric defaults and multi-column new-column CHECKs; document the add-CHECK rule",
-  "status": "in_progress",
+  "status": "done",
   "severity": "low",
   "owner_area": "schema",
   "target_patch": "v0.1.0-rc.27",
@@ -10,7 +10,9 @@
   "created": "2026-11-05T12:32:29Z",
   "updated": "2026-11-05T14:07:21Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "fe7721a"
+    ],
     "files": [],
     "tickets": [
       "SCH-0058"
