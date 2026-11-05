@@ -388,9 +388,10 @@ struct MigrateOptions {
     ///
     /// Refused with `migration_history_error`, before anything runs (in a dry
     /// run too), for a listed id that
-    ///  - is not in the migration list, or has never run, or has not changed
-    ///    (`MigrationRefusal::malformed`; almost always a typo or a stale
-    ///    entry), or
+    ///  - is not in the migration list, or has never run, or has not changed,
+    ///    or has not finished and has no recorded progress (it runs as its
+    ///    new version anyway) (`MigrationRefusal::malformed`; almost always a
+    ///    typo or a stale entry), or
     ///  - stopped partway and changed (`MigrationRefusal::partial`).
     ///    Restarting partial work from statement 1 stays an explicit
     ///    `allow_changed` decision; with `allow_changed` set, a partial
@@ -405,6 +406,11 @@ struct MigrateOptions {
     /// are unchanged and a second call that still lists them refuses them as
     /// stale. In a hand-run phased startup, pass this to the first call only;
     /// `migrate_and_ensure()` does that itself.
+    ///
+    /// **After a crash.** If a startup is killed after the first pass has
+    /// re-recorded the checksum, running it again with the same options is
+    /// refused as stale. The acceptance already happened: drop the id and run
+    /// again.
     std::vector<std::string> accept_changed{};
 };
 

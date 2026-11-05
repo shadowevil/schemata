@@ -254,6 +254,9 @@ enum class MigrationRefusal {
     duplicate,
     /// A migration cannot be recorded or run as given: no id, an id too long
     /// for the history table, or a statement string holding two statements.
+    /// Also an id in `MigrateOptions::accept_changed` that cannot be accepted:
+    /// not in the list, never run, unchanged, or unfinished with no recorded
+    /// progress (`id` is the listed id).
     malformed,
     /// The database has recorded a migration that nothing given names: its id
     /// is neither in the list nor in `MigrateOptions::known_ids`. Almost

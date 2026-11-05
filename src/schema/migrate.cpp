@@ -481,7 +481,8 @@ void record_progress(driver::Connection& c, const Migration& migration, std::siz
 /// Point the record at what the migration says now, keeping its progress.
 ///
 /// For a migration that has already finished. Only reached with
-/// `allow_changed`, which is the caller saying the edit is deliberate --
+/// `allow_changed` or a listed `accept_changed` id, which is the caller saying
+/// the edit is deliberate --
 /// a finished migration is not going to run again, so the only thing left to
 /// do about the edit is stop reporting it. Progress stays as it is because it
 /// is already complete and correct.
@@ -973,6 +974,19 @@ void guard_list(const std::vector<Migration>& migrations,
                                "not changed since it ran. Check the id for a typo, or drop the "
                                "entry (a call that already accepted it leaves it unchanged).",
                                label(*listed)),
+                MigrationRefusal::malformed, id);
+        }
+        if (!record->second.complete && !options.allow_changed && record->second.steps == 0) {
+            // Stopped before any statement was recorded: there is no progress
+            // to contradict, and the migration restarts as its new version
+            // with or without being listed (see the guard below). Not a
+            // partial one, so it is not called that.
+            throw migration_history_error(
+                detail::format(
+                    "schemata: MigrateOptions::accept_changed names {}, which has not finished "
+                    "and has no recorded progress. It will run as its new version without being "
+                    "accepted; accepting applies only to a finished migration.",
+                    label(*listed)),
                 MigrationRefusal::malformed, id);
         }
         if (!record->second.complete && !options.allow_changed) {

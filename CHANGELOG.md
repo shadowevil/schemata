@@ -36,7 +36,13 @@ dry run too) when it is not in the list, has never run or has not changed
 history table has no place for it, and its schema is unchanged. It shows
 only as the re-recorded checksum. The option is for one call: the next call
 that still lists the id finds it unchanged and refuses it as stale.
-`migrate_and_ensure()` passes it to the first pass only.
+`migrate_and_ensure()` passes it to the first pass only. A listed id that is
+unfinished with no recorded progress is also refused (`malformed`): it runs as
+its new version anyway.
+
+After a crash: if a startup is killed after the first pass has re-recorded the
+checksum, running it again with the same options is refused as stale. The
+acceptance already happened; drop the id and run again.
 
 The `MigrateOptions::allow_changed` documentation now says what it always
 did: it applies to every changed migration; on a finished one it re-records
@@ -51,8 +57,8 @@ column with a CHECK.
 
 New member `MigrateOptions::accept_changed` (`std::vector<std::string>`),
 appended last; empty by default, so existing callers behave as before. Adding
-a member changes `sizeof(MigrateOptions)`, so rebuild everything that
-constructs or passes one; designated-initialiser code needs no source change.
+a member changes `sizeof(MigrateOptions)` and so `sizeof(StartupOptions)`,
+which holds one, so rebuild everything that constructs or passes either; designated-initialiser code needs no source change.
 No enumerator, ledger or history-table change.
 
 ## v0.1.0-rc.26 -- 2026-11-03
