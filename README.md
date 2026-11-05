@@ -590,6 +590,19 @@ and widen unless destruction is opted into for that call. `verify_schema`
 always reads the live schema and reports what differs, in a form fit for a
 log or a startup check.
 
+A new CHECK is destructive only if a row would break it, and `ensure_schema`
+asks the table's rows before it decides. When the CHECK names columns the same
+run adds, each new column is read at the value the existing rows will take:
+NULL for a nullable column with no default, or its default where that is a
+plain numeric literal, quoted or not (`0`, `'0'`, `-1`, `'0.0000'`; a decimal
+must fit its precision and scale, a `double` is compared as a double). So
+`DECIMAL(5,4) NOT NULL DEFAULT '0'` with `CHECK (c BETWEEN 0 AND 1)`, or two
+new columns with constant defaults and `CHECK (min <= max)`, apply in one run
+without `allow_destructive`. What cannot be known is refused as destructive: a
+NOT NULL column with no default, an expression or time default, a quoted string
+that is not a plain number, an integer of more than 18 digits, an exponent (`1e0`) and a `float` column. A CHECK
+that the rows would break at the default is still refused, naming the rows.
+
 Two design rules are there to opt into, off by default: a unique key over a
 nullable column, which holds for no row that is NULL there, and a foreign key
 with no index of the model's own leading with its columns, which InnoDB fills

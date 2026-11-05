@@ -4334,6 +4334,147 @@ inline void a_double_default_that_breaks_a_row_is_refused(const OpenFn& open) {
     CHECK_THROWS_AS(schemata::ensure_schema(*db, model), schemata::schema_error);
 }
 
+// SCH-0063: a quoted plain numeric default is a value the arriving CHECK can be
+// asked with, as the bare literal is.
+
+SCH_DEC_STRUCT(AcDecQuoted)
+SCH_DEC_STRUCT(AcDecQuotedBad)
+SCH_DEC_STRUCT(AcDecQuotedPlus)
+SCH_DEC_STRUCT(AcRealQuotedExp)
+
+struct AcBigInt {
+    std::int32_t id   = 0;
+    std::int32_t kind = 0;
+    std::int64_t c    = 0;
+};
+
+struct AcMinMaxBad {
+    std::int32_t id   = 0;
+    std::int32_t kind = 0;
+    std::int32_t lo   = 0;
+    std::int32_t hi   = 0;
+};
+
+struct AcStrQuoted {
+    std::int32_t id   = 0;
+    std::int32_t kind = 0;
+    std::string  c;
+};
+
+struct AcMinMax {
+    std::int32_t id   = 0;
+    std::int32_t kind = 0;
+    std::int32_t lo   = 0;
+    std::int32_t hi   = 0;
+};
+
+} // namespace sch_test::schema_roundtrip
+
+SCH_DEC_MODEL(AcDecQuoted, .decimal(5, 4), "'0'", "c BETWEEN 0 AND 1", "c = 0 OR kind = 5")
+SCH_DEC_MODEL(AcDecQuotedBad, .decimal(5, 4), "'2.0000'", "c BETWEEN 0 AND 1", "c = 2 OR kind = 5")
+SCH_DEC_MODEL(AcDecQuotedPlus, .decimal(5, 4), "'+0.5'", "c BETWEEN 0 AND 1", "c = 0.5 OR kind = 5")
+SCH_DEC_MODEL(AcRealQuotedExp, , "'2.5e0'", "c >= 0", "c = 2.5 OR kind = 5")
+SCH_DEC_MODEL(AcBigInt, , "1000000000000000000", "c >= 0", "c = 1000000000000000000 OR kind = 5")
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::AcMinMaxBad> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::AcMinMaxBad>& e) {
+        e.table("ac_colors");
+        SCH_KEY(e, id);
+        SCH_PROP(e, kind);
+        SCH_PROP(e, lo).default_sql("'10'");
+        SCH_PROP(e, hi).default_sql("'0'");
+        e.check("ck_ac_lo_hi", "lo <= hi");
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::AcStrQuoted> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::AcStrQuoted>& e) {
+        e.table("ac_colors");
+        SCH_KEY(e, id);
+        SCH_PROP(e, kind);
+        SCH_PROP(e, c).max_length(20).default_sql("'abc'");
+        e.check("ck_ac_c_one", "c <> 'zzz'");
+        e.check("ck_ac_c_two", "c = 'abc' OR kind = 5");
+    }
+};
+
+template <>
+struct schemata::Entity<sch_test::schema_roundtrip::AcMinMax> {
+    static void describe(EntityBuilder<sch_test::schema_roundtrip::AcMinMax>& e) {
+        e.table("ac_colors");
+        SCH_KEY(e, id);
+        SCH_PROP(e, kind);
+        SCH_PROP(e, lo).default_sql("'0'");
+        SCH_PROP(e, hi).default_sql("'10'");
+        e.check("ck_ac_lo_hi", "lo <= hi");
+    }
+};
+
+namespace sch_test::schema_roundtrip {
+
+inline void a_quoted_numeric_default_is_asked_of_the_rows(const OpenFn& open) {
+    // No allow_destructive: the probe finds nothing the CHECK would break.
+    ac_dec_applies<AcDecQuoted>(open);
+}
+
+inline void a_quoted_default_on_two_columns_with_a_check_between_them_applies(
+    const OpenFn& open) {
+    auto db = open();
+    ac_rows(*db);
+    Model model;
+    model.add<AcMinMax>();
+    CHECK_NOTHROW(schemata::ensure_schema(*db, model));
+    CHECK_EQ(ac_checks(*db), std::size_t{1});
+    CHECK(schemata::verify_schema(*db, model).empty());
+    schemata::DiffOptions reread;
+    reread.ignore_fingerprint = true;
+    const auto again          = schemata::ensure_schema(*db, model, reread);
+    CHECK(again.diff.operations.empty());
+    CHECK_EQ(again.applied, std::size_t{0});
+}
+
+inline void a_quoted_non_numeric_default_stays_unknowable(const OpenFn& open) {
+    ac_dec_refused<AcStrQuoted>(open);
+}
+
+inline void a_quoted_exponent_default_stays_unknowable(const OpenFn& open) {
+    ac_dec_refused<AcRealQuotedExp>(open);
+}
+
+template <typename T>
+inline void ac_refused_naming_rows(const OpenFn& open) {
+    auto db = open();
+    ac_rows(*db);
+    Model model;
+    model.add<T>();
+    try {
+        (void)schemata::ensure_schema(*db, model);
+        ::sch_test::fail(__FILE__, __LINE__, "expected the breaking default to be refused");
+    } catch (const schemata::schema_error& e) {
+        const std::string what = e.what();
+        CHECK(what.find("ac_colors") != std::string::npos);
+        CHECK(what.find("row") != std::string::npos);
+    }
+}
+
+inline void a_quoted_default_that_breaks_a_row_is_refused(const OpenFn& open) {
+    ac_refused_naming_rows<AcDecQuotedBad>(open);
+}
+
+inline void a_quoted_default_pair_that_breaks_a_row_is_refused(const OpenFn& open) {
+    ac_refused_naming_rows<AcMinMaxBad>(open);
+}
+
+inline void a_quoted_plus_signed_default_is_asked(const OpenFn& open) {
+    ac_dec_applies<AcDecQuotedPlus>(open);
+}
+
+inline void an_integer_default_over_18_digits_stays_unknowable(const OpenFn& open) {
+    ac_dec_refused<AcBigInt>(open);
+}
+
 // SCH-0054: a key into a table another model owns, in the same database.
 // Login's model owns uo_accounts; World's owns uo_characters only.
 

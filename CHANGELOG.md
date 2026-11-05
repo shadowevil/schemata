@@ -49,6 +49,19 @@ did: it applies to every changed migration; on a finished one it re-records
 the checksum without re-running it, on a partial one it restarts from
 statement 1.
 
+### A quoted numeric default on a new column is probed (SCH-0063)
+
+The probe of a CHECK on columns the same run adds (SCH-0058) now also accepts a
+default written as a quoted plain numeric literal (`'0'`, `'1'`, `'-1'`,
+`'0.0000'`) on an integer, decimal or double column, under the same fit rules
+as the unquoted literal. So two new columns `min`/`max` with constant defaults
+and `CHECK (min <= max)`, or `DECIMAL(5,4) NOT NULL DEFAULT '0'` with a range
+CHECK, apply in one `ensure_schema()` without `allow_destructive`. Any other
+quoted string, an exponent (`'1e0'`) and `float` columns stay unknowable. A
+quoted literal may carry a leading `+` or `-`. An integer default of more than
+18 digits, quoted or not, is unknowable too: a conservative bound, since past
+INT64_MAX SQLite reads a literal as a REAL.
+
 ### Upgrading from rc.26
 
 Behaviour change: such a rename now applies instead of failing on MySQL. A

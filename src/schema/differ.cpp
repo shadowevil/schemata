@@ -952,13 +952,17 @@ struct RebuildReason {
 
 /// The value a column this run adds gives every row already there: NULL for a
 /// nullable column with no default or a default of NULL, or its default where
-/// that is a plain integer, TRUE or FALSE on a column holding numbers, or a
-/// plain numeric literal (sign, digits, one point) on a decimal it fits or a
-/// double. Nothing for any other: a default that is an expression, a time, a
-/// string, which the column's collation or affinity would read otherwise than
-/// the rule does, a NOT NULL column with none, or an identity column, which
-/// the engine numbers. As the default is written; `arriving_sql` gives it as
-/// the rule is to read it.
+/// that is a plain integer of at most 18 digits (a conservative bound: past
+/// INT64_MAX SQLite reads a literal as a REAL), TRUE or FALSE on a column holding numbers, or a plain
+/// numeric literal (sign, digits, one point) on a decimal it fits or a double.
+/// Such a literal may also be quoted ('0', '-1', '+1', '0.0000') on an integer,
+/// decimal or double column, and counts as the bare one (SCH-0063).
+///
+/// Nothing for any other: a default that is an expression, a time, or a string
+/// that is not such a quoted number (the column's collation or affinity would
+/// read it otherwise than the rule does), a NOT NULL column with none, or an
+/// identity column, which the engine numbers. As the default is written;
+/// `arriving_sql` gives it as the rule is to read it.
 [[nodiscard]] std::optional<std::string> arriving_value(const Column& column) {
     if (column.identity) {
         return std::nullopt;
@@ -978,13 +982,34 @@ struct RebuildReason {
         (detail::is_keyword(tokens[0], "TRUE") || detail::is_keyword(tokens[0], "FALSE"))) {
         return detail::upper(tokens[0].text);
     }
-    const bool signed_literal =
-        tokens.size() == 2 && (detail::is_symbol(tokens[0], "-") ||
-                               detail::is_symbol(tokens[0], "+"));
-    if (tokens.size() != 1 && !signed_literal) {
+    // A quoted plain numeric literal ('0', '-1', '0.0000') is read as the bare
+    // one on an integer, decimal or double column: the servers coerce it so.
+    // Any other quoted string stays unknowable. Re-tokenised as the bare number.
+    std::vector<detail::SqlToken> quoted;
+    if (tokens.size() == 1 && tokens[0].kind == detail::SqlToken::Kind::string &&
+        column.type != ColumnType::boolean) {
+        std::string_view text = tokens[0].text;
+        std::string      bare;
+        if (!text.empty() && (text.front() == '-' || text.front() == '+')) {
+            bare.push_back(text.front());
+            text.remove_prefix(1);
+        }
+        if (text.empty() || !std::all_of(text.begin(), text.end(), [](char c) {
+                return (c >= '0' && c <= '9') || c == '.';
+            })) {
+            return std::nullopt;
+        }
+        bare.append(text);
+        quoted = detail::tokenize(bare);
+    }
+    const auto& literal = quoted.empty() ? tokens : quoted;
+    const bool  signed_literal =
+        literal.size() == 2 && (detail::is_symbol(literal[0], "-") ||
+                                detail::is_symbol(literal[0], "+"));
+    if (literal.size() != 1 && !signed_literal) {
         return std::nullopt;
     }
-    const auto& number = tokens.back();
+    const auto& number = literal.back();
     if (number.kind != detail::SqlToken::Kind::number || number.text.empty()) {
         return std::nullopt;
     }
@@ -1021,13 +1046,15 @@ struct RebuildReason {
                 padded += point == std::string::npos ? "." : "";
                 padded.append(static_cast<std::size_t>(scale) - frac, '0');
             }
-            return signed_literal ? tokens[0].text + padded : padded;
+            return signed_literal ? literal[0].text + padded : padded;
         }
-    } else if (!std::all_of(number.text.begin(), number.text.end(),
+    } else if (number.text.size() > 18 ||
+               !std::all_of(number.text.begin(), number.text.end(),
                             [](char c) { return c >= '0' && c <= '9'; })) {
+        // Over 18 digits SQLite reads the literal as a REAL, not an integer.
         return std::nullopt;
     }
-    return signed_literal ? tokens[0].text + number.text : number.text;
+    return signed_literal ? literal[0].text + number.text : number.text;
 }
 
 /// `arriving_value`'s answer for `column` as SQL to read in the column's place

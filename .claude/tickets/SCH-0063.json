@@ -1,0 +1,20 @@
+{
+  "id": "SCH-0063",
+  "summary": "Probe quoted numeric defaults and multi-column new-column CHECKs; document the add-CHECK rule",
+  "status": "in_progress",
+  "severity": "low",
+  "owner_area": "schema",
+  "target_patch": "v0.1.0-rc.27",
+  "tags": [],
+  "author": "peer",
+  "created": "2026-11-05T12:32:29Z",
+  "updated": "2026-11-05T14:07:21Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "SCH-0058"
+    ]
+  },
+  "body": "From Helbreath (hba-game), 2026-11-05. Not blocking (they use their DEV allow-destructive opt-in). They run vendored rc.24.\n\nSeen (hb_world, MySQL 8.4): add CHECK (gold_drop_chance BETWEEN 0 AND 1) on 'creatures', on column gold_drop_chance added this run as DECIMAL(5,4) NOT NULL DEFAULT '0', refused as destructive: \"a value that cannot be asked about beforehand -- 106 row(s)\". Same for drop_passes_min/max default 1 with CHECK 1 <= min <= max, and gold_drop_min/max default 0 with min <= max.\n\nAsk: evaluate a CHECK against the new columns' constant defaults and treat it as non-destructive when it holds; keep refusing with no default, a non-constant default, or a CHECK that breaks; document the \"add CHECK\" rule in the destructive-operations docs.\n\nPM triage: rc.26's SCH-0058 already probes a numeric literal default on DECIMAL/DOUBLE columns against the existing rows (which also covers CHECKs that read existing columns). Gaps that remain:\n1. A quoted numeric default such as '0' on a numeric column (SCH-0058 treats a quoted string as unknowable). Their report shows DEFAULT '0'; MySQL coerces it to the column type. Accept a quoted string that is a plain numeric literal on an integer/decimal/double column, with the same fit rules as SCH-0058.\n2. Confirm the multi-column case (CHECK min <= max where both are new columns with constant defaults) applies in one run; add a test.\n3. Document the add-CHECK rule (what is probed, what stays unknowable) in the user docs' destructive-operations section.\n\nImplemented (agent, Sonnet). src/schema/differ.cpp arriving_value: a quoted plain numeric literal ('0', '-1', '0.0000') on an integer, decimal or double column is re-tokenised as the bare literal and takes the SCH-0058 fit rules (decimal padded/range-checked, double (lit * 1E0) on MySQL family). Other quoted strings, exponents, real32, boolean stay unknowable. Integers already handled bare; now quoted too.\nTests (tests/schema_roundtrip.h, registered in test_sqlite/mysql/mariadb.cpp, 4 lines each): a_quoted_numeric_default_is_asked_of_the_rows, a_quoted_default_on_two_columns_with_a_check_between_them_applies (lo/hi, second run proposes nothing), a_quoted_non_numeric_default_stays_unknowable, a_quoted_exponent_default_stays_unknowable.\nDocs: README.md (paragraph after destructive-operations intro), CHANGELOG.md Unreleased entry.\n\nReview round 1 fixes (agent, Sonnet): (1) tests a_quoted_default_that_breaks_a_row_is_refused ('2.0000' on DECIMAL(5,4)) and a_quoted_default_pair_that_breaks_a_row_is_refused (lo='10', hi='0'), both refused naming ac_colors and rows, on sqlite/mysql/mariadb. (2) quoted literal accepts a leading '+' (test a_quoted_plus_signed_default_is_asked, '+0.5'). (3) integer literal over 18 digits is unknowable, quoted or not (test an_integer_default_over_18_digits_stays_unknowable, 19-digit int64 default). (4) arriving_value comment in differ.cpp reflowed, contradiction removed. CHANGELOG sentence added.\nVerified (fresh exe timestamps checked): MSVC Debug 16/16 in one run; MSVC Release 14/14; GCC Debug 8/8; GCC Release 8/8.\n\nReview round 2 CLEAN. Verified by the author on a fresh build: MSVC D16/16 (one run), R14/14, GCC 8/8 x2. PM fixed the round-2 nits (the 18-digit bound documented as conservative in the comment and CHANGELOG; README names it), docs/comments only. 19-digit BIGINT defaults up to INT64_MAX are conservatively unknowable (a refusal, never a wrong apply).\n"
+}
