@@ -3144,6 +3144,10 @@ StartupResult migrate_and_ensure(driver::Connection&           connection,
     StartupResult result;
     passes.phase  = MigrationPhase::before_schema;
     result.before = migrate(connection, migrations, passes);
+    // The first pass checks the whole list whatever its phase and re-records
+    // every accepted checksum; the later passes would find those ids unchanged
+    // and refuse them as stale entries.
+    passes.accept_changed.clear();
 
     // The first pass holds back for a backfill only when there is one to
     // run: an after_columns migration the ledger has not recorded. Otherwise

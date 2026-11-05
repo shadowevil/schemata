@@ -19,11 +19,41 @@ Every other rename stays one statement. If the second statement fails, the
 column has no CHECK until the next run, which finds it missing against the
 model and adds it again.
 
+### Accept one changed migration by name (SCH-0062)
+
+`MigrateOptions::accept_changed` is a list of migration ids whose changed
+content is accepted. For a listed migration that has finished and whose
+checksum differs, the new checksum is re-recorded and its progress kept; it
+is not run again, and the next run is clean without the option. Every other
+changed migration is refused as before, so one reviewed edit no longer needs
+`allow_changed`, which opens the door for all of them.
+
+A listed id is refused (`migration_history_error`, before anything runs, in a
+dry run too) when it is not in the list, has never run or has not changed
+(`MigrationRefusal::malformed`), or stopped partway and changed
+(`MigrationRefusal::partial`; restarting partial work stays an
+`allow_changed` decision). The acceptance is not recorded as such: the
+history table has no place for it, and its schema is unchanged. It shows
+only as the re-recorded checksum. The option is for one call: the next call
+that still lists the id finds it unchanged and refuses it as stale.
+`migrate_and_ensure()` passes it to the first pass only.
+
+The `MigrateOptions::allow_changed` documentation now says what it always
+did: it applies to every changed migration; on a finished one it re-records
+the checksum without re-running it, on a partial one it restarts from
+statement 1.
+
 ### Upgrading from rc.26
 
 Behaviour change: such a rename now applies instead of failing on MySQL. A
 rename's `SchemaOperation` carries two statements instead of one for a key
-column with a CHECK. No API or ABI change.
+column with a CHECK.
+
+New member `MigrateOptions::accept_changed` (`std::vector<std::string>`),
+appended last; empty by default, so existing callers behave as before. Adding
+a member changes `sizeof(MigrateOptions)`, so rebuild everything that
+constructs or passes one; designated-initialiser code needs no source change.
+No enumerator, ledger or history-table change.
 
 ## v0.1.0-rc.26 -- 2026-11-03
 

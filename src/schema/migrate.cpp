@@ -941,6 +941,52 @@ void guard_list(const std::vector<Migration>& migrations,
         }
     }
 
+    // Each id the caller accepts is checked on its own, so a typo or a stale
+    // entry is refused rather than quietly accepting nothing -- and the
+    // checks run whether or not allow_changed is also set.
+    const std::set<std::string> accepted(options.accept_changed.begin(),
+                                         options.accept_changed.end());
+    for (const auto& id : accepted) {
+        const auto listed = std::find_if(migrations.begin(), migrations.end(),
+                                         [&](const Migration& m) { return m.id == id; });
+        if (listed == migrations.end()) {
+            throw migration_history_error(
+                detail::format("schemata: MigrateOptions::accept_changed names '{}', which is "
+                               "not in the migration list. Check the id for a typo, or drop "
+                               "the entry.",
+                               id),
+                MigrationRefusal::malformed, id);
+        }
+        const auto record = records.find(id);
+        if (record == records.end()) {
+            throw migration_history_error(
+                detail::format("schemata: MigrateOptions::accept_changed names {}, which has "
+                               "never run, so there is no recorded content to accept a change "
+                               "from.",
+                               label(*listed)),
+                MigrationRefusal::malformed, id);
+        }
+        const auto checksum = migration_checksum(*listed);
+        if (record->second.checksum == checksum) {
+            throw migration_history_error(
+                detail::format("schemata: MigrateOptions::accept_changed names {}, which has "
+                               "not changed since it ran. Check the id for a typo, or drop the "
+                               "entry (a call that already accepted it leaves it unchanged).",
+                               label(*listed)),
+                MigrationRefusal::malformed, id);
+        }
+        if (!record->second.complete && !options.allow_changed) {
+            throw migration_history_error(
+                detail::format(
+                    "schemata: MigrateOptions::accept_changed names {}, which has not finished "
+                    "(it stopped after {} statement(s)) and has been edited since. Accepting "
+                    "applies only to a finished migration; restarting a partial one from its "
+                    "first statement is MigrateOptions::allow_changed's decision.",
+                    label(*listed), record->second.steps),
+                MigrationRefusal::partial, id, record->second.checksum, checksum);
+        }
+    }
+
     if (options.allow_changed) {
         return;
     }
@@ -956,6 +1002,9 @@ void guard_list(const std::vector<Migration>& migrations,
         }
 
         if (record->second.complete) {
+            if (accepted.count(migration.id) != 0) {
+                continue;  // accepted by name; migrate_locked re-records it
+            }
             // A migration with a content hash is checked by that hash alone:
             // its statements were never looked at, so saying they changed
             // would send whoever reads it to compare the wrong thing.
@@ -1253,13 +1302,20 @@ MigrateResult migrate_locked(driver::Connection& c, const std::vector<Migration>
         record_checksum(c, migration->id, migration_checksum(*migration));
     }
 
-    if (options.allow_changed) {
+    if (options.allow_changed || !options.accept_changed.empty()) {
         // A migration that has already finished is not going to run again, so
         // the only thing left to do about a deliberate edit is stop reporting
-        // it. Without this the next run would refuse all over again.
+        // it. Without this the next run would refuse all over again. With
+        // accept_changed alone, only the named ones (guard_list refused any
+        // other changed one).
+        const std::set<std::string> accepted(options.accept_changed.begin(),
+                                             options.accept_changed.end());
         for (const auto& migration : migrations) {
             const auto record = records.find(migration.id);
             if (record == records.end() || !record->second.complete) {
+                continue;
+            }
+            if (!options.allow_changed && accepted.count(migration.id) == 0) {
                 continue;
             }
             const auto checksum = migration_checksum(migration);

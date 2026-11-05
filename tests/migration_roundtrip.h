@@ -324,6 +324,134 @@ inline void an_edited_migration_can_be_accepted_deliberately(const OpenFn& open)
     CHECK_NOTHROW(schemata::migrate(*db, edited));
 }
 
+inline void a_named_changed_migration_is_re_recorded_not_re_run(const OpenFn& open) {
+    auto db = open();
+    schemata::migrate(*db, chained());
+    CHECK_EQ(text(*db, "SELECT full_name FROM people WHERE id = 1"), std::string{"Ada"});
+
+    // The backfill is edited so that, were it run again, the rows would change.
+    auto edited = chained();
+    edited[0].statements.front() = "UPDATE people SET full_name = 'rewritten'";
+
+    schemata::MigrateOptions accept;
+    accept.accept_changed = {"0003_backfill"};
+    const auto result = schemata::migrate(*db, edited, accept);
+
+    CHECK(result.applied.empty());
+    CHECK_EQ(result.statements, std::size_t{0});
+    CHECK_EQ(text(*db, "SELECT full_name FROM people WHERE id = 1"), std::string{"Ada"});
+
+    // Progress is kept and the record now says what the source says, so the
+    // next run is clean without the option.
+    for (const auto& record : schemata::applied_migrations(*db)) {
+        CHECK(record.complete);
+    }
+    CHECK_NOTHROW(schemata::migrate(*db, edited));
+    CHECK(schemata::pending_migrations(*db, edited).empty());
+    CHECK_EQ(text(*db, "SELECT full_name FROM people WHERE id = 1"), std::string{"Ada"});
+}
+
+inline void a_changed_migration_not_named_is_still_refused(const OpenFn& open) {
+    auto db = open();
+    schemata::migrate(*db, chained());
+
+    auto edited = chained();
+    edited[0].statements.front() = "UPDATE people SET full_name = 'rewritten'";
+    edited[2].statements.front() = "ALTER TABLE people ADD COLUMN full_name VARCHAR(200)";
+
+    schemata::MigrateOptions accept;
+    accept.accept_changed = {"0003_backfill"};
+    try {
+        (void)schemata::migrate(*db, edited, accept);
+        CHECK(false);
+    } catch (const schemata::migration_history_error& e) {
+        CHECK(e.kind() == schemata::MigrationRefusal::changed);
+        CHECK_EQ(e.id(), std::string{"0002_full_name"});
+    }
+
+    // Nothing was accepted by the refused call: both still differ.
+    CHECK_THROWS_AS(schemata::migrate(*db, edited), schemata::migration_history_error);
+
+    // Naming both accepts both.
+    accept.accept_changed = {"0003_backfill", "0002_full_name"};
+    CHECK_NOTHROW(schemata::migrate(*db, edited, accept));
+    CHECK_NOTHROW(schemata::migrate(*db, edited));
+}
+
+inline void an_unchanged_or_unknown_accepted_id_is_refused(const OpenFn& open) {
+    auto db = open();
+    schemata::migrate(*db, chained());
+
+    auto edited = chained();
+    edited[0].statements.front() = "UPDATE people SET full_name = 'rewritten'";
+
+    // Unchanged: the id of a migration that did not change.
+    schemata::MigrateOptions accept;
+    accept.accept_changed = {"0001_people"};
+    CHECK_THROWS_AS(schemata::migrate(*db, edited, accept), schemata::migration_history_error);
+
+    // Unchanged alongside a valid one: still refused, and nothing recorded.
+    accept.accept_changed = {"0003_backfill", "0001_people"};
+    CHECK_THROWS_AS(schemata::migrate(*db, edited, accept), schemata::migration_history_error);
+    CHECK_THROWS_AS(schemata::migrate(*db, edited), schemata::migration_history_error);
+
+    // Not in the list.
+    accept.accept_changed = {"0099_typo"};
+    CHECK_THROWS_AS(schemata::migrate(*db, edited, accept), schemata::migration_history_error);
+
+    // In the list but never run.
+    auto more = edited;
+    more.push_back(Migration{"0004_new", "", {"CREATE TABLE later (id INTEGER NOT NULL)"}});
+    accept.accept_changed = {"0004_new"};
+    CHECK_THROWS_AS(schemata::migrate(*db, more, accept), schemata::migration_history_error);
+    CHECK(!has_table(*db, "later"));
+
+    // A dry run refuses the same.
+    accept.dry_run        = true;
+    accept.accept_changed = {"0099_typo"};
+    CHECK_THROWS_AS(schemata::migrate(*db, edited, accept), schemata::migration_history_error);
+
+    // A dry run with a valid id accepts nothing and changes nothing.
+    accept.accept_changed = {"0003_backfill"};
+    CHECK_NOTHROW(schemata::migrate(*db, edited, accept));
+    CHECK_THROWS_AS(schemata::migrate(*db, edited), schemata::migration_history_error);
+}
+
+inline void a_partial_migration_is_not_accepted_by_name(const OpenFn& open) {
+    auto db = open();
+    if (db->dialect() == schemata::Dialect::sqlite) {
+        return;  // a failed run leaves no record, so nothing is partial
+    }
+
+    const std::vector<Migration> first{
+        Migration{"0001_work", "",
+                  {"CREATE TABLE scratch_a (id INTEGER NOT NULL PRIMARY KEY)",
+                   "INSERT INTO absent_table (id) VALUES (1)"}}};
+    CHECK_THROWS_AS(schemata::migrate(*db, first), schemata::database_error);
+
+    const std::vector<Migration> edited{
+        Migration{"0001_work", "",
+                  {"CREATE TABLE scratch_a (id INTEGER NOT NULL PRIMARY KEY)",
+                   "CREATE TABLE scratch_b (id INTEGER NOT NULL PRIMARY KEY)"}}};
+
+    schemata::MigrateOptions accept;
+    accept.accept_changed = {"0001_work"};
+    try {
+        (void)schemata::migrate(*db, edited, accept);
+        CHECK(false);
+    } catch (const schemata::migration_history_error& e) {
+        CHECK(e.kind() == schemata::MigrationRefusal::partial);
+    }
+    CHECK(!has_table(*db, "scratch_b"));
+
+    const auto recorded = schemata::applied_migrations(*db);
+    CHECK_EQ(recorded.size(), std::size_t{1});
+    if (!recorded.empty()) {
+        CHECK(!recorded.front().complete);
+        CHECK_EQ(recorded.front().steps, std::size_t{1});
+    }
+}
+
 inline void two_migrations_with_one_id_are_refused(const OpenFn& open) {
     auto db = open();
 

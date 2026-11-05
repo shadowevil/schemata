@@ -217,9 +217,16 @@ struct MigrateOptions {
     /// have quietly diverged: the database holds what the migration used to
     /// say, and nothing will ever apply the difference.
     ///
-    /// A migration that had stopped partway starts again from its first
-    /// statement, because the recorded step count counted statements of a
-    /// version that no longer exists.
+    /// It applies to every changed migration in the list, not to one. For a
+    /// migration that has already finished, it re-records the new checksum
+    /// and keeps its progress: the migration is NOT run again, its rows and
+    /// schema changes stay as they are, and the next run is quiet without
+    /// the option. A migration that had stopped partway starts again from its
+    /// first statement, because the recorded step count counted statements of
+    /// a version that no longer exists.
+    ///
+    /// To accept the edit of one named, finished migration without opening
+    /// the door for the rest, use `accept_changed`.
     bool allow_changed = false;
 
     /// Accept a migration whose id sorts before one that has already run.
@@ -369,6 +376,36 @@ struct MigrateOptions {
     /// and not held to any rule of the list -- it may be one no database
     /// recorded, and may repeat one in the list.
     std::vector<std::string> known_ids{};
+
+    /// Ids of migrations whose changed content is accepted, one by one: the
+    /// narrow form of `allow_changed`.
+    ///
+    /// For a listed migration that has finished and whose checksum differs
+    /// from the recorded one, the new checksum is re-recorded and its
+    /// progress kept, exactly as `allow_changed` does for a finished
+    /// migration: it is not run again, and the next run is clean without the
+    /// option. Every other changed migration is refused as before.
+    ///
+    /// Refused with `migration_history_error`, before anything runs (in a dry
+    /// run too), for a listed id that
+    ///  - is not in the migration list, or has never run, or has not changed
+    ///    (`MigrationRefusal::malformed`; almost always a typo or a stale
+    ///    entry), or
+    ///  - stopped partway and changed (`MigrationRefusal::partial`).
+    ///    Restarting partial work from statement 1 stays an explicit
+    ///    `allow_changed` decision; with `allow_changed` set, a partial
+    ///    migration listed here is restarted as that option says.
+    ///
+    /// The acceptance is not recorded as such: the history table has no column
+    /// for it, and this does not change the table. It is visible only as the
+    /// re-recorded checksum.
+    ///
+    /// **One call.** Every call checks the whole list, whatever its phase, and
+    /// re-records all the accepted checksums, so after the first call the ids
+    /// are unchanged and a second call that still lists them refuses them as
+    /// stale. In a hand-run phased startup, pass this to the first call only;
+    /// `migrate_and_ensure()` does that itself.
+    std::vector<std::string> accept_changed{};
 };
 
 struct MigrateResult {

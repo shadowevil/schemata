@@ -1,0 +1,18 @@
+{
+  "id": "SCH-0062",
+  "summary": "Per-migration accept of a changed content hash; document allow_changed on completed migrations",
+  "status": "in_progress",
+  "severity": "medium",
+  "owner_area": "schema",
+  "target_patch": "v0.1.0-rc.27",
+  "tags": [],
+  "author": "peer",
+  "created": "2026-11-05T12:28:09Z",
+  "updated": "2026-11-05T13:02:04Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": []
+  },
+  "body": "From Helbreath (hba-game), 2026-11-05. Their DEV boot is blocked.\n\nSeen (hb_world, MySQL 8.4): migration '0202_battlemage_and_support_presets' has already run, but its content changed (003ca435566f5cc7 recorded, 23bb63f49d9479b3 now). It was applied from an uncommitted draft, then committed with different bytes. Live rows equal what the committed file writes (two idempotent UPDATEs), so the change is content-neutral; the draft bytes are lost.\n\nAsks:\n1. Document what MigrateOptions::allow_changed (migrate.h:223) does to an already-completed migration. Answered from the code (src/schema/migrate.cpp ~1256 and record_checksum ~484): it re-records the new checksum and keeps progress; it does NOT re-run a completed migration. A partially run migration restarts from its first statement. It applies to every changed migration in the list.\n2. A per-migration accept: accept the new content hash for one named migration id, recorded as such, rather than a flag over every migration.\n\nPM direction: add a per-id accept to MigrateOptions (e.g. a set of ids whose changed content is accepted), applying only to completed migrations by default and re-recording the checksum exactly as allow_changed does for them; an id that is not changed, unknown, or partially run is refused clearly. Record the acceptance in the ledger if it has room, or document why not. Also make the allow_changed doc state the completed-migration behaviour explicitly.\n\nImplemented (agent, Sonnet): MigrateOptions::accept_changed (std::vector<std::string>, appended last). Per listed id: finished + changed -> checksum re-recorded, progress kept, not re-run (same record_checksum path as allow_changed). Refused before anything runs (also in dry run): id not in list / never run / unchanged -> MigrationRefusal::malformed; unfinished + changed -> MigrationRefusal::partial (allow_changed still restarts partial work, and wins if both are set). Unlisted changed migrations still refused as `changed`. guard_list now validates per id instead of returning early. migrate_and_ensure passes the list to the first pass only (later passes would see the ids unchanged and refuse them as stale). Acceptance is NOT recorded in the ledger (no column; no schema change): visible only as the re-recorded checksum; documented in migrate.h and CHANGELOG. allow_changed doc rewritten (applies to every changed migration; finished -> re-record without re-run; partial -> restart from statement 1). Tests on SQLite/MySQL/MariaDB: re-recorded not re-run + next run clean; unlisted change still refused; unchanged/unknown/never-run refused; partial refused (MySQL family). Verified: MSVC Debug and Release 0 warnings; ctest Debug 16/16 and Release 14/14; GCC Debug 8/8 and Release 8/8; sqlite floor 3.34.1, 3.35.5, 3.37.2 each 8/8.\n"
+}
