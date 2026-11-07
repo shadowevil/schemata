@@ -1,0 +1,20 @@
+{
+  "id": "SCH-0066",
+  "summary": "Cut v0.1.0-rc.28",
+  "status": "in_progress",
+  "severity": "medium",
+  "owner_area": "release",
+  "target_patch": "v0.1.0-rc.28",
+  "tags": [],
+  "author": "pm",
+  "created": "2026-11-07T14:42:37Z",
+  "updated": "2026-11-07T14:42:37Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "SCH-0065"
+    ]
+  },
+  "body": "Cut v0.1.0-rc.28: SCH-0065 (aggregate_rows, Helbreath R52). Requested by Helbreath (hba-game) on 2026-11-07 with their user's approval; a Helbreath cut request counts as the user's approval (standing rule).\n"
+}

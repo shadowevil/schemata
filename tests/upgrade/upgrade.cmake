@@ -45,6 +45,7 @@ find_package(Git REQUIRED)
 #   ea70255  v0.1.0-rc.24, the last before a key could name a table another model owns
 #   5d11dd7  v0.1.0-rc.25, the last before a numeric default on a new decimal or double column was probed
 #   12e656c  v0.1.0-rc.26, the last before a changed migration could be accepted by id
+#   030da39  v0.1.0-rc.27, the last before the row API could aggregate
 #
 # A cache variable, so a build directory configured before a baseline was
 # added keeps its old list until it is given the new one.
@@ -74,6 +75,7 @@ set(SCHEMATA_UPGRADE_BASELINES
     "ea70255a28e2700928531eeb2bcfd4caab05e488"
     "5d11dd7b1c57534c6997f7cf1e97f232784b9002"
     "12e656cca6512e7d8ae5ae1d0546fb850d60dc81"
+    "030da39497be5d3a2056f16ac15fcc6b088dad6f"
     CACHE STRING "Commits whose databases this build must take over")
 
 set(_upgrade_root "${CMAKE_BINARY_DIR}/upgrade")

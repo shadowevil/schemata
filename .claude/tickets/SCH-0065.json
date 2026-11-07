@@ -1,16 +1,18 @@
 {
   "id": "SCH-0065",
   "summary": "Runtime aggregates (SUM/COUNT/MIN/MAX with GROUP BY) for the runtime row API (Helbreath R52)",
-  "status": "in_progress",
+  "status": "done",
   "severity": "low",
   "owner_area": "query",
   "target_patch": "v0.1.0-rc.28",
   "tags": [],
   "author": "pm",
   "created": "2026-11-07T14:02:03Z",
-  "updated": "2026-11-07T14:35:59Z",
+  "updated": "2026-11-07T14:36:06Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "a100c73"
+    ],
     "files": [],
     "tickets": []
   },

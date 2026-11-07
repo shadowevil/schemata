@@ -3,7 +3,7 @@
 All notable changes to Schemata. Dates are ISO; versions follow semantic
 versioning, with the caveat that everything before 1.0 may change.
 
-## Unreleased
+## v0.1.0-rc.28 -- 2026-11-07
 
 ### Grouped aggregates by name: aggregate_rows (SCH-0065)
 
@@ -15,12 +15,18 @@ target)` in `<schemata/query/rows.h>` runs `SELECT g..., SUM/COUNT/MIN/MAX(c)
 are the group columns, then the aggregates, in order, typed from the model as
 the typed query's `sum()` types them: an integer SUM is an int64 (the MySQL
 family returns DECIMAL), a DECIMAL SUM reads as a DECIMAL column does (a
-double; a total wider than about 15 significant digits is rounded), a FLOAT or DOUBLE SUM a double, MIN and MAX the column's type, and a
-COUNT an int64. No matching row means no row back, grouped or not. A model not
+double; a total wider than about 15 significant digits is rounded), a FLOAT
+or DOUBLE SUM a double, MIN and MAX the column's type, and a COUNT an int64. No matching row means no row back, grouped or not. A model not
 holding the table, an unknown column, a group column named twice, SUM of a
 non-numeric column, and an empty request are refused with
 `query_build_error` before anything is sent. The documentation site has a new
 page for the runtime row API, "Rows by name".
+
+### Upgrading from rc.27
+
+Nothing to change: `aggregate_rows`, `RowAggregate` and
+`Context::aggregate_rows` are additions. `Context` gains a member function
+only, so its layout is unchanged.
 
 ## v0.1.0-rc.27 -- 2026-11-05
 
