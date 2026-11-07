@@ -333,6 +333,16 @@ public:
         return schemata::max_of(*connection_, *model_, table, column, filter, target);
     }
 
+    /// Aggregates per group. See `schemata::aggregate_rows()`.
+    [[nodiscard]] RowSet aggregate_rows(std::string_view                 table,
+                                        const std::vector<std::string>&  group_columns,
+                                        const std::vector<RowAggregate>& aggregates,
+                                        const RowFilter&                 filter = {},
+                                        const TableTarget&               target = {}) const {
+        return schemata::aggregate_rows(*connection_, *model_, table, group_columns,
+                                        aggregates, filter, target);
+    }
+
     /// Insert one row by column name, and read its generated key back. See
     /// `schemata::insert_row()`.
     std::optional<std::int64_t> insert_row(std::string_view                table,

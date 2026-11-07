@@ -5270,6 +5270,11 @@ SQLITE_ROWS_TEST(for_each_row_reads_in_place_and_stops_when_told)
 SQLITE_ROWS_TEST(a_text_view_is_the_rows_own_text)
 SQLITE_ROWS_TEST(a_view_outlives_a_second_read_of_its_column)
 SQLITE_ROWS_TEST(a_context_reads_and_writes_by_name)
+SQLITE_ROWS_TEST(aggregate_rows_sums_per_group)
+SQLITE_ROWS_TEST(aggregate_rows_reads_min_max_and_count)
+SQLITE_ROWS_TEST(aggregate_rows_over_nothing_is_no_rows)
+SQLITE_ROWS_TEST(aggregate_rows_refuses_before_sending)
+SQLITE_ROWS_TEST(aggregate_rows_keeps_null_aggregates_and_reads_decimal_and_date)
 
 // A limited delete picks its rows by rowid, under a name no column takes, and
 // on a WITHOUT ROWID table by its primary key, one column or several.

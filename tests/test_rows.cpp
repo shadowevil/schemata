@@ -650,3 +650,59 @@ TEST(core, a_read_binding_past_the_parameter_limit_is_refused) {
     (void)select_rows(db, "t", {"a"}, where::in("a", ids));
     CHECK_EQ(db.prepared.size(), std::size_t{1});
 }
+
+TEST(core, aggregate_rows_sql_groups_orders_and_binds) {
+    const std::vector<RowAggregate> terms{RowAggregate::sum("q"), RowAggregate::count_all(),
+                                          RowAggregate::minimum("p"),
+                                          RowAggregate::maximum("p"), RowAggregate::count("p")};
+    const auto sql = detail::aggregate_rows_sql(Dialect::mysql, "hb", "t", {"a", "b"}, terms,
+                                                where::eq("c", "O'Brien"));
+    CHECK_EQ(sql.text,
+             std::string("SELECT `a`, `b`, SUM(`q`), COUNT(*), MIN(`p`), MAX(`p`), COUNT(`p`) "
+                         "FROM `hb`.`t` WHERE `c` = ? GROUP BY `a`, `b` ORDER BY `a` ASC, "
+                         "`b` ASC"));
+    CHECK_EQ(sql.params.size(), std::size_t{1});
+
+    // Ungrouped: a trailing COUNT(*) tells the engines' row over nothing apart.
+    CHECK_EQ(detail::aggregate_rows_sql(Dialect::sqlite, "", "t", {}, {RowAggregate::sum("q")}, {})
+                 .text,
+             std::string(R"(SELECT SUM("q"), COUNT(*) FROM "t")"));
+}
+
+TEST(core, aggregate_rows_refuses_before_any_sql_is_sent) {
+    Column id;
+    id.name        = "id";
+    id.type        = ColumnType::int64;
+    id.primary_key = true;
+    Column name;
+    name.name       = "name";
+    name.type       = ColumnType::text;
+    name.max_length = 8;
+    Column flag;
+    flag.name = "flag";
+    flag.type = ColumnType::boolean;
+    Table table;
+    table.name    = "t";
+    table.columns = {id, name, flag};
+    Model model;
+    model.add_table(std::move(table));
+
+    TextConnection db;
+    const auto refuses = [&](const std::vector<std::string>&  groups,
+                             const std::vector<RowAggregate>& terms,
+                             const RowFilter& filter = {}, std::string_view on = "t") {
+        CHECK_THROWS_AS((void)aggregate_rows(db, model, on, groups, terms, filter),
+                        query_build_error);
+    };
+    refuses({"nope"}, {RowAggregate::count_all()});                     // unknown group column
+    refuses({}, {RowAggregate::maximum("nope")});                       // unknown aggregate column
+    refuses({}, {RowAggregate::count_all()}, where::eq("nope", 1));     // unknown filter column
+    refuses({"id"}, {RowAggregate::sum("name")});                       // SUM of text
+    refuses({"id"}, {RowAggregate::sum("flag")});                       // SUM of a boolean
+    refuses({}, {RowAggregate{RowAggregateKind::min, {}}});             // MIN of nothing
+    refuses({}, {});                                                    // nothing to read
+    refuses({"id", "ID"}, {});                                          // a group named twice
+    refuses({"id"}, {RowAggregate::count_all()}, {}, "other");          // the model has no table
+    refuses({"id"}, {RowAggregate::count_all()}, {}, "");               // no name at all
+    CHECK(db.prepared.empty());
+}

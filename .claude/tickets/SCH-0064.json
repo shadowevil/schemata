@@ -1,16 +1,18 @@
 {
   "id": "SCH-0064",
   "summary": "Cut v0.1.0-rc.27",
-  "status": "in_progress",
+  "status": "done",
   "severity": "medium",
   "owner_area": "release",
   "target_patch": "v0.1.0-rc.27",
   "tags": [],
   "author": "pm",
   "created": "2026-11-05T14:07:34Z",
-  "updated": "2026-11-05T14:07:34Z",
+  "updated": "2026-11-05T14:34:04Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "030da39"
+    ],
     "files": [],
     "tickets": [
       "SCH-0061",
@@ -18,5 +20,5 @@
       "SCH-0063"
     ]
   },
-  "body": "Cut v0.1.0-rc.27: SCH-0061 (rename of a key column with a CHECK, R51), SCH-0062 (MigrateOptions::accept_changed), SCH-0063 (quoted numeric defaults probed). The user approved the cut and the push on 2026-11-05 (\"yes, push and cut rc.27 after review\").\n"
+  "body": "Cut v0.1.0-rc.27: SCH-0061 (rename of a key column with a CHECK, R51), SCH-0062 (MigrateOptions::accept_changed), SCH-0063 (quoted numeric defaults probed). The user approved the cut and the push on 2026-11-05 (\"yes, push and cut rc.27 after review\").\n\nTagged v0.1.0-rc.27 (dual MSVC D16/R14 in one run each, upgrade tests incl. the rc.26 baseline, GCC 8/8 x2, SQLite floors 3.34.1/3.35.5/3.37.2 8/8). Pushed main and the tag under the user's approval (2026-11-05).\n"
 }

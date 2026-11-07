@@ -686,6 +686,53 @@ SqlFragment max_of_sql(Dialect dialect, std::string_view schema, std::string_vie
     return sql;
 }
 
+SqlFragment aggregate_rows_sql(Dialect dialect, std::string_view schema, std::string_view table,
+                               const std::vector<std::string>&  group_columns,
+                               const std::vector<RowAggregate>& aggregates,
+                               const RowFilter&                 filter) {
+    SqlFragment sql;
+    sql.text = "SELECT ";
+    bool first = true;
+    const auto next = [&] {
+        sql.text += first ? "" : ", ";
+        first = false;
+    };
+    for (const auto& column : group_columns) {
+        next();
+        sql.text += quote_identifier(column, dialect);
+    }
+    for (const RowAggregate& term : aggregates) {
+        next();
+        switch (term.kind) {
+            case RowAggregateKind::sum: sql.text += "SUM("; break;
+            case RowAggregateKind::count: sql.text += "COUNT("; break;
+            case RowAggregateKind::min: sql.text += "MIN("; break;
+            case RowAggregateKind::max: sql.text += "MAX("; break;
+        }
+        sql.text += term.column.empty() ? std::string("*") : quote_identifier(term.column, dialect);
+        sql.text += ')';
+    }
+    if (group_columns.empty()) {
+        // An ungrouped aggregate answers one row even over no rows; this
+        // count is how the call tells that row from a real one.
+        next();
+        sql.text += "COUNT(*)";
+    }
+    sql.text += " FROM ";
+    sql.text += qualified_table(schema, table, dialect);
+    append_where(sql, filter, dialect, detail::format("the filter on '{}'", table));
+    for (std::size_t i = 0; i < group_columns.size(); ++i) {
+        sql.text += i == 0 ? " GROUP BY " : ", ";
+        sql.text += quote_identifier(group_columns[i], dialect);
+    }
+    for (std::size_t i = 0; i < group_columns.size(); ++i) {
+        sql.text += i == 0 ? " ORDER BY " : ", ";
+        sql.text += quote_identifier(group_columns[i], dialect);
+        sql.text += " ASC";
+    }
+    return sql;
+}
+
 SqlFragment update_rows_sql(Dialect dialect, std::string_view schema, std::string_view table,
                             const ColumnValues& set, const RowFilter& filter) {
     SqlFragment sql;
@@ -1074,6 +1121,119 @@ namespace {
     });
 }
 
+[[nodiscard]] bool is_summable(ColumnType type) noexcept {
+    return is_integer(type) || type == ColumnType::real32 || type == ColumnType::real ||
+           type == ColumnType::decimal;
+}
+
+[[nodiscard]] std::string_view aggregate_word(RowAggregateKind kind) noexcept {
+    switch (kind) {
+        case RowAggregateKind::sum: return "SUM";
+        case RowAggregateKind::count: return "COUNT";
+        case RowAggregateKind::min: return "MIN";
+        case RowAggregateKind::max: return "MAX";
+    }
+    return "?";
+}
+
+[[nodiscard]] RowSet aggregate(driver::Connection& connection, const Model& model,
+                               std::string_view table, const std::vector<std::string>& groups,
+                               const std::vector<RowAggregate>& aggregates,
+                               const RowFilter& filter, const TableTarget& target) {
+    const Access access = settle(connection, &model, table, target, "aggregate_rows()");
+    if (access.modelled == nullptr) {
+        throw query_build_error(detail::format(
+            "schemata: {} needs a model holding the table, which types each cell; the "
+            "model holds no table '{}'",
+            access.call, detail::before_nul(table)));
+    }
+    if (groups.empty() && aggregates.empty()) {
+        throw query_build_error(detail::format(
+            "schemata: {} names neither group columns nor aggregates, so there is nothing "
+            "to read",
+            access.call));
+    }
+
+    RowSet out;
+    // Each cell's column, typed as it is read: a copy of the model's column,
+    // its type that of the value the engine hands back. Null for a COUNT.
+    std::vector<std::optional<Column>> typed;
+    for (const auto& name : groups) {
+        const Column* column = check_column(access, name, "a group column name");
+        typed.emplace_back(*column);
+        out.columns.push_back(name);
+    }
+    detail::require_distinct(groups, "the group columns", access.shown);
+
+    for (const RowAggregate& term : aggregates) {
+        const std::string_view word = aggregate_word(term.kind);
+        if (term.column.empty()) {
+            if (term.kind != RowAggregateKind::count) {
+                throw query_build_error(detail::format(
+                    "schemata: {} has a {} naming no column; only COUNT counts rows (*)",
+                    access.call, word));
+            }
+            typed.emplace_back(std::nullopt);
+            out.columns.push_back("COUNT(*)");
+            continue;
+        }
+        const Column* column = check_column(access, term.column, "an aggregate's column name");
+        out.columns.push_back(detail::format("{}({})", word, term.column));
+        switch (term.kind) {
+            case RowAggregateKind::count: typed.emplace_back(std::nullopt); break;
+            case RowAggregateKind::min:
+            case RowAggregateKind::max: typed.emplace_back(*column); break;
+            case RowAggregateKind::sum: {
+                if (!is_summable(column->type)) {
+                    throw query_build_error(detail::format(
+                        "schemata: {} sums '{}', which is not numeric. SUM takes an integer, "
+                        "FLOAT, DOUBLE or DECIMAL column",
+                        access.call, column->name));
+                }
+                // As the typed query's sum() reads its total: an integer one
+                // as an integer, exact, though the MySQL family hands it back
+                // as DECIMAL; a DECIMAL one as a DECIMAL; any other a double.
+                Column total = *column;
+                total.type   = is_integer(column->type)              ? ColumnType::int64
+                               : column->type == ColumnType::decimal ? ColumnType::decimal
+                                                                     : ColumnType::real;
+                typed.emplace_back(std::move(total));
+                break;
+            }
+        }
+    }
+
+    check_filter(access, filter);
+    const auto sql = detail::aggregate_rows_sql(connection.dialect(), access.target.name,
+                                                access.table, groups, aggregates, filter);
+    require_parameter_room(connection, access, sql);
+
+    out.rows = on_target(connection, access, [&] {
+        auto stmt = connection.prepare_cached(sql.text);
+        bind_params(*stmt, sql.params);
+        std::vector<std::vector<Value>> rows;
+        const int width = static_cast<int>(typed.size());
+        while (stmt->step()) {
+            if (groups.empty() && stmt->get_int64(width) == 0) {
+                continue; // No row matched: the engines' one row of NULLs is no group.
+            }
+            std::vector<Value> row;
+            row.reserve(typed.size());
+            for (int i = 0; i < width; ++i) {
+                const auto& column = typed[static_cast<std::size_t>(i)];
+                if (column.has_value()) {
+                    row.push_back(cell_value(*stmt, i, &*column, access.shown));
+                } else {
+                    row.emplace_back(stmt->get_int64(i));
+                }
+            }
+            rows.push_back(std::move(row));
+        }
+        return rows;
+    });
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // Writes
 // ---------------------------------------------------------------------------
@@ -1436,6 +1596,13 @@ Value max_of(driver::Connection& connection, std::string_view table, std::string
 Value max_of(driver::Connection& connection, const Model& model, std::string_view table,
              std::string_view column, const RowFilter& filter, const TableTarget& target) {
     return largest(connection, &model, table, column, filter, target);
+}
+
+RowSet aggregate_rows(driver::Connection& connection, const Model& model, std::string_view table,
+                      const std::vector<std::string>&  group_columns,
+                      const std::vector<RowAggregate>& aggregates, const RowFilter& filter,
+                      const TableTarget& target) {
+    return aggregate(connection, model, table, group_columns, aggregates, filter, target);
 }
 
 std::optional<std::int64_t> insert_row(driver::Connection& connection, std::string_view table,

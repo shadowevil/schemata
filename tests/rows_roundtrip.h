@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include <schemata/context/context.h>
@@ -787,6 +788,9 @@ inline void a_context_reads_and_writes_by_name(const OpenFn& open) {
     CHECK_EQ(all.rows.size(), std::size_t{5});
     CHECK_EQ(ctx.count_rows("rows_items", where::is_null("note")), std::int64_t{3});
     CHECK(ctx.max_of("rows_items", "id") == Value(std::int64_t{5}));
+    const auto total = ctx.aggregate_rows("rows_items", {}, {schemata::RowAggregate::sum("qty")});
+    CHECK_EQ(total.rows.size(), std::size_t{1});
+    CHECK(total.rows.front().front() == Value(std::int64_t{150}));
     CHECK(ctx.insert_row("rows_items", {"name", "qty", "price"},
                          {Value("six"), Value(std::int64_t{60}), Value(3.0)}) ==
           std::optional<std::int64_t>(6));
@@ -799,6 +803,252 @@ inline void a_context_reads_and_writes_by_name(const OpenFn& open) {
     CHECK_EQ(seen, std::int64_t{2});
     CHECK_EQ(ctx.delete_rows("rows_items", where::eq("note", "n")), std::int64_t{2});
     CHECK_EQ(ctx.count_rows("rows_items"), std::int64_t{4});
+}
+
+/// `rows_sales`, a table no entity maps, built with `Model::add_table`.
+inline const schemata::Model& sales_model() {
+    static const schemata::Model instance = [] {
+        const auto column = [](std::string name, schemata::ColumnType type, bool nullable,
+                               int length) {
+            schemata::Column c;
+            c.name     = std::move(name);
+            c.type     = type;
+            c.nullable = nullable;
+            if (length != 0) {
+                c.max_length = length;
+            }
+            return c;
+        };
+        auto id        = column("id", schemata::ColumnType::int64, false, 0);
+        id.primary_key = true;
+        schemata::Table table;
+        table.name    = "rows_sales";
+        table.columns = {id,
+                         column("region", schemata::ColumnType::text, false, 16),
+                         column("shop", schemata::ColumnType::text, false, 16),
+                         column("quantity", schemata::ColumnType::int32, false, 0),
+                         column("price", schemata::ColumnType::real, false, 0),
+                         column("label", schemata::ColumnType::text, true, 16)};
+        schemata::Model m;
+        m.add_table(std::move(table));
+        return m;
+    }();
+    return instance;
+}
+
+/// `rows_sales` holding six rows, and the target naming the table's schema
+/// outright where the engine takes one: on the MySQL family the connection's
+/// own database, so the statement is schema-qualified; on SQLite, which
+/// refuses a target schema, none.
+inline std::unique_ptr<schemata::driver::Connection> open_with_sales(
+    const OpenFn& open, schemata::TableTarget& target) {
+    auto db = open();
+    (void)schemata::ensure_schema(*db, sales_model());
+    if (db->dialect() != schemata::Dialect::sqlite) {
+        target.schema = schemata::rows_from_sql<std::string>(*db, "SELECT DATABASE()").front();
+    }
+    struct Sale {
+        std::int64_t     id;
+        const char*      region;
+        const char*      shop;
+        std::int64_t     quantity;
+        double           price;
+        const char*      label;
+    };
+    const Sale sales[] = {{1, "north", "a", 3, 1.5, "x"},   {2, "north", "a", 4, 2.0, nullptr},
+                          {3, "north", "b", 5, 0.5, "z"},   {4, "south", "a", 7, 1.0, "p"},
+                          {5, "south", "a", 10, 0.25, "q"}, {6, "south", "b", 100, 9.0, "r"}};
+    for (const Sale& sale : sales) {
+        (void)schemata::insert_row(
+            *db, sales_model(), "rows_sales",
+            {"id", "region", "shop", "quantity", "price", "label"},
+            {Value(sale.id), Value(sale.region), Value(sale.shop), Value(sale.quantity),
+             Value(sale.price), sale.label != nullptr ? Value(sale.label) : Value()},
+            target);
+    }
+    return db;
+}
+
+/// SUM grouped by two columns, narrowed by a filter, on a schema-qualified
+/// table: one row per group, the group columns then the sum, the sum an
+/// int64, in the groups' order.
+inline void aggregate_rows_sums_per_group(const OpenFn& open) {
+    schemata::TableTarget target;
+    auto                  db = open_with_sales(open, target);
+    using schemata::RowAggregate;
+
+    const auto set = schemata::aggregate_rows(*db, sales_model(), "rows_sales",
+                                              {"region", "shop"},
+                                              {RowAggregate::sum("quantity")},
+                                              where::lt("quantity", 50), target);
+    CHECK((set.columns == std::vector<std::string>{"region", "shop", "SUM(quantity)"}));
+    // By hand: row 6 (100) is filtered out; north/a = 3 + 4, north/b = 5,
+    // south/a = 7 + 10.
+    const std::vector<std::vector<Value>> expected{
+        {Value("north"), Value("a"), Value(std::int64_t{7})},
+        {Value("north"), Value("b"), Value(std::int64_t{5})},
+        {Value("south"), Value("a"), Value(std::int64_t{17})}};
+    CHECK(set.rows == expected);
+    for (const auto& row : set.rows) {
+        CHECK(std::holds_alternative<std::int64_t>(row[2].storage()));
+    }
+
+    // Ungrouped: one row over the whole filtered set; a double's sum a double.
+    const auto whole = schemata::aggregate_rows(
+        *db, sales_model(), "rows_sales", {},
+        {RowAggregate::sum("quantity"), RowAggregate::sum("price")}, where::lt("quantity", 50),
+        target);
+    CHECK_EQ(whole.rows.size(), std::size_t{1});
+    CHECK((whole.rows.front() == std::vector<Value>{Value(std::int64_t{29}), Value(5.25)}));
+}
+
+/// MIN, MAX, COUNT(c) and COUNT(*), each typed from the model.
+inline void aggregate_rows_reads_min_max_and_count(const OpenFn& open) {
+    schemata::TableTarget target;
+    auto                  db = open_with_sales(open, target);
+    using schemata::RowAggregate;
+
+    const auto set = schemata::aggregate_rows(
+        *db, sales_model(), "rows_sales", {"region"},
+        {RowAggregate::minimum("quantity"), RowAggregate::maximum("label"),
+         RowAggregate::count("label"), RowAggregate::count_all()},
+        where::lt("quantity", 50), target);
+    CHECK((set.columns == std::vector<std::string>{"region", "MIN(quantity)", "MAX(label)",
+                                                   "COUNT(label)", "COUNT(*)"}));
+    const std::vector<std::vector<Value>> expected{
+        {Value("north"), Value(std::int64_t{3}), Value("z"), Value(std::int64_t{2}),
+         Value(std::int64_t{3})},
+        {Value("south"), Value(std::int64_t{7}), Value("q"), Value(std::int64_t{2}),
+         Value(std::int64_t{2})}};
+    CHECK(set.rows == expected);
+    CHECK_EQ(set.column_index("count(*)"), std::optional<std::size_t>(4));
+}
+
+/// No row matched: no row back, grouped or not, and not the engines' one row
+/// of NULLs and zero for an ungrouped aggregate.
+inline void aggregate_rows_over_nothing_is_no_rows(const OpenFn& open) {
+    schemata::TableTarget target;
+    auto                  db = open_with_sales(open, target);
+    using schemata::RowAggregate;
+    const auto none = where::gt("quantity", 1000);
+
+    CHECK((schemata::aggregate_rows(*db, sales_model(), "rows_sales", {},
+                                    {RowAggregate::sum("quantity"), RowAggregate::count_all()},
+                                    none, target)
+               .rows.empty()));
+    CHECK(schemata::aggregate_rows(*db, sales_model(), "rows_sales", {"region"},
+                                   {RowAggregate::sum("quantity")}, none, target)
+              .rows.empty());
+    (void)schemata::delete_rows(*db, sales_model(), "rows_sales", where::all(), target);
+    CHECK(schemata::aggregate_rows(*db, sales_model(), "rows_sales", {},
+                                   {RowAggregate::maximum("label")}, {}, target)
+              .rows.empty());
+}
+
+/// Each refusal, a query_build_error naming what was wrong, before anything
+/// is sent (test_rows.cpp proves nothing reaches the connection).
+inline void aggregate_rows_refuses_before_sending(const OpenFn& open) {
+    schemata::TableTarget target;
+    auto                  db = open_with_sales(open, target);
+    using schemata::RowAggregate;
+    using schemata::query_build_error;
+    const auto refused = [&](const std::vector<std::string>&  groups,
+                             const std::vector<RowAggregate>& terms,
+                             const schemata::RowFilter&       filter = {}) {
+        return message_of<query_build_error>([&] {
+            (void)schemata::aggregate_rows(*db, sales_model(), "rows_sales", groups, terms,
+                                           filter, target);
+        });
+    };
+
+    CHECK(refused({"nope"}, {RowAggregate::count_all()}).find("'nope'") != std::string::npos);
+    CHECK(refused({"region"}, {RowAggregate::sum("nope")}).find("'nope'") != std::string::npos);
+    CHECK(refused({}, {RowAggregate::count_all()}, where::eq("nope", 1)).find("'nope'") !=
+          std::string::npos);
+    CHECK(refused({"region"}, {RowAggregate::sum("label")}).find("not numeric") !=
+          std::string::npos);
+    CHECK((refused({"region"}, {RowAggregate{schemata::RowAggregateKind::sum, {}}})
+               .find("naming no column") != std::string::npos));
+    CHECK(!refused({}, {}).empty());
+    CHECK((!refused({"region", "REGION"}, {RowAggregate::count_all()}).empty()));
+    CHECK(!refused({""}, {RowAggregate::count_all()}).empty());
+    CHECK(message_of<query_build_error>([&] {
+              (void)schemata::aggregate_rows(*db, model(), "rows_sales", {"region"},
+                                             {RowAggregate::count_all()}, {}, target);
+          }).find("needs a model holding the table") != std::string::npos);
+    CHECK_EQ(schemata::count_rows(*db, "rows_sales", {}, target), std::int64_t{6});
+}
+
+/// `rows_ledger`: a DECIMAL and a DATE column, both nullable.
+inline const schemata::Model& ledger_model() {
+    static const schemata::Model instance = [] {
+        schemata::Column id;
+        id.name        = "id";
+        id.type        = schemata::ColumnType::int64;
+        id.primary_key = true;
+        schemata::Column grp;
+        grp.name       = "grp";
+        grp.type       = schemata::ColumnType::text;
+        grp.max_length = 8;
+        schemata::Column amount;
+        amount.name      = "amount";
+        amount.type      = schemata::ColumnType::decimal;
+        amount.precision = 12;
+        amount.scale     = 2;
+        amount.nullable  = true;
+        schemata::Column day;
+        day.name     = "day";
+        day.type     = schemata::ColumnType::date;
+        day.nullable = true;
+        schemata::Table table;
+        table.name    = "rows_ledger";
+        table.columns = {id, grp, amount, day};
+        schemata::Model m;
+        m.add_table(std::move(table));
+        return m;
+    }();
+    return instance;
+}
+
+/// SUM of a DECIMAL; MIN and MAX of a DATE and a DECIMAL; a NULL aggregate
+/// keeps its row, grouped or not.
+inline void aggregate_rows_keeps_null_aggregates_and_reads_decimal_and_date(
+    const OpenFn& open) {
+    auto db = open();
+    (void)schemata::ensure_schema(*db, ledger_model());
+    const auto add = [&](std::int64_t id, const char* grp, Value amount, Value day) {
+        (void)schemata::insert_row(*db, ledger_model(), "rows_ledger",
+                                   {"id", "grp", "amount", "day"},
+                                   {Value(id), Value(grp), std::move(amount), std::move(day)});
+    };
+    add(1, "a", Value(1.25), Value("2026-01-05"));
+    add(2, "a", Value(2.5), Value("2026-03-01"));
+    add(3, "b", Value(), Value());
+    using schemata::RowAggregate;
+
+    // Grouped: b's SUM is NULL, and its row is there.
+    const auto sums = schemata::aggregate_rows(*db, ledger_model(), "rows_ledger", {"grp"},
+                                               {RowAggregate::sum("amount")});
+    const std::vector<std::vector<Value>> expected{{Value("a"), Value(3.75)},
+                                                   {Value("b"), Value()}};
+    CHECK(sums.rows == expected);
+
+    // Ungrouped over rows all NULL: one row, its SUM a null Value, not dropped.
+    const auto nulls = schemata::aggregate_rows(*db, ledger_model(), "rows_ledger", {},
+                                                {RowAggregate::sum("amount")},
+                                                where::eq("grp", "b"));
+    CHECK_EQ(nulls.rows.size(), std::size_t{1});
+    CHECK(nulls.rows.front().front().is_null());
+
+    // MIN and MAX of a DATE (its text, as the model reads a date) and a DECIMAL.
+    const auto range = schemata::aggregate_rows(
+        *db, ledger_model(), "rows_ledger", {},
+        {RowAggregate::minimum("day"), RowAggregate::maximum("day"),
+         RowAggregate::minimum("amount"), RowAggregate::maximum("amount")},
+        where::eq("grp", "a"));
+    const std::vector<std::vector<Value>> bounds{
+        {Value("2026-01-05"), Value("2026-03-01"), Value(1.25), Value(2.5)}};
+    CHECK(range.rows == bounds);
 }
 
 } // namespace sch_test::rows_roundtrip

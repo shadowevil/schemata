@@ -1207,6 +1207,185 @@ read with is chosen from the model rather than from the engine:</p>
 /* ===================================================================== */
 
 window.SCHEMATA_DOCS.push({
+  id: 'rows',
+  category: 'Data access',
+  title: 'Rows by name',
+  summary: 'select_rows, for_each_row, count_rows, max_of, aggregate_rows, insert_row, update_rows and delete_rows: reads and writes by table and column name, for a table no entity maps.',
+  keywords: ['rows', 'select_rows', 'for_each_row', 'count_rows', 'max_of', 'aggregate_rows',
+             'insert_row', 'update_rows', 'delete_rows', 'RowFilter', 'where', 'RowSet',
+             'RowView', 'ReadOptions', 'TableTarget', 'RowAggregate', 'RowAggregateKind',
+             'OrderBy', 'DeleteLimit', 'add_table', 'runtime', 'by name', 'GROUP BY', 'SUM'],
+  body: String.raw`
+<h2 id="overview">Tables named as strings</h2>
+
+<p>For a table no entity maps, or a caller that works in rows rather than entities,
+<code>&lt;schemata/query/rows.h&gt;</code> reads and writes a table named as a string, its
+columns named as strings, its rows narrowed by a <code>RowFilter</code> built from
+<code>where::</code>. Every table and column name is quoted by the dialect's identifier
+quoting, and an empty one, or one holding a NUL, is refused with
+<code>query_build_error</code> before anything is sent. Every value is a bound parameter;
+none is spliced into the SQL. Every statement goes through the connection's statement
+cache.</p>
+
+<p>Each call has an overload taking a <code>Model</code>. Where the model holds the table
+&mdash; an entity's, or one built at runtime with <code>Model::add_table</code> &mdash; a
+column it does not map is refused, and values read back as the model types the column.</p>
+
+<h3 id="target">Another schema</h3>
+
+<p>The table is a bare name in the target schema: the connection's default one, or the one
+<code>TableTarget::schema</code> (and <code>ReadOptions::schema</code>) names, which
+qualifies the table in the statement itself, so no <code>USE</code> is sent. SQLite refuses
+a target schema with <code>schema_error</code>.</p>
+
+<h2 id="filters">Filters</h2>
+
+<div class="api">
+  <div class="api-sig">RowFilter where::eq(column, value);   where::ne / lt / le / gt / ge
+RowFilter where::in(column, std::vector&lt;Value&gt;);
+RowFilter where::is_null(column);   RowFilter where::is_not_null(column);
+RowFilter where::starts_with(column, prefix);   <span class="tok-comment">// LIKE ? ESCAPE '!'</span>
+RowFilter where::all();                          <span class="tok-comment">// every row, said out loud</span>
+a &amp;&amp; b,   a || b,   !a</div>
+  <div class="api-body">
+    <p>An empty filter reads every row. A write refuses an empty filter, so one built up to
+    nothing does not reach every row by accident: pass <code>where::all()</code> to mean
+    every row.</p>
+  </div>
+</div>
+
+<h2 id="reads">Reads</h2>
+
+<div class="api">
+  <div class="api-sig">RowSet select_rows(Connection&amp;, [const Model&amp;,] table, columns,
+                   const RowFilter&amp; = {}, const ReadOptions&amp; = {});
+std::int64_t for_each_row(Connection&amp;, [const Model&amp;,] table, columns,
+                          const RowFilter&amp;, const ReadOptions&amp;, F&amp;&amp; fn);
+std::int64_t count_rows(Connection&amp;, [const Model&amp;,] table,
+                        const RowFilter&amp; = {}, const TableTarget&amp; = {});
+Value max_of(Connection&amp;, [const Model&amp;,] table, column,
+             const RowFilter&amp; = {}, const TableTarget&amp; = {});</div>
+  <div class="api-body">
+    <p><code>select_rows()</code> returns a <code>RowSet</code>: the columns read and a row
+    of values for each. <code>ReadOptions</code> carries <code>order_by</code>,
+    <code>limit</code>, <code>offset</code> and the target schema. Without a model the
+    column list must be named: <code>SELECT *</code> would read whatever the table has
+    today into positions written against yesterday's.</p>
+    <p><code>for_each_row()</code> reads the same rows one at a time into a callback taking
+    a <code>const RowView&amp;</code>; return <code>false</code> to stop. Text and blob
+    views are valid only until the callback returns.</p>
+    <p><code>count_rows()</code> is <code>COUNT(*)</code>; <code>max_of()</code> is
+    <code>MAX(c)</code>, a null <code>Value</code> where nothing matched.</p>
+  </div>
+</div>
+
+<h2 id="aggregate-rows">aggregate_rows</h2>
+
+<div class="api">
+  <div class="api-sig">enum class RowAggregateKind { sum, count, min, max };
+
+struct RowAggregate {
+    RowAggregateKind kind;
+    std::string      column;               <span class="tok-comment">// empty: COUNT(*)</span>
+    static RowAggregate sum(column);
+    static RowAggregate count(column);     <span class="tok-comment">// COUNT(c): rows where c is not NULL</span>
+    static RowAggregate count_all();       <span class="tok-comment">// COUNT(*)</span>
+    static RowAggregate minimum(column);
+    static RowAggregate maximum(column);
+};
+
+RowSet aggregate_rows(Connection&amp;, const Model&amp;, std::string_view table,
+                      const std::vector&lt;std::string&gt;&amp;  group_columns,
+                      const std::vector&lt;RowAggregate&gt;&amp; aggregates,
+                      const RowFilter&amp; filter = {}, const TableTarget&amp; target = {});</div>
+  <div class="api-body">
+    <p>One row per group: <code>SELECT g1, g2, SUM(c) FROM t WHERE &hellip; GROUP BY g1, g2
+    ORDER BY g1, g2</code>. Each row's cells are the group columns in order, then the
+    aggregates in order; <code>RowSet::columns</code> names an aggregate as
+    <code>SUM(c)</code>, <code>COUNT(*)</code> and so on. With no group columns the whole
+    filtered set is one group, and where no row matches there is no row at all, not the
+    one row of NULLs and zero the engines answer with.</p>
+    <p>The factories are <code>minimum</code> and <code>maximum</code> because
+    <code>&lt;windows.h&gt;</code> defines <code>min</code> and <code>max</code> as
+    macros.</p>
+  </div>
+</div>
+
+<pre><code data-lang="cpp">schemata::TableTarget world;
+world.schema = "hbw_world";
+
+auto per_shop = schemata::aggregate_rows(
+    db, model, "sales", {"region", "shop"},
+    {schemata::RowAggregate::sum("quantity"), schemata::RowAggregate::count_all()},
+    schemata::where::lt("quantity", 50), world);
+
+for (const auto&amp; row : per_shop.rows) {
+    auto total = row[2].as_int64();   <span class="tok-comment">// SUM of an integer column: int64</span>
+}</code></pre>
+
+<h3 id="aggregate-types">How each cell is typed</h3>
+
+<p>The model must hold the table; it types every cell, by the same rules as the typed
+query's <a href="#/aggregates">sum() and group_by()</a>.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Cell</th><th>Read as</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>a group column</td><td>the column's own type</td><td>It is the column's value.</td></tr>
+<tr><td><code>SUM</code> of an integer</td><td><code>int64</code></td>
+    <td>Exact. The MySQL family hands an integer total back as DECIMAL; it is read as an
+        integer, not a double that loses whole units past 2<sup>53</sup>.</td></tr>
+<tr><td><code>SUM</code> of a DECIMAL</td><td>as the model reads a DECIMAL: a double</td>
+    <td>Read through its digits, as a DECIMAL column is. A total wider than a double
+        carries (about 15 significant digits) is rounded.</td></tr>
+<tr><td><code>SUM</code> of a FLOAT or DOUBLE</td><td>double</td><td>The engines' own sum.</td></tr>
+<tr><td><code>MIN</code>, <code>MAX</code></td><td>the column's own type</td>
+    <td>The value stays in the column's domain.</td></tr>
+<tr><td><code>COUNT(c)</code>, <code>COUNT(*)</code></td><td><code>int64</code></td>
+    <td>Never NULL.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A <code>SUM</code>, <code>MIN</code> or <code>MAX</code> over only NULLs is a null
+<code>Value</code>.</p>
+
+<h3 id="aggregate-refusals">What is refused</h3>
+
+<p>Each of these is a <code>query_build_error</code>, raised before anything is sent: a
+model that does not hold the table; a group, aggregate or filter column the model does not
+map; a group column named twice; neither group columns nor aggregates; a
+<code>SUM</code>, <code>MIN</code> or <code>MAX</code> naming no column; and
+<code>SUM</code> of a column that is not an integer, FLOAT, DOUBLE or DECIMAL (a boolean
+included). Every cell is a group column or an aggregate, so the shape
+<a href="#/aggregates">the typed query refuses</a> &mdash; a column neither grouped nor
+aggregated, which <code>ONLY_FULL_GROUP_BY</code> rejects and SQLite answers from an
+arbitrary row &mdash; cannot be written here at all.</p>
+
+<h2 id="writes">Writes</h2>
+
+<div class="api">
+  <div class="api-sig">std::optional&lt;std::int64_t&gt; insert_row(Connection&amp;, [const Model&amp;,] table,
+                                       columns, values, const TableTarget&amp; = {});
+std::int64_t update_rows(Connection&amp;, [const Model&amp;,] table, const ColumnValues&amp; set,
+                         const RowFilter&amp;, const TableTarget&amp; = {});
+std::int64_t delete_rows(Connection&amp;, [const Model&amp;,] table, const RowFilter&amp;,
+                         [const DeleteLimit&amp;,] const TableTarget&amp; = {});</div>
+  <div class="api-body">
+    <p><code>insert_row()</code> returns the generated key where the table has one.
+    <code>update_rows()</code> returns the rows matched, a row already holding the values
+    included, on every engine. <code>delete_rows()</code> counts its own table's rows, not
+    a cascade's; with a <code>DeleteLimit</code> it deletes at most that many, in its
+    order, for purging in batches.</p>
+  </div>
+</div>
+`
+});
+
+/* ===================================================================== */
+
+window.SCHEMATA_DOCS.push({
   id: 'raw-sql',
   category: 'Data access',
   title: 'Raw SQL',

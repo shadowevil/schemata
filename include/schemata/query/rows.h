@@ -29,11 +29,11 @@ namespace schemata {
 /// Reads and writes by table and column name.
 ///
 /// For a table no entity maps, or a caller that works in rows rather than
-/// entities: `select_rows()`, `for_each_row()`, `count_rows()` and `max_of()`
-/// read, and `insert_row()`, `update_rows()` and `delete_rows()` write, a
-/// table named as a string, its columns named as strings, its rows narrowed by
-/// a `RowFilter` built from `where::`. Every table and column name is quoted by
-/// `quote_identifier()` -- they are among the names a caller hands the library,
+/// entities: `select_rows()`, `for_each_row()`, `count_rows()`, `max_of()` and
+/// `aggregate_rows()` read, and `insert_row()`, `update_rows()` and
+/// `delete_rows()` write, a table named as a string, its columns named as
+/// strings, its rows narrowed by a `RowFilter` built from `where::`. Every
+/// table and column name is quoted by `quote_identifier()` -- they are among the names a caller hands the library,
 /// listed in `<schemata/core/identifier.h>` -- and an empty one, or one holding
 /// a NUL, is refused with `query_build_error` before anything is sent. Every
 /// value is a bound parameter. Every statement goes through the connection's
@@ -360,6 +360,35 @@ struct DeleteLimit {
     std::vector<OrderBy> order_by;
 };
 
+/// What `aggregate_rows()` computes over a column.
+enum class RowAggregateKind : std::uint8_t { sum, count, min, max };
+
+/// One aggregate `aggregate_rows()` computes: `SUM`, `COUNT`, `MIN` or `MAX`
+/// over `column`, or `COUNT(*)` where `kind` is `count` and `column` is empty.
+///
+/// The factories are `minimum` and `maximum` rather than `min` and `max`
+/// because `<windows.h>` defines those as function-like macros.
+struct RowAggregate {
+    RowAggregateKind kind = RowAggregateKind::count;
+    std::string      column;
+
+    [[nodiscard]] static RowAggregate sum(std::string column) {
+        return {RowAggregateKind::sum, std::move(column)};
+    }
+    /// `COUNT(c)`: the rows where `column` is not NULL.
+    [[nodiscard]] static RowAggregate count(std::string column) {
+        return {RowAggregateKind::count, std::move(column)};
+    }
+    /// `COUNT(*)`: every row.
+    [[nodiscard]] static RowAggregate count_all() { return {RowAggregateKind::count, {}}; }
+    [[nodiscard]] static RowAggregate minimum(std::string column) {
+        return {RowAggregateKind::min, std::move(column)};
+    }
+    [[nodiscard]] static RowAggregate maximum(std::string column) {
+        return {RowAggregateKind::max, std::move(column)};
+    }
+};
+
 /// What `select_rows()` read: the columns, in the order read, and a row of
 /// values for each row, parallel to them.
 struct RowSet {
@@ -465,6 +494,15 @@ inline constexpr char like_escape = '!';
 [[nodiscard]] SqlFragment max_of_sql(Dialect dialect, std::string_view schema,
                                      std::string_view table, std::string_view column,
                                      const RowFilter& filter);
+
+/// `aggregate_rows()`'s statement. With no group columns a trailing
+/// `COUNT(*)` is read too, which the call drops, and the row with it where it
+/// is zero.
+[[nodiscard]] SqlFragment aggregate_rows_sql(Dialect dialect, std::string_view schema,
+                                             std::string_view                 table,
+                                             const std::vector<std::string>&  group_columns,
+                                             const std::vector<RowAggregate>& aggregates,
+                                             const RowFilter&                 filter);
 
 [[nodiscard]] SqlFragment update_rows_sql(Dialect dialect, std::string_view schema,
                                           std::string_view table, const ColumnValues& set,
@@ -646,6 +684,45 @@ std::int64_t for_each_row(driver::Connection& connection, const Model& model,
 [[nodiscard]] Value max_of(driver::Connection& connection, const Model& model,
                            std::string_view table, std::string_view column,
                            const RowFilter& filter = {}, const TableTarget& target = {});
+
+/// Aggregates over the rows `filter` matches, one row per group:
+/// `SELECT g1, g2, SUM(c), ... FROM t WHERE ... GROUP BY g1, g2 ORDER BY g1, g2`.
+///
+/// Each row's cells are `group_columns` in their order, then `aggregates` in
+/// theirs; `RowSet::columns` names them, an aggregate as `SUM(c)`, `COUNT(c)`,
+/// `COUNT(*)`, `MIN(c)` or `MAX(c)`. Rows come in the group columns' order,
+/// ascending. With no group columns the whole filtered set is one group, and
+/// where no row matches there is no row at all -- not the one row of NULLs and
+/// zero the engines answer with.
+///
+/// The model must hold the table, and types each cell, as the typed query's
+/// `sum()` and `group_by()` type theirs:
+///
+/// - a group column, `MIN` and `MAX`: as the model types the column;
+/// - `SUM` of an integer column: a signed 64-bit integer, exact -- the MySQL
+///   family hands one back as DECIMAL -- of a DECIMAL column: as the model
+///   reads a DECIMAL, a double, so a total wider than a double carries
+///   (about 15 significant digits) is rounded; of a FLOAT or DOUBLE column: a double; NULL
+///   where every value summed is NULL;
+/// - `COUNT`: a signed 64-bit integer, never NULL.
+///
+/// Every cell is either a group column or an aggregate, so no column is ever
+/// read that is neither grouped nor aggregated: the MySQL family's
+/// `ONLY_FULL_GROUP_BY` and SQLite answer alike.
+///
+/// \throws query_build_error, before anything is sent, for a name refused as
+///         the header says, a model that does not hold the table, a column it
+///         does not map, a group column named twice, neither group columns
+///         nor aggregates, `SUM`, `MIN` or `MAX` naming no column, or `SUM`
+///         of a column that is not numeric (an integer, FLOAT, DOUBLE or
+///         DECIMAL -- not a boolean); schema_error for a target schema
+///         refused (`TableTarget`); whatever the driver raises otherwise.
+[[nodiscard]] RowSet aggregate_rows(driver::Connection& connection, const Model& model,
+                                    std::string_view                  table,
+                                    const std::vector<std::string>&   group_columns,
+                                    const std::vector<RowAggregate>&  aggregates,
+                                    const RowFilter&                  filter = {},
+                                    const TableTarget&                target = {});
 
 // ---------------------------------------------------------------------------
 // Writes
